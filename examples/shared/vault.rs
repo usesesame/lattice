@@ -29,11 +29,8 @@ pub const CSS: &str = r#"
 h1 { font-family: var(--font-display); font-size: 30px; font-weight: 500; line-height: 1.1 }
 .count { color: var(--muted); white-space: nowrap }
 .search { border: 1px solid var(--line); background-color: var(--surface); border-radius: 10px;
-  padding: 9px 12px; display: flex; align-items: center; cursor: text }
+  padding: 9px 12px; cursor: text; color: var(--text); caret-color: var(--accent) }
 .search:focus { border-color: var(--accent) }
-.placeholder { color: var(--muted) }
-.caret { display: none; width: 1.5px; height: 18px; background-color: var(--accent); margin-left: 1px }
-.search:focus .caret { display: block }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: 14px }
 .card { background-color: var(--surface); border: 1px solid var(--line); border-radius: 12px;
   padding: 14px; display: flex; gap: 12px; align-items: center; cursor: pointer;
@@ -74,14 +71,13 @@ const NAV: [&str; 6] = [
 ];
 
 const PLACEHOLDER: &str = "Search the vault";
-const MAX_QUERY_CHARS: usize = 200;
+const MAX_QUERY_UNITS: &str = "200";
 
 #[derive(Clone, Debug)]
 pub enum Msg {
     Nav(usize),
     Open(usize),
-    Type(String),
-    Backspace { all: bool },
+    Query(String),
     Leave,
 }
 
@@ -93,13 +89,7 @@ pub struct Vault {
 }
 
 fn search_key(event: &KeyEvent) -> Option<Msg> {
-    let m = event.modifiers;
-    match (&event.key, &event.text) {
-        (Key::Escape, _) => Some(Msg::Leave),
-        (Key::Backspace, _) => Some(Msg::Backspace { all: m.ctrl }),
-        (_, Some(text)) if !m.ctrl && !m.alt => Some(Msg::Type(text.clone())),
-        _ => None,
-    }
+    (event.key == Key::Escape).then_some(Msg::Leave)
 }
 
 impl Vault {
@@ -139,7 +129,6 @@ impl Program for Vault {
             1 => "1 item".to_string(),
             n => format!("{n} items"),
         };
-        let empty = self.query.is_empty();
         let note = match self.opened {
             Some(i) => format!("Opened {}.", ITEMS[i].0),
             None => "Every label here is shaped by parley, outlined by skrifa and drawn by zeno inside Lattice. The data is fictional.".to_string(),
@@ -170,18 +159,15 @@ impl Program for Vault {
                             .child(el("span").class("count").text(count)),
                     )
                     .child(
-                        el("div")
+                        el("input")
                             .id("search")
                             .class("search")
-                            .attr("tabindex", "0")
-                            .attr("role", "textbox")
+                            .attr("type", "search")
+                            .attr("placeholder", PLACEHOLDER)
+                            .attr("maxlength", MAX_QUERY_UNITS)
+                            .attr("value", &self.query)
                             .on_key(search_key)
-                            .child(
-                                el("div")
-                                    .class(if empty { "placeholder" } else { "query" })
-                                    .text(if empty { PLACEHOLDER } else { &self.query }),
-                            )
-                            .child(el("div").class("caret")),
+                            .on_input(Msg::Query),
                     )
                     .child(
                         el("div")
@@ -196,15 +182,7 @@ impl Program for Vault {
         match msg {
             Msg::Nav(i) => self.section = i.min(NAV.len() - 1),
             Msg::Open(i) => self.opened = Some(i.min(ITEMS.len() - 1)),
-            Msg::Type(text) => {
-                if self.query.chars().count() + text.chars().count() <= MAX_QUERY_CHARS {
-                    self.query.push_str(&text);
-                }
-            }
-            Msg::Backspace { all: true } => self.query.clear(),
-            Msg::Backspace { all: false } => {
-                self.query.pop();
-            }
+            Msg::Query(text) => self.query = text,
             Msg::Leave => cx.blur(),
         }
     }

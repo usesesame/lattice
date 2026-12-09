@@ -239,6 +239,51 @@ impl TextMeasure for SystemText {
     fn generation(&self) -> u64 {
         self.generation
     }
+
+    fn caret_xs(&mut self, text: &str, style: &ComputedStyle, at: &[usize]) -> Vec<f32> {
+        let layout = self.layout(text, style);
+        layout.set_alignment(Alignment::Start, AlignmentOptions::default());
+        layout.break_all_lines(None);
+        let mut leads: Vec<(usize, f32)> = Vec::new();
+        let mut end = 0.0f32;
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(run) = item else {
+                    continue;
+                };
+                let mut x = run.offset();
+                for cluster in run.run().visual_clusters() {
+                    let range = cluster.text_range();
+                    let advance = cluster.advance();
+                    let (lead, trail) = if cluster.is_rtl() {
+                        (x + advance, x)
+                    } else {
+                        (x, x + advance)
+                    };
+                    leads.push((range.start, lead));
+                    if range.end >= text.len() {
+                        end = trail;
+                    }
+                    x += advance;
+                }
+            }
+        }
+        leads.sort_by_key(|l| l.0);
+        at.iter()
+            .map(|&b| {
+                let x = if b >= text.len() {
+                    end
+                } else {
+                    match leads.binary_search_by_key(&b, |l| l.0) {
+                        Ok(i) => leads[i].1,
+                        Err(0) => 0.0,
+                        Err(i) => leads[i - 1].1,
+                    }
+                };
+                if x.is_finite() { x } else { 0.0 }
+            })
+            .collect()
+    }
 }
 
 pub fn transform_text(text: &str, t: TextTransform) -> String {

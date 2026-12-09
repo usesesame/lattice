@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 type ClickHandler<Msg> = Rc<dyn Fn() -> Msg>;
 type KeyHandler<Msg> = Rc<dyn Fn(&KeyEvent) -> Option<Msg>>;
+type InputHandler<Msg> = Rc<dyn Fn(String) -> Msg>;
 
 pub enum Child<Msg> {
     Element(El<Msg>),
@@ -21,6 +22,7 @@ pub struct El<Msg> {
     children: Vec<Child<Msg>>,
     on_click: Option<ClickHandler<Msg>>,
     on_key: Option<KeyHandler<Msg>>,
+    on_input: Option<InputHandler<Msg>>,
 }
 
 pub fn el<Msg>(tag: &str) -> El<Msg> {
@@ -30,6 +32,7 @@ pub fn el<Msg>(tag: &str) -> El<Msg> {
         children: Vec::new(),
         on_click: None,
         on_key: None,
+        on_input: None,
     }
 }
 
@@ -121,6 +124,11 @@ impl<Msg: 'static> El<Msg> {
         self
     }
 
+    pub fn on_input(mut self, f: impl Fn(String) -> Msg + 'static) -> Self {
+        self.on_input = Some(Rc::new(f));
+        self
+    }
+
     pub fn map<B: 'static>(self, f: impl Fn(Msg) -> B + 'static) -> El<B> {
         self.map_rc(&(Rc::new(f) as Rc<dyn Fn(Msg) -> B>))
     }
@@ -133,6 +141,10 @@ impl<Msg: 'static> El<Msg> {
         let on_key = self.on_key.map(|h| {
             let f = f.clone();
             Rc::new(move |e: &KeyEvent| h(e).map(|m| f(m))) as KeyHandler<B>
+        });
+        let on_input = self.on_input.map(|h| {
+            let f = f.clone();
+            Rc::new(move |v: String| f(h(v))) as InputHandler<B>
         });
         El {
             element: self.element,
@@ -147,6 +159,7 @@ impl<Msg: 'static> El<Msg> {
                 .collect(),
             on_click,
             on_key,
+            on_input,
         }
     }
 }
@@ -154,6 +167,7 @@ impl<Msg: 'static> El<Msg> {
 struct Handlers<Msg> {
     on_click: Option<ClickHandler<Msg>>,
     on_key: Option<KeyHandler<Msg>>,
+    on_input: Option<InputHandler<Msg>>,
 }
 
 #[derive(Debug)]
@@ -323,14 +337,22 @@ impl<Msg: 'static> Tree<Msg> {
             children,
             on_click,
             on_key,
+            on_input,
         } = e;
         let node = m.node.id();
         doc.set_id(node, element.id.as_deref());
         doc.set_classes(node, &element.classes);
         doc.set_attrs(node, &element.attrs);
         doc.set_inline_style(node, element.inline_style.as_deref());
-        if on_click.is_some() || on_key.is_some() {
-            self.handlers.insert(m.node, Handlers { on_click, on_key });
+        if on_click.is_some() || on_key.is_some() || on_input.is_some() {
+            self.handlers.insert(
+                m.node,
+                Handlers {
+                    on_click,
+                    on_key,
+                    on_input,
+                },
+            );
         }
         m.key = key;
         let old = std::mem::take(&mut m.children);
@@ -361,6 +383,13 @@ impl<Msg: 'static> Tree<Msg> {
                             out.push(m);
                             break;
                         }
+                    }
+                }
+                Action::Input { target, value } => {
+                    if let Some(h) = self.innermost(doc, Some(*target), |h| h.on_input.is_some())
+                        && let Some(f) = &h.on_input
+                    {
+                        out.push(f(value.clone()));
                     }
                 }
                 Action::FocusChanged(_) | Action::CloseRequested => {}
@@ -472,13 +501,19 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
             let found = self
                 .tree
                 .messages(&self.view.doc, std::slice::from_ref(action));
-            if found.is_empty()
-                && let Action::Key { event, .. } = action
-                && self.view.default_key(event)
-            {
+            let handled = !found.is_empty();
+            messages.extend(found);
+            let Action::Key { event, .. } = action else {
+                continue;
+            };
+            if handled {
+                continue;
+            }
+            let mut inputs = Vec::new();
+            if self.view.edit_key(event, &mut inputs) || self.view.default_key(event) {
                 reply.redraw = true;
             }
-            messages.extend(found);
+            messages.extend(self.tree.messages(&self.view.doc, &inputs));
         }
         let mut cx = Context::default();
         if actions.contains(&Action::CloseRequested) {

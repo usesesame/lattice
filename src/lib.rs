@@ -1,6 +1,7 @@
 pub mod css;
 pub mod damage;
 pub mod dom;
+pub mod field;
 pub mod glyph;
 pub mod layout;
 pub mod paint;
@@ -59,6 +60,7 @@ pub fn render_scrolled(
         viewport,
         (measure, generation),
         offsets,
+        &mut std::collections::HashMap::new(),
     )
 }
 
@@ -87,7 +89,38 @@ pub fn rerender_scrolled(
     measure: &mut dyn TextMeasure,
     offsets: &mut scroll::Offsets,
 ) -> Result<Frame, LayoutError> {
+    render_live(
+        Some(previous),
+        doc,
+        stylist,
+        viewport,
+        measure,
+        offsets,
+        &mut std::collections::HashMap::new(),
+    )
+}
+
+pub fn render_live(
+    previous: Option<Frame>,
+    doc: &Document,
+    stylist: &Stylist,
+    viewport: (f32, f32),
+    measure: &mut dyn TextMeasure,
+    offsets: &mut scroll::Offsets,
+    live: &mut std::collections::HashMap<dom::NodeId, field::Live>,
+) -> Result<Frame, LayoutError> {
     let generation = measure.generation();
+    let Some(previous) = previous else {
+        return finish(
+            doc,
+            stylist.compute(doc),
+            None,
+            viewport,
+            (measure, generation),
+            offsets,
+            live,
+        );
+    };
     let styles = stylist.compute(doc);
     let reusable = previous.viewport == viewport
         && previous.content_version == doc.content_version()
@@ -106,7 +139,15 @@ pub fn rerender_scrolled(
                 _ => false,
             });
     let kept = reusable.then_some(previous.layout);
-    finish(doc, styles, kept, viewport, (measure, generation), offsets)
+    finish(
+        doc,
+        styles,
+        kept,
+        viewport,
+        (measure, generation),
+        offsets,
+        live,
+    )
 }
 
 fn finish(
@@ -116,6 +157,7 @@ fn finish(
     viewport: (f32, f32),
     (measure, measure_generation): (&mut dyn TextMeasure, u64),
     offsets: &mut scroll::Offsets,
+    live: &mut std::collections::HashMap<dom::NodeId, field::Live>,
 ) -> Result<Frame, LayoutError> {
     let layout_reused = kept.is_some();
     let mut layout = match kept {
@@ -123,7 +165,13 @@ fn finish(
         None => layout::layout(doc, &styles, viewport, measure)?,
     };
     scroll::apply(&mut layout, &styles, offsets);
-    let display_list = paint::paint(&styles, &layout, measure);
+    let fields = field_paints(doc, &layout, live);
+    let (display_list, scrolls) = paint::paint_with_fields(&styles, &layout, measure, &fields);
+    for (node, scroll) in scrolls {
+        if let Some(l) = live.get_mut(&node) {
+            l.scroll = scroll;
+        }
+    }
     let mut warnings: Vec<String> = styles.warnings.iter().cloned().collect();
     warnings.extend(layout.warnings.iter().cloned());
     warnings.extend(display_list.warnings.iter().cloned());
@@ -139,4 +187,44 @@ fn finish(
         content_version: doc.content_version(),
         measure_generation,
     })
+}
+
+fn field_paints(
+    doc: &Document,
+    layout: &LayoutResult,
+    live: &std::collections::HashMap<dom::NodeId, field::Live>,
+) -> std::collections::HashMap<dom::NodeId, paint::FieldPaint> {
+    let mut out = std::collections::HashMap::new();
+    for node in 0..doc.len() {
+        let Some(el) = doc.element(node) else {
+            continue;
+        };
+        if !field::is_text_field(el) || layout.get(node).is_none() {
+            continue;
+        }
+        let value = field::value_of(el);
+        let masked = field::is_masked(el);
+        let placeholder = value.is_empty();
+        let text = if placeholder {
+            field::clean(el.get_attr("placeholder").unwrap_or(""))
+        } else {
+            field::display(value, masked)
+        };
+        let state = live.get(&node).copied().unwrap_or_default();
+        let at = |b: usize| field::to_display(value, masked, b.min(value.len()));
+        let caret = state.focused.then(|| at(state.caret));
+        let selection = (state.focused && state.anchor != state.caret)
+            .then(|| (at(state.anchor), at(state.caret)));
+        out.insert(
+            node,
+            paint::FieldPaint {
+                text,
+                placeholder,
+                caret,
+                selection,
+                scroll: state.scroll,
+            },
+        );
+    }
+    out
 }

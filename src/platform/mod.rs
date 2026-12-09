@@ -33,13 +33,29 @@ pub enum Key {
     Other(u32),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct KeyEvent {
     pub key: Key,
     pub pressed: bool,
     pub repeat: bool,
     pub text: Option<String>,
     pub modifiers: Modifiers,
+}
+
+impl std::fmt::Debug for KeyEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let key: &dyn std::fmt::Debug = match &self.key {
+            Key::Char(_) => &"Char(..)",
+            other => other,
+        };
+        f.debug_struct("KeyEvent")
+            .field("key", key)
+            .field("pressed", &self.pressed)
+            .field("repeat", &self.repeat)
+            .field("text", &self.text.as_ref().map(|_| ".."))
+            .field("modifiers", &self.modifiers)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +74,7 @@ pub enum Event {
     PointerButton { button: Button, pressed: bool },
     Scroll { dx: f32, dy: f32 },
     Key(KeyEvent),
+    Modifiers(Modifiers),
     Focus(bool),
     CloseRequested,
 }

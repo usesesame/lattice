@@ -150,6 +150,7 @@ pub struct ComputedStyle {
     pub user_select: bool,
     pub scrollbar_width: ScrollbarWidth,
     pub scrollbar_color: Option<(Option<Rgba>, Option<Rgba>)>,
+    pub caret_color: Option<Rgba>,
     pub unrendered: Vec<(String, Vec<Tok>)>,
     pub calcs: Vec<Rc<CalcExpr>>,
 }
@@ -196,6 +197,7 @@ impl Default for ComputedStyle {
             user_select: true,
             scrollbar_width: ScrollbarWidth::Auto,
             scrollbar_color: None,
+            caret_color: None,
             unrendered: Vec::new(),
             calcs: Vec::new(),
         }
@@ -268,6 +270,7 @@ pub enum ScrollbarWidth {
 
 pub const INHERITED: &[&str] = &[
     "scrollbar-color",
+    "caret-color",
     "color",
     "font-family",
     "font-size",
@@ -438,6 +441,7 @@ pub fn transfer_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyl
         "user-select" => (user_select),
         "scrollbar-width" => (scrollbar_width),
         "scrollbar-color" => (scrollbar_color),
+        "caret-color" => (caret_color),
     }) {
         return true;
     }
@@ -1179,6 +1183,11 @@ pub fn set_longhand(name: &str, toks: &[Tok], s: &mut ComputedStyle, ctx: &LenCt
             _ => None,
         }
         .map(|v| s.scrollbar_color = v)),
+        "caret-color" => set(match words(toks).as_slice() {
+            [Tok::Ident(i)] if i.eq_ignore_ascii_case("auto") => Some(None),
+            _ => color_or_current(toks),
+        }
+        .map(|v| s.caret_color = v)),
         _ if UNRENDERED.contains(&name) => {
             s.unrendered.retain(|(n, _)| n != name);
             s.unrendered.push((name.to_string(), toks.to_vec()));

@@ -869,6 +869,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                     if let Some(r) = state.repeat.as_mut() {
                         r.event.modifiers = modifiers;
                     }
+                    state.events.push(Event::Modifiers(modifiers));
                 }
             }
             wl_keyboard::Event::Key {

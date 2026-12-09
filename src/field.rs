@@ -1,0 +1,507 @@
+use crate::dom::Element;
+use icu_segmenter::GraphemeClusterSegmenter;
+
+pub const BULLET: char = '\u{2022}';
+
+pub fn is_text_field(el: &Element) -> bool {
+    el.tag == "input"
+        && el.get_attr("type").is_none_or(|t| {
+            !matches!(
+                t.trim().to_ascii_lowercase().as_str(),
+                "checkbox"
+                    | "radio"
+                    | "button"
+                    | "submit"
+                    | "reset"
+                    | "image"
+                    | "file"
+                    | "color"
+                    | "range"
+                    | "hidden"
+                    | "date"
+                    | "time"
+                    | "datetime-local"
+                    | "month"
+                    | "week"
+            )
+        })
+}
+
+pub fn is_masked(el: &Element) -> bool {
+    el.get_attr("type")
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("password"))
+}
+
+pub fn value_of(el: &Element) -> &str {
+    el.get_attr("value").unwrap_or("")
+}
+
+pub fn boundaries(text: &str) -> Vec<usize> {
+    let mut out: Vec<usize> = GraphemeClusterSegmenter::new().segment_str(text).collect();
+    if out.first() != Some(&0) {
+        out.insert(0, 0);
+    }
+    if out.last() != Some(&text.len()) {
+        out.push(text.len());
+    }
+    out
+}
+
+fn floor(bounds: &[usize], at: usize) -> usize {
+    match bounds.binary_search(&at) {
+        Ok(i) => bounds[i],
+        Err(0) => 0,
+        Err(i) => bounds[i - 1],
+    }
+}
+
+fn index_of(bounds: &[usize], at: usize) -> usize {
+    match bounds.binary_search(&at) {
+        Ok(i) => i,
+        Err(i) => i.saturating_sub(1),
+    }
+}
+
+pub fn display(value: &str, masked: bool) -> String {
+    if masked {
+        let n = boundaries(value).len().saturating_sub(1);
+        std::iter::repeat_n(BULLET, n).collect()
+    } else {
+        shown(value)
+    }
+}
+
+pub fn to_display(value: &str, masked: bool, at: usize) -> usize {
+    if masked {
+        index_of(&boundaries(value), at) * BULLET.len_utf8()
+    } else {
+        floor(&boundaries(value), at)
+    }
+}
+
+pub fn from_display(value: &str, masked: bool, at: usize) -> usize {
+    let bounds = boundaries(value);
+    if masked {
+        let i = (at / BULLET.len_utf8()).min(bounds.len().saturating_sub(1));
+        bounds[i]
+    } else {
+        floor(&bounds, at)
+    }
+}
+
+pub fn stops(value: &str, masked: bool) -> (Vec<usize>, Vec<usize>) {
+    let bounds = boundaries(value);
+    let shown = if masked {
+        (0..bounds.len()).map(|i| i * BULLET.len_utf8()).collect()
+    } else {
+        bounds.clone()
+    };
+    (bounds, shown)
+}
+
+fn shown(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| match c {
+            '\u{2028}' | '\u{2029}' => '\u{2007}',
+            c if c.is_control() && c.len_utf8() == 1 => ' ',
+            c if c.is_control() => '\u{a0}',
+            c => c,
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Motion {
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    Start,
+    End,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Edit {
+    Move { to: Motion, extend: bool },
+    SelectAll,
+    Insert(String),
+    Backspace { word: bool },
+    Delete { word: bool },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rules {
+    pub masked: bool,
+    pub read_only: bool,
+    pub max_units: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Field {
+    value: String,
+    pub anchor: usize,
+    pub caret: usize,
+    pub scroll: f32,
+    pending: Option<(String, usize, usize)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Live {
+    pub anchor: usize,
+    pub caret: usize,
+    pub focused: bool,
+    pub scroll: f32,
+}
+
+pub fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+        .collect()
+}
+
+fn units(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+fn wordy(text: &str) -> bool {
+    text.chars().any(|c| c.is_alphanumeric() || c == '_')
+}
+
+impl Field {
+    pub fn new(value: &str) -> Field {
+        let end = value.len();
+        Field {
+            value: value.to_string(),
+            anchor: end,
+            caret: end,
+            scroll: 0.0,
+            pending: None,
+        }
+    }
+
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+
+    pub fn selection(&self) -> (usize, usize) {
+        (self.anchor.min(self.caret), self.anchor.max(self.caret))
+    }
+
+    pub fn select(&mut self, anchor: usize, caret: usize) {
+        let bounds = boundaries(&self.value);
+        self.anchor = floor(&bounds, anchor.min(self.value.len()));
+        self.caret = floor(&bounds, caret.min(self.value.len()));
+    }
+
+    pub fn sync(&mut self, dom: &str) {
+        if dom == self.value {
+            return;
+        }
+        if let Some((value, anchor, caret)) = self.pending.take()
+            && value == dom
+        {
+            self.value = value;
+            self.anchor = anchor;
+            self.caret = caret;
+            return;
+        }
+        self.value = dom.to_string();
+        let caret = self.caret.min(self.value.len());
+        self.select(caret, caret);
+    }
+
+    fn target(&self, bounds: &[usize], to: Motion, masked: bool) -> usize {
+        let i = index_of(bounds, self.caret);
+        let last = bounds.len().saturating_sub(1);
+        let grapheme = |k: usize| &self.value[bounds[k]..bounds[k + 1]];
+        match to {
+            Motion::Left => bounds[i.saturating_sub(1)],
+            Motion::Right => bounds[(i + 1).min(last)],
+            Motion::Start => 0,
+            Motion::End => self.value.len(),
+            Motion::WordLeft if masked => 0,
+            Motion::WordRight if masked => self.value.len(),
+            Motion::WordLeft => {
+                let mut k = i;
+                while k > 0 && !wordy(grapheme(k - 1)) {
+                    k -= 1;
+                }
+                while k > 0 && wordy(grapheme(k - 1)) {
+                    k -= 1;
+                }
+                bounds[k]
+            }
+            Motion::WordRight => {
+                let mut k = i;
+                while k < last && !wordy(grapheme(k)) {
+                    k += 1;
+                }
+                while k < last && wordy(grapheme(k)) {
+                    k += 1;
+                }
+                bounds[k]
+            }
+        }
+    }
+
+    pub fn apply(&mut self, edit: &Edit, rules: Rules) -> Option<String> {
+        let bounds = boundaries(&self.value);
+        let (start, end) = self.selection();
+        let replace = |field: &Field, from: usize, to: usize, with: &str| {
+            let mut v = String::with_capacity(field.value.len() + with.len());
+            v.push_str(&field.value[..from]);
+            v.push_str(with);
+            v.push_str(&field.value[to..]);
+            (v, from + with.len())
+        };
+        let (value, caret) = match edit {
+            Edit::Move { to, extend } => {
+                let at = if !extend && start != end && matches!(to, Motion::Left | Motion::Right) {
+                    if *to == Motion::Left { start } else { end }
+                } else {
+                    self.target(&bounds, *to, rules.masked)
+                };
+                self.caret = at;
+                if !extend {
+                    self.anchor = at;
+                }
+                return None;
+            }
+            Edit::SelectAll => {
+                self.anchor = 0;
+                self.caret = self.value.len();
+                return None;
+            }
+            _ if rules.read_only => return None,
+            Edit::Insert(text) => {
+                let mut text = clean(text);
+                if let Some(max) = rules.max_units {
+                    let room =
+                        max.saturating_sub(units(&self.value) - units(&self.value[start..end]));
+                    if units(&text) > room {
+                        let mut cut = 0;
+                        let mut used = 0;
+                        for pair in boundaries(&text).windows(2) {
+                            used += units(&text[pair[0]..pair[1]]);
+                            if used > room {
+                                break;
+                            }
+                            cut = pair[1];
+                        }
+                        text.truncate(cut);
+                    }
+                }
+                if text.is_empty() && start == end {
+                    return None;
+                }
+                replace(self, start, end, &text)
+            }
+            Edit::Backspace { word } => {
+                if start != end {
+                    replace(self, start, end, "")
+                } else {
+                    let to = if *word {
+                        Motion::WordLeft
+                    } else {
+                        Motion::Left
+                    };
+                    let from = self.target(&bounds, to, rules.masked);
+                    if from == start {
+                        return None;
+                    }
+                    replace(self, from, start, "")
+                }
+            }
+            Edit::Delete { word } => {
+                if start != end {
+                    replace(self, start, end, "")
+                } else {
+                    let to = if *word {
+                        Motion::WordRight
+                    } else {
+                        Motion::Right
+                    };
+                    let until = self.target(&bounds, to, rules.masked);
+                    if until == start {
+                        return None;
+                    }
+                    let (v, _) = replace(self, start, until, "");
+                    (v, start)
+                }
+            }
+        };
+        if value == self.value {
+            return None;
+        }
+        self.pending = Some((value.clone(), caret, caret));
+        Some(value)
+    }
+
+    pub fn place(&mut self, at: usize, extend: bool) {
+        let at = floor(&boundaries(&self.value), at.min(self.value.len()));
+        self.caret = at;
+        if !extend {
+            self.anchor = at;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(value: &str, caret: usize) -> Field {
+        let mut f = Field::new(value);
+        f.select(caret, caret);
+        f
+    }
+
+    fn run(f: &mut Field, e: Edit, rules: Rules) -> Option<String> {
+        let out = f.apply(&e, rules);
+        if let Some(v) = &out {
+            f.sync(v);
+        }
+        out
+    }
+
+    #[test]
+    fn boundaries_keep_clusters_whole() {
+        assert_eq!(boundaries(""), vec![0]);
+        assert_eq!(boundaries("ab"), vec![0, 1, 2]);
+        let family = "a\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}b";
+        let b = boundaries(family);
+        assert_eq!(b.len(), 4);
+        assert_eq!(boundaries("e\u{301}x"), vec![0, 3, 4]);
+    }
+
+    #[test]
+    fn moves_and_deletes_by_grapheme_and_word() {
+        let mut f = field("one two", 7);
+        run(
+            &mut f,
+            Edit::Move {
+                to: Motion::WordLeft,
+                extend: false,
+            },
+            Rules::default(),
+        );
+        assert_eq!(f.caret, 4);
+        run(
+            &mut f,
+            Edit::Move {
+                to: Motion::WordLeft,
+                extend: false,
+            },
+            Rules::default(),
+        );
+        assert_eq!(f.caret, 0);
+        run(
+            &mut f,
+            Edit::Move {
+                to: Motion::WordRight,
+                extend: true,
+            },
+            Rules::default(),
+        );
+        assert_eq!((f.anchor, f.caret), (0, 3));
+        assert_eq!(
+            run(&mut f, Edit::Insert("1".into()), Rules::default()).as_deref(),
+            Some("1 two")
+        );
+        assert_eq!(f.caret, 1);
+        let mut f = field("ae\u{301}", 4);
+        assert_eq!(
+            run(&mut f, Edit::Backspace { word: false }, Rules::default()).as_deref(),
+            Some("a")
+        );
+        let mut f = field("say hi", 6);
+        assert_eq!(
+            run(&mut f, Edit::Backspace { word: true }, Rules::default()).as_deref(),
+            Some("say ")
+        );
+        let mut f = field("say hi", 0);
+        assert_eq!(
+            run(&mut f, Edit::Delete { word: true }, Rules::default()).as_deref(),
+            Some(" hi")
+        );
+        assert_eq!(f.caret, 0);
+        let masked = Rules {
+            masked: true,
+            ..Rules::default()
+        };
+        let mut f = field("pa ss", 5);
+        assert_eq!(
+            run(&mut f, Edit::Backspace { word: true }, masked).as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn the_app_decides_the_value() {
+        let mut f = field("ab", 2);
+        assert_eq!(
+            f.apply(&Edit::Insert("c".into()), Rules::default())
+                .as_deref(),
+            Some("abc")
+        );
+        f.sync("ab");
+        assert_eq!((f.value(), f.caret), ("ab", 2));
+        f.sync("x");
+        assert_eq!((f.anchor, f.caret), (1, 1));
+        let mut f = field("ab", 1);
+        f.apply(&Edit::Insert("Z".into()), Rules::default());
+        f.sync("aZb");
+        assert_eq!(f.caret, 2);
+    }
+
+    #[test]
+    fn limits_and_cleaning_follow_html() {
+        let max = Rules {
+            max_units: Some(3),
+            ..Rules::default()
+        };
+        let mut f = field("ab", 2);
+        assert_eq!(run(&mut f, Edit::Insert("\u{1F600}c".into()), max), None);
+        assert_eq!(
+            run(&mut f, Edit::Insert("cd".into()), max).as_deref(),
+            Some("abc")
+        );
+        let mut f = field("", 0);
+        assert_eq!(
+            run(
+                &mut f,
+                Edit::Insert("a\nb\u{7}\u{2028}c".into()),
+                Rules::default()
+            )
+            .as_deref(),
+            Some("abc")
+        );
+        let ro = Rules {
+            read_only: true,
+            ..Rules::default()
+        };
+        let mut f = field("ab", 2);
+        assert_eq!(run(&mut f, Edit::Backspace { word: false }, ro), None);
+        run(
+            &mut f,
+            Edit::Move {
+                to: Motion::Start,
+                extend: true,
+            },
+            ro,
+        );
+        assert_eq!((f.anchor, f.caret), (2, 0));
+    }
+
+    #[test]
+    fn masked_offsets_map_one_bullet_per_grapheme() {
+        let v = "e\u{301}\u{1F600}x";
+        assert_eq!(display(v, true), "\u{2022}\u{2022}\u{2022}");
+        assert_eq!(to_display(v, true, 3), 3);
+        assert_eq!(to_display(v, true, 7), 6);
+        assert_eq!(from_display(v, true, 6), 7);
+        assert_eq!(from_display(v, true, 99), v.len());
+        assert_eq!(to_display(v, false, 2), 0);
+    }
+}

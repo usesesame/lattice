@@ -233,14 +233,14 @@ fn keys_scroll_around_the_focused_element_unless_it_takes_text() {
     assert_eq!(v.scroll_offset(boxed), (0.0, 40.0));
     assert!(v.default_key(&key(Key::End)));
     v.update().expect("layout");
-    assert_eq!(v.scroll_offset(boxed), (0.0, 200.0));
+    assert_eq!(v.scroll_offset(boxed), (0.0, 219.0));
     assert!(v.default_key(&key(Key::PageUp)));
     v.update().expect("layout");
-    assert_eq!(v.scroll_offset(boxed), (0.0, 112.5));
+    assert_eq!(v.scroll_offset(boxed), (0.0, 131.5));
     v.focus(Some(field), true);
     assert!(!v.default_key(&key(Key::Home)));
     v.update().expect("layout");
-    assert_eq!(v.scroll_offset(boxed), (0.0, 112.5));
+    assert_eq!(v.scroll_offset(boxed), (0.0, 131.5));
     let mut ctrl = key(Key::Home);
     ctrl.modifiers.ctrl = true;
     v.focus(Some(first), true);

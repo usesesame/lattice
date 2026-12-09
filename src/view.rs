@@ -1,11 +1,12 @@
 use crate::damage::{Damage, Summary, diff, summarize};
 use crate::dom::{Document, NodeId, NodeRef, State};
+use crate::field::{self, Edit, Field, Motion, Rules};
 use crate::layout::TextMeasure;
-use crate::platform::{Button, Cursor, Event, Key, KeyEvent, Reply};
+use crate::platform::{Button, Cursor, Event, Key, KeyEvent, Modifiers, Reply};
 use crate::raster::{Canvas, PixelRect};
 use crate::scroll::{Offsets, Scroller, bar_width};
 use crate::style::cascade::Stylist;
-use crate::{Frame, render_scrolled, rerender_scrolled};
+use crate::{Frame, render_live};
 use std::collections::HashMap;
 
 const LINE_PX: f32 = 40.0;
@@ -17,15 +18,38 @@ struct Drag {
     grab: f32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Action {
     Click(NodeId),
     Key {
         target: Option<NodeId>,
         event: KeyEvent,
     },
+    Input {
+        target: NodeId,
+        value: String,
+    },
     FocusChanged(Option<NodeId>),
     CloseRequested,
+}
+
+impl std::fmt::Debug for Action {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Action::Click(n) => f.debug_tuple("Click").field(n).finish(),
+            Action::Key { target, event } => f
+                .debug_struct("Key")
+                .field("target", target)
+                .field("event", event)
+                .finish(),
+            Action::Input { target, .. } => f
+                .debug_struct("Input")
+                .field("target", target)
+                .finish_non_exhaustive(),
+            Action::FocusChanged(n) => f.debug_tuple("FocusChanged").field(n).finish(),
+            Action::CloseRequested => f.write_str("CloseRequested"),
+        }
+    }
 }
 
 pub struct View<M: TextMeasure> {
@@ -44,6 +68,10 @@ pub struct View<M: TextMeasure> {
     drag: Option<Drag>,
     active: Vec<NodeRef>,
     drawn: Option<(Summary, u64)>,
+    fields: HashMap<NodeRef, Field>,
+    selecting: Option<NodeRef>,
+    modifiers: Modifiers,
+    window_focused: bool,
 }
 
 impl<M: TextMeasure> View<M> {
@@ -65,6 +93,10 @@ impl<M: TextMeasure> View<M> {
             drag: None,
             active: Vec::new(),
             drawn: None,
+            fields: HashMap::new(),
+            selecting: None,
+            modifiers: Modifiers::default(),
+            window_focused: true,
         }
     }
 
@@ -115,25 +147,49 @@ impl<M: TextMeasure> View<M> {
                 .filter_map(|(h, o)| Some((doc.resolve(*h)?, *o)))
                 .collect(),
         );
-        let next = match self.frame.take() {
-            Some(previous) => rerender_scrolled(
-                previous,
-                &self.doc,
-                &self.stylist,
-                self.viewport,
-                &mut self.measure,
-                &mut offsets,
-            ),
-            None => render_scrolled(
-                &self.doc,
-                &self.stylist,
-                self.viewport,
-                &mut self.measure,
-                &mut offsets,
-            ),
-        }?;
+        let focused = self.focused.filter(|_| self.window_focused);
+        self.fields.retain(|h, _| {
+            doc.resolve(*h)
+                .and_then(|n| doc.element(n))
+                .is_some_and(field::is_text_field)
+        });
+        let mut live = HashMap::new();
+        for node in 0..doc.len() {
+            let Some(el) = doc.element(node).filter(|el| field::is_text_field(el)) else {
+                continue;
+            };
+            let Some(h) = doc.handle(node) else {
+                continue;
+            };
+            let value = field::value_of(el);
+            let f = self.fields.entry(h).or_insert_with(|| Field::new(value));
+            f.sync(value);
+            live.insert(
+                node,
+                field::Live {
+                    anchor: f.anchor,
+                    caret: f.caret,
+                    focused: focused == Some(h),
+                    scroll: f.scroll,
+                },
+            );
+        }
+        let next = render_live(
+            self.frame.take(),
+            &self.doc,
+            &self.stylist,
+            self.viewport,
+            &mut self.measure,
+            &mut offsets,
+            &mut live,
+        )?;
         self.frame = Some(next);
         let doc = &self.doc;
+        for (node, l) in live {
+            if let Some(f) = doc.handle(node).and_then(|h| self.fields.get_mut(&h)) {
+                f.scroll = l.scroll;
+            }
+        }
         self.scroll = offsets
             .0
             .into_iter()
@@ -682,13 +738,15 @@ impl<M: TextMeasure> View<M> {
             }
             Event::PointerMoved { x, y } => {
                 self.pointer = Some((*x, *y));
+                let selected = self.drag_field(*x);
                 let hit = self.hit_test(*x, *y);
-                reply.redraw = self.set_hover(hit);
+                reply.redraw = self.set_hover(hit) || selected;
                 reply.cursor = Some(self.cursor_at(hit));
             }
             Event::PointerLeft => {
                 self.pointer = None;
                 self.drag = None;
+                self.selecting = None;
                 reply.redraw = self.set_hover(None);
             }
             Event::PointerButton {
@@ -730,6 +788,9 @@ impl<M: TextMeasure> View<M> {
                 if self.focus(target, false) {
                     actions.push(Action::FocusChanged(self.focused()));
                 }
+                if let Some(t) = target.filter(|t| self.focused() == Some(*t)) {
+                    self.press_field(t);
+                }
                 reply.redraw = true;
             }
             Event::PointerButton {
@@ -737,6 +798,7 @@ impl<M: TextMeasure> View<M> {
                 pressed: false,
             } => {
                 let hit = self.pointer.and_then(|(x, y)| self.hit_test(x, y));
+                self.selecting = None;
                 self.clear_active();
                 if let Some(p) = self.pressed.take().and_then(|p| self.doc.resolve(p)) {
                     let released = self.chain(hit);
@@ -751,6 +813,7 @@ impl<M: TextMeasure> View<M> {
                 }
                 reply.redraw = true;
             }
+            Event::Modifiers(m) => self.modifiers = *m,
             Event::Key(key) if key.pressed => {
                 let moved = key.key == Key::Tab
                     && !key.modifiers.ctrl
@@ -759,6 +822,10 @@ impl<M: TextMeasure> View<M> {
                 if moved {
                     if let Some(f) = self.focused() {
                         self.scroll_into_view(f);
+                        if let Some(field) = self.field_at(f) {
+                            let end = field.value().len();
+                            field.select(0, end);
+                        }
                     }
                     actions.push(Action::FocusChanged(self.focused()));
                 } else if matches!(key.key, Key::Enter | Key::Space)
@@ -779,8 +846,11 @@ impl<M: TextMeasure> View<M> {
                 }
                 reply.redraw = true;
             }
-            Event::Focus(false) => {
+            Event::Focus(focused) => {
+                self.window_focused = *focused;
+                self.modifiers = Modifiers::default();
                 self.drag = None;
+                self.selecting = None;
                 self.pressed = None;
                 self.clear_active();
                 reply.redraw = true;
@@ -789,6 +859,119 @@ impl<M: TextMeasure> View<M> {
             _ => {}
         }
         reply
+    }
+
+    fn field_rules(&self, node: NodeId) -> Option<Rules> {
+        let el = self
+            .doc
+            .element(node)
+            .filter(|el| field::is_text_field(el))?;
+        Some(Rules {
+            masked: field::is_masked(el),
+            read_only: el.get_attr("readonly").is_some(),
+            max_units: el
+                .get_attr("maxlength")
+                .and_then(html_integer)
+                .and_then(|n| usize::try_from(n).ok()),
+        })
+    }
+
+    fn field_at(&mut self, node: NodeId) -> Option<&mut Field> {
+        let el = self
+            .doc
+            .element(node)
+            .filter(|el| field::is_text_field(el))?;
+        let value = field::value_of(el);
+        let f = self
+            .fields
+            .entry(self.doc.handle(node)?)
+            .or_insert_with(|| Field::new(value));
+        f.sync(value);
+        Some(f)
+    }
+
+    pub fn field_count(&self) -> usize {
+        self.fields.len()
+    }
+
+    pub fn field(&self, node: NodeId) -> Option<&Field> {
+        self.doc.handle(node).and_then(|h| self.fields.get(&h))
+    }
+
+    pub fn edit_key(&mut self, key: &KeyEvent, actions: &mut Vec<Action>) -> bool {
+        if !key.pressed {
+            return false;
+        }
+        let Some(node) = self.focused().filter(|f| !self.inert(Some(*f))) else {
+            return false;
+        };
+        let (Some(rules), Some(edit)) = (self.field_rules(node), field_edit(key)) else {
+            return false;
+        };
+        let Some(f) = self.field_at(node) else {
+            return false;
+        };
+        if let Some(value) = f.apply(&edit, rules) {
+            actions.push(Action::Input {
+                target: node,
+                value,
+            });
+        }
+        true
+    }
+
+    fn caret_at(&mut self, node: NodeId, x: f32) -> Option<usize> {
+        let frame = self.frame.as_ref()?;
+        let b = frame.layout.get(node)?;
+        let style = frame.styles.style(node)?;
+        let el = self.doc.element(node)?;
+        let value = field::value_of(el);
+        let masked = field::is_masked(el);
+        let (bounds, at) = field::stops(value, masked);
+        let xs = self
+            .measure
+            .caret_xs(&field::display(value, masked), style, &at);
+        let scroll = self
+            .doc
+            .handle(node)
+            .and_then(|h| self.fields.get(&h))
+            .map_or(0.0, |f| f.scroll);
+        let local = x - b.content_box().x + scroll;
+        let local = if local.is_nan() { 0.0 } else { local };
+        let best = xs
+            .iter()
+            .enumerate()
+            .min_by(|a, b| (a.1 - local).abs().total_cmp(&(b.1 - local).abs()))
+            .map_or(0, |(i, _)| i);
+        bounds.get(best).copied()
+    }
+
+    fn press_field(&mut self, node: NodeId) {
+        if self.field_rules(node).is_none() {
+            return;
+        }
+        let x = self.pointer.map_or(0.0, |p| p.0);
+        let extend = self.modifiers.shift;
+        if let Some(at) = self.caret_at(node, x)
+            && let Some(f) = self.field_at(node)
+        {
+            f.place(at, extend);
+            self.selecting = self.doc.handle(node);
+        }
+    }
+
+    fn drag_field(&mut self, x: f32) -> bool {
+        let Some(node) = self.selecting.and_then(|h| self.doc.resolve(h)) else {
+            return false;
+        };
+        let Some(at) = self.caret_at(node, x) else {
+            return false;
+        };
+        self.field_at(node).is_some_and(|f| {
+            let moved = f.caret != at;
+            f.place(at, true);
+            moved
+        })
     }
 
     fn accepts_text(&self, node: NodeId) -> bool {
@@ -814,6 +997,39 @@ impl<M: TextMeasure> View<M> {
                 || self.editable(node)
                 || el.get_attr("role") == Some("textbox")
         })
+    }
+}
+
+fn field_edit(key: &KeyEvent) -> Option<Edit> {
+    let m = key.modifiers;
+    if m.alt || m.logo {
+        return None;
+    }
+    let to = |motion| {
+        Some(Edit::Move {
+            to: motion,
+            extend: m.shift,
+        })
+    };
+    match &key.key {
+        Key::Left if m.ctrl => to(Motion::WordLeft),
+        Key::Left => to(Motion::Left),
+        Key::Right if m.ctrl => to(Motion::WordRight),
+        Key::Right => to(Motion::Right),
+        Key::Home | Key::Up => to(Motion::Start),
+        Key::End | Key::Down => to(Motion::End),
+        Key::Backspace => Some(Edit::Backspace { word: m.ctrl }),
+        Key::Delete => Some(Edit::Delete { word: m.ctrl }),
+        Key::Char(c) if m.ctrl => {
+            (c.eq_ignore_ascii_case(&'a') && !m.shift).then_some(Edit::SelectAll)
+        }
+        _ if m.ctrl => None,
+        _ => key
+            .text
+            .as_deref()
+            .map(field::clean)
+            .filter(|t| !t.is_empty())
+            .map(Edit::Insert),
     }
 }
 

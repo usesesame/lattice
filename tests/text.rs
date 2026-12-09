@@ -136,3 +136,26 @@ fn hostile_text_shapes_without_panic_or_non_finite_values() {
         }
     }
 }
+
+#[test]
+fn caret_positions_follow_the_shaped_text_in_both_directions() {
+    use latticeui::layout::TextMeasure;
+    use latticeui::style::computed::ComputedStyle;
+    let style = ComputedStyle::default();
+    let mut t = SystemText::new();
+    let ltr = "Hello, wide W";
+    let at: Vec<usize> = (0..=ltr.len()).collect();
+    let xs = t.caret_xs(ltr, &style, &at);
+    let width = t.shape(ltr, &style, f32::INFINITY).expect("shaped").width;
+    assert_eq!(xs[0], 0.0);
+    assert!((xs[ltr.len()] - width).abs() < 0.01, "{xs:?} {width}");
+    assert!(xs.windows(2).all(|w| w[1] > w[0]), "{xs:?}");
+    let rtl = "\u{5e9}\u{5dc}\u{5d5}\u{5dd}";
+    let at: Vec<usize> = (0..=rtl.len()).step_by(2).collect();
+    let xs = t.caret_xs(rtl, &style, &at);
+    let width = t.shape(rtl, &style, f32::INFINITY).expect("shaped").width;
+    assert!((xs[0] - width).abs() < 0.01, "{xs:?} {width}");
+    assert!(xs[at.len() - 1].abs() < 0.01, "{xs:?}");
+    assert!(xs.windows(2).all(|w| w[1] < w[0]), "{xs:?}");
+    assert_eq!(t.caret_xs("", &style, &[0, 5]), vec![0.0, 0.0]);
+}

@@ -21,6 +21,18 @@ pub trait TextMeasure {
     fn generation(&self) -> u64 {
         0
     }
+
+    fn caret_xs(&mut self, text: &str, style: &ComputedStyle, at: &[usize]) -> Vec<f32> {
+        at.iter()
+            .map(|&b| {
+                if b == 0 || !text.is_char_boundary(b) {
+                    0.0
+                } else {
+                    self.measure(&text[..b], style, None).0
+                }
+            })
+            .collect()
+    }
 }
 
 pub struct FixedAdvance;
@@ -151,6 +163,7 @@ struct Builder<'a> {
     nodes: Nodes,
     map: Vec<Option<taffy::NodeId>>,
     texts: Vec<Option<String>>,
+    fields: Vec<bool>,
     children: Vec<Vec<NodeId>>,
     dom_of: Vec<NodeId>,
     too_deep: usize,
@@ -238,6 +251,18 @@ impl Builder<'_> {
                         self.add(leaf, Vec::new(), node, true);
                         continue;
                     }
+                    if self
+                        .doc
+                        .element(node)
+                        .is_some_and(crate::field::is_text_field)
+                    {
+                        let own = style
+                            .map(|s| s.layout.clone())
+                            .unwrap_or_else(|| ComputedStyle::default().layout);
+                        self.fields[node] = true;
+                        self.add(own, Vec::new(), node, true);
+                        continue;
+                    }
                     let kids = self.box_children(node);
                     stack.push(Step::Leave(node, kids.clone()));
                     stack.extend(kids.into_iter().rev().map(|k| Step::Enter(k, depth + 1)));
@@ -282,6 +307,7 @@ pub fn layout(
         nodes: Nodes::default(),
         map: vec![None; doc.len()],
         texts: vec![None; doc.len()],
+        fields: vec![false; doc.len()],
         children: vec![Vec::new(); doc.len()],
         dom_of: Vec::new(),
         too_deep: 0,
@@ -294,6 +320,7 @@ pub fn layout(
     let Builder {
         nodes,
         texts,
+        fields,
         children,
         dom_of,
         too_deep,
@@ -301,6 +328,15 @@ pub fn layout(
     } = b;
     let mut tree = nodes.into_tree(
         |node: usize, known: Size<Option<f32>>, available: Size<AvailableSpace>| {
+            if fields.get(node).copied().unwrap_or(false) {
+                let Some(style) = styles.style(node) else {
+                    return Size::ZERO;
+                };
+                return Size {
+                    width: known.width.unwrap_or(style.font_size * 10.0),
+                    height: known.height.unwrap_or(style.line_height_px()),
+                };
+            }
             let (Some(text), Some(style)) = (texts[node].as_deref(), styles.style(node)) else {
                 return Size::ZERO;
             };

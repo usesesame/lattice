@@ -6,6 +6,7 @@ use crate::style::computed::{BorderStyle, ComputedStyle, Corner};
 use crate::style::value::MAX_PX;
 use crate::style::value::{Rgba, color_token, length_px};
 use crate::text::{GlyphRun, transform_text};
+use std::collections::HashMap;
 use std::rc::Rc;
 use taffy::{Display, Overflow, Position};
 
@@ -89,6 +90,17 @@ pub enum Item {
         opacity: f32,
     },
     PopLayer,
+}
+
+const SELECTION: Rgba = Rgba::new(0.21, 0.52, 0.89, 0.4);
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FieldPaint {
+    pub text: String,
+    pub placeholder: bool,
+    pub caret: Option<usize>,
+    pub selection: Option<(usize, usize)>,
+    pub scroll: f32,
 }
 
 #[derive(Debug, Default)]
@@ -327,6 +339,8 @@ struct Painter<'a> {
     styles: &'a StyleResult,
     layout: &'a LayoutResult,
     measure: &'a mut dyn TextMeasure,
+    fields: &'a HashMap<NodeId, FieldPaint>,
+    field_scrolls: Vec<(NodeId, f32)>,
     out: DisplayList,
     clips: Vec<ClipShape>,
     clip_snapshot: Option<Clips>,
@@ -676,6 +690,106 @@ impl<'a> Painter<'a> {
         }
     }
 
+    fn paint_field(&mut self, b: &LayoutBox, s: &ComputedStyle) {
+        let Some(f) = self.fields.get(&b.node) else {
+            return;
+        };
+        let content = b.content_box();
+        if !s.visible || content.width <= 0.0 || content.height <= 0.0 {
+            return;
+        }
+        let shown: &str = if f.placeholder { "" } else { &f.text };
+        let mut at = vec![shown.len()];
+        at.extend(f.caret);
+        if let Some((a, z)) = f.selection {
+            at.extend([a, z]);
+        }
+        let xs = self.measure.caret_xs(shown, s, &at);
+        let x_of = |i: usize| xs.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
+        let full = x_of(0);
+        let mut scroll = if f.scroll.is_finite() { f.scroll } else { 0.0 };
+        if f.caret.is_some() {
+            let cx = x_of(1);
+            if cx - scroll > content.width - 1.0 {
+                scroll = cx - content.width + 1.0;
+            }
+            if cx - scroll < 0.0 {
+                scroll = cx;
+            }
+        }
+        scroll = scroll.clamp(0.0, (full + 1.0 - content.width).max(0.0));
+        self.field_scrolls.push((b.node, scroll));
+        let line = s.line_height_px().min(MAX_PX);
+        let top = content.y + (content.height - line) / 2.0;
+        let left = content.x - scroll;
+        self.push_clip(ClipShape {
+            rect: content,
+            radii: Radii::default(),
+        });
+        if f.selection.is_some() {
+            let base = if f.caret.is_some() { 2 } else { 1 };
+            let (x0, x1) = (x_of(base), x_of(base + 1));
+            if x0 != x1 {
+                self.out.items.push(Item::Fill {
+                    rect: Rect {
+                        x: left + x0.min(x1),
+                        y: top,
+                        width: (x1 - x0).abs(),
+                        height: line,
+                    },
+                    radii: Radii::default(),
+                    color: SELECTION,
+                });
+            }
+        }
+        if !f.text.is_empty() {
+            let color = if f.placeholder {
+                s.color.with_alpha(s.color.a * 0.54)
+            } else {
+                s.color
+            };
+            if !color.is_transparent() {
+                match self.measure.shape(&f.text, s, f32::INFINITY) {
+                    Some(shaped) => self.out.items.push(Item::Glyphs {
+                        x: left,
+                        y: content.y + (content.height - shaped.height) / 2.0,
+                        color,
+                        runs: shaped.runs,
+                    }),
+                    None => self.out.items.push(Item::Text {
+                        rect: Rect {
+                            x: left,
+                            y: top,
+                            width: full.max(content.width),
+                            height: line,
+                        },
+                        text: f.text.clone(),
+                        color,
+                        font_size: s.font_size,
+                        font_weight: s.font_weight,
+                        font_family: s.font_family.clone(),
+                    }),
+                }
+            }
+        }
+        if f.caret.is_some() {
+            let color = s.caret_color.unwrap_or(s.color);
+            if !color.is_transparent() {
+                self.out.items.push(Item::Fill {
+                    rect: Rect {
+                        x: left + x_of(1),
+                        y: top,
+                        width: 1.0,
+                        height: line,
+                    },
+                    radii: Radii::default(),
+                    color,
+                });
+            }
+        }
+        self.pop_clip();
+    }
+
     fn paint_context(&mut self, node: NodeId, clips: Clips, abs: Clips) {
         let (Some(b), Some(s)) = (self.layout.get(node), self.styles.style(node)) else {
             return;
@@ -750,6 +864,7 @@ impl<'a> Painter<'a> {
     }
 
     fn paint_items(&mut self, b: &LayoutBox, s: &ComputedStyle) {
+        self.paint_field(b, s);
         let own = overflow_clip(b, s, self.layout.root);
         if let Some(c) = own {
             self.push_clip(c);
@@ -800,6 +915,7 @@ impl<'a> Painter<'a> {
     }
 
     fn flow_content(&mut self, b: &LayoutBox, s: &ComputedStyle) {
+        self.paint_field(b, s);
         let own = overflow_clip(b, s, self.layout.root);
         if let Some(c) = own {
             self.push_clip(c);
@@ -833,10 +949,21 @@ pub fn paint(
     layout: &LayoutResult,
     measure: &mut dyn TextMeasure,
 ) -> DisplayList {
+    paint_with_fields(styles, layout, measure, &HashMap::new()).0
+}
+
+pub fn paint_with_fields(
+    styles: &StyleResult,
+    layout: &LayoutResult,
+    measure: &mut dyn TextMeasure,
+    fields: &HashMap<NodeId, FieldPaint>,
+) -> (DisplayList, Vec<(NodeId, f32)>) {
     let mut p = Painter {
         styles,
         layout,
         measure,
+        fields,
+        field_scrolls: Vec::new(),
         out: DisplayList::default(),
         clips: Vec::new(),
         clip_snapshot: None,
@@ -845,7 +972,7 @@ pub fn paint(
     p.paint_context(layout.root, none.clone(), none);
     p.out.warnings.sort();
     p.out.warnings.dedup();
-    p.out
+    (p.out, p.field_scrolls)
 }
 
 #[cfg(test)]

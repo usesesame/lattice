@@ -329,6 +329,7 @@ name = "latticeui"
 version = "0.1.0"
 dependencies = [
  "cssparser",
+ "icu_segmenter",
  "parley",
  "rustix",
  "skrifa",

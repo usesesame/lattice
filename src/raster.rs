@@ -509,6 +509,7 @@ impl Canvas {
                     .map_or((0, 0, self.width, self.height), |c| {
                         (c.x0, c.y0, c.x1, c.y1)
                     });
+                let (x0, y0) = (x0.min(self.width), y0.min(self.height));
                 let (x1, y1) = (x1.min(self.width).max(x0), y1.min(self.height).max(y0));
                 let mut below = Vec::with_capacity((x1 - x0) * (y1 - y0));
                 for y in y0..y1 {

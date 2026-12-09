@@ -652,6 +652,39 @@ fn extra_pops_never_free_a_redraw_from_its_area_or_a_layer_from_its_clip() {
 }
 
 #[test]
+fn a_layer_inside_a_clip_past_the_canvas_edge_draws_nothing_and_never_panics() {
+    let glass = Rgba::new(0.0, 0.0, 1.0, 0.5);
+    for clip in [
+        rect(150.0, 60.0, 20.0, 30.0),
+        rect(150.0, 90.0, 20.0, 30.0),
+        rect(10.0, 95.0, 20.0, 30.0),
+    ] {
+        let items = list(vec![
+            Item::PushClip {
+                rect: clip,
+                radii: Radii::default(),
+            },
+            Item::PushLayer { opacity: 0.5 },
+            fill(rect(0.0, 0.0, 200.0, 200.0), glass),
+            Item::PopLayer,
+            Item::PopClip,
+        ]);
+        let mut canvas = Canvas::new(100, 80, 1.0, Rgba::WHITE);
+        canvas.draw(&items);
+        canvas.redraw(
+            &items,
+            &[PixelRect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 80,
+            }],
+        );
+        assert!(pixels(&canvas) == whole(&list(Vec::new()), 100, 80));
+    }
+}
+
+#[test]
 fn a_small_partial_redraw_under_opacity_layers_costs_less_than_a_full_one() {
     let (w, h) = (1600, 1000);
     let mut items = Vec::new();

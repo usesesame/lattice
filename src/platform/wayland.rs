@@ -54,6 +54,9 @@ struct Repeat {
     next: Instant,
 }
 
+const WHEEL_STEP_PX: f32 = 48.0;
+const MAX_WHEEL_STEPS: i32 = 20;
+
 struct State {
     qh: QueueHandle<State>,
     shm: wl_shm::WlShm,
@@ -64,6 +67,8 @@ struct State {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     cursor_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     pointer_serial: Option<u32>,
+    wheel: bool,
+    wheel_steps: [i32; 2],
     cursor: Cursor,
     configured: bool,
     size: (i32, i32),
@@ -341,6 +346,8 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         keyboard: None,
         cursor_device: None,
         pointer_serial: None,
+        wheel: false,
+        wheel_steps: [0; 2],
         cursor: Cursor::Default,
         configured: false,
         size: fallback,
@@ -698,18 +705,40 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 },
                 pressed: pressed == wl_pointer::ButtonState::Pressed,
             }),
+            wl_pointer::Event::AxisSource {
+                axis_source: WEnum::Value(source),
+            } => state.wheel = source == wl_pointer::AxisSource::Wheel,
+            wl_pointer::Event::AxisDiscrete {
+                axis: WEnum::Value(axis),
+                discrete,
+            } => {
+                let i = (axis == wl_pointer::Axis::HorizontalScroll) as usize;
+                state.wheel_steps[i] = state.wheel_steps[i].saturating_add(discrete);
+            }
+            wl_pointer::Event::Frame => {
+                state.wheel = false;
+                state.wheel_steps = [0; 2];
+            }
             wl_pointer::Event::Axis {
                 axis: WEnum::Value(axis),
                 value,
                 ..
             } => {
-                let v = value as f32;
+                let horizontal = axis == wl_pointer::Axis::HorizontalScroll;
+                let i = horizontal as usize;
+                let steps = std::mem::take(&mut state.wheel_steps[i]);
+                let v = if state.wheel && steps != 0 {
+                    steps.clamp(-MAX_WHEEL_STEPS, MAX_WHEEL_STEPS) as f32 * WHEEL_STEP_PX
+                } else {
+                    value as f32
+                };
                 if !v.is_finite() {
                     return;
                 }
-                state.events.push(match axis {
-                    wl_pointer::Axis::HorizontalScroll => Event::Scroll { dx: v, dy: 0.0 },
-                    _ => Event::Scroll { dx: 0.0, dy: v },
+                state.events.push(if horizontal {
+                    Event::Scroll { dx: v, dy: 0.0 }
+                } else {
+                    Event::Scroll { dx: 0.0, dy: v }
                 });
             }
             _ => {}

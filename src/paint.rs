@@ -591,6 +591,45 @@ impl<'a> Painter<'a> {
         }
     }
 
+    fn paint_end(&mut self, b: &LayoutBox, s: &ComputedStyle) {
+        self.paint_scrollbars(b, s);
+        self.paint_outline(b, s);
+    }
+
+    fn paint_scrollbars(&mut self, b: &LayoutBox, s: &ComputedStyle) {
+        let Some(width) = crate::scroll::bar_width(s.scrollbar_width) else {
+            return;
+        };
+        let Some(sc) = self.layout.scrollers.iter().find(|sc| sc.node == b.node) else {
+            return;
+        };
+        let (thumb, track) = match s.scrollbar_color {
+            Some((thumb, track)) => (thumb.unwrap_or(s.color), track.unwrap_or(s.color)),
+            None => (s.color.with_alpha(s.color.a * 0.4), Rgba::TRANSPARENT),
+        };
+        let radii = Radii([width / 2.0; 4]);
+        for vertical in [true, false] {
+            if !track.is_transparent()
+                && let Some(rect) = sc.track(vertical, width)
+            {
+                self.out.items.push(Item::Fill {
+                    rect,
+                    radii,
+                    color: track,
+                });
+            }
+            if !thumb.is_transparent()
+                && let Some(rect) = sc.thumb(vertical, width)
+            {
+                self.out.items.push(Item::Fill {
+                    rect,
+                    radii,
+                    color: thumb,
+                });
+            }
+        }
+    }
+
     fn paint_outline(&mut self, b: &LayoutBox, s: &ComputedStyle) {
         if !s.outline_style.draws() || s.outline_width <= 0.0 {
             return;
@@ -666,7 +705,7 @@ impl<'a> Painter<'a> {
             self.paint_deferred(d);
         }
         if s.visible {
-            self.within(&clips, |p| p.paint_outline(b, s));
+            self.within(&clips, |p| p.paint_end(b, s));
         }
         if layer {
             self.out.items.push(Item::PopLayer);
@@ -688,7 +727,7 @@ impl<'a> Painter<'a> {
             p.record_hit(d.node, b, s);
             p.paint_flow(b, s);
             if s.visible {
-                p.paint_outline(b, s);
+                p.paint_end(b, s);
             }
         });
     }
@@ -730,7 +769,7 @@ impl<'a> Painter<'a> {
             self.record_hit(cb.node, cb, cs);
             self.paint_flow(cb, cs);
             if cs.visible {
-                self.paint_outline(cb, cs);
+                self.paint_end(cb, cs);
             }
         }
         if own.is_some() {
@@ -780,7 +819,7 @@ impl<'a> Painter<'a> {
                 self.flow_content(cb, cs);
             }
             if cs.visible {
-                self.paint_outline(cb, cs);
+                self.paint_end(cb, cs);
             }
         }
         if own.is_some() {

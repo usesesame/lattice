@@ -104,6 +104,10 @@ pub struct LayoutResult {
     pub boxes: Vec<Option<LayoutBox>>,
     pub root: NodeId,
     pub warnings: Vec<String>,
+    pub(crate) containing: Vec<Option<NodeId>>,
+    pub(crate) order: Vec<NodeId>,
+    pub(crate) shift: Vec<(f32, f32)>,
+    pub scrollers: Vec<crate::scroll::Scroller>,
 }
 
 pub const MAX_BOX_DEPTH: usize = 128;
@@ -320,16 +324,22 @@ pub fn layout(
         boxes: vec![None; doc.len()],
         root: doc.root(),
         warnings: Vec::new(),
+        containing: vec![None; doc.len()],
+        order: Vec::new(),
+        shift: vec![(0.0, 0.0); doc.len()],
+        scrollers: Vec::new(),
     };
     if too_deep > 0 {
         result.warnings.push(format!(
             "{too_deep} boxes nested deeper than {MAX_BOX_DEPTH} levels were not laid out"
         ));
     }
-    let mut stack = vec![(root, 0.0f32, 0.0f32)];
-    while let Some((tid, ox, oy)) = stack.pop() {
+    let mut stack = vec![(root, 0.0f32, 0.0f32, None)];
+    while let Some((tid, ox, oy, cb)) = stack.pop() {
         let n = tree.node(tid);
         let node = dom_of[usize::from(tid)];
+        result.containing[node] = cb;
+        result.order.push(node);
         let l = n.final_layout;
         let x = ox + l.location.x;
         let y = oy + l.location.y;
@@ -353,11 +363,11 @@ pub fn layout(
         });
         for &c in n.children.iter().rev() {
             if !tree.node(c).style.position.is_out_of_flow() {
-                stack.push((c, x, y));
+                stack.push((c, x, y, Some(node)));
             }
         }
         for &c in n.hoisted.iter().rev() {
-            stack.push((c, x, y));
+            stack.push((c, x, y, Some(node)));
         }
     }
     Ok(result)

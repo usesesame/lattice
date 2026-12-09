@@ -2,8 +2,19 @@ use crate::dom::{Document, NodeId, NodeRef, State};
 use crate::layout::TextMeasure;
 use crate::platform::{Button, Cursor, Event, Key, KeyEvent, Reply};
 use crate::raster::Canvas;
+use crate::scroll::{Offsets, Scroller, bar_width};
 use crate::style::cascade::Stylist;
-use crate::{Frame, render, rerender};
+use crate::{Frame, render_scrolled, rerender_scrolled};
+use std::collections::HashMap;
+
+const LINE_PX: f32 = 40.0;
+const THUMB_GRAB_PX: f32 = 4.0;
+
+struct Drag {
+    scroller: NodeRef,
+    vertical: bool,
+    grab: f32,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -28,6 +39,8 @@ pub struct View<M: TextMeasure> {
     focused: Option<NodeRef>,
     pointer: Option<(f32, f32)>,
     queued: Vec<Action>,
+    scroll: HashMap<NodeRef, (f32, f32)>,
+    drag: Option<Drag>,
 }
 
 impl<M: TextMeasure> View<M> {
@@ -45,6 +58,8 @@ impl<M: TextMeasure> View<M> {
             focused: None,
             pointer: None,
             queued: Vec::new(),
+            scroll: HashMap::new(),
+            drag: None,
         }
     }
 
@@ -70,17 +85,7 @@ impl<M: TextMeasure> View<M> {
     pub fn update(&mut self) -> Result<(), crate::layout::LayoutError> {
         self.prune();
         self.frame_revision = self.doc.revision();
-        let next = match self.frame.take() {
-            Some(previous) => rerender(
-                previous,
-                &self.doc,
-                &self.stylist,
-                self.viewport,
-                &mut self.measure,
-            ),
-            None => render(&self.doc, &self.stylist, self.viewport, &mut self.measure),
-        }?;
-        self.frame = Some(next);
+        self.render_frame()?;
         let lost_focus = self
             .focused()
             .is_some_and(|f| !self.focusable(f) || !self.rendered(f))
@@ -91,18 +96,248 @@ impl<M: TextMeasure> View<M> {
         let hover_moved = self
             .pointer
             .is_some_and(|(x, y)| self.set_hover(self.hit_test(x, y)));
-        if (lost_focus || hover_moved)
-            && let Some(previous) = self.frame.take()
-        {
-            self.frame = Some(rerender(
+        if lost_focus || hover_moved {
+            self.render_frame()?;
+        }
+        Ok(())
+    }
+
+    fn render_frame(&mut self) -> Result<(), crate::layout::LayoutError> {
+        let doc = &self.doc;
+        let mut offsets = Offsets(
+            self.scroll
+                .iter()
+                .filter_map(|(h, o)| Some((doc.resolve(*h)?, *o)))
+                .collect(),
+        );
+        let next = match self.frame.take() {
+            Some(previous) => rerender_scrolled(
                 previous,
                 &self.doc,
                 &self.stylist,
                 self.viewport,
                 &mut self.measure,
-            )?);
-        }
+                &mut offsets,
+            ),
+            None => render_scrolled(
+                &self.doc,
+                &self.stylist,
+                self.viewport,
+                &mut self.measure,
+                &mut offsets,
+            ),
+        }?;
+        self.frame = Some(next);
+        let doc = &self.doc;
+        self.scroll = offsets
+            .0
+            .into_iter()
+            .filter_map(|(n, o)| Some((doc.handle(n)?, o)))
+            .collect();
         Ok(())
+    }
+
+    pub fn scrollers(&self) -> &[Scroller] {
+        self.frame
+            .as_ref()
+            .map_or(&[][..], |f| f.layout.scrollers.as_slice())
+    }
+
+    fn scroller(&self, node: NodeId) -> Option<&Scroller> {
+        self.scrollers().iter().find(|s| s.node == node)
+    }
+
+    pub fn scroll_offset(&self, node: NodeId) -> (f32, f32) {
+        self.doc
+            .handle(node)
+            .and_then(|h| self.scroll.get(&h).copied())
+            .unwrap_or((0.0, 0.0))
+    }
+
+    pub fn scroll_to(&mut self, node: NodeId, x: f32, y: f32) -> bool {
+        let Some(sc) = self.scroller(node).copied() else {
+            return false;
+        };
+        let Some(h) = self.doc.handle(node) else {
+            return false;
+        };
+        let clamp = |v: f32, max: f32, on: bool| {
+            if on && v.is_finite() {
+                v.clamp(0.0, max)
+            } else {
+                0.0
+            }
+        };
+        let now = self.scroll.get(&h).copied().unwrap_or(sc.offset);
+        let next = (clamp(x, sc.max.0, sc.axes.0), clamp(y, sc.max.1, sc.axes.1));
+        if next == now {
+            return false;
+        }
+        self.scroll.insert(h, next);
+        true
+    }
+
+    pub fn scroll_by(&mut self, node: NodeId, dx: f32, dy: f32) -> bool {
+        if !dx.is_finite() || !dy.is_finite() {
+            return false;
+        }
+        let now = self.scroll_offset(node);
+        self.scroll_to(node, now.0 + dx, now.1 + dy)
+    }
+
+    fn scroll_chain(&mut self, start: Option<NodeId>, dx: f32, dy: f32) -> bool {
+        let mut chain = self.chain(start);
+        if let Some(root) = self.frame.as_ref().map(|f| f.layout.root)
+            && !chain.contains(&root)
+        {
+            chain.push(root);
+        }
+        for n in chain {
+            if self.scroller(n).is_some() && self.scroll_by(n, dx, dy) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn scroll_into_view(&mut self, node: NodeId) -> bool {
+        let Some(mut rect) = self
+            .frame
+            .as_ref()
+            .and_then(|f| f.layout.get(node))
+            .map(|b| b.border_box)
+        else {
+            return false;
+        };
+        let mut moved = false;
+        for n in self.chain(Some(node)).into_iter().skip(1) {
+            let Some(sc) = self.scroller(n).copied() else {
+                continue;
+            };
+            let now = self.scroll_offset(n);
+            let shown = (now.0 - sc.offset.0, now.1 - sc.offset.1);
+            let r = crate::layout::Rect {
+                x: rect.x - shown.0,
+                y: rect.y - shown.1,
+                ..rect
+            };
+            let need = |start: f32, len: f32, port: f32, plen: f32| {
+                if start < port {
+                    start - port
+                } else if start + len > port + plen {
+                    (start + len - (port + plen)).min(start - port)
+                } else {
+                    0.0
+                }
+            };
+            let dx = need(r.x, r.width, sc.port.x, sc.port.width);
+            let dy = need(r.y, r.height, sc.port.y, sc.port.height);
+            let before = self.scroll_offset(n);
+            if self.scroll_by(n, dx, dy) {
+                moved = true;
+                let after = self.scroll_offset(n);
+                rect.x -= after.0 - before.0;
+                rect.y -= after.1 - before.1;
+            }
+        }
+        moved
+    }
+
+    pub fn default_key(&mut self, key: &KeyEvent) -> bool {
+        if !key.pressed || key.modifiers.alt || key.modifiers.ctrl {
+            return false;
+        }
+        let focused = self.focused();
+        if focused.is_some_and(|f| self.accepts_text(f)) {
+            return false;
+        }
+        let start = focused.or_else(|| self.pointer.and_then(|(x, y)| self.hit_test(x, y)));
+        let page = self
+            .chain(start)
+            .into_iter()
+            .find_map(|n| self.scroller(n))
+            .or_else(|| self.scrollers().first())
+            .map_or(self.viewport.1, |s| s.port.height);
+        let page = (page * 0.875).max(LINE_PX);
+        let far = f32::MAX / 4.0;
+        let (dx, dy) = match key.key {
+            Key::Up => (0.0, -LINE_PX),
+            Key::Down => (0.0, LINE_PX),
+            Key::Left => (-LINE_PX, 0.0),
+            Key::Right => (LINE_PX, 0.0),
+            Key::PageUp => (0.0, -page),
+            Key::PageDown => (0.0, page),
+            Key::Space if key.modifiers.shift => (0.0, -page),
+            Key::Space => (0.0, page),
+            Key::Home => (0.0, -far),
+            Key::End => (0.0, far),
+            _ => return false,
+        };
+        self.scroll_chain(start, dx, dy)
+    }
+
+    fn thumb_at(&self, x: f32, y: f32) -> Option<(NodeRef, bool, f32)> {
+        let frame = self.frame.as_ref()?;
+        let top = frame.display_list.hit_test(x, y);
+        let on_top =
+            |n: NodeId| top.is_some_and(|t| t == n || self.doc.ancestors(t).any(|a| a == n));
+        for sc in frame.layout.scrollers.iter().rev() {
+            let Some(width) = frame
+                .styles
+                .style(sc.node)
+                .and_then(|s| bar_width(s.scrollbar_width))
+            else {
+                continue;
+            };
+            if !on_top(sc.node) {
+                continue;
+            }
+            for vertical in [true, false] {
+                let Some(t) = sc.thumb(vertical, width) else {
+                    continue;
+                };
+                let g = THUMB_GRAB_PX;
+                let inside =
+                    x >= t.x - g && x < t.x + t.width + g && y >= t.y - g && y < t.y + t.height + g;
+                if inside {
+                    let grab = if vertical { y - t.y } else { x - t.x };
+                    return Some((self.doc.handle(sc.node)?, vertical, grab));
+                }
+            }
+        }
+        None
+    }
+
+    fn drag_to(&mut self, x: f32, y: f32) -> bool {
+        let Some(d) = &self.drag else {
+            return false;
+        };
+        let (h, vertical, grab) = (d.scroller, d.vertical, d.grab);
+        let Some(node) = self.doc.resolve(h) else {
+            self.drag = None;
+            return false;
+        };
+        let Some(sc) = self.scroller(node).copied() else {
+            return false;
+        };
+        let Some(width) = self
+            .frame
+            .as_ref()
+            .and_then(|f| f.styles.style(node))
+            .and_then(|s| bar_width(s.scrollbar_width))
+        else {
+            return false;
+        };
+        let at = if vertical { y } else { x } - grab;
+        let Some(v) = sc.offset_for_thumb(vertical, width, at) else {
+            return false;
+        };
+        let now = self.scroll_offset(node);
+        if vertical {
+            self.scroll_to(node, now.0, v)
+        } else {
+            self.scroll_to(node, v, now.1)
+        }
     }
 
     pub fn draw(&mut self, canvas: &mut Canvas) {
@@ -310,6 +545,11 @@ impl<M: TextMeasure> View<M> {
                 self.stylist.env.height = *height;
                 reply.redraw = true;
             }
+            Event::PointerMoved { x, y } if self.drag.is_some() => {
+                self.pointer = Some((*x, *y));
+                reply.redraw = self.drag_to(*x, *y);
+                reply.cursor = Some(Cursor::Default);
+            }
             Event::PointerMoved { x, y } => {
                 self.pointer = Some((*x, *y));
                 let hit = self.hit_test(*x, *y);
@@ -319,6 +559,30 @@ impl<M: TextMeasure> View<M> {
             Event::PointerLeft => {
                 self.pointer = None;
                 reply.redraw = self.set_hover(None);
+            }
+            Event::PointerButton {
+                button: Button::Left,
+                pressed: true,
+            } if let Some((scroller, vertical, grab)) =
+                self.pointer.and_then(|(x, y)| self.thumb_at(x, y)) =>
+            {
+                self.drag = Some(Drag {
+                    scroller,
+                    vertical,
+                    grab,
+                });
+                reply.redraw = true;
+            }
+            Event::PointerButton {
+                button: Button::Left,
+                pressed: false,
+            } if self.drag.is_some() => {
+                self.drag = None;
+                reply.redraw = true;
+            }
+            Event::Scroll { dx, dy } => {
+                let start = self.pointer.and_then(|(x, y)| self.hit_test(x, y));
+                reply.redraw = self.scroll_chain(start, *dx, *dy);
             }
             Event::PointerButton {
                 button: Button::Left,
@@ -364,6 +628,9 @@ impl<M: TextMeasure> View<M> {
                     && !key.modifiers.alt
                     && self.move_focus(key.modifiers.shift);
                 if moved {
+                    if let Some(f) = self.focused() {
+                        self.scroll_into_view(f);
+                    }
                     actions.push(Action::FocusChanged(self.focused()));
                 } else if matches!(key.key, Key::Enter | Key::Space)
                     && !key.repeat
@@ -381,6 +648,7 @@ impl<M: TextMeasure> View<M> {
                 reply.redraw = true;
             }
             Event::Focus(false) => {
+                self.drag = None;
                 let pressed = self.pressed.take().and_then(|p| self.doc.resolve(p));
                 self.set_active(pressed, false);
                 reply.redraw = true;

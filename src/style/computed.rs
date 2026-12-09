@@ -148,6 +148,8 @@ pub struct ComputedStyle {
     pub cursor: String,
     pub pointer_events: bool,
     pub user_select: bool,
+    pub scrollbar_width: ScrollbarWidth,
+    pub scrollbar_color: Option<(Option<Rgba>, Option<Rgba>)>,
     pub unrendered: Vec<(String, Vec<Tok>)>,
     pub calcs: Vec<Rc<CalcExpr>>,
 }
@@ -192,6 +194,8 @@ impl Default for ComputedStyle {
             cursor: "auto".into(),
             pointer_events: true,
             user_select: true,
+            scrollbar_width: ScrollbarWidth::Auto,
+            scrollbar_color: None,
             unrendered: Vec::new(),
             calcs: Vec::new(),
         }
@@ -254,7 +258,16 @@ impl ComputedStyle {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ScrollbarWidth {
+    #[default]
+    Auto,
+    Thin,
+    None,
+}
+
 pub const INHERITED: &[&str] = &[
+    "scrollbar-color",
     "color",
     "font-family",
     "font-size",
@@ -298,8 +311,6 @@ pub const UNRENDERED: &[&str] = &[
     "word-break",
     "overflow-wrap",
     "scroll-behavior",
-    "scrollbar-width",
-    "scrollbar-color",
     "scrollbar-gutter",
     "overscroll-behavior",
     "overscroll-behavior-x",
@@ -425,6 +436,8 @@ pub fn transfer_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyl
         "cursor" => (cursor),
         "pointer-events" => (pointer_events),
         "user-select" => (user_select),
+        "scrollbar-width" => (scrollbar_width),
+        "scrollbar-color" => (scrollbar_color),
     }) {
         return true;
     }
@@ -1149,6 +1162,22 @@ pub fn set_longhand(name: &str, toks: &[Tok], s: &mut ComputedStyle, ctx: &LenCt
                 _ => None,
             })
             .map(|v| s.user_select = v)),
+        "scrollbar-width" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "auto" => Some(ScrollbarWidth::Auto),
+                "thin" => Some(ScrollbarWidth::Thin),
+                "none" => Some(ScrollbarWidth::None),
+                _ => None,
+            })
+            .map(|v| s.scrollbar_width = v)),
+        "scrollbar-color" => set(match words(toks).as_slice() {
+            [Tok::Ident(i)] if i.eq_ignore_ascii_case("auto") => Some(None),
+            [thumb, track] => color_or_current(std::slice::from_ref(*thumb))
+                .zip(color_or_current(std::slice::from_ref(*track)))
+                .map(Some),
+            _ => None,
+        }
+        .map(|v| s.scrollbar_color = v)),
         _ if UNRENDERED.contains(&name) => {
             s.unrendered.retain(|(n, _)| n != name);
             s.unrendered.push((name.to_string(), toks.to_vec()));

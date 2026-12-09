@@ -439,7 +439,19 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
 
     pub fn apply(&mut self, actions: Vec<Action>) -> Reply {
         let mut reply = Reply::default();
-        let messages = self.tree.messages(&self.view.doc, &actions);
+        let mut messages = Vec::new();
+        for action in &actions {
+            let found = self
+                .tree
+                .messages(&self.view.doc, std::slice::from_ref(action));
+            if found.is_empty()
+                && let Action::Key { event, .. } = action
+                && self.view.default_key(event)
+            {
+                reply.redraw = true;
+            }
+            messages.extend(found);
+        }
         let mut cx = Context::default();
         if actions.contains(&Action::CloseRequested) {
             self.program.close_requested(&mut cx);
@@ -455,6 +467,12 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         if let Some(target) = cx.focus {
             let node = target.and_then(|id| self.find_id(&id));
             self.view.focus(node, true);
+            if let Some(n) = node {
+                if let Err(e) = self.view.update() {
+                    eprintln!("lattice: layout failed: {}", e.0);
+                }
+                self.view.scroll_into_view(n);
+            }
             reply.redraw = true;
         }
         reply.close |= cx.close;

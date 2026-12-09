@@ -6,6 +6,7 @@ pub mod paint;
 pub mod platform;
 pub mod png;
 pub mod raster;
+pub mod scroll;
 pub mod style;
 pub mod text;
 pub mod ui;
@@ -33,6 +34,22 @@ pub fn render(
     viewport: (f32, f32),
     measure: &mut dyn TextMeasure,
 ) -> Result<Frame, LayoutError> {
+    render_scrolled(
+        doc,
+        stylist,
+        viewport,
+        measure,
+        &mut scroll::Offsets::default(),
+    )
+}
+
+pub fn render_scrolled(
+    doc: &Document,
+    stylist: &Stylist,
+    viewport: (f32, f32),
+    measure: &mut dyn TextMeasure,
+    offsets: &mut scroll::Offsets,
+) -> Result<Frame, LayoutError> {
     let generation = measure.generation();
     finish(
         doc,
@@ -40,6 +57,7 @@ pub fn render(
         None,
         viewport,
         (measure, generation),
+        offsets,
     )
 }
 
@@ -49,6 +67,24 @@ pub fn rerender(
     stylist: &Stylist,
     viewport: (f32, f32),
     measure: &mut dyn TextMeasure,
+) -> Result<Frame, LayoutError> {
+    rerender_scrolled(
+        previous,
+        doc,
+        stylist,
+        viewport,
+        measure,
+        &mut scroll::Offsets::default(),
+    )
+}
+
+pub fn rerender_scrolled(
+    previous: Frame,
+    doc: &Document,
+    stylist: &Stylist,
+    viewport: (f32, f32),
+    measure: &mut dyn TextMeasure,
+    offsets: &mut scroll::Offsets,
 ) -> Result<Frame, LayoutError> {
     let generation = measure.generation();
     let styles = stylist.compute(doc);
@@ -69,7 +105,7 @@ pub fn rerender(
                 _ => false,
             });
     let kept = reusable.then_some(previous.layout);
-    finish(doc, styles, kept, viewport, (measure, generation))
+    finish(doc, styles, kept, viewport, (measure, generation), offsets)
 }
 
 fn finish(
@@ -78,12 +114,14 @@ fn finish(
     kept: Option<LayoutResult>,
     viewport: (f32, f32),
     (measure, measure_generation): (&mut dyn TextMeasure, u64),
+    offsets: &mut scroll::Offsets,
 ) -> Result<Frame, LayoutError> {
     let layout_reused = kept.is_some();
-    let layout = match kept {
+    let mut layout = match kept {
         Some(l) => l,
         None => layout::layout(doc, &styles, viewport, measure)?,
     };
+    scroll::apply(&mut layout, &styles, offsets);
     let display_list = paint::paint(&styles, &layout, measure);
     let mut warnings: Vec<String> = styles.warnings.iter().cloned().collect();
     warnings.extend(layout.warnings.iter().cloned());

@@ -24,7 +24,7 @@ pub const CSS: &str = r#"
 .nav:hover { color: var(--text); background-color: color-mix(in srgb, var(--accent) 8%, transparent) }
 .nav.active { background-color: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--text) }
 .nav:focus-visible, .card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
-.main { padding: 24px 28px; display: flex; flex-direction: column; gap: 16px; min-width: 0 }
+.main { padding: 24px 28px; display: flex; flex-direction: column; gap: 16px; min-width: 0; min-height: 0; overflow-y: auto }
 .head { display: flex; align-items: baseline; justify-content: space-between }
 h1 { font-family: var(--font-display); font-size: 30px; font-weight: 500; line-height: 1.1 }
 .count { color: var(--muted); white-space: nowrap }

@@ -1,0 +1,499 @@
+use latticeui::css::sheet::{MediaEnv, Stylesheet};
+use latticeui::dom::{Document, Element, NodeId, State};
+use latticeui::layout::FixedAdvance;
+use latticeui::paint::Item;
+use latticeui::platform::{Button, Event, Key, KeyEvent, Modifiers};
+use latticeui::style::cascade::Stylist;
+use latticeui::style::value::Rgba;
+use latticeui::view::{Action, View};
+
+const CSS: &str = "
+.box { width: 200px; height: 100px; overflow-y: auto }
+.item { height: 30px }
+.rel { position: relative; height: 30px }
+.abs { position: absolute; left: 0; top: 0; width: 10px; height: 10px }
+.shut { width: 200px; height: 50px; overflow: hidden }
+.inner { height: 60px; overflow-y: scroll }
+.thin { scrollbar-width: thin }
+.none { scrollbar-width: none }
+.red { scrollbar-color: rgb(255, 0, 0) rgb(0, 0, 255) }
+.cover { position: absolute; left: 0; top: 0; width: 400px; height: 300px }
+button { display: block; height: 30px; width: 100px }
+";
+
+fn view_with(css: &str, build: impl FnOnce(&mut Document)) -> View<FixedAdvance> {
+    let mut doc = Document::new();
+    build(&mut doc);
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 400.0,
+        height: 300.0,
+        ..MediaEnv::default()
+    });
+    let sheet = Stylesheet::parse(css);
+    assert!(sheet.warnings.is_empty(), "{:?}", sheet.warnings);
+    stylist.add_stylesheet(sheet);
+    let mut v = View::new(doc, stylist, FixedAdvance);
+    v.update().expect("layout");
+    v
+}
+
+fn list(doc: &mut Document, parent: NodeId, class: &str, n: usize) -> (NodeId, Vec<NodeId>) {
+    let b = doc.append(parent, Element::new("div").class(class));
+    let items = (0..n)
+        .map(|_| doc.append(b, Element::new("div").class("item")))
+        .collect();
+    (b, items)
+}
+
+fn top(v: &View<FixedAdvance>, n: NodeId) -> f32 {
+    v.frame()
+        .and_then(|f| f.layout.get(n))
+        .expect("box")
+        .border_box
+        .y
+}
+
+fn send(v: &mut View<FixedAdvance>, e: Event) -> (bool, Vec<Action>) {
+    let mut actions = Vec::new();
+    let redraw = v.handle(&e, &mut actions).redraw;
+    v.update().expect("layout");
+    (redraw, actions)
+}
+
+fn wheel(v: &mut View<FixedAdvance>, x: f32, y: f32, dy: f32) -> bool {
+    send(v, Event::PointerMoved { x, y });
+    send(v, Event::Scroll { dx: 0.0, dy }).0
+}
+
+fn key(k: Key) -> KeyEvent {
+    KeyEvent {
+        key: k,
+        pressed: true,
+        repeat: false,
+        text: None,
+        modifiers: Modifiers::default(),
+    }
+}
+
+#[test]
+fn the_wheel_moves_the_content_and_hit_testing_follows_without_a_new_layout() {
+    let mut items = Vec::new();
+    let mut boxed = 0;
+    let mut v = view_with(CSS, |d| {
+        let (b, i) = list(d, d.root(), "box", 10);
+        boxed = b;
+        items = i;
+    });
+    assert_eq!(top(&v, items[1]), 30.0);
+    assert!(wheel(&mut v, 50.0, 50.0, 45.0));
+    assert_eq!(v.scroll_offset(boxed), (0.0, 45.0));
+    assert_eq!(top(&v, items[1]), -15.0);
+    assert_eq!(v.hit_test(50.0, 20.0), Some(items[2]));
+    assert!(v.frame().expect("frame").layout_reused);
+}
+
+#[test]
+fn offsets_stay_inside_the_scrollable_range_and_bad_deltas_do_nothing() {
+    let mut items = Vec::new();
+    let mut boxed = 0;
+    let mut v = view_with(CSS, |d| {
+        let (b, i) = list(d, d.root(), "box", 10);
+        boxed = b;
+        items = i;
+    });
+    wheel(&mut v, 50.0, 50.0, 1e9);
+    assert_eq!(v.scroll_offset(boxed), (0.0, 200.0));
+    for n in &items[4..] {
+        v.doc.remove(*n).expect("remove");
+    }
+    v.update().expect("layout");
+    assert_eq!(v.scroll_offset(boxed), (0.0, 20.0));
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(!send(&mut v, Event::Scroll { dx: bad, dy: bad }).0);
+        assert_eq!(v.scroll_offset(boxed), (0.0, 20.0));
+    }
+    assert!(!v.scroll_to(boxed, f32::NAN, f32::NAN) || v.scroll_offset(boxed) == (0.0, 0.0));
+}
+
+#[test]
+fn hidden_overflow_takes_no_wheel_and_nothing_else_moves() {
+    let mut shut = 0;
+    let mut v = view_with(CSS, |d| {
+        shut = list(d, d.root(), "shut", 10).0;
+    });
+    assert!(!wheel(&mut v, 50.0, 20.0, 40.0));
+    assert_eq!(v.scroll_offset(shut), (0.0, 0.0));
+    assert!(v.scrollers().is_empty());
+}
+
+#[test]
+fn the_wheel_chains_outward_at_a_limit_and_from_pending_offsets() {
+    let (mut outer, mut inner) = (0, 0);
+    let mut v = view_with(CSS, |d| {
+        let (o, _) = list(d, d.root(), "box", 0);
+        outer = o;
+        let (i, _) = list(d, o, "inner", 4);
+        inner = i;
+        for _ in 0..6 {
+            d.append(o, Element::new("div").class("item"));
+        }
+    });
+    send(&mut v, Event::PointerMoved { x: 20.0, y: 20.0 });
+    let mut actions = Vec::new();
+    for _ in 0..3 {
+        v.handle(&Event::Scroll { dx: 0.0, dy: 50.0 }, &mut actions);
+    }
+    v.update().expect("layout");
+    assert_eq!(v.scroll_offset(inner), (0.0, 60.0));
+    assert_eq!(v.scroll_offset(outer), (0.0, 50.0));
+    send(&mut v, Event::PointerMoved { x: 20.0, y: 5.0 });
+    send(
+        &mut v,
+        Event::Scroll {
+            dx: 0.0,
+            dy: -500.0,
+        },
+    );
+    assert_eq!(v.scroll_offset(inner), (0.0, 0.0));
+    assert_eq!(v.scroll_offset(outer), (0.0, 50.0));
+}
+
+#[test]
+fn an_offset_moves_what_its_containing_block_chain_holds_and_nothing_else() {
+    let (mut boxed, mut inside, mut escaped) = (0, 0, 0);
+    let mut v = view_with(CSS, |d| {
+        let (b, _) = list(d, d.root(), "box", 10);
+        boxed = b;
+        let rel = d.append(b, Element::new("div").class("rel"));
+        inside = d.append(rel, Element::new("div").class("abs"));
+        escaped = d.append(b, Element::new("div").class("abs"));
+    });
+    let (i0, e0) = (top(&v, inside), top(&v, escaped));
+    assert!(v.scroll_by(boxed, 0.0, 70.0));
+    v.update().expect("layout");
+    assert_eq!(top(&v, inside), i0 - 70.0);
+    assert_eq!(top(&v, escaped), e0);
+}
+
+#[test]
+fn an_offset_belongs_to_its_node_and_a_reused_slot_starts_at_zero() {
+    let mut boxed = 0;
+    let mut v = view_with(CSS, |d| {
+        boxed = list(d, d.root(), "box", 10).0;
+    });
+    v.scroll_by(boxed, 0.0, 90.0);
+    v.update().expect("layout");
+    assert_eq!(v.scroll_offset(boxed), (0.0, 90.0));
+    v.doc.remove(boxed).expect("remove");
+    let again = v.doc.append(v.doc.root(), Element::new("div").class("box"));
+    for _ in 0..10 {
+        v.doc.append(again, Element::new("div").class("item"));
+    }
+    assert_eq!(again, boxed, "the test needs the slot to be reused");
+    v.update().expect("layout");
+    assert_eq!(v.scroll_offset(again), (0.0, 0.0));
+    assert_eq!(v.scrollers().first().map(|s| s.offset), Some((0.0, 0.0)));
+}
+
+#[test]
+fn keys_scroll_around_the_focused_element_unless_it_takes_text() {
+    let mut boxed = 0;
+    let mut first = 0;
+    let mut field = 0;
+    let mut v = view_with(CSS, |d| {
+        let b = d.append(d.root(), Element::new("div").class("box"));
+        boxed = b;
+        first = d.append(b, Element::new("button"));
+        for _ in 0..9 {
+            d.append(b, Element::new("button"));
+        }
+        field = d.append(b, Element::new("input"));
+    });
+    v.focus(Some(first), true);
+    assert!(v.default_key(&key(Key::Down)));
+    v.update().expect("layout");
+    assert_eq!(v.scroll_offset(boxed), (0.0, 40.0));
+    assert!(v.default_key(&key(Key::End)));
+    v.update().expect("layout");
+    assert_eq!(v.scroll_offset(boxed), (0.0, 200.0));
+    assert!(v.default_key(&key(Key::PageUp)));
+    v.update().expect("layout");
+    assert_eq!(v.scroll_offset(boxed), (0.0, 112.5));
+    v.focus(Some(field), true);
+    assert!(!v.default_key(&key(Key::Home)));
+    v.update().expect("layout");
+    assert_eq!(v.scroll_offset(boxed), (0.0, 112.5));
+    let mut ctrl = key(Key::Home);
+    ctrl.modifiers.ctrl = true;
+    v.focus(Some(first), true);
+    assert!(!v.default_key(&ctrl));
+}
+
+#[test]
+fn tab_scrolls_the_newly_focused_element_into_view() {
+    let mut boxed = 0;
+    let mut buttons = Vec::new();
+    let mut v = view_with(CSS, |d| {
+        let b = d.append(d.root(), Element::new("div").class("box"));
+        boxed = b;
+        buttons = (0..10)
+            .map(|_| d.append(b, Element::new("button")))
+            .collect();
+    });
+    for _ in 0..5 {
+        send(&mut v, Event::Key(key(Key::Tab)));
+    }
+    assert_eq!(v.focused(), Some(buttons[4]));
+    assert_eq!(v.scroll_offset(boxed), (0.0, 50.0));
+    let b = top(&v, buttons[4]);
+    assert!((0.0..=70.0).contains(&b), "{b}");
+    let mut back = key(Key::Tab);
+    back.modifiers.shift = true;
+    for _ in 0..4 {
+        send(&mut v, Event::Key(back.clone()));
+    }
+    assert_eq!(v.focused(), Some(buttons[0]));
+    assert_eq!(v.scroll_offset(boxed), (0.0, 0.0));
+}
+
+#[test]
+fn hover_follows_the_content_that_scrolled_under_a_still_pointer() {
+    let mut items = Vec::new();
+    let mut v = view_with(CSS, |d| {
+        items = list(d, d.root(), "box", 10).1;
+    });
+    send(&mut v, Event::PointerMoved { x: 50.0, y: 10.0 });
+    assert!(v.doc.state(items[0]).contains(State::HOVER));
+    send(&mut v, Event::Scroll { dx: 0.0, dy: 60.0 });
+    assert!(!v.doc.state(items[0]).contains(State::HOVER));
+    assert!(v.doc.state(items[2]).contains(State::HOVER));
+}
+
+fn fills(v: &View<FixedAdvance>) -> Vec<(latticeui::layout::Rect, Rgba)> {
+    v.frame()
+        .expect("frame")
+        .display_list
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Fill { rect, color, .. } => Some((*rect, *color)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_thumb_shows_only_for_overflow_and_follows_scrollbar_width_and_color() {
+    let mut boxed = 0;
+    let v = view_with(CSS, |d| {
+        boxed = list(d, d.root(), "box", 10).0;
+    });
+    let thumbs = fills(&v);
+    assert_eq!(thumbs.len(), 1, "{thumbs:?}");
+    let (t, _) = thumbs[0];
+    assert_eq!((t.x, t.width), (192.0, 6.0));
+    assert!(t.y >= 2.0 && t.y + t.height <= 98.0);
+    assert!((t.height - 96.0 / 3.0).abs() < 0.01, "{t:?}");
+    let v = view_with(CSS, |d| {
+        list(d, d.root(), "box", 3);
+    });
+    assert!(fills(&v).is_empty());
+    let v = view_with(CSS, |d| {
+        list(d, d.root(), "box none", 10);
+    });
+    assert!(fills(&v).is_empty());
+    let v = view_with(CSS, |d| {
+        list(d, d.root(), "box thin red", 100);
+    });
+    let f = fills(&v);
+    assert_eq!(f.len(), 2, "{f:?}");
+    assert_eq!(f[0].1, Rgba::new(0.0, 0.0, 1.0, 1.0));
+    assert_eq!(f[1].1, Rgba::new(1.0, 0.0, 0.0, 1.0));
+    assert_eq!(f[1].0.width, 4.0);
+    assert_eq!(f[1].0.height, 24.0);
+    let _ = boxed;
+}
+
+fn press(v: &mut View<FixedAdvance>, x: f32, y: f32, pressed: bool) -> Vec<Action> {
+    send(v, Event::PointerMoved { x, y });
+    send(
+        v,
+        Event::PointerButton {
+            button: Button::Left,
+            pressed,
+        },
+    )
+    .1
+}
+
+#[test]
+fn dragging_a_thumb_scrolls_and_never_clicks_or_focuses_what_is_under_it() {
+    let mut boxed = 0;
+    let mut v = view_with(CSS, |d| {
+        let b = d.append(d.root(), Element::new("div").class("box"));
+        boxed = b;
+        for _ in 0..10 {
+            d.append(b, Element::new("button").style("width: 200px"));
+        }
+    });
+    let mut actions = press(&mut v, 195.0, 10.0, true);
+    actions.extend(press(&mut v, 195.0, 42.0, false));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Click(_) | Action::FocusChanged(_))),
+        "{actions:?}"
+    );
+    assert_eq!(v.focused(), None);
+    let moved = v.scroll_offset(boxed).1;
+    assert!((moved - 32.0 * 200.0 / 64.0).abs() < 0.5, "{moved}");
+    let (_, after) = send(&mut v, Event::PointerMoved { x: 195.0, y: 90.0 });
+    assert!(after.is_empty());
+    assert_eq!(v.scroll_offset(boxed).1, moved);
+}
+
+#[test]
+fn a_covered_thumb_cannot_be_grabbed_and_losing_focus_ends_a_drag() {
+    let mut boxed = 0;
+    let mut cover = 0;
+    let mut v = view_with(CSS, |d| {
+        boxed = list(d, d.root(), "box", 10).0;
+        cover = d.append(d.root(), Element::new("div").class("cover"));
+    });
+    let actions = press(&mut v, 195.0, 10.0, true);
+    press(&mut v, 195.0, 60.0, false);
+    assert_eq!(v.scroll_offset(boxed), (0.0, 0.0));
+    assert!(actions.is_empty() || !actions.contains(&Action::Click(boxed)));
+    v.doc.remove(cover).expect("remove");
+    v.update().expect("layout");
+    press(&mut v, 195.0, 10.0, true);
+    send(&mut v, Event::Focus(false));
+    send(&mut v, Event::PointerMoved { x: 195.0, y: 80.0 });
+    assert_eq!(v.scroll_offset(boxed), (0.0, 0.0));
+}
+
+#[test]
+fn the_viewport_scrolls_a_tall_page_unless_the_root_hides_overflow() {
+    let mut items = Vec::new();
+    let mut v = view_with(CSS, |d| {
+        items = (0..20)
+            .map(|_| d.append(d.root(), Element::new("div").class("item")))
+            .collect();
+    });
+    let root = v.doc.root();
+    assert!(wheel(&mut v, 50.0, 50.0, 100.0));
+    assert_eq!(v.scroll_offset(root), (0.0, 100.0));
+    assert_eq!(top(&v, items[0]), -100.0);
+    assert!(wheel(&mut v, 50.0, 50.0, 1000.0));
+    assert_eq!(v.scroll_offset(root), (0.0, 300.0));
+    let mut v = view_with(&format!("{CSS} :root {{ overflow: hidden }}"), |d| {
+        for _ in 0..20 {
+            d.append(d.root(), Element::new("div").class("item"));
+        }
+    });
+    assert!(!wheel(&mut v, 50.0, 50.0, 100.0));
+}
+
+mod app {
+    use super::*;
+    use latticeui::ui::{Context, El, Program, Runtime, el};
+
+    struct Boxes {
+        order: Vec<u32>,
+        eat_down: bool,
+        focus: Option<String>,
+    }
+
+    #[derive(Clone)]
+    enum Msg {
+        Ate,
+    }
+
+    impl Program for Boxes {
+        type Msg = Msg;
+        fn view(&self) -> El<Msg> {
+            let eat = self.eat_down;
+            el("div").children(self.order.iter().map(|k| {
+                el("div")
+                    .key(k)
+                    .id(&format!("box{k}"))
+                    .class("box")
+                    .on_key(move |e: &KeyEvent| (eat && e.key == Key::Down).then_some(Msg::Ate))
+                    .children(
+                        (0..10)
+                            .map(|i| el("button").id(&format!("b{k}-{i}")).attr("tabindex", "0")),
+                    )
+            }))
+        }
+        fn update(&mut self, _: Msg, cx: &mut Context) {
+            if let Some(id) = self.focus.take() {
+                cx.focus(&id);
+            }
+        }
+    }
+
+    fn find(rt: &Runtime<Boxes, FixedAdvance>, id: &str) -> NodeId {
+        let doc = &rt.view().doc;
+        doc.descendants(doc.root())
+            .into_iter()
+            .find(|n| doc.element(*n).and_then(|e| e.id.as_deref()) == Some(id))
+            .expect("id")
+    }
+
+    fn runtime(eat_down: bool) -> Runtime<Boxes, FixedAdvance> {
+        let mut s = Stylist::new(MediaEnv {
+            width: 400.0,
+            height: 300.0,
+            ..MediaEnv::default()
+        });
+        s.add_stylesheet(Stylesheet::parse(CSS));
+        let mut rt = Runtime::new(
+            Boxes {
+                order: vec![1, 2],
+                eat_down,
+                focus: None,
+            },
+            s,
+            FixedAdvance,
+        );
+        rt.view_mut().update().expect("layout");
+        rt
+    }
+
+    #[test]
+    fn a_key_the_app_handles_does_not_scroll_and_one_it_ignores_does() {
+        let mut rt = runtime(true);
+        let first = find(&rt, "b1-0");
+        let boxed = find(&rt, "box1");
+        rt.view_mut().focus(Some(first), true);
+        rt.dispatch(&Event::Key(key(Key::Down)));
+        rt.view_mut().update().expect("layout");
+        assert_eq!(rt.view().scroll_offset(boxed), (0.0, 0.0));
+        let mut rt = runtime(false);
+        let first = find(&rt, "b1-0");
+        let boxed = find(&rt, "box1");
+        rt.view_mut().focus(Some(first), true);
+        assert!(rt.dispatch(&Event::Key(key(Key::Down))).redraw);
+        rt.view_mut().update().expect("layout");
+        assert_eq!(rt.view().scroll_offset(boxed), (0.0, 40.0));
+    }
+
+    #[test]
+    fn a_keyed_reorder_keeps_each_offset_and_app_focus_scrolls_into_view() {
+        let mut rt = runtime(true);
+        let one = find(&rt, "box1");
+        let two = find(&rt, "box2");
+        rt.view_mut().scroll_by(two, 0.0, 70.0);
+        rt.view_mut().update().expect("layout");
+        rt.program.order = vec![2, 1];
+        rt.program.focus = Some("b1-9".into());
+        let b10 = find(&rt, "b1-0");
+        rt.view_mut().focus(Some(b10), true);
+        rt.dispatch(&Event::Key(key(Key::Down)));
+        rt.view_mut().update().expect("layout");
+        assert_eq!(find(&rt, "box2"), two);
+        assert_eq!(rt.view().scroll_offset(two), (0.0, 70.0));
+        assert_eq!(rt.view().focused(), Some(find(&rt, "b1-9")));
+        assert_eq!(rt.view().scroll_offset(one), (0.0, 200.0));
+    }
+}

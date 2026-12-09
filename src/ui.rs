@@ -1,0 +1,491 @@
+use crate::dom::{Document, Element, NodeId};
+use crate::layout::TextMeasure;
+use crate::platform::{self, KeyEvent, PlatformError, Reply, WindowOptions};
+use crate::raster::Canvas;
+use crate::style::cascade::Stylist;
+use crate::view::{Action, View};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+type ClickHandler<Msg> = Rc<dyn Fn() -> Msg>;
+type KeyHandler<Msg> = Rc<dyn Fn(&KeyEvent) -> Option<Msg>>;
+
+pub enum Child<Msg> {
+    Element(El<Msg>),
+    Text(String),
+}
+
+pub struct El<Msg> {
+    element: Element,
+    key: Option<String>,
+    children: Vec<Child<Msg>>,
+    on_click: Option<ClickHandler<Msg>>,
+    on_key: Option<KeyHandler<Msg>>,
+}
+
+pub fn el<Msg>(tag: &str) -> El<Msg> {
+    El {
+        element: Element::new(tag),
+        key: None,
+        children: Vec::new(),
+        on_click: None,
+        on_key: None,
+    }
+}
+
+pub fn text<Msg>(content: impl Into<String>) -> Child<Msg> {
+    Child::Text(content.into())
+}
+
+impl<Msg> From<El<Msg>> for Child<Msg> {
+    fn from(el: El<Msg>) -> Self {
+        Child::Element(el)
+    }
+}
+
+impl<Msg> From<&str> for Child<Msg> {
+    fn from(s: &str) -> Self {
+        Child::Text(s.to_string())
+    }
+}
+
+impl<Msg> From<String> for Child<Msg> {
+    fn from(s: String) -> Self {
+        Child::Text(s)
+    }
+}
+
+impl<Msg: 'static> El<Msg> {
+    pub fn key(mut self, key: impl ToString) -> Self {
+        self.key = Some(key.to_string());
+        self
+    }
+
+    pub fn id(mut self, id: &str) -> Self {
+        self.element = self.element.id(id);
+        self
+    }
+
+    pub fn class(mut self, names: &str) -> Self {
+        self.element = self.element.class(names);
+        self
+    }
+
+    pub fn class_if(self, names: &str, on: bool) -> Self {
+        if on { self.class(names) } else { self }
+    }
+
+    pub fn attr(mut self, name: &str, value: &str) -> Self {
+        self.element = self.element.attr(name, value);
+        self
+    }
+
+    pub fn attr_if(self, name: &str, value: &str, on: bool) -> Self {
+        if on { self.attr(name, value) } else { self }
+    }
+
+    pub fn style(mut self, css: &str) -> Self {
+        self.element = self.element.style(css);
+        self
+    }
+
+    pub fn child(mut self, child: impl Into<Child<Msg>>) -> Self {
+        self.children.push(child.into());
+        self
+    }
+
+    pub fn children<C: Into<Child<Msg>>>(mut self, children: impl IntoIterator<Item = C>) -> Self {
+        self.children.extend(children.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn text(self, content: impl Into<String>) -> Self {
+        self.child(Child::Text(content.into()))
+    }
+
+    pub fn on_click(mut self, msg: Msg) -> Self
+    where
+        Msg: Clone,
+    {
+        self.on_click = Some(Rc::new(move || msg.clone()));
+        self
+    }
+
+    pub fn on_click_with(mut self, f: impl Fn() -> Msg + 'static) -> Self {
+        self.on_click = Some(Rc::new(f));
+        self
+    }
+
+    pub fn on_key(mut self, f: impl Fn(&KeyEvent) -> Option<Msg> + 'static) -> Self {
+        self.on_key = Some(Rc::new(f));
+        self
+    }
+
+    pub fn map<B: 'static>(self, f: impl Fn(Msg) -> B + 'static) -> El<B> {
+        self.map_rc(&(Rc::new(f) as Rc<dyn Fn(Msg) -> B>))
+    }
+
+    fn map_rc<B: 'static>(self, f: &Rc<dyn Fn(Msg) -> B>) -> El<B> {
+        let on_click = self.on_click.map(|h| {
+            let f = f.clone();
+            Rc::new(move || f(h())) as ClickHandler<B>
+        });
+        let on_key = self.on_key.map(|h| {
+            let f = f.clone();
+            Rc::new(move |e: &KeyEvent| h(e).map(|m| f(m))) as KeyHandler<B>
+        });
+        El {
+            element: self.element,
+            key: self.key,
+            children: self
+                .children
+                .into_iter()
+                .map(|c| match c {
+                    Child::Element(e) => Child::Element(e.map_rc(f)),
+                    Child::Text(t) => Child::Text(t),
+                })
+                .collect(),
+            on_click,
+            on_key,
+        }
+    }
+}
+
+struct Handlers<Msg> {
+    on_click: Option<ClickHandler<Msg>>,
+    on_key: Option<KeyHandler<Msg>>,
+}
+
+#[derive(Debug)]
+struct Mounted {
+    node: NodeId,
+    tag: Option<String>,
+    key: Option<String>,
+    children: Vec<Mounted>,
+}
+
+pub struct Tree<Msg> {
+    container: NodeId,
+    mounted: Vec<Mounted>,
+    handlers: HashMap<NodeId, Handlers<Msg>>,
+    warnings: Vec<String>,
+}
+
+impl<Msg: 'static> Tree<Msg> {
+    pub fn new(container: NodeId) -> Self {
+        Tree {
+            container,
+            mounted: Vec::new(),
+            handlers: HashMap::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    pub fn root_node(&self) -> Option<NodeId> {
+        self.mounted.first().map(|m| m.node)
+    }
+
+    pub fn patch(&mut self, doc: &mut Document, root: El<Msg>) {
+        self.handlers.clear();
+        self.warnings.clear();
+        let old = std::mem::take(&mut self.mounted);
+        self.mounted = self.patch_children(doc, self.container, old, vec![Child::Element(root)]);
+    }
+
+    fn patch_children(
+        &mut self,
+        doc: &mut Document,
+        parent: NodeId,
+        old: Vec<Mounted>,
+        new: Vec<Child<Msg>>,
+    ) -> Vec<Mounted> {
+        let mut keyed: HashMap<&str, usize> = HashMap::new();
+        let mut unkeyed: Vec<usize> = Vec::new();
+        for (i, m) in old.iter().enumerate() {
+            match &m.key {
+                Some(k) => {
+                    keyed.entry(k.as_str()).or_insert(i);
+                }
+                None => unkeyed.push(i),
+            }
+        }
+        let mut unkeyed = unkeyed.into_iter();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut matches: Vec<Option<usize>> = Vec::with_capacity(new.len());
+        let mut duplicate: Vec<bool> = Vec::with_capacity(new.len());
+        for child in &new {
+            let (found, dup) = match child {
+                Child::Element(e) => match &e.key {
+                    Some(k) if !seen.insert(k.clone()) => (None, true),
+                    Some(k) => (
+                        keyed
+                            .get(k.as_str())
+                            .copied()
+                            .filter(|i| old[*i].tag.as_deref() == Some(e.element.tag.as_str())),
+                        false,
+                    ),
+                    None => (
+                        unkeyed
+                            .next()
+                            .filter(|i| old[*i].tag.as_deref() == Some(e.element.tag.as_str())),
+                        false,
+                    ),
+                },
+                Child::Text(_) => (unkeyed.next().filter(|i| old[*i].tag.is_none()), false),
+            };
+            if dup && let Child::Element(e) = child {
+                self.warnings.push(format!(
+                    "duplicate key {:?} under one parent; the later element was built as a new node",
+                    e.key.as_deref().unwrap_or("")
+                ));
+            }
+            matches.push(found);
+            duplicate.push(dup);
+        }
+        let mut old: Vec<Option<Mounted>> = old.into_iter().map(Some).collect();
+        let mut reused: Vec<Option<Mounted>> = matches
+            .iter()
+            .map(|m| m.and_then(|i| old[i].take()))
+            .collect();
+        for m in old.into_iter().flatten() {
+            let _ = doc.remove(m.node);
+        }
+        let mut out = Vec::with_capacity(new.len());
+        for ((child, previous), dup) in new.into_iter().zip(reused.iter_mut()).zip(duplicate) {
+            let mounted = match (child, previous.take()) {
+                (Child::Text(t), Some(m)) => {
+                    doc.set_text(m.node, &t);
+                    m
+                }
+                (Child::Text(t), None) => Mounted {
+                    node: doc.append_text(parent, &t),
+                    tag: None,
+                    key: None,
+                    children: Vec::new(),
+                },
+                (Child::Element(e), Some(m)) => self.update_element(doc, m, e),
+                (Child::Element(e), None) => {
+                    let node = doc.append(parent, Element::new(&e.element.tag));
+                    let fresh = Mounted {
+                        node,
+                        tag: Some(e.element.tag.clone()),
+                        key: None,
+                        children: Vec::new(),
+                    };
+                    let mut m = self.update_element(doc, fresh, e);
+                    if dup {
+                        m.key = None;
+                    }
+                    m
+                }
+            };
+            out.push(mounted);
+        }
+        let order: Vec<NodeId> = out.iter().map(|m| m.node).collect();
+        if let Err(e) = doc.reorder_children(parent, &order) {
+            self.warnings
+                .push(format!("the app tree lost track of its children: {e}"));
+        }
+        out
+    }
+
+    fn update_element(&mut self, doc: &mut Document, mut m: Mounted, e: El<Msg>) -> Mounted {
+        let El {
+            element,
+            key,
+            children,
+            on_click,
+            on_key,
+        } = e;
+        let node = m.node;
+        doc.set_id(node, element.id.as_deref());
+        doc.set_classes(node, &element.classes);
+        doc.set_attrs(node, &element.attrs);
+        doc.set_inline_style(node, element.inline_style.as_deref());
+        if on_click.is_some() || on_key.is_some() {
+            self.handlers.insert(node, Handlers { on_click, on_key });
+        }
+        m.key = key;
+        let old = std::mem::take(&mut m.children);
+        m.children = self.patch_children(doc, node, old, children);
+        m
+    }
+
+    pub fn messages(&self, doc: &Document, actions: &[Action]) -> Vec<Msg> {
+        let mut out = Vec::new();
+        for action in actions {
+            match action {
+                Action::Click(node) => {
+                    if let Some(h) = self.innermost(doc, Some(*node), |h| h.on_click.is_some())
+                        && let Some(f) = &h.on_click
+                    {
+                        out.push(f());
+                    }
+                }
+                Action::Key { target, event } => {
+                    let start = target.or(self.root_node());
+                    for n in self.path(doc, start) {
+                        if let Some(f) = self.handlers.get(&n).and_then(|h| h.on_key.as_ref())
+                            && let Some(m) = f(event)
+                        {
+                            out.push(m);
+                            break;
+                        }
+                    }
+                }
+                Action::FocusChanged(_) | Action::CloseRequested => {}
+            }
+        }
+        out
+    }
+
+    fn path(&self, doc: &Document, start: Option<NodeId>) -> Vec<NodeId> {
+        match start.filter(|n| doc.is_live(*n)) {
+            Some(n) => std::iter::once(n).chain(doc.ancestors(n)).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    fn innermost(
+        &self,
+        doc: &Document,
+        start: Option<NodeId>,
+        pick: impl Fn(&Handlers<Msg>) -> bool,
+    ) -> Option<&Handlers<Msg>> {
+        self.path(doc, start)
+            .into_iter()
+            .find_map(|n| self.handlers.get(&n).filter(|h| pick(h)))
+    }
+}
+
+#[derive(Default)]
+pub struct Context {
+    focus: Option<Option<String>>,
+    close: bool,
+}
+
+impl Context {
+    pub fn focus(&mut self, id: &str) {
+        self.focus = Some(Some(id.to_string()));
+    }
+
+    pub fn blur(&mut self) {
+        self.focus = Some(None);
+    }
+
+    pub fn close(&mut self) {
+        self.close = true;
+    }
+}
+
+pub trait Program {
+    type Msg: 'static;
+
+    fn view(&self) -> El<Self::Msg>;
+
+    fn update(&mut self, msg: Self::Msg, cx: &mut Context);
+
+    fn close_requested(&mut self, cx: &mut Context) {
+        cx.close();
+    }
+}
+
+pub struct Runtime<P: Program, M: TextMeasure> {
+    pub program: P,
+    view: View<M>,
+    tree: Tree<P::Msg>,
+    actions: Vec<Action>,
+}
+
+impl<P: Program, M: TextMeasure> Runtime<P, M> {
+    pub fn new(program: P, stylist: Stylist, measure: M) -> Self {
+        let doc = Document::new();
+        let mut tree = Tree::new(doc.root());
+        let mut view = View::new(doc, stylist, measure);
+        tree.patch(&mut view.doc, program.view());
+        Runtime {
+            program,
+            view,
+            tree,
+            actions: Vec::new(),
+        }
+    }
+
+    pub fn view(&self) -> &View<M> {
+        &self.view
+    }
+
+    pub fn view_mut(&mut self) -> &mut View<M> {
+        &mut self.view
+    }
+
+    pub fn warnings(&self) -> &[String] {
+        self.tree.warnings()
+    }
+
+    pub fn dispatch(&mut self, event: &platform::Event) -> Reply {
+        let reply = self.view.handle(event, &mut self.actions);
+        let actions = std::mem::take(&mut self.actions);
+        let mut more = self.apply(actions);
+        more.redraw |= reply.redraw;
+        more.cursor = reply.cursor;
+        more.close |= reply.close;
+        more
+    }
+
+    pub fn apply(&mut self, actions: Vec<Action>) -> Reply {
+        let mut reply = Reply::default();
+        let messages = self.tree.messages(&self.view.doc, &actions);
+        let mut cx = Context::default();
+        if actions.contains(&Action::CloseRequested) {
+            self.program.close_requested(&mut cx);
+        }
+        let changed = !messages.is_empty();
+        for m in messages {
+            self.program.update(m, &mut cx);
+        }
+        if changed {
+            self.tree.patch(&mut self.view.doc, self.program.view());
+            reply.redraw = true;
+        }
+        if let Some(target) = cx.focus {
+            let node = target.and_then(|id| self.find_id(&id));
+            self.view.focus(node, true);
+            reply.redraw = true;
+        }
+        reply.close |= cx.close;
+        reply
+    }
+
+    fn find_id(&self, id: &str) -> Option<NodeId> {
+        let doc = &self.view.doc;
+        doc.descendants(doc.root())
+            .into_iter()
+            .find(|n| doc.element(*n).and_then(|e| e.id.as_deref()) == Some(id))
+    }
+}
+
+impl<P: Program, M: TextMeasure> platform::App for Runtime<P, M> {
+    fn event(&mut self, event: &platform::Event) -> Reply {
+        self.dispatch(event)
+    }
+
+    fn draw(&mut self, canvas: &mut Canvas) {
+        self.view.draw(canvas);
+    }
+}
+
+pub fn run<P: Program, M: TextMeasure>(
+    program: P,
+    stylist: Stylist,
+    measure: M,
+    options: WindowOptions,
+) -> Result<P, PlatformError> {
+    let mut runtime = Runtime::new(program, stylist, measure);
+    platform::run(options, &mut runtime)?;
+    Ok(runtime.program)
+}

@@ -121,7 +121,50 @@ fn main() {
             println!("{k}: {n} items, {:.2} ms", d.as_secs_f64() * 1000.0);
         }
     }
+    let build = |selected: usize| -> latticeui::ui::El<()> {
+        use latticeui::ui::el;
+        el("div")
+            .class("shell")
+            .child(
+                el("nav").class("side").children(
+                    ["All items", "Logins", "Notes", "Cards", "Trash"]
+                        .iter()
+                        .map(|l| el("a").class("nav").text(*l)),
+                ),
+            )
+            .child(el("main").class("list").children((0..rows).map(|i| {
+                el("div")
+                    .key(i)
+                    .class("row")
+                    .class_if("selected", i == selected)
+                    .on_click(())
+                    .child(el("span").class("icon"))
+                    .child(
+                        el("div")
+                            .class("text")
+                            .child(el("span").class("title").text(format!("Example site {i}")))
+                            .child(el("span").class("sub").text(format!("user{i}@example.com"))),
+                    )
+                    .child(el("span").class("meta").text("2 days ago"))
+            })))
+    };
+    let mut app_doc = Document::new();
+    let mut tree = latticeui::ui::Tree::new(app_doc.root());
+    let t = Instant::now();
+    tree.patch(&mut app_doc, build(0));
+    let first_patch = t.elapsed();
+    let mut patch = Duration::ZERO;
+    for i in 0..runs {
+        let t = Instant::now();
+        tree.patch(&mut app_doc, build(i + 1));
+        patch += t.elapsed();
+    }
     let ms = |d: Duration| d.as_secs_f64() * 1000.0 / runs as f64;
+    println!(
+        "app model: first build {:.2} ms, view and patch with one change {:.2} ms",
+        first_patch.as_secs_f64() * 1000.0,
+        ms(patch)
+    );
     println!(
         "{} nodes, {rows} rows, {items} display items, mean of {runs} runs",
         doc.len()

@@ -523,3 +523,112 @@ fn html_integers_parse_a_leading_number_and_saturate() {
     assert_eq!(html_integer("99999999999999999999"), Some(i32::MAX));
     assert_eq!(html_integer("-99999999999999999999"), Some(i32::MIN));
 }
+
+#[test]
+fn removing_the_focused_button_reports_focus_loss_once_and_keys_go_nowhere() {
+    let (mut v, ids) = view();
+    click(&mut v, ids.a);
+    assert_eq!(v.focused(), Some(ids.a));
+    v.doc.remove(ids.a).expect("remove");
+    let replacement = v.doc.append(ids.bar, Element::new("button"));
+    let actions = key(&mut v, Key::Char('x'), false);
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| **a == Action::FocusChanged(None))
+            .count(),
+        1,
+        "{actions:?}"
+    );
+    assert!(actions.contains(&Action::Key {
+        target: None,
+        event: KeyEvent {
+            key: Key::Char('x'),
+            pressed: true,
+            repeat: false,
+            text: None,
+            modifiers: Modifiers::default(),
+        },
+    }));
+    assert_eq!(v.focused(), None);
+    assert!(!v.doc.state(replacement).contains(State::FOCUS));
+    let later = key(&mut v, Key::Char('y'), false);
+    assert!(!later.contains(&Action::FocusChanged(None)), "{later:?}");
+}
+
+#[test]
+fn removing_the_focused_button_between_draws_reports_focus_loss_from_update() {
+    let (mut v, ids) = view();
+    click(&mut v, ids.b);
+    v.doc.remove(ids.b).expect("remove");
+    v.update().expect("layout");
+    let actions = send(&mut v, Event::PointerLeft);
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| **a == Action::FocusChanged(None))
+            .count(),
+        1,
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn a_press_on_a_removed_button_never_clicks_its_replacement() {
+    let (mut v, ids) = view();
+    move_over(&mut v, ids.a);
+    button(&mut v, true);
+    v.doc.remove(ids.a).expect("remove");
+    let replacement = v
+        .doc
+        .insert_before(ids.bar, Element::new("button"), Some(ids.b))
+        .expect("insert");
+    assert_eq!(replacement, ids.a, "the test needs the slot to be reused");
+    v.update().expect("layout");
+    move_over(&mut v, replacement);
+    let actions = button(&mut v, false);
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::Click(_))),
+        "{actions:?}"
+    );
+    assert!(!v.doc.state(replacement).contains(State::ACTIVE));
+}
+
+#[test]
+fn removing_a_hovered_node_moves_hover_to_what_is_now_under_the_pointer() {
+    let (mut v, ids) = view();
+    move_over(&mut v, ids.clip);
+    assert!(v.doc.state(ids.inner).contains(State::HOVER));
+    v.doc.remove(ids.inner).expect("remove");
+    let sibling = v.doc.append(ids.bar, Element::new("span"));
+    assert_eq!(sibling, ids.inner, "the test needs the slot to be reused");
+    v.update().expect("layout");
+    assert!(!v.doc.state(sibling).contains(State::HOVER));
+    assert!(v.doc.state(ids.clip).contains(State::HOVER));
+    assert!(v.doc.state(v.doc.root()).contains(State::HOVER));
+}
+
+#[test]
+fn input_after_a_tree_change_hits_the_new_layout_not_a_reused_slot() {
+    let (mut v, ids) = view();
+    let at = centre(&v, ids.a);
+    v.doc.remove(ids.a).expect("remove");
+    let late = v.doc.append(ids.bar, Element::new("button"));
+    assert_eq!(late, ids.a, "the test needs the slot to be reused");
+    let mut actions = Vec::new();
+    for e in [
+        Event::PointerMoved { x: at.0, y: at.1 },
+        Event::PointerButton {
+            button: Button::Left,
+            pressed: true,
+        },
+        Event::PointerButton {
+            button: Button::Left,
+            pressed: false,
+        },
+    ] {
+        v.handle(&e, &mut actions);
+    }
+    assert!(actions.contains(&Action::Click(ids.b)), "{actions:?}");
+    assert!(!actions.contains(&Action::Click(late)), "{actions:?}");
+}

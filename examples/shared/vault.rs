@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 
-use latticeui::dom::{Document, Element, NodeId};
 use latticeui::platform::{Key, KeyEvent};
 use latticeui::text::SystemText;
+use latticeui::ui::{Context, El, Program, el};
 
 pub const CSS: &str = r#"
 :root {
@@ -76,165 +76,135 @@ const NAV: [&str; 6] = [
 const PLACEHOLDER: &str = "Search the vault";
 const MAX_QUERY_CHARS: usize = 200;
 
-pub struct Screen {
-    nav: Vec<NodeId>,
-    heading: NodeId,
-    count: NodeId,
-    pub search: NodeId,
-    query_box: NodeId,
-    query_text: NodeId,
-    pub cards: Vec<(NodeId, &'static str)>,
-    note: NodeId,
+#[derive(Clone, Debug)]
+pub enum Msg {
+    Nav(usize),
+    Open(usize),
+    Type(String),
+    Backspace { all: bool },
+    Leave,
+}
+
+#[derive(Default)]
+pub struct Vault {
+    section: usize,
     query: String,
+    opened: Option<usize>,
 }
 
-fn text_el(doc: &mut Document, parent: NodeId, el: Element, text: &str) -> (NodeId, NodeId) {
-    let el = doc.append(parent, el);
-    let t = doc.append_text(el, text);
-    (el, t)
+fn search_key(event: &KeyEvent) -> Option<Msg> {
+    let m = event.modifiers;
+    match (&event.key, &event.text) {
+        (Key::Escape, _) => Some(Msg::Leave),
+        (Key::Backspace, _) => Some(Msg::Backspace { all: m.ctrl }),
+        (_, Some(text)) if !m.ctrl && !m.alt => Some(Msg::Type(text.clone())),
+        _ => None,
+    }
 }
 
-fn div(class: &str) -> Element {
-    Element::new("div").class(class)
-}
-
-impl Screen {
-    pub fn new(doc: &mut Document) -> Screen {
-        let shell = doc.append(doc.root(), div("shell"));
-        let side = doc.append(shell, Element::new("nav").class("side"));
-        text_el(doc, side, div("brand"), "Sesame");
-        let nav = NAV
-            .iter()
-            .enumerate()
-            .map(|(i, label)| {
-                let class = if i == 0 { "nav active" } else { "nav" };
-                text_el(doc, side, div(class).attr("tabindex", "0"), label).0
-            })
-            .collect();
-        let main = doc.append(shell, Element::new("main").class("main"));
-        let head = doc.append(main, div("head"));
-        let (_, heading) = text_el(doc, head, Element::new("h1"), NAV[0]);
-        let (_, count) = text_el(doc, head, Element::new("span").class("count"), "");
-        let search = doc.append(
-            main,
-            div("search").attr("tabindex", "0").attr("role", "textbox"),
-        );
-        let (query_box, query_text) = text_el(doc, search, div("placeholder"), PLACEHOLDER);
-        doc.append(search, div("caret"));
-        let grid = doc.append(main, div("grid"));
-        let mut cards = Vec::new();
-        for (name, user, when) in ITEMS {
-            let card = doc.append(
-                grid,
-                Element::new("article").class("card").attr("tabindex", "0"),
-            );
-            let initial: String = name.chars().take(1).collect();
-            text_el(doc, card, div("badge"), &initial);
-            let info = doc.append(card, div("info"));
-            text_el(doc, info, div("name"), name);
-            text_el(doc, info, div("user"), user);
-            text_el(doc, info, div("when"), when);
-            cards.push((card, name));
-        }
-        let (_, note) = text_el(
-            doc,
-            main,
-            Element::new("p").class("note"),
-            "Every label here is shaped by parley, outlined by skrifa and drawn by zeno inside Lattice. The data is fictional.",
-        );
-        let mut screen = Screen {
-            nav,
-            heading,
-            count,
-            search,
-            query_box,
-            query_text,
-            cards,
-            note,
-            query: String::new(),
-        };
-        screen.refresh(doc);
-        screen
+impl Vault {
+    fn shown(&self) -> Vec<usize> {
+        let q = self.query.to_lowercase();
+        (0..ITEMS.len())
+            .filter(|i| q.is_empty() || ITEMS[*i].0.to_lowercase().contains(&q))
+            .collect()
     }
 
-    fn refresh(&mut self, doc: &mut Document) {
-        let q = self.query.to_lowercase();
-        let mut shown = 0;
-        for &(card, name) in &self.cards {
-            let visible = q.is_empty() || name.to_lowercase().contains(&q);
-            shown += visible as usize;
-            if let Some(el) = doc.element_mut(card) {
-                el.classes.retain(|c| c != "hidden");
-                if !visible {
-                    el.classes.push("hidden".into());
-                }
-            }
-        }
-        let count = match shown {
+    fn card(&self, i: usize) -> El<Msg> {
+        let (name, user, when) = ITEMS[i];
+        let initial: String = name.chars().take(1).collect();
+        el("article")
+            .key(name)
+            .class("card")
+            .attr("tabindex", "0")
+            .on_click(Msg::Open(i))
+            .child(el("div").class("badge").text(initial))
+            .child(
+                el("div")
+                    .class("info")
+                    .child(el("div").class("name").text(name))
+                    .child(el("div").class("user").text(user))
+                    .child(el("div").class("when").text(when)),
+            )
+    }
+}
+
+impl Program for Vault {
+    type Msg = Msg;
+
+    fn view(&self) -> El<Msg> {
+        let shown = self.shown();
+        let count = match shown.len() {
             1 => "1 item".to_string(),
             n => format!("{n} items"),
         };
-        doc.set_text(self.count, &count);
         let empty = self.query.is_empty();
-        doc.set_text(
-            self.query_text,
-            if empty { PLACEHOLDER } else { &self.query },
-        );
-        if let Some(el) = doc.element_mut(self.query_box) {
-            el.classes = if empty {
-                vec!["placeholder".into()]
-            } else {
-                vec!["query".into()]
-            };
-        }
+        let note = match self.opened {
+            Some(i) => format!("Opened {}.", ITEMS[i].0),
+            None => "Every label here is shaped by parley, outlined by skrifa and drawn by zeno inside Lattice. The data is fictional.".to_string(),
+        };
+        el("div")
+            .class("shell")
+            .child(
+                el("nav")
+                    .class("side")
+                    .child(el("div").class("brand").text("Sesame"))
+                    .children(NAV.iter().enumerate().map(|(i, label)| {
+                        el("div")
+                            .class("nav")
+                            .class_if("active", i == self.section)
+                            .attr("tabindex", "0")
+                            .on_click(Msg::Nav(i))
+                            .text(*label)
+                    })),
+            )
+            .child(
+                el("main")
+                    .class("main")
+                    .child(
+                        el("div")
+                            .class("head")
+                            .child(el("h1").text(NAV[self.section]))
+                            .child(el("span").class("count").text(count)),
+                    )
+                    .child(
+                        el("div")
+                            .id("search")
+                            .class("search")
+                            .attr("tabindex", "0")
+                            .attr("role", "textbox")
+                            .on_key(search_key)
+                            .child(
+                                el("div")
+                                    .class(if empty { "placeholder" } else { "query" })
+                                    .text(if empty { PLACEHOLDER } else { &self.query }),
+                            )
+                            .child(el("div").class("caret")),
+                    )
+                    .child(
+                        el("div")
+                            .class("grid")
+                            .children(shown.into_iter().map(|i| self.card(i))),
+                    )
+                    .child(el("p").class("note").text(note)),
+            )
     }
 
-    pub fn click(&mut self, doc: &mut Document, node: NodeId) -> bool {
-        let chain: Vec<NodeId> = std::iter::once(node).chain(doc.ancestors(node)).collect();
-        if let Some(&hit) = self.nav.iter().find(|n| chain.contains(n)) {
-            for &n in &self.nav {
-                if let Some(el) = doc.element_mut(n) {
-                    el.classes.retain(|c| c != "active");
-                    if n == hit {
-                        el.classes.push("active".into());
-                    }
+    fn update(&mut self, msg: Msg, cx: &mut Context) {
+        match msg {
+            Msg::Nav(i) => self.section = i.min(NAV.len() - 1),
+            Msg::Open(i) => self.opened = Some(i.min(ITEMS.len() - 1)),
+            Msg::Type(text) => {
+                if self.query.chars().count() + text.chars().count() <= MAX_QUERY_CHARS {
+                    self.query.push_str(&text);
                 }
             }
-            let label = doc
-                .children(hit)
-                .first()
-                .and_then(|t| doc.text(*t))
-                .unwrap_or("")
-                .to_string();
-            doc.set_text(self.heading, &label);
-            return true;
-        }
-        if let Some(&(_, name)) = self.cards.iter().find(|(c, _)| chain.contains(c)) {
-            doc.set_text(self.note, &format!("Opened {name}."));
-            return true;
-        }
-        false
-    }
-
-    pub fn type_key(&mut self, doc: &mut Document, event: &KeyEvent) -> bool {
-        match (&event.key, &event.text) {
-            (Key::Backspace, _) => {
-                if event.modifiers.ctrl {
-                    self.query.clear();
-                } else {
-                    self.query.pop();
-                }
+            Msg::Backspace { all: true } => self.query.clear(),
+            Msg::Backspace { all: false } => {
+                self.query.pop();
             }
-            (_, Some(text)) if !event.modifiers.ctrl && !event.modifiers.alt => {
-                if self.query.chars().count() + text.chars().count() > MAX_QUERY_CHARS {
-                    return false;
-                }
-                self.query.push_str(text);
-            }
-            _ => return false,
+            Msg::Leave => cx.blur(),
         }
-        self.refresh(doc);
-        true
     }
 }
 

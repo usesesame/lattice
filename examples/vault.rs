@@ -7,6 +7,7 @@ use latticeui::raster::Canvas;
 use latticeui::style::cascade::Stylist;
 use latticeui::style::value::Rgba;
 use latticeui::text::SystemText;
+use latticeui::ui::{Program, Tree};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -15,8 +16,12 @@ fn main() {
     let mut text = SystemText::new();
     vault::load_fonts(&mut text);
     let mut doc = Document::new();
-    let screen = vault::Screen::new(&mut doc);
-    if let Some(&(card, _)) = screen.cards.first() {
+    Tree::new(doc.root()).patch(&mut doc, vault::Vault::default().view());
+    if let Some(card) = doc
+        .descendants(doc.root())
+        .into_iter()
+        .find(|n| doc.element(*n).is_some_and(|e| e.has_class("card")))
+    {
         doc.set_state(card, State::HOVER, true);
     }
     let env = MediaEnv {

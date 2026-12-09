@@ -8,6 +8,7 @@ pub mod png;
 pub mod raster;
 pub mod style;
 pub mod text;
+pub mod ui;
 pub mod view;
 
 use dom::Document;

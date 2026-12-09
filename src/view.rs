@@ -1,4 +1,4 @@
-use crate::dom::{Document, NodeId, State};
+use crate::dom::{Document, NodeId, NodeRef, State};
 use crate::layout::TextMeasure;
 use crate::platform::{Button, Cursor, Event, Key, KeyEvent, Reply};
 use crate::raster::Canvas;
@@ -21,10 +21,11 @@ pub struct View<M: TextMeasure> {
     pub stylist: Stylist,
     pub measure: M,
     frame: Option<Frame>,
+    frame_revision: u64,
     viewport: (f32, f32),
-    hovered: Vec<NodeId>,
-    pressed: Option<NodeId>,
-    focused: Option<NodeId>,
+    hovered: Vec<NodeRef>,
+    pressed: Option<NodeRef>,
+    focused: Option<NodeRef>,
     pointer: Option<(f32, f32)>,
     queued: Vec<Action>,
 }
@@ -37,6 +38,7 @@ impl<M: TextMeasure> View<M> {
             stylist,
             measure,
             frame: None,
+            frame_revision: 0,
             viewport,
             hovered: Vec::new(),
             pressed: None,
@@ -47,7 +49,14 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub fn focused(&self) -> Option<NodeId> {
-        self.focused
+        self.focused.and_then(|f| self.doc.resolve(f))
+    }
+
+    fn prune(&mut self) {
+        if self.focused.is_some() && self.focused().is_none() {
+            self.focused = None;
+            self.queued.push(Action::FocusChanged(None));
+        }
     }
 
     pub fn frame(&self) -> Option<&Frame> {
@@ -59,6 +68,8 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub fn update(&mut self) -> Result<(), crate::layout::LayoutError> {
+        self.prune();
+        self.frame_revision = self.doc.revision();
         let next = match self.frame.take() {
             Some(previous) => rerender(
                 previous,
@@ -71,7 +82,7 @@ impl<M: TextMeasure> View<M> {
         }?;
         self.frame = Some(next);
         let lost_focus = self
-            .focused
+            .focused()
             .is_some_and(|f| !self.focusable(f) || !self.rendered(f))
             && self.focus(None, false);
         if lost_focus {
@@ -104,22 +115,28 @@ impl<M: TextMeasure> View<M> {
     }
 
     fn chain(&self, node: Option<NodeId>) -> Vec<NodeId> {
-        let Some(n) = node.filter(|n| *n < self.doc.len()) else {
+        let Some(n) = node.filter(|n| self.doc.is_live(*n)) else {
             return Vec::new();
         };
         std::iter::once(n).chain(self.doc.ancestors(n)).collect()
     }
 
     fn set_hover(&mut self, node: Option<NodeId>) -> bool {
-        let chain = self.chain(node);
+        let chain: Vec<NodeRef> = self
+            .chain(node)
+            .into_iter()
+            .filter_map(|n| self.doc.handle(n))
+            .collect();
         if chain == self.hovered {
             return false;
         }
-        for n in std::mem::take(&mut self.hovered) {
-            self.doc.set_state(n, State::HOVER, false);
+        for h in std::mem::take(&mut self.hovered) {
+            if let Some(n) = self.doc.resolve(h) {
+                self.doc.set_state(n, State::HOVER, false);
+            }
         }
-        for &n in &chain {
-            self.doc.set_state(n, State::HOVER, true);
+        for h in &chain {
+            self.doc.set_state(h.id(), State::HOVER, true);
         }
         self.hovered = chain;
         true
@@ -147,7 +164,7 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub fn focusable(&self, node: NodeId) -> bool {
-        if node >= self.doc.len() || self.inert(Some(node)) {
+        if !self.doc.is_live(node) || self.inert(Some(node)) {
             return false;
         }
         let Some(el) = self.doc.element(node) else {
@@ -197,14 +214,16 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub fn focus(&mut self, node: Option<NodeId>, visible: bool) -> bool {
-        let node = node.filter(|n| *n < self.doc.len() && self.focusable(*n));
-        if node == self.focused {
+        let node = node.filter(|n| self.doc.is_live(*n) && self.focusable(*n));
+        let current = self.focused();
+        if node == current && (node.is_some() || self.focused.is_none()) {
             if let Some(n) = node {
                 self.doc.set_state(n, State::FOCUS_VISIBLE, visible);
             }
             return false;
         }
-        if let Some(old) = self.focused.take() {
+        self.focused = None;
+        if let Some(old) = current {
             self.doc.set_state(old, State::FOCUS, false);
             self.doc.set_state(old, State::FOCUS_VISIBLE, false);
         }
@@ -212,7 +231,7 @@ impl<M: TextMeasure> View<M> {
             self.doc.set_state(n, State::FOCUS, true);
             self.doc.set_state(n, State::FOCUS_VISIBLE, visible);
         }
-        self.focused = node;
+        self.focused = node.and_then(|n| self.doc.handle(n));
         true
     }
 
@@ -238,12 +257,11 @@ impl<M: TextMeasure> View<M> {
         if order.is_empty() {
             return false;
         }
-        let at = self
-            .focused
-            .and_then(|f| order.iter().position(|n| *n == f));
+        let focused = self.focused();
+        let at = focused.and_then(|f| order.iter().position(|n| *n == f));
         let tree = self.tree_order();
         let rank = |n: NodeId| tree.get(n).copied().unwrap_or(usize::MAX);
-        let from = self.focused.map(rank);
+        let from = focused.map(rank);
         let next = match (at, back) {
             (None, false) => from
                 .and_then(|f| order.iter().position(|n| rank(*n) > f))
@@ -276,6 +294,13 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub fn handle(&mut self, event: &Event, actions: &mut Vec<Action>) -> Reply {
+        self.prune();
+        if self.frame.is_some()
+            && self.frame_revision != self.doc.revision()
+            && let Err(e) = self.update()
+        {
+            eprintln!("lattice: layout failed: {}", e.0);
+        }
         actions.append(&mut self.queued);
         let mut reply = Reply::default();
         match event {
@@ -303,14 +328,14 @@ impl<M: TextMeasure> View<M> {
                     .pointer
                     .and_then(|(x, y)| self.hit_test(x, y))
                     .filter(|h| !self.inert(Some(*h)));
-                let pressed = self.pressed;
+                let pressed = self.pressed.and_then(|p| self.doc.resolve(p));
                 self.set_active(pressed, false);
-                self.pressed = hit;
+                self.pressed = hit.and_then(|h| self.doc.handle(h));
                 self.set_active(hit, true);
                 let target =
                     hit.and_then(|h| self.chain(Some(h)).into_iter().find(|n| self.focusable(*n)));
                 if self.focus(target, false) {
-                    actions.push(Action::FocusChanged(self.focused));
+                    actions.push(Action::FocusChanged(self.focused()));
                 }
                 reply.redraw = true;
             }
@@ -319,7 +344,7 @@ impl<M: TextMeasure> View<M> {
                 pressed: false,
             } => {
                 let hit = self.pointer.and_then(|(x, y)| self.hit_test(x, y));
-                if let Some(p) = self.pressed.take() {
+                if let Some(p) = self.pressed.take().and_then(|p| self.doc.resolve(p)) {
                     self.set_active(Some(p), false);
                     let released = self.chain(hit);
                     if let Some(target) = self
@@ -339,24 +364,24 @@ impl<M: TextMeasure> View<M> {
                     && !key.modifiers.alt
                     && self.move_focus(key.modifiers.shift);
                 if moved {
-                    actions.push(Action::FocusChanged(self.focused));
+                    actions.push(Action::FocusChanged(self.focused()));
                 } else if matches!(key.key, Key::Enter | Key::Space)
                     && !key.repeat
-                    && let Some(f) = self.focused
+                    && let Some(f) = self.focused()
                     && !self.accepts_text(f)
                     && !self.inert(Some(f))
                 {
                     actions.push(Action::Click(f));
                 } else {
                     actions.push(Action::Key {
-                        target: self.focused,
+                        target: self.focused(),
                         event: key.clone(),
                     });
                 }
                 reply.redraw = true;
             }
             Event::Focus(false) => {
-                let pressed = self.pressed.take();
+                let pressed = self.pressed.take().and_then(|p| self.doc.resolve(p));
                 self.set_active(pressed, false);
                 reply.redraw = true;
             }

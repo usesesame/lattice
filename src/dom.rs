@@ -91,6 +91,43 @@ pub struct Node {
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
     pub state: State,
+    generation: u64,
+    live: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NodeRef {
+    id: NodeId,
+    generation: u64,
+}
+
+impl NodeRef {
+    pub fn id(self) -> NodeId {
+        self.id
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeError {
+    Removed,
+    Root,
+    TextParent,
+    Cycle,
+    NotAChild,
+    NotAPermutation,
+}
+
+impl std::fmt::Display for TreeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            TreeError::Removed => "the node was removed",
+            TreeError::Root => "the root cannot be moved or removed",
+            TreeError::TextParent => "text nodes cannot have children",
+            TreeError::Cycle => "a node cannot move inside itself",
+            TreeError::NotAChild => "the reference node is not a child of the parent",
+            TreeError::NotAPermutation => "the new order must list every child exactly once",
+        })
+    }
 }
 
 static CONTENT_VERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -102,7 +139,10 @@ fn next_content_version() -> u64 {
 #[derive(Clone, Debug)]
 pub struct Document {
     nodes: Vec<Node>,
+    free: Vec<NodeId>,
+    next_generation: u64,
     content_version: u64,
+    revision: u64,
 }
 
 impl Default for Document {
@@ -119,8 +159,13 @@ impl Document {
                 parent: None,
                 children: Vec::new(),
                 state: State::default(),
+                generation: 0,
+                live: true,
             }],
+            free: Vec::new(),
+            next_generation: 1,
             content_version: next_content_version(),
+            revision: 0,
         }
     }
 
@@ -149,20 +194,244 @@ impl Document {
     }
 
     fn push(&mut self, parent: NodeId, kind: NodeKind) -> NodeId {
-        assert!(
-            matches!(self.nodes[parent].kind, NodeKind::Element(_)),
-            "text nodes cannot have children"
-        );
-        let id = self.nodes.len();
-        self.content_version = next_content_version();
-        self.nodes.push(Node {
+        match self.insert(parent, kind, None) {
+            Ok(id) => id,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    pub fn insert_before(
+        &mut self,
+        parent: NodeId,
+        element: Element,
+        before: Option<NodeId>,
+    ) -> Result<NodeId, TreeError> {
+        self.insert(parent, NodeKind::Element(element), before)
+    }
+
+    pub fn insert_text_before(
+        &mut self,
+        parent: NodeId,
+        text: &str,
+        before: Option<NodeId>,
+    ) -> Result<NodeId, TreeError> {
+        self.insert(parent, NodeKind::Text(text.to_string()), before)
+    }
+
+    fn insert(
+        &mut self,
+        parent: NodeId,
+        kind: NodeKind,
+        before: Option<NodeId>,
+    ) -> Result<NodeId, TreeError> {
+        let at = self.slot_for(parent, before)?;
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        let node = Node {
             kind,
             parent: Some(parent),
             children: Vec::new(),
             state: State::default(),
-        });
-        self.nodes[parent].children.push(id);
-        id
+            generation,
+            live: true,
+        };
+        let id = match self.free.pop() {
+            Some(id) => {
+                self.nodes[id] = node;
+                id
+            }
+            None => {
+                self.nodes.push(node);
+                self.nodes.len() - 1
+            }
+        };
+        self.nodes[parent].children.insert(at, id);
+        self.content_version = next_content_version();
+        self.revision += 1;
+        Ok(id)
+    }
+
+    fn slot_for(&self, parent: NodeId, before: Option<NodeId>) -> Result<usize, TreeError> {
+        if !self.is_live(parent) {
+            return Err(TreeError::Removed);
+        }
+        if !matches!(self.nodes[parent].kind, NodeKind::Element(_)) {
+            return Err(TreeError::TextParent);
+        }
+        let children = &self.nodes[parent].children;
+        match before {
+            None => Ok(children.len()),
+            Some(b) => children
+                .iter()
+                .position(|c| *c == b)
+                .ok_or(TreeError::NotAChild),
+        }
+    }
+
+    pub fn is_live(&self, id: NodeId) -> bool {
+        self.nodes.get(id).is_some_and(|n| n.live)
+    }
+
+    pub fn handle(&self, id: NodeId) -> Option<NodeRef> {
+        self.is_live(id).then(|| NodeRef {
+            id,
+            generation: self.nodes[id].generation,
+        })
+    }
+
+    pub fn resolve(&self, handle: NodeRef) -> Option<NodeId> {
+        self.nodes
+            .get(handle.id)
+            .filter(|n| n.live && n.generation == handle.generation)
+            .map(|_| handle.id)
+    }
+
+    pub fn remove(&mut self, id: NodeId) -> Result<(), TreeError> {
+        if id == self.root() {
+            return Err(TreeError::Root);
+        }
+        if !self.is_live(id) {
+            return Err(TreeError::Removed);
+        }
+        self.detach(id);
+        for n in self.descendants(id).into_iter().rev() {
+            let node = &mut self.nodes[n];
+            node.live = false;
+            node.parent = None;
+            node.children = Vec::new();
+            node.state = State::default();
+            node.kind = NodeKind::Text(String::new());
+            self.free.push(n);
+        }
+        self.content_version = next_content_version();
+        self.revision += 1;
+        Ok(())
+    }
+
+    pub fn move_before(
+        &mut self,
+        id: NodeId,
+        parent: NodeId,
+        before: Option<NodeId>,
+    ) -> Result<(), TreeError> {
+        if id == self.root() {
+            return Err(TreeError::Root);
+        }
+        if !self.is_live(id) {
+            return Err(TreeError::Removed);
+        }
+        if before == Some(id) {
+            return self.slot_for(parent, before).map(|_| ());
+        }
+        self.slot_for(parent, before)?;
+        if parent == id || self.ancestors(parent).any(|a| a == id) {
+            return Err(TreeError::Cycle);
+        }
+        self.detach(id);
+        let at = self.slot_for(parent, before)?;
+        self.nodes[parent].children.insert(at, id);
+        self.nodes[id].parent = Some(parent);
+        self.content_version = next_content_version();
+        self.revision += 1;
+        Ok(())
+    }
+
+    pub fn reorder_children(&mut self, parent: NodeId, order: &[NodeId]) -> Result<(), TreeError> {
+        if !self.is_live(parent) {
+            return Err(TreeError::Removed);
+        }
+        let current = &self.nodes[parent].children;
+        if current.as_slice() == order {
+            return Ok(());
+        }
+        let mut a = current.clone();
+        let mut b = order.to_vec();
+        a.sort_unstable();
+        b.sort_unstable();
+        if a != b {
+            return Err(TreeError::NotAPermutation);
+        }
+        self.nodes[parent].children = order.to_vec();
+        self.content_version = next_content_version();
+        self.revision += 1;
+        Ok(())
+    }
+
+    fn detach(&mut self, id: NodeId) {
+        if let Some(p) = self.nodes[id].parent.take() {
+            self.nodes[p].children.retain(|c| *c != id);
+        }
+    }
+
+    pub fn set_attr(&mut self, id: NodeId, name: &str, value: Option<&str>) {
+        let Some(el) = self.live_element_mut(id) else {
+            return;
+        };
+        let name = name.to_ascii_lowercase();
+        let at = el.attrs.iter().position(|(n, _)| *n == name);
+        match (at, value) {
+            (Some(i), Some(v)) if el.attrs[i].1 == v => {}
+            (Some(i), Some(v)) => el.attrs[i].1 = v.to_string(),
+            (None, Some(v)) => el.attrs.push((name, v.to_string())),
+            (Some(i), None) => {
+                el.attrs.remove(i);
+            }
+            (None, None) => {}
+        }
+    }
+
+    pub fn set_attrs(&mut self, id: NodeId, attrs: &[(String, String)]) {
+        let Some(el) = self.live_element_mut(id) else {
+            return;
+        };
+        if el.attrs != attrs {
+            el.attrs = attrs.to_vec();
+        }
+    }
+
+    pub fn set_classes(&mut self, id: NodeId, classes: &[String]) {
+        let Some(el) = self.live_element_mut(id) else {
+            return;
+        };
+        if el.classes == classes {
+            return;
+        }
+        el.classes = classes.to_vec();
+    }
+
+    pub fn set_id(&mut self, id: NodeId, value: Option<&str>) {
+        let Some(el) = self.live_element_mut(id) else {
+            return;
+        };
+        if el.id.as_deref() == value {
+            return;
+        }
+        el.id = value.map(str::to_string);
+    }
+
+    pub fn set_inline_style(&mut self, id: NodeId, css: Option<&str>) {
+        let Some(el) = self.live_element_mut(id) else {
+            return;
+        };
+        if el.inline_style.as_deref() == css {
+            return;
+        }
+        el.inline_style = css.map(str::to_string);
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn live_element_mut(&mut self, id: NodeId) -> Option<&mut Element> {
+        if !self.is_live(id) {
+            return None;
+        }
+        self.revision += 1;
+        match &mut self.nodes[id].kind {
+            NodeKind::Element(e) => Some(e),
+            NodeKind::Text(_) => None,
+        }
     }
 
     pub fn node(&self, id: NodeId) -> &Node {
@@ -170,31 +439,32 @@ impl Document {
     }
 
     pub fn element(&self, id: NodeId) -> Option<&Element> {
-        match &self.nodes[id].kind {
+        match &self.nodes.get(id).filter(|n| n.live)?.kind {
             NodeKind::Element(e) => Some(e),
             NodeKind::Text(_) => None,
         }
     }
 
     pub fn element_mut(&mut self, id: NodeId) -> Option<&mut Element> {
-        match &mut self.nodes[id].kind {
-            NodeKind::Element(e) => Some(e),
-            NodeKind::Text(_) => None,
-        }
+        self.live_element_mut(id)
     }
 
     pub fn text(&self, id: NodeId) -> Option<&str> {
-        match &self.nodes[id].kind {
+        match &self.nodes.get(id).filter(|n| n.live)?.kind {
             NodeKind::Text(t) => Some(t),
             NodeKind::Element(_) => None,
         }
     }
 
     pub fn set_text(&mut self, id: NodeId, text: &str) {
+        if !self.is_live(id) {
+            return;
+        }
         if let NodeKind::Text(t) = &mut self.nodes[id].kind
             && t != text
         {
             self.content_version = next_content_version();
+            self.revision += 1;
             *t = text.to_string();
         }
     }
@@ -212,7 +482,9 @@ impl Document {
     }
 
     pub fn set_state(&mut self, id: NodeId, state: State, on: bool) {
-        self.nodes[id].state.set(state, on);
+        if self.is_live(id) {
+            self.nodes[id].state.set(state, on);
+        }
     }
 
     pub fn element_children(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
@@ -251,7 +523,7 @@ impl Document {
     }
 
     pub fn is_disabled(&self, id: NodeId) -> bool {
-        if id >= self.nodes.len() {
+        if !self.is_live(id) {
             return false;
         }
         if self.state(id).contains(State::DISABLED) {
@@ -338,5 +610,124 @@ mod tests {
             .attr("type", "password");
         assert_eq!(e.get_attr("TYPE"), Some("password"));
         assert_eq!(e.attrs.len(), 1);
+    }
+
+    #[test]
+    fn removing_a_node_frees_its_subtree_and_its_handles() {
+        let mut doc = Document::new();
+        let list = doc.append(doc.root(), Element::new("ul"));
+        let item = doc.append(list, Element::new("li"));
+        let label = doc.append_text(item, "one");
+        let handle = doc.handle(item).expect("live");
+        doc.set_state(item, State::FOCUS, true);
+        doc.remove(item).expect("remove");
+        assert!(doc.children(list).is_empty());
+        assert!(!doc.is_live(item) && !doc.is_live(label));
+        assert_eq!(doc.resolve(handle), None);
+        assert_eq!(doc.element(item).map(|e| e.tag.clone()), None);
+        assert_eq!(doc.text(label), None);
+        assert!(!doc.contains_focus(doc.root()));
+        let again = doc.append(list, Element::new("li"));
+        assert!(again == item || again == label);
+        assert_eq!(doc.resolve(handle), None);
+        assert_eq!(doc.state(again), State::default());
+        assert_eq!(
+            doc.remove(item).err(),
+            (again != item).then_some(TreeError::Removed)
+        );
+    }
+
+    #[test]
+    fn the_root_cannot_be_removed_or_moved() {
+        let mut doc = Document::new();
+        let a = doc.append(doc.root(), Element::new("div"));
+        assert_eq!(doc.remove(doc.root()), Err(TreeError::Root));
+        assert_eq!(doc.move_before(doc.root(), a, None), Err(TreeError::Root));
+    }
+
+    #[test]
+    fn a_node_cannot_move_inside_itself() {
+        let mut doc = Document::new();
+        let a = doc.append(doc.root(), Element::new("div"));
+        let b = doc.append(a, Element::new("div"));
+        let c = doc.append(b, Element::new("div"));
+        assert_eq!(doc.move_before(a, c, None), Err(TreeError::Cycle));
+        assert_eq!(doc.move_before(a, a, None), Err(TreeError::Cycle));
+        assert_eq!(doc.children(doc.root()), &[a]);
+        assert_eq!(doc.parent(a), Some(doc.root()));
+        doc.move_before(c, doc.root(), Some(a)).expect("move");
+        assert_eq!(doc.children(doc.root()), &[c, a]);
+        assert!(doc.children(b).is_empty());
+        assert_eq!(doc.parent(c), Some(doc.root()));
+    }
+
+    #[test]
+    fn moving_refuses_text_parents_and_strangers() {
+        let mut doc = Document::new();
+        let a = doc.append(doc.root(), Element::new("div"));
+        let t = doc.append_text(doc.root(), "x");
+        let b = doc.append(a, Element::new("div"));
+        assert_eq!(doc.move_before(b, t, None), Err(TreeError::TextParent));
+        assert_eq!(
+            doc.move_before(b, doc.root(), Some(b)),
+            Err(TreeError::NotAChild)
+        );
+        assert_eq!(doc.children(a), &[b]);
+        assert_eq!(doc.move_before(b, a, Some(b)), Ok(()));
+        assert_eq!(doc.children(a), &[b]);
+    }
+
+    #[test]
+    fn a_reorder_must_list_every_child_once() {
+        let mut doc = Document::new();
+        let r = doc.root();
+        let a = doc.append(r, Element::new("i"));
+        let b = doc.append(r, Element::new("i"));
+        let c = doc.append(r, Element::new("i"));
+        assert_eq!(
+            doc.reorder_children(r, &[a, a, b]),
+            Err(TreeError::NotAPermutation)
+        );
+        assert_eq!(
+            doc.reorder_children(r, &[a, b]),
+            Err(TreeError::NotAPermutation)
+        );
+        assert_eq!(doc.children(r), &[a, b, c]);
+        doc.reorder_children(r, &[c, a, b]).expect("reorder");
+        assert_eq!(doc.children(r), &[c, a, b]);
+    }
+
+    #[test]
+    fn changing_a_list_keeps_the_slot_count_bounded() {
+        let mut doc = Document::new();
+        let list = doc.append(doc.root(), Element::new("ul"));
+        for round in 0..1000 {
+            let item = doc.append(list, Element::new("li"));
+            doc.append_text(item, &format!("{round}"));
+            if round % 2 == 1 {
+                let first = doc.children(list)[0];
+                doc.remove(first).expect("remove");
+                let first = doc.children(list)[0];
+                doc.remove(first).expect("remove");
+            }
+        }
+        assert!(doc.len() < 16, "{} slots", doc.len());
+    }
+
+    #[test]
+    fn structural_changes_bump_the_content_version_and_attributes_do_not() {
+        let mut doc = Document::new();
+        let a = doc.append(doc.root(), Element::new("div"));
+        let v = doc.content_version();
+        doc.set_attr(a, "title", Some("x"));
+        doc.set_classes(a, &["b".to_string()]);
+        doc.set_inline_style(a, Some("color: red"));
+        assert_eq!(doc.content_version(), v);
+        assert_eq!(doc.element(a).and_then(|e| e.get_attr("title")), Some("x"));
+        let t = doc.insert_text_before(a, "hi", None).expect("insert");
+        assert_ne!(doc.content_version(), v);
+        let v = doc.content_version();
+        doc.remove(t).expect("remove");
+        assert_ne!(doc.content_version(), v);
     }
 }

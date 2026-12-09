@@ -699,17 +699,17 @@ impl<'a> Painter<'a> {
             return;
         }
         let shown: &str = if f.placeholder { "" } else { &f.text };
-        let mut at = vec![shown.len()];
-        at.extend(f.caret);
+        let mut at: Vec<usize> = f.caret.into_iter().collect();
         if let Some((a, z)) = f.selection {
             at.extend([a, z]);
         }
         let xs = self.measure.caret_xs(shown, s, &at);
         let x_of = |i: usize| xs.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
-        let full = x_of(0);
+        let full = self.measure.measure(shown, s, None).0;
+        let full = if full.is_finite() { full } else { 0.0 };
         let mut scroll = if f.scroll.is_finite() { f.scroll } else { 0.0 };
         if f.caret.is_some() {
-            let cx = x_of(1);
+            let cx = x_of(0);
             if cx - scroll > content.width - 1.0 {
                 scroll = cx - content.width + 1.0;
             }
@@ -727,7 +727,7 @@ impl<'a> Painter<'a> {
             radii: Radii::default(),
         });
         if f.selection.is_some() {
-            let base = if f.caret.is_some() { 2 } else { 1 };
+            let base = usize::from(f.caret.is_some());
             let (x0, x1) = (x_of(base), x_of(base + 1));
             if x0 != x1 {
                 self.out.items.push(Item::Fill {
@@ -777,7 +777,7 @@ impl<'a> Painter<'a> {
             if !color.is_transparent() {
                 self.out.items.push(Item::Fill {
                     rect: Rect {
-                        x: left + x_of(1),
+                        x: left + x_of(0),
                         y: top,
                         width: 1.0,
                         height: line,

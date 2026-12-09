@@ -121,7 +121,7 @@ pub enum Motion {
     End,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Edit {
     Move { to: Motion, extend: bool },
     SelectAll,
@@ -137,7 +137,7 @@ pub struct Rules {
     pub max_units: Option<usize>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Field {
     value: String,
     pub anchor: usize,
@@ -168,6 +168,34 @@ fn wordy(text: &str) -> bool {
     text.chars().any(|c| c.is_alphanumeric() || c == '_')
 }
 
+impl std::fmt::Debug for Edit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Edit::Move { to, extend } => f
+                .debug_struct("Move")
+                .field("to", to)
+                .field("extend", extend)
+                .finish(),
+            Edit::SelectAll => f.write_str("SelectAll"),
+            Edit::Insert(_) => f.write_str("Insert(..)"),
+            Edit::Backspace { word } => f.debug_struct("Backspace").field("word", word).finish(),
+            Edit::Delete { word } => f.debug_struct("Delete").field("word", word).finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Field {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Field")
+            .field("bytes", &self.value.len())
+            .field("anchor", &self.anchor)
+            .field("caret", &self.caret)
+            .field("scroll", &self.scroll)
+            .field("pending", &self.pending.is_some())
+            .finish()
+    }
+}
+
 impl Field {
     pub fn new(value: &str) -> Field {
         let end = value.len();
@@ -195,19 +223,22 @@ impl Field {
     }
 
     pub fn sync(&mut self, dom: &str) {
+        let pending = self.pending.take();
         if dom == self.value {
             return;
         }
-        if let Some((value, anchor, caret)) = self.pending.take()
-            && value == dom
-        {
-            self.value = value;
-            self.anchor = anchor;
-            self.caret = caret;
-            return;
-        }
+        let caret = match pending {
+            Some((value, anchor, caret)) if value == dom => {
+                self.value = value;
+                self.anchor = anchor;
+                self.caret = caret;
+                return;
+            }
+            Some((_, _, caret)) => caret,
+            None => self.caret,
+        };
         self.value = dom.to_string();
-        let caret = self.caret.min(self.value.len());
+        let caret = caret.min(self.value.len());
         self.select(caret, caret);
     }
 

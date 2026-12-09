@@ -80,7 +80,14 @@ impl Program for Form {
             if self.accept
                 && let Some(f) = self.fields.iter_mut().find(|f| f.key == k)
             {
-                f.value = v;
+                let has = |name: &str| f.attrs.iter().any(|(n, _)| n == name);
+                f.value = if has("data-upper") {
+                    v.to_uppercase()
+                } else if has("data-digits") {
+                    v.chars().filter(|c| c.is_ascii_digit()).collect()
+                } else {
+                    v
+                };
             }
         }
     }
@@ -859,4 +866,63 @@ fn tab_into_a_field_selects_its_value_and_a_click_does_not() {
     let b = content(&rt, "b");
     click_at(&mut rt, b.x + 9.0, b.y + 10.0);
     assert_eq!(sel(&rt, "b"), (1, 1));
+}
+
+#[test]
+fn a_value_the_app_changes_keeps_the_caret_where_the_edit_put_it() {
+    let mut rt = form(
+        vec![
+            spec("u", "", &[("data-upper", "")]),
+            spec("d", "12", &[("data-digits", "")]),
+        ],
+        FixedAdvance,
+    );
+    focus(&mut rt, "u");
+    typed(&mut rt, "abc");
+    assert_eq!((value(&rt, "u").as_str(), sel(&rt, "u")), ("ABC", (3, 3)));
+    press(&mut rt, Key::Left, none());
+    typed(&mut rt, "x");
+    assert_eq!((value(&rt, "u").as_str(), sel(&rt, "u")), ("ABXC", (3, 3)));
+    focus(&mut rt, "d");
+    press(&mut rt, Key::Left, none());
+    typed(&mut rt, "a");
+    assert_eq!((value(&rt, "d").as_str(), sel(&rt, "d")), ("12", (1, 1)));
+    typed(&mut rt, "9");
+    assert_eq!((value(&rt, "d").as_str(), sel(&rt, "d")), ("192", (2, 2)));
+    press(&mut rt, Key::End, none());
+    typed(&mut rt, " 3");
+    assert_eq!((value(&rt, "d").as_str(), sel(&rt, "d")), ("1923", (4, 4)));
+}
+
+#[test]
+fn a_long_right_to_left_value_scrolls_to_keep_the_caret_inside() {
+    let rtl = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} ".repeat(10);
+    let mixed = format!("abc {}", rtl);
+    for v in [rtl, mixed] {
+        let mut rt = form(vec![spec("a", &v, &[])], SystemText::new());
+        let c = content(&rt, "a");
+        focus(&mut rt, "a");
+        for k in [Key::Home, Key::End, Key::Home] {
+            press(&mut rt, k.clone(), none());
+            let caret = carets(&items(&rt))[0].0;
+            assert!(
+                caret.x >= c.x - 0.01 && caret.x <= c.x + c.width - 1.0 + 0.01,
+                "{k:?} {} in {c:?}",
+                caret.x
+            );
+        }
+    }
+}
+
+#[test]
+fn field_state_and_edits_leave_the_text_out_of_debug_output() {
+    let mut rt = form(
+        vec![spec("p", "hunter2", &[("type", "password")])],
+        FixedAdvance,
+    );
+    focus(&mut rt, "p");
+    let dump = format!("{:?}", rt.view().field(node(&rt, "p")));
+    assert!(!dump.contains("hunter") && dump.contains("Field"), "{dump}");
+    let edit = latticeui::field::Edit::Insert("hunter2".into());
+    assert!(!format!("{edit:?}").contains("hunter"));
 }

@@ -35,6 +35,13 @@ pub fn bar_width(w: ScrollbarWidth) -> Option<f32> {
     }
 }
 
+pub fn gutter(s: &ComputedStyle) -> f32 {
+    match bar_width(s.scrollbar_width) {
+        Some(width) if s.scrollbar_gutter => width + 2.0 * INSET,
+        _ => 0.0,
+    }
+}
+
 impl Scroller {
     fn shows(&self, vertical: bool) -> bool {
         if vertical {

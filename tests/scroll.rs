@@ -28,6 +28,8 @@ button { display: block; height: 30px; width: 100px }
 .top { position: relative; z-index: 10; height: 20px }
 .mid { position: absolute; left: 300px; top: 40px; width: 50px; height: 20px; z-index: 5 }
 .drop { position: absolute; left: 250px; top: 200px }
+.stable { scrollbar-gutter: stable }
+.open { overflow: visible }
 ";
 
 fn view_with(css: &str, build: impl FnOnce(&mut Document)) -> View<FixedAdvance> {
@@ -330,6 +332,59 @@ fn a_thumb_shows_only_for_overflow_and_follows_scrollbar_width_and_color() {
     assert_eq!(f[1].0.width, 4.0);
     assert_eq!(f[1].0.height, 24.0);
     let _ = boxed;
+}
+
+fn width(v: &View<FixedAdvance>, n: NodeId) -> f32 {
+    v.frame()
+        .and_then(|f| f.layout.get(n))
+        .expect("box")
+        .border_box
+        .width
+}
+
+#[test]
+fn a_stable_gutter_keeps_room_for_the_thumb_whether_or_not_it_overflows() {
+    let cases = [
+        ("box", 10, 200.0),
+        ("box stable", 3, 190.0),
+        ("box stable", 10, 190.0),
+        ("box stable thin", 10, 192.0),
+        ("box stable none", 10, 200.0),
+        ("box stable open", 10, 200.0),
+    ];
+    for (class, n, expected) in cases {
+        let mut items = Vec::new();
+        let v = view_with(CSS, |d| {
+            items = list(d, d.root(), class, n).1;
+        });
+        assert_eq!(width(&v, items[0]), expected, "{class} with {n} items");
+        if class == "box stable" && n == 10 {
+            let thumbs = fills(&v);
+            assert_eq!(thumbs.len(), 1, "{thumbs:?}");
+            assert!(thumbs[0].0.x >= expected, "{thumbs:?}");
+        }
+    }
+}
+
+#[test]
+fn changing_only_the_gutter_or_the_bar_width_lays_the_list_out_again() {
+    let (mut b, mut items) = (0, Vec::new());
+    let mut v = view_with(CSS, |d| {
+        (b, items) = list(d, d.root(), "box", 10);
+    });
+    assert_eq!(width(&v, items[0]), 200.0);
+    for (classes, expected) in [
+        (&["box", "stable"][..], 190.0),
+        (&["box", "stable", "thin"][..], 192.0),
+        (&["box", "stable", "none"][..], 200.0),
+        (&["box", "stable"][..], 190.0),
+        (&["box"][..], 200.0),
+    ] {
+        let classes: Vec<String> = classes.iter().map(|c| c.to_string()).collect();
+        v.doc.set_classes(b, &classes);
+        v.update().expect("layout");
+        assert_eq!(width(&v, items[0]), expected, "{classes:?}");
+    }
 }
 
 fn press(v: &mut View<FixedAdvance>, x: f32, y: f32, pressed: bool) -> Vec<Action> {

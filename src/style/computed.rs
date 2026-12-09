@@ -149,6 +149,7 @@ pub struct ComputedStyle {
     pub pointer_events: bool,
     pub user_select: bool,
     pub scrollbar_width: ScrollbarWidth,
+    pub scrollbar_gutter: bool,
     pub scrollbar_color: Option<(Option<Rgba>, Option<Rgba>)>,
     pub caret_color: Option<Rgba>,
     pub unrendered: Vec<(String, Vec<Tok>)>,
@@ -196,6 +197,7 @@ impl Default for ComputedStyle {
             pointer_events: true,
             user_select: true,
             scrollbar_width: ScrollbarWidth::Auto,
+            scrollbar_gutter: false,
             scrollbar_color: None,
             caret_color: None,
             unrendered: Vec::new(),
@@ -235,6 +237,7 @@ impl ComputedStyle {
             bottom: LengthPercentage::length(widths[2]),
             left: LengthPercentage::length(widths[3]),
         };
+        self.layout.scrollbar_width = crate::scroll::gutter(self);
     }
 
     pub fn used_border_widths(&self) -> [f32; 4] {
@@ -314,7 +317,6 @@ pub const UNRENDERED: &[&str] = &[
     "word-break",
     "overflow-wrap",
     "scroll-behavior",
-    "scrollbar-gutter",
     "overscroll-behavior",
     "overscroll-behavior-x",
     "overscroll-behavior-y",
@@ -440,6 +442,7 @@ pub fn transfer_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyl
         "pointer-events" => (pointer_events),
         "user-select" => (user_select),
         "scrollbar-width" => (scrollbar_width),
+        "scrollbar-gutter" => (scrollbar_gutter),
         "scrollbar-color" => (scrollbar_color),
         "caret-color" => (caret_color),
     }) {
@@ -1175,6 +1178,13 @@ pub fn set_longhand(name: &str, toks: &[Tok], s: &mut ComputedStyle, ctx: &LenCt
                 _ => None,
             })
             .map(|v| s.scrollbar_width = v)),
+        "scrollbar-gutter" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "auto" => Some(false),
+                "stable" => Some(true),
+                _ => None,
+            })
+            .map(|v| s.scrollbar_gutter = v)),
         "scrollbar-color" => set(match words(toks).as_slice() {
             [Tok::Ident(i)] if i.eq_ignore_ascii_case("auto") => Some(None),
             [thumb, track] => color_or_current(std::slice::from_ref(*thumb))

@@ -187,7 +187,6 @@ impl std::fmt::Debug for Edit {
 impl std::fmt::Debug for Field {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Field")
-            .field("bytes", &self.value.len())
             .field("anchor", &self.anchor)
             .field("caret", &self.caret)
             .field("scroll", &self.scroll)

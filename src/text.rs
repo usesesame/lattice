@@ -1,5 +1,7 @@
+use crate::css::sheet::{FontFace, FontSource};
 use crate::layout::TextMeasure;
 use crate::style::computed::{ComputedStyle, LineHeight, TextAlign, TextTransform, WhiteSpace};
+use parley::fontique::FontInfoOverride;
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontData, FontFamily, FontFamilyName, FontStyle,
     FontWeight, Layout, LayoutContext, PositionedLayoutItem, StyleProperty,
@@ -9,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAX_TEXT_BYTES: usize = 1 << 20;
+pub const MAX_FONT_BYTES: usize = 32 << 20;
 const MAX_CACHED_LAYOUTS: usize = 4096;
 const ROUNDING_SLACK: f32 = 1.0;
 
@@ -92,12 +95,53 @@ impl SystemText {
     }
 
     pub fn register_font(&mut self, data: Vec<u8>) -> usize {
+        self.register(data, None)
+    }
+
+    pub fn register_font_as(&mut self, data: Vec<u8>, family: &str) -> usize {
+        self.register(data, Some(family))
+    }
+
+    pub fn has_family(&mut self, family: &str) -> bool {
+        self.fonts.collection.family_id(family).is_some()
+    }
+
+    pub fn load_font_faces(
+        &mut self,
+        faces: &[FontFace],
+        mut fetch: impl FnMut(&FontSource) -> Option<Vec<u8>>,
+    ) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for face in faces {
+            let loaded = face.sources.iter().filter(|s| s.decodable()).any(|source| {
+                fetch(source).is_some_and(|data| self.register_font_as(data, &face.family) > 0)
+            });
+            if !loaded {
+                warnings.push(format!(
+                    "font-face \"{}\": no source Lattice can read",
+                    face.family
+                ));
+            }
+        }
+        warnings
+    }
+
+    fn register(&mut self, data: Vec<u8>, family: Option<&str>) -> usize {
+        if data.len() > MAX_FONT_BYTES || family.is_some_and(|f| f.trim().is_empty()) {
+            return 0;
+        }
+        let info = family.map(|name| FontInfoOverride {
+            family_name: Some(name),
+            ..FontInfoOverride::default()
+        });
         let added = self
             .fonts
             .collection
-            .register_fonts(parley::fontique::Blob::new(std::sync::Arc::new(data)), None);
-        self.cache.clear();
-        self.generation = GENERATIONS.fetch_add(1, Ordering::Relaxed);
+            .register_fonts(parley::fontique::Blob::new(std::sync::Arc::new(data)), info);
+        if !added.is_empty() {
+            self.cache.clear();
+            self.generation = GENERATIONS.fetch_add(1, Ordering::Relaxed);
+        }
         added.len()
     }
 

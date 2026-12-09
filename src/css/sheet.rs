@@ -104,8 +104,95 @@ pub struct Keyframes {
 pub struct Stylesheet {
     pub rules: Vec<StyleRule>,
     pub keyframes: Vec<Keyframes>,
-    pub font_faces: Vec<Vec<Declaration>>,
+    pub font_faces: Vec<FontFace>,
     pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontFace {
+    pub family: String,
+    pub sources: Vec<FontSource>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontSource {
+    pub url: String,
+    pub format: Option<String>,
+}
+
+impl FontSource {
+    pub fn decodable(&self) -> bool {
+        match self.format.as_deref() {
+            None => true,
+            Some(f) => matches!(
+                f.to_ascii_lowercase().as_str(),
+                "truetype"
+                    | "opentype"
+                    | "truetype-variations"
+                    | "opentype-variations"
+                    | "collection"
+            ),
+        }
+    }
+}
+
+fn font_face(decls: &[Declaration]) -> Result<FontFace, String> {
+    let mut family = None;
+    let mut sources = Vec::new();
+    for d in decls {
+        match d.name.as_str() {
+            "font-family" => {
+                family = match words(&d.value).as_slice() {
+                    [Tok::Str(s)] if !s.trim().is_empty() => Some(s.trim().to_string()),
+                    ws if !ws.is_empty() && ws.iter().all(|t| matches!(t, Tok::Ident(_))) => Some(
+                        ws.iter()
+                            .filter_map(|t| match t {
+                                Tok::Ident(i) => Some(i.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    ),
+                    _ => None,
+                }
+            }
+            "src" => {
+                sources = split_commas(&d.value)
+                    .iter()
+                    .filter_map(|part| font_source(&trim(part.clone())))
+                    .collect()
+            }
+            _ => {}
+        }
+    }
+    match (family, sources.is_empty()) {
+        (None, _) => Err("@font-face without a usable font-family".into()),
+        (Some(f), true) => Err(format!("@font-face \"{f}\" has no url source")),
+        (Some(family), false) => Ok(FontFace { family, sources }),
+    }
+}
+
+fn font_source(toks: &[Tok]) -> Option<FontSource> {
+    let ws = words(toks);
+    let url = match ws.first()? {
+        Tok::Url(u) => u.clone(),
+        Tok::Func(name, args) if name.eq_ignore_ascii_case("url") => match words(args).as_slice() {
+            [Tok::Str(u)] => u.clone(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let format = match &ws[1..] {
+        [] => None,
+        [Tok::Func(name, args)] if name.eq_ignore_ascii_case("format") => {
+            match words(args).as_slice() {
+                [Tok::Str(f)] | [Tok::Ident(f)] => Some(f.clone()),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(FontSource { url, format })
 }
 
 impl Stylesheet {
@@ -225,7 +312,10 @@ impl<'i> AtRuleParser<'i> for TopLevel<'_> {
             }
             AtPrelude::FontFace => {
                 let decls = declarations_in(input, &mut self.sheet.warnings);
-                self.sheet.font_faces.push(decls);
+                match font_face(&decls) {
+                    Ok(face) => self.sheet.font_faces.push(face),
+                    Err(msg) => self.sheet.warnings.push(format!("dropped rule: {msg}")),
+                }
                 Ok(Item::Done)
             }
             AtPrelude::Unsupported(name) => {
@@ -662,6 +752,40 @@ mod tests {
         assert_eq!(s.keyframes[0].frames[1].offsets, vec![0.5, 1.0]);
         assert_eq!(s.font_faces.len(), 1);
         assert!(s.rules.is_empty());
+    }
+
+    #[test]
+    fn font_faces_keep_the_family_and_every_url_source_in_order() {
+        let s = Stylesheet::parse(
+            "@font-face { font-family: \"Display Variable\"; src: local(Display), url(\"./a.woff2\") format(\"woff2-variations\"), url(b.ttf) format(truetype), url('c.otf') }",
+        );
+        assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+        let face = &s.font_faces[0];
+        assert_eq!(face.family, "Display Variable");
+        let got: Vec<(&str, Option<&str>, bool)> = face
+            .sources
+            .iter()
+            .map(|f| (f.url.as_str(), f.format.as_deref(), f.decodable()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("./a.woff2", Some("woff2-variations"), false),
+                ("b.ttf", Some("truetype"), true),
+                ("c.otf", None, true),
+            ]
+        );
+        let idents = Stylesheet::parse("@font-face { font-family: Plain  Sans; src: url(p.ttf) }");
+        assert_eq!(idents.font_faces[0].family, "Plain Sans");
+    }
+
+    #[test]
+    fn font_faces_without_a_family_or_a_url_are_dropped_with_a_warning() {
+        let s = Stylesheet::parse(
+            "@font-face { src: url(a.ttf) } @font-face { font-family: \"\"; src: url(a.ttf) } @font-face { font-family: serif 3; src: url(a.ttf) } @font-face { font-family: X; src: local(X) } @font-face { font-family: Y; src: url(y.ttf) format(1) junk }",
+        );
+        assert!(s.font_faces.is_empty(), "{:?}", s.font_faces);
+        assert_eq!(s.warnings.len(), 5, "{:?}", s.warnings);
     }
 
     #[test]

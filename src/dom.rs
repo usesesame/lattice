@@ -294,6 +294,40 @@ impl Document {
             return Err(TreeError::Removed);
         }
         self.detach(id);
+        self.free_subtree(id);
+        self.content_version = next_content_version();
+        self.revision += 1;
+        Ok(())
+    }
+
+    pub fn remove_all(&mut self, ids: &[NodeId]) {
+        let gone: std::collections::HashSet<NodeId> = ids
+            .iter()
+            .copied()
+            .filter(|n| *n != self.root() && self.is_live(*n))
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        let mut parents: Vec<NodeId> = gone.iter().filter_map(|n| self.nodes[*n].parent).collect();
+        parents.sort_unstable();
+        parents.dedup();
+        for p in parents {
+            self.nodes[p].children.retain(|c| !gone.contains(c));
+        }
+        let mut sorted: Vec<NodeId> = gone.into_iter().collect();
+        sorted.sort_unstable();
+        for n in sorted {
+            if self.is_live(n) {
+                self.nodes[n].parent = None;
+                self.free_subtree(n);
+            }
+        }
+        self.content_version = next_content_version();
+        self.revision += 1;
+    }
+
+    fn free_subtree(&mut self, id: NodeId) {
         for n in self.descendants(id).into_iter().rev() {
             let node = &mut self.nodes[n];
             node.live = false;
@@ -303,9 +337,6 @@ impl Document {
             node.kind = NodeKind::Text(String::new());
             self.free.push(n);
         }
-        self.content_version = next_content_version();
-        self.revision += 1;
-        Ok(())
     }
 
     pub fn move_before(
@@ -386,6 +417,7 @@ impl Document {
         };
         if el.attrs != attrs {
             el.attrs = attrs.to_vec();
+            self.revision += 1;
         }
     }
 
@@ -397,6 +429,7 @@ impl Document {
             return;
         }
         el.classes = classes.to_vec();
+        self.revision += 1;
     }
 
     pub fn set_id(&mut self, id: NodeId, value: Option<&str>) {
@@ -407,6 +440,7 @@ impl Document {
             return;
         }
         el.id = value.map(str::to_string);
+        self.revision += 1;
     }
 
     pub fn set_inline_style(&mut self, id: NodeId, css: Option<&str>) {
@@ -417,6 +451,7 @@ impl Document {
             return;
         }
         el.inline_style = css.map(str::to_string);
+        self.revision += 1;
     }
 
     pub fn revision(&self) -> u64 {
@@ -427,7 +462,6 @@ impl Document {
         if !self.is_live(id) {
             return None;
         }
-        self.revision += 1;
         match &mut self.nodes[id].kind {
             NodeKind::Element(e) => Some(e),
             NodeKind::Text(_) => None,
@@ -446,6 +480,9 @@ impl Document {
     }
 
     pub fn element_mut(&mut self, id: NodeId) -> Option<&mut Element> {
+        if self.is_live(id) {
+            self.revision += 1;
+        }
         self.live_element_mut(id)
     }
 

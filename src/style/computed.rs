@@ -856,7 +856,8 @@ pub fn set_longhand(name: &str, toks: &[Tok], s: &mut ComputedStyle, ctx: &LenCt
             s.layout.position = match v.as_str() {
                 "static" => Position::Static,
                 "relative" | "sticky" => Position::Relative,
-                "absolute" | "fixed" => Position::Absolute,
+                "absolute" => Position::Absolute,
+                "fixed" => Position::Fixed,
                 _ => return None,
             };
             Some(())

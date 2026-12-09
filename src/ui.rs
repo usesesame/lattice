@@ -1,10 +1,10 @@
-use crate::dom::{Document, Element, NodeId};
+use crate::dom::{Document, Element, NodeId, NodeRef};
 use crate::layout::TextMeasure;
 use crate::platform::{self, KeyEvent, PlatformError, Reply, WindowOptions};
 use crate::raster::Canvas;
 use crate::style::cascade::Stylist;
 use crate::view::{Action, View};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 type ClickHandler<Msg> = Rc<dyn Fn() -> Msg>;
@@ -158,7 +158,7 @@ struct Handlers<Msg> {
 
 #[derive(Debug)]
 struct Mounted {
-    node: NodeId,
+    node: NodeRef,
     tag: Option<String>,
     key: Option<String>,
     children: Vec<Mounted>,
@@ -167,7 +167,7 @@ struct Mounted {
 pub struct Tree<Msg> {
     container: NodeId,
     mounted: Vec<Mounted>,
-    handlers: HashMap<NodeId, Handlers<Msg>>,
+    handlers: HashMap<NodeRef, Handlers<Msg>>,
     warnings: Vec<String>,
 }
 
@@ -185,13 +185,19 @@ impl<Msg: 'static> Tree<Msg> {
         &self.warnings
     }
 
-    pub fn root_node(&self) -> Option<NodeId> {
-        self.mounted.first().map(|m| m.node)
+    pub fn root_node(&self, doc: &Document) -> Option<NodeId> {
+        self.mounted.first().and_then(|m| doc.resolve(m.node))
     }
 
     pub fn patch(&mut self, doc: &mut Document, root: El<Msg>) {
         self.handlers.clear();
         self.warnings.clear();
+        if !doc.is_live(self.container) {
+            self.warnings
+                .push("the app tree's container was removed, so nothing was built".into());
+            self.mounted.clear();
+            return;
+        }
         let old = std::mem::take(&mut self.mounted);
         self.mounted = self.patch_children(doc, self.container, old, vec![Child::Element(root)]);
     }
@@ -203,89 +209,106 @@ impl<Msg: 'static> Tree<Msg> {
         old: Vec<Mounted>,
         new: Vec<Child<Msg>>,
     ) -> Vec<Mounted> {
-        let mut keyed: HashMap<&str, usize> = HashMap::new();
+        let owned = |m: &Mounted| {
+            doc.resolve(m.node).is_some_and(|n| {
+                doc.parent(n) == Some(parent)
+                    && match &m.tag {
+                        Some(t) => doc.element(n).is_some_and(|e| e.tag == *t),
+                        None => doc.text(n).is_some(),
+                    }
+            })
+        };
+        let old: Vec<Mounted> = old.into_iter().filter(|m| owned(m)).collect();
+        let mut keyed: HashMap<&str, VecDeque<usize>> = HashMap::new();
         let mut unkeyed: Vec<usize> = Vec::new();
         for (i, m) in old.iter().enumerate() {
             match &m.key {
-                Some(k) => {
-                    keyed.entry(k.as_str()).or_insert(i);
-                }
+                Some(k) => keyed.entry(k.as_str()).or_default().push_back(i),
                 None => unkeyed.push(i),
             }
         }
         let mut unkeyed = unkeyed.into_iter();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         let mut matches: Vec<Option<usize>> = Vec::with_capacity(new.len());
-        let mut duplicate: Vec<bool> = Vec::with_capacity(new.len());
         for child in &new {
-            let (found, dup) = match child {
+            let found = match child {
                 Child::Element(e) => match &e.key {
-                    Some(k) if !seen.insert(k.clone()) => (None, true),
-                    Some(k) => (
+                    Some(k) => {
+                        if !seen.insert(k.as_str()) {
+                            self.warnings.push(format!(
+                                "duplicate key {k:?} under one parent; repeats are matched by position"
+                            ));
+                        }
                         keyed
-                            .get(k.as_str())
-                            .copied()
-                            .filter(|i| old[*i].tag.as_deref() == Some(e.element.tag.as_str())),
-                        false,
-                    ),
-                    None => (
-                        unkeyed
-                            .next()
-                            .filter(|i| old[*i].tag.as_deref() == Some(e.element.tag.as_str())),
-                        false,
-                    ),
+                            .get_mut(k.as_str())
+                            .and_then(|q| q.pop_front())
+                            .filter(|i| old[*i].tag.as_deref() == Some(e.element.tag.as_str()))
+                    }
+                    None => unkeyed
+                        .next()
+                        .filter(|i| old[*i].tag.as_deref() == Some(e.element.tag.as_str())),
                 },
-                Child::Text(_) => (unkeyed.next().filter(|i| old[*i].tag.is_none()), false),
+                Child::Text(_) => unkeyed.next().filter(|i| old[*i].tag.is_none()),
             };
-            if dup && let Child::Element(e) = child {
-                self.warnings.push(format!(
-                    "duplicate key {:?} under one parent; the later element was built as a new node",
-                    e.key.as_deref().unwrap_or("")
-                ));
-            }
             matches.push(found);
-            duplicate.push(dup);
         }
+        drop(keyed);
         let mut old: Vec<Option<Mounted>> = old.into_iter().map(Some).collect();
         let mut reused: Vec<Option<Mounted>> = matches
             .iter()
             .map(|m| m.and_then(|i| old[i].take()))
             .collect();
-        for m in old.into_iter().flatten() {
-            let _ = doc.remove(m.node);
-        }
+        let gone: Vec<NodeId> = old
+            .into_iter()
+            .flatten()
+            .filter_map(|m| doc.resolve(m.node))
+            .collect();
+        doc.remove_all(&gone);
         let mut out = Vec::with_capacity(new.len());
-        for ((child, previous), dup) in new.into_iter().zip(reused.iter_mut()).zip(duplicate) {
+        for (child, previous) in new.into_iter().zip(reused.iter_mut()) {
             let mounted = match (child, previous.take()) {
                 (Child::Text(t), Some(m)) => {
-                    doc.set_text(m.node, &t);
+                    doc.set_text(m.node.id(), &t);
                     m
                 }
-                (Child::Text(t), None) => Mounted {
-                    node: doc.append_text(parent, &t),
-                    tag: None,
-                    key: None,
-                    children: Vec::new(),
-                },
+                (Child::Text(t), None) => {
+                    let node = doc.append_text(parent, &t);
+                    Mounted {
+                        node: doc.handle(node).expect("just added"),
+                        tag: None,
+                        key: None,
+                        children: Vec::new(),
+                    }
+                }
                 (Child::Element(e), Some(m)) => self.update_element(doc, m, e),
                 (Child::Element(e), None) => {
                     let node = doc.append(parent, Element::new(&e.element.tag));
                     let fresh = Mounted {
-                        node,
+                        node: doc.handle(node).expect("just added"),
                         tag: Some(e.element.tag.clone()),
                         key: None,
                         children: Vec::new(),
                     };
-                    let mut m = self.update_element(doc, fresh, e);
-                    if dup {
-                        m.key = None;
-                    }
-                    m
+                    self.update_element(doc, fresh, e)
                 }
             };
             out.push(mounted);
         }
-        let order: Vec<NodeId> = out.iter().map(|m| m.node).collect();
+        let order: Vec<NodeId> = out.iter().map(|m| m.node.id()).collect();
+        let keep: HashSet<NodeId> = order.iter().copied().collect();
+        let foreign: Vec<NodeId> = doc
+            .children(parent)
+            .iter()
+            .copied()
+            .filter(|c| !keep.contains(c))
+            .collect();
+        if !foreign.is_empty() {
+            self.warnings.push(format!(
+                "removed {} nodes added under the app tree from outside it",
+                foreign.len()
+            ));
+            doc.remove_all(&foreign);
+        }
         if let Err(e) = doc.reorder_children(parent, &order) {
             self.warnings
                 .push(format!("the app tree lost track of its children: {e}"));
@@ -301,13 +324,13 @@ impl<Msg: 'static> Tree<Msg> {
             on_click,
             on_key,
         } = e;
-        let node = m.node;
+        let node = m.node.id();
         doc.set_id(node, element.id.as_deref());
         doc.set_classes(node, &element.classes);
         doc.set_attrs(node, &element.attrs);
         doc.set_inline_style(node, element.inline_style.as_deref());
         if on_click.is_some() || on_key.is_some() {
-            self.handlers.insert(node, Handlers { on_click, on_key });
+            self.handlers.insert(m.node, Handlers { on_click, on_key });
         }
         m.key = key;
         let old = std::mem::take(&mut m.children);
@@ -327,9 +350,12 @@ impl<Msg: 'static> Tree<Msg> {
                     }
                 }
                 Action::Key { target, event } => {
-                    let start = target.or(self.root_node());
+                    let start = target.or(self.root_node(doc));
                     for n in self.path(doc, start) {
-                        if let Some(f) = self.handlers.get(&n).and_then(|h| h.on_key.as_ref())
+                        if let Some(f) = doc
+                            .handle(n)
+                            .and_then(|h| self.handlers.get(&h))
+                            .and_then(|h| h.on_key.as_ref())
                             && let Some(m) = f(event)
                         {
                             out.push(m);
@@ -356,9 +382,11 @@ impl<Msg: 'static> Tree<Msg> {
         start: Option<NodeId>,
         pick: impl Fn(&Handlers<Msg>) -> bool,
     ) -> Option<&Handlers<Msg>> {
-        self.path(doc, start)
-            .into_iter()
-            .find_map(|n| self.handlers.get(&n).filter(|h| pick(h)))
+        self.path(doc, start).into_iter().find_map(|n| {
+            doc.handle(n)
+                .and_then(|h| self.handlers.get(&h))
+                .filter(|h| pick(h))
+        })
     }
 }
 
@@ -464,16 +492,22 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
             self.tree.patch(&mut self.view.doc, self.program.view());
             reply.redraw = true;
         }
-        if let Some(target) = cx.focus {
-            let node = target.and_then(|id| self.find_id(&id));
-            self.view.focus(node, true);
-            if let Some(n) = node {
-                if let Err(e) = self.view.update() {
-                    eprintln!("lattice: layout failed: {}", e.0);
+        match cx.focus {
+            Some(Some(id)) => {
+                if let Some(n) = self.find_id(&id) {
+                    self.view.focus(Some(n), true);
+                    if let Err(e) = self.view.update() {
+                        eprintln!("lattice: layout failed: {}", e.0);
+                    }
+                    self.view.scroll_into_view(n);
+                    reply.redraw = true;
                 }
-                self.view.scroll_into_view(n);
             }
-            reply.redraw = true;
+            Some(None) => {
+                self.view.focus(None, false);
+                reply.redraw = true;
+            }
+            None => {}
         }
         reply.close |= cx.close;
         reply
@@ -492,8 +526,8 @@ impl<P: Program, M: TextMeasure> platform::App for Runtime<P, M> {
         self.dispatch(event)
     }
 
-    fn draw(&mut self, canvas: &mut Canvas) {
-        self.view.draw(canvas);
+    fn draw(&mut self, canvas: &mut Canvas) -> Vec<crate::raster::PixelRect> {
+        self.view.draw(canvas)
     }
 }
 

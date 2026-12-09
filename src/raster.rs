@@ -16,6 +16,22 @@ pub struct Canvas {
     clips: Vec<Clip>,
     pub skipped_text: usize,
     pub glyphs: GlyphCache,
+    background: Rgba,
+    stamp: u64,
+}
+
+static STAMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_stamp() -> u64 {
+    STAMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PixelRect {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
 }
 
 struct Clip {
@@ -142,6 +158,90 @@ impl Canvas {
             clips: Vec::new(),
             skipped_text: 0,
             glyphs: GlyphCache::default(),
+            background,
+            stamp: next_stamp(),
+        }
+    }
+
+    pub fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
+    pub fn ensure(&mut self, width: usize, height: usize, scale: f32, background: Rgba) {
+        if self.width != width
+            || self.height != height
+            || self.scale != scale
+            || self.background != background
+        {
+            self.reset(width, height, scale, background);
+        }
+    }
+
+    pub fn to_pixels(&self, r: Rect) -> Option<PixelRect> {
+        let s = self.scale;
+        let pad = 2.0;
+        if ![r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite()) {
+            return Some(self.full());
+        }
+        let x0 = (r.x * s - pad).floor().max(0.0);
+        let y0 = (r.y * s - pad).floor().max(0.0);
+        let x1 = ((r.x + r.width) * s + pad).ceil().min(self.width as f32);
+        let y1 = ((r.y + r.height) * s + pad).ceil().min(self.height as f32);
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            return Some(self.full());
+        }
+        (x1 > x0 && y1 > y0).then_some(PixelRect {
+            x: x0 as usize,
+            y: y0 as usize,
+            width: (x1 - x0) as usize,
+            height: (y1 - y0) as usize,
+        })
+    }
+
+    pub fn full(&self) -> PixelRect {
+        PixelRect {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    pub fn redraw(&mut self, list: &DisplayList, areas: &[PixelRect]) {
+        let bg = premul(self.background, 1.0);
+        for a in areas {
+            let x1 = (a.x + a.width).min(self.width);
+            let y1 = (a.y + a.height).min(self.height);
+            if a.x >= x1 || a.y >= y1 {
+                continue;
+            }
+            for y in a.y..y1 {
+                self.data[y * self.width + a.x..y * self.width + x1].fill(bg);
+            }
+            self.clips.push(Clip {
+                x0: a.x,
+                y0: a.y,
+                x1,
+                y1,
+                mask: None,
+            });
+            for item in &list.items {
+                self.draw_item(item);
+            }
+            self.close_open();
+        }
+        self.stamp = next_stamp();
+    }
+
+    pub fn write_area_argb8888(&self, a: PixelRect, out: &mut Vec<u8>) {
+        let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        out.clear();
+        let x1 = (a.x + a.width).min(self.width);
+        let y1 = (a.y + a.height).min(self.height);
+        for y in a.y..y1.max(a.y) {
+            for Px([r, g, b, al]) in &self.data[y * self.width + a.x.min(x1)..y * self.width + x1] {
+                out.extend_from_slice(&[c(*b), c(*g), c(*r), c(*al)]);
+            }
         }
     }
 
@@ -213,6 +313,15 @@ impl Canvas {
         for item in &list.items {
             self.draw_item(item);
         }
+        self.close_open();
+        self.stamp = next_stamp();
+    }
+
+    fn close_open(&mut self) {
+        while !self.layers.is_empty() {
+            self.draw_item(&Item::PopLayer);
+        }
+        self.clips.clear();
     }
 
     fn draw_item(&mut self, item: &Item) {
@@ -440,6 +549,8 @@ impl Canvas {
         self.layers.clear();
         self.clips.clear();
         self.skipped_text = 0;
+        self.background = background;
+        self.stamp = next_stamp();
     }
 
     pub fn write_argb8888(&self, out: &mut Vec<u8>) {

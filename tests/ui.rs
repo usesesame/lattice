@@ -5,6 +5,7 @@ use latticeui::platform::{Button, Event, Key, KeyEvent, Modifiers};
 use latticeui::style::cascade::Stylist;
 use latticeui::ui::{Child, Context, El, Program, Runtime, Tree, el, text};
 use latticeui::view::Action;
+use std::collections::HashMap;
 
 const CSS: &str = "
 .list { display: flex; flex-direction: column; gap: 4px; padding: 4px }
@@ -372,7 +373,8 @@ fn random_el(rng: &mut Rng, depth: u32) -> El<()> {
     let tags = ["div", "span", "li", "p"];
     let mut e: El<()> = el(tags[rng.below(4) as usize]);
     if rng.below(2) == 0 {
-        e = e.key(rng.below(6));
+        let k = rng.below(6);
+        e = e.key(k).attr("data-k", &k.to_string());
     }
     if rng.below(3) == 0 {
         e = e.class(["a", "b", "a b", "c"][rng.below(4) as usize]);
@@ -399,6 +401,32 @@ fn random_el(rng: &mut Rng, depth: u32) -> El<()> {
     e
 }
 
+type Place = (latticeui::dom::NodeRef, String, String);
+
+fn keyed_nodes(doc: &Document) -> HashMap<Place, Vec<latticeui::dom::NodeRef>> {
+    let mut out: HashMap<Place, Vec<latticeui::dom::NodeRef>> = HashMap::new();
+    for n in doc.descendants(doc.root()) {
+        let (Some(e), Some(parent)) = (doc.element(n), doc.parent(n)) else {
+            continue;
+        };
+        if let (Some(k), Some(p), Some(h)) =
+            (e.get_attr("data-k"), doc.handle(parent), doc.handle(n))
+        {
+            out.entry((p, k.to_string(), e.tag.clone()))
+                .or_default()
+                .push(h);
+        }
+    }
+    out
+}
+
+fn all_handles(doc: &Document) -> Vec<latticeui::dom::NodeRef> {
+    doc.descendants(doc.root())
+        .into_iter()
+        .filter_map(|n| doc.handle(n))
+        .collect()
+}
+
 #[test]
 fn any_patch_gives_the_same_document_as_a_fresh_build() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
@@ -407,10 +435,32 @@ fn any_patch_gives_the_same_document_as_a_fresh_build() {
     let mut slots_seen = 0;
     for round in 0..400 {
         let seed = rng.next();
+        let before = keyed_nodes(&doc);
         let next = random_el(&mut Rng(seed), 0);
         tree.patch(&mut doc, next);
         let want = shape(&fresh(random_el(&mut Rng(seed), 0)));
         assert_eq!(shape(&doc), want, "round {round}");
+        let after = keyed_nodes(&doc);
+        for (place, nodes) in &after {
+            if let (Some(old), [new]) = (before.get(place), nodes.as_slice())
+                && let [old] = old.as_slice()
+            {
+                assert_eq!(old, new, "round {round}: {place:?} was rebuilt");
+            }
+        }
+        let handles = all_handles(&doc);
+        let revision = doc.revision();
+        tree.patch(&mut doc, random_el(&mut Rng(seed), 0));
+        assert_eq!(
+            all_handles(&doc),
+            handles,
+            "round {round}: a repeat patch rebuilt nodes"
+        );
+        assert_eq!(
+            doc.revision(),
+            revision,
+            "round {round}: a repeat patch changed the document"
+        );
         let live = doc
             .descendants(doc.root())
             .into_iter()
@@ -448,4 +498,94 @@ fn a_keyed_child_survives_a_patch_that_moves_it_and_changes_its_attributes() {
     assert_eq!(el2.get_attr("title"), Some("t"));
     assert_eq!(doc.text(doc.children(two)[0]), Some("two!"));
     assert_eq!(doc.children(ul).len(), 3);
+}
+
+#[test]
+fn a_node_removed_behind_the_trees_back_comes_back_and_a_stranger_is_swept() {
+    let mut doc = Document::new();
+    let mut tree: Tree<()> = Tree::new(doc.root());
+    let view = || el("ul").children((0..3).map(|i| el("li").key(i).child(text("x"))));
+    tree.patch(&mut doc, view());
+    let ul = doc.children(doc.root())[0];
+    let li = doc.children(ul)[1];
+    doc.remove(li).expect("remove");
+    let stranger = doc.append(ul, latticeui::dom::Element::new("p"));
+    assert_eq!(stranger, li);
+    tree.patch(&mut doc, view());
+    assert_eq!(shape(&doc), shape(&fresh(view())));
+    assert!(!tree.warnings().is_empty());
+    let before: Vec<NodeId> = doc.children(ul).to_vec();
+    tree.patch(&mut doc, view());
+    assert_eq!(doc.children(ul), before.as_slice());
+}
+
+#[test]
+fn a_patch_that_changes_nothing_keeps_the_revision() {
+    let build = || {
+        el("div")
+            .class("a")
+            .attr("title", "t")
+            .style("color: red")
+            .child(el("input").key("k").id("i"))
+            .child(text("hi"))
+    };
+    let mut doc = Document::new();
+    let mut tree: Tree<()> = Tree::new(doc.root());
+    tree.patch(&mut doc, build());
+    let r = doc.revision();
+    tree.patch(&mut doc, build());
+    assert_eq!(doc.revision(), r);
+    tree.patch(&mut doc, build().class("b"));
+    assert_ne!(doc.revision(), r);
+}
+
+#[test]
+fn a_duplicate_key_leaves_its_unkeyed_siblings_alone() {
+    let build = || {
+        el("div")
+            .child(el("input").key("a"))
+            .child(el("input").key("a"))
+            .child(el("input").id("plain"))
+    };
+    let mut doc = Document::new();
+    let mut tree: Tree<()> = Tree::new(doc.root());
+    tree.patch(&mut doc, build());
+    let d = doc.children(doc.root())[0];
+    let before = doc.children(d).to_vec();
+    tree.patch(&mut doc, build());
+    assert_eq!(doc.children(d), before.as_slice());
+}
+
+#[test]
+fn clearing_or_reversing_a_long_list_grows_linearly() {
+    let time = |n: usize, reverse: bool| {
+        let mut doc = Document::new();
+        let mut tree: Tree<()> = Tree::new(doc.root());
+        tree.patch(&mut doc, el("ul").children((0..n).map(|i| el("li").key(i))));
+        let next = if reverse {
+            el("ul").children((0..n).rev().map(|i| el("li").key(i)))
+        } else {
+            el("ul")
+        };
+        let t = std::time::Instant::now();
+        tree.patch(&mut doc, next);
+        t.elapsed().as_secs_f64()
+    };
+    for reverse in [false, true] {
+        let small = (0..3).map(|_| time(4000, reverse)).fold(f64::MAX, f64::min);
+        let large = (0..3)
+            .map(|_| time(32000, reverse))
+            .fold(f64::MAX, f64::min);
+        assert!(large < small * 24.0 + 0.005, "{reverse} {small} {large}");
+    }
+}
+
+#[test]
+fn focusing_a_missing_id_keeps_the_current_focus() {
+    let mut rt = runtime(List::new(3));
+    let first = node_by_id(&rt, "item1");
+    rt.view_mut().focus(Some(first), true);
+    rt.program.focus_after = Some("nope".into());
+    rt.apply(vec![Action::Click(first)]);
+    assert_eq!(rt.view().focused(), Some(first));
 }

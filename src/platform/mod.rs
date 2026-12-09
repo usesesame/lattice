@@ -95,7 +95,7 @@ pub struct Reply {
 
 pub trait App {
     fn event(&mut self, event: &Event) -> Reply;
-    fn draw(&mut self, canvas: &mut Canvas);
+    fn draw(&mut self, canvas: &mut Canvas) -> Vec<crate::raster::PixelRect>;
 }
 
 #[derive(Clone, Debug)]

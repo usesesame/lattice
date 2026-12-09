@@ -117,6 +117,7 @@ impl Vault {
             .key(name)
             .class("card")
             .attr("tabindex", "0")
+            .attr("role", "button")
             .on_click(Msg::Open(i))
             .child(el("div").class("badge").text(initial))
             .child(
@@ -154,6 +155,7 @@ impl Program for Vault {
                             .class("nav")
                             .class_if("active", i == self.section)
                             .attr("tabindex", "0")
+                            .attr("role", "button")
                             .on_click(Msg::Nav(i))
                             .text(*label)
                     })),

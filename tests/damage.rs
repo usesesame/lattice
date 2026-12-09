@@ -1,0 +1,507 @@
+use latticeui::css::sheet::{MediaEnv, Stylesheet};
+use latticeui::dom::{Document, Element, NodeId, State};
+use latticeui::layout::Rect;
+use latticeui::paint::{DisplayList, Item, Radii};
+use latticeui::raster::{Canvas, PixelRect};
+use latticeui::style::cascade::Stylist;
+use latticeui::style::value::Rgba;
+use latticeui::text::SystemText;
+use latticeui::view::View;
+
+const CSS: &str = "
+:root { background-color: #f4f1ea; font-size: 13px; color: #222 }
+.page { display: flex; gap: 8px; padding: 8px }
+.col { display: flex; flex-direction: column; gap: 6px; width: 140px }
+.card { padding: 6px; border-radius: 8px; background-color: white; border: 1px solid #ccc;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, .25) }
+.card.on { background-color: #dfe; box-shadow: 0 4px 12px rgba(0, 0, 0, .4); padding: 10px }
+.card:hover { border-color: #3b6e5a }
+.list { height: 120px; overflow-y: auto; border-radius: 10px; background-color: #fff }
+.row { padding: 4px 8px; border-bottom: 1px solid #eee }
+.row.on { background-image: linear-gradient(90deg, #fde, #def); font-style: italic; font-size: 18px }
+.row:hover { background-color: #eef }
+.fade { opacity: .5 }
+.round { overflow: hidden; border-radius: 16px; height: 50px; background-color: #333; color: #fff }
+button { border: 1px solid #999; border-radius: 4px; padding: 2px 6px; background-color: #eee }
+button:focus-visible { outline: 2px solid #36c; outline-offset: 2px }
+.on .label { color: #a00 }
+";
+
+struct Page {
+    elements: Vec<NodeId>,
+    texts: Vec<NodeId>,
+    list: NodeId,
+    rows: Vec<NodeId>,
+    buttons: Vec<NodeId>,
+}
+
+fn build(doc: &mut Document) -> Page {
+    let mut elements = Vec::new();
+    let mut texts = Vec::new();
+    let page = doc.append(doc.root(), Element::new("div").class("page"));
+    let left = doc.append(page, Element::new("div").class("col"));
+    let mut buttons = Vec::new();
+    for i in 0..3 {
+        let card = doc.append(left, Element::new("div").class("card"));
+        let label = doc.append(card, Element::new("span").class("label"));
+        texts.push(doc.append_text(label, &format!("Card number {i} Šiaurė")));
+        let b = doc.append(card, Element::new("button"));
+        texts.push(doc.append_text(b, "Open"));
+        buttons.push(b);
+        elements.push(card);
+    }
+    let round = doc.append(left, Element::new("div").class("round"));
+    texts.push(doc.append_text(round, "Clipped by a rounded box with long text"));
+    elements.push(round);
+    let right = doc.append(page, Element::new("div").class("col"));
+    let list = doc.append(right, Element::new("div").class("list"));
+    let mut rows = Vec::new();
+    for i in 0..14 {
+        let row = doc.append(list, Element::new("div").class("row"));
+        texts.push(doc.append_text(row, &format!("Row {i} with ąčęėįšųūž")));
+        rows.push(row);
+    }
+    let fade = doc.append(right, Element::new("div").class("fade card"));
+    texts.push(doc.append_text(fade, "Half visible"));
+    elements.push(fade);
+    elements.push(left);
+    elements.extend(&rows);
+    Page {
+        elements,
+        texts,
+        list,
+        rows,
+        buttons,
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn pick<T: Copy>(&mut self, v: &[T]) -> T {
+        v[(self.next() % v.len() as u64) as usize]
+    }
+}
+
+fn pixels(c: &Canvas) -> Vec<u8> {
+    let mut out = Vec::new();
+    c.write_argb8888(&mut out);
+    out
+}
+
+fn full(v: &View<SystemText>, w: usize, h: usize, scale: f32) -> Vec<u8> {
+    let mut c = Canvas::new(w, h, scale, Rgba::WHITE);
+    c.draw(&v.frame().expect("frame").display_list);
+    pixels(&c)
+}
+
+fn toggle(doc: &mut Document, n: NodeId, class: &str) {
+    let mut classes = doc.element(n).expect("element").classes.clone();
+    if let Some(i) = classes.iter().position(|c| c == class) {
+        classes.remove(i);
+    } else {
+        classes.push(class.to_string());
+    }
+    doc.set_classes(n, &classes);
+}
+
+fn run(scale: f32, seed: u64) {
+    let (vw, vh) = (320.0, 220.0);
+    let (w, h) = ((vw * scale) as usize, (vh * scale) as usize);
+    let mut doc = Document::new();
+    let mut page = build(&mut doc);
+    let mut stylist = Stylist::new(MediaEnv {
+        width: vw,
+        height: vh,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(CSS));
+    let mut v = View::new(doc, stylist, SystemText::new());
+    let mut canvas = Canvas::new(w, h, scale, Rgba::WHITE);
+    let first = v.draw(&mut canvas);
+    assert_eq!(first, vec![canvas.full()]);
+    let mut rng = Rng(seed);
+    let mut partial_steps = 0;
+    for step in 0..120 {
+        let what = rng.next() % 8;
+        match what {
+            0 => {
+                let n = rng.pick(&page.elements);
+                let on = !v.doc.state(n).contains(State::HOVER);
+                v.doc.set_state(n, State::HOVER, on);
+            }
+            1 => {
+                let n = rng.pick(&page.elements);
+                toggle(&mut v.doc, n, "on");
+            }
+            2 => {
+                let t = rng.pick(&page.texts);
+                let words = [
+                    "Open",
+                    "Žiema",
+                    "a much longer label that wraps",
+                    "",
+                    "Ελληνικά",
+                ];
+                v.doc.set_text(t, rng.pick(&words));
+            }
+            3 => {
+                let dy = rng.pick(&[-50.0, -7.5, 13.0, 40.0, 500.0]);
+                v.scroll_by(page.list, 0.0, dy);
+            }
+            4 if page.rows.len() > 2 => {
+                let r = rng.pick(&page.rows);
+                v.doc.remove(r).expect("remove");
+                page.rows.retain(|x| *x != r);
+                page.elements.retain(|x| *x != r);
+            }
+            5 => {
+                let row = v.doc.append(page.list, Element::new("div").class("row"));
+                page.texts.push(v.doc.append_text(row, "New row"));
+                page.rows.push(row);
+                page.elements.push(row);
+            }
+            6 => {
+                let n = rng.pick(&page.elements);
+                toggle(&mut v.doc, n, "fade");
+            }
+            _ => {
+                let b = rng.pick(&page.buttons);
+                v.focus(Some(b), true);
+            }
+        }
+        let areas = v.draw(&mut canvas);
+        if areas != vec![canvas.full()] {
+            partial_steps += 1;
+        }
+        assert!(areas.len() <= 16, "step {step}: {} areas", areas.len());
+        let want = full(&v, w, h, scale);
+        let got = pixels(&canvas);
+        if got != want {
+            let bad = got
+                .chunks(4)
+                .zip(want.chunks(4))
+                .position(|(a, b)| a != b)
+                .expect("a difference");
+            panic!(
+                "scale {scale}, seed {seed}, step {step} after change {what}: first wrong pixel at {},{} areas {areas:?}",
+                bad % w,
+                bad / w
+            );
+        }
+        assert!(
+            v.draw(&mut canvas).is_empty(),
+            "step {step}: a second draw changed something"
+        );
+    }
+    assert!(partial_steps > 40, "only {partial_steps} partial redraws");
+}
+
+#[test]
+fn partial_redraws_match_a_full_redraw_at_scale_one() {
+    run(1.0, 0x1234_5678_9abc_def1);
+    run(1.0, 0x0fed_cba9_8765_4321);
+}
+
+#[test]
+fn partial_redraws_match_a_full_redraw_at_fractional_scale() {
+    run(1.5, 0x5555_aaaa_3333_cccc);
+    run(1.25, 0x1357_9bdf_2468_ace0);
+}
+
+fn small_view() -> (View<SystemText>, NodeId) {
+    let mut doc = Document::new();
+    let page = build(&mut doc);
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 320.0,
+        height: 220.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(CSS));
+    (View::new(doc, stylist, SystemText::new()), page.elements[0])
+}
+
+#[test]
+fn a_canvas_that_changed_behind_the_view_gets_a_full_redraw() {
+    let (mut v, card) = small_view();
+    let mut canvas = Canvas::new(320, 220, 1.0, Rgba::WHITE);
+    v.draw(&mut canvas);
+    assert!(v.draw(&mut canvas).is_empty());
+    let mut other = Canvas::new(320, 220, 1.0, Rgba::WHITE);
+    assert_eq!(v.draw(&mut other), vec![other.full()]);
+    canvas.draw(&DisplayList::default());
+    assert_eq!(v.draw(&mut canvas), vec![canvas.full()]);
+    canvas.reset(320, 220, 1.0, Rgba::WHITE);
+    assert_eq!(v.draw(&mut canvas), vec![canvas.full()]);
+    canvas.ensure(320, 220, 1.0, Rgba::WHITE);
+    assert!(v.draw(&mut canvas).is_empty());
+    canvas.ensure(320, 220, 2.0, Rgba::WHITE);
+    assert_eq!(v.draw(&mut canvas).len(), 1);
+    v.doc.set_state(card, State::HOVER, true);
+    let areas = v.draw(&mut canvas);
+    assert!(
+        !areas.is_empty() && areas != vec![canvas.full()],
+        "{areas:?}"
+    );
+}
+
+#[test]
+fn a_change_to_most_of_the_window_redraws_it_whole() {
+    let (mut v, _) = small_view();
+    let mut canvas = Canvas::new(320, 220, 1.0, Rgba::WHITE);
+    v.draw(&mut canvas);
+    let root = v.doc.root();
+    v.doc.set_inline_style(root, Some("background-color: #123"));
+    assert_eq!(v.draw(&mut canvas), vec![canvas.full()]);
+}
+
+#[test]
+fn bad_bounds_cover_the_canvas_and_unbalanced_clips_stay_in_their_area() {
+    let canvas = Canvas::new(100, 80, 1.0, Rgba::WHITE);
+    let nan = Rect {
+        x: f32::NAN,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    };
+    assert_eq!(canvas.to_pixels(nan), Some(canvas.full()));
+    let red = Rgba::new(1.0, 0.0, 0.0, 1.0);
+    let clip = Item::PushClip {
+        rect: Rect {
+            x: 50.0,
+            y: 50.0,
+            width: 20.0,
+            height: 20.0,
+        },
+        radii: Radii::default(),
+    };
+    let fill = Item::Fill {
+        rect: Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 80.0,
+        },
+        radii: Radii::default(),
+        color: red,
+    };
+    let areas = [
+        PixelRect {
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 20,
+        },
+        PixelRect {
+            x: 50,
+            y: 50,
+            width: 20,
+            height: 20,
+        },
+    ];
+    for items in [
+        vec![clip.clone(), fill.clone()],
+        vec![clip.clone(), Item::PushLayer { opacity: 1.0 }, fill.clone()],
+    ] {
+        let list = DisplayList {
+            items,
+            hits: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let mut c = Canvas::new(100, 80, 1.0, Rgba::WHITE);
+        c.redraw(&list, &areas);
+        assert_eq!(c.pixel(5, 5), [255, 255, 255, 255]);
+        assert_eq!(c.pixel(60, 60), [255, 0, 0, 255]);
+        assert_eq!(c.pixel(80, 75), [255, 255, 255, 255]);
+        let mut whole = Canvas::new(100, 80, 1.0, Rgba::WHITE);
+        whole.draw(&list);
+        assert_eq!(whole.pixel(60, 60), [255, 0, 0, 255]);
+        assert_eq!(whole.pixel(5, 5), [255, 255, 255, 255]);
+    }
+}
+
+fn changed(
+    css: &str,
+    build: impl FnOnce(&mut Document) -> Vec<NodeId>,
+    change: impl FnOnce(&mut View<SystemText>, &[NodeId]),
+) -> Vec<PixelRect> {
+    let (w, h) = (320, 220);
+    let mut doc = Document::new();
+    let nodes = build(&mut doc);
+    let mut stylist = Stylist::new(MediaEnv {
+        width: w as f32,
+        height: h as f32,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(css));
+    let mut v = View::new(doc, stylist, SystemText::new());
+    let mut canvas = Canvas::new(w, h, 1.0, Rgba::WHITE);
+    v.draw(&mut canvas);
+    change(&mut v, &nodes);
+    let areas = v.draw(&mut canvas);
+    assert!(
+        pixels(&canvas) == full(&v, w, h, 1.0),
+        "wrong pixels after {areas:?}"
+    );
+    areas
+}
+
+fn small(areas: &[PixelRect]) -> bool {
+    !areas.is_empty() && areas.iter().map(|a| a.width * a.height).sum::<usize>() < 320 * 220 / 2
+}
+
+#[test]
+fn glyphs_that_change_without_moving_and_ink_outside_the_advance_are_redrawn() {
+    let areas = changed(
+        ".m { font-family: monospace; font-size: 40px; margin: 40px }",
+        |d| {
+            let m = d.append(d.root(), Element::new("div").class("m"));
+            vec![d.append_text(m, "ab")]
+        },
+        |v, n| v.doc.set_text(n[0], "ba"),
+    );
+    assert!(small(&areas), "{areas:?}");
+    for (text, style) in [
+        ("Ž", "font-family: sans-serif"),
+        ("fjf", "font-family: serif; font-style: italic"),
+    ] {
+        let css = format!(
+            ".t {{ {style}; font-size: 56px; line-height: 20px; margin: 50px; color: #000 }} .t.on {{ color: #c00 }}"
+        );
+        let areas = changed(
+            &css,
+            |d| {
+                let t = d.append(d.root(), Element::new("div").class("t"));
+                d.append_text(t, text);
+                vec![t]
+            },
+            |v, n| toggle(&mut v.doc, n[0], "on"),
+        );
+        assert!(small(&areas), "{text}: {areas:?}");
+    }
+}
+
+#[test]
+fn an_opacity_change_redraws_the_whole_layer() {
+    let areas = changed(
+        ".l { opacity: .5; margin: 20px; width: 120px } .l.on { opacity: .8 } .b { height: 30px; background-color: #048 }",
+        |d| {
+            let l = d.append(d.root(), Element::new("div").class("l"));
+            d.append(l, Element::new("div").class("b"));
+            d.append(l, Element::new("div").class("b"));
+            vec![l]
+        },
+        |v, n| toggle(&mut v.doc, n[0], "on"),
+    );
+    assert!(small(&areas), "{areas:?}");
+}
+
+#[test]
+fn many_scattered_changes_are_all_redrawn_and_a_large_one_redraws_the_window() {
+    for count in [24, 80] {
+        let areas = changed(
+            ".g { display: flex; flex-wrap: wrap; gap: 14px; padding: 4px } .c { width: 4px; height: 4px; background-color: #ddd } .c.on { background-color: #900 }",
+            |d| {
+                let g = d.append(d.root(), Element::new("div").class("g"));
+                (0..count)
+                    .map(|_| d.append(g, Element::new("div").class("c")))
+                    .collect()
+            },
+            |v, n| {
+                for c in n {
+                    toggle(&mut v.doc, *c, "on");
+                }
+            },
+        );
+        assert!(areas.len() <= 16 && small(&areas), "{count}: {areas:?}");
+    }
+    let areas = changed(
+        ".big { width: 300px; height: 150px; background-color: #ddd } .big.on { background-color: #900 }",
+        |d| vec![d.append(d.root(), Element::new("div").class("big"))],
+        |v, n| toggle(&mut v.doc, n[0], "on"),
+    );
+    assert_eq!(
+        areas,
+        vec![PixelRect {
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 220
+        }]
+    );
+}
+
+#[test]
+fn a_page_with_no_background_clears_what_it_redraws_and_blends_nothing_twice() {
+    let css =
+        ".a { margin: 10px; width: 60px; height: 40px; background-color: rgba(0, 0, 200, .4) }
+        .s { margin: 10px; width: 60px; height: 40px; box-shadow: 0 4px 10px rgba(0, 0, 0, .5) }
+        .a.on { background-color: rgba(200, 0, 0, .3) }";
+    let areas = changed(
+        css,
+        |d| {
+            let a = d.append(d.root(), Element::new("div").class("a"));
+            d.append(d.root(), Element::new("div").class("s"));
+            let b = d.append(d.root(), Element::new("div").class("a"));
+            vec![a, b]
+        },
+        |v, n| {
+            toggle(&mut v.doc, n[0], "on");
+            v.doc.remove(n[1]).expect("remove");
+        },
+    );
+    assert!(small(&areas), "{areas:?}");
+}
+
+#[test]
+fn unshaped_text_that_changes_only_its_string_is_damaged() {
+    let text = |s: &str| DisplayList {
+        items: vec![Item::Text {
+            rect: Rect {
+                x: 10.0,
+                y: 10.0,
+                width: 40.0,
+                height: 16.0,
+            },
+            text: s.into(),
+            color: Rgba::new(0.0, 0.0, 0.0, 1.0),
+            font_size: 13.0,
+            font_weight: 400.0,
+            font_family: Vec::new(),
+        }],
+        hits: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let view = (320.0, 220.0);
+    let a = latticeui::damage::summarize(&text("ab"), view);
+    let b = latticeui::damage::summarize(&text("ba"), view);
+    assert!(!latticeui::damage::diff(&a, &b, view).is_empty());
+    assert!(latticeui::damage::diff(&a, &a, view).is_empty());
+}
+
+#[test]
+fn a_canvas_larger_than_the_viewport_is_kept_in_step_outside_it() {
+    let mut doc = Document::new();
+    let far = doc.append(doc.root(), Element::new("div").class("far"));
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 200.0,
+        height: 150.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(
+        ".far { margin-left: 250px; margin-top: 170px; width: 40px; height: 30px; background-color: #ccc } .far.on { background-color: #900 }",
+    ));
+    let mut v = View::new(doc, stylist, SystemText::new());
+    let mut canvas = Canvas::new(320, 220, 1.0, Rgba::WHITE);
+    v.draw(&mut canvas);
+    toggle(&mut v.doc, far, "on");
+    let areas = v.draw(&mut canvas);
+    assert!(!areas.is_empty());
+    assert!(pixels(&canvas) == full(&v, 320, 220, 1.0), "{areas:?}");
+}

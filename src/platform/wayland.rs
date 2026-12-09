@@ -1,6 +1,6 @@
 use super::xkb::{Keyboard, MAX_KEYMAP_BYTES};
 use super::{App, Button, Cursor, Event, KeyEvent, PlatformError, Reply, WindowOptions};
-use crate::raster::Canvas;
+use crate::raster::{Canvas, PixelRect};
 use crate::style::value::Rgba;
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::fs::{MemfdFlags, SealFlags};
@@ -46,6 +46,29 @@ struct Slot {
     width: i32,
     height: i32,
     busy: bool,
+    stale: Option<Vec<PixelRect>>,
+}
+
+const MAX_STALE_AREAS: usize = 32;
+
+fn plan_upload(
+    stale: &mut [Option<Vec<PixelRect>>],
+    index: usize,
+    areas: &[PixelRect],
+) -> Option<Vec<PixelRect>> {
+    for s in stale.iter_mut() {
+        if let Some(list) = s {
+            list.extend_from_slice(areas);
+            if list.len() > MAX_STALE_AREAS {
+                *s = None;
+            }
+        }
+    }
+    let upload = stale.get_mut(index)?.take();
+    if let Some(s) = stale.get_mut(index) {
+        *s = Some(Vec::new());
+    }
+    upload
 }
 
 struct Repeat {
@@ -235,6 +258,7 @@ impl State {
             width,
             height,
             busy: false,
+            stale: None,
         });
         Ok(Some(self.slots.len() - 1))
     }
@@ -256,13 +280,43 @@ impl State {
         let Some(index) = self.slot_for(bw, bh)? else {
             return Ok(());
         };
-        canvas.reset(bw as usize, bh as usize, scale, Rgba::WHITE);
-        app.draw(canvas);
-        canvas.write_argb8888(bytes);
+        canvas.ensure(bw as usize, bh as usize, scale, Rgba::WHITE);
+        let areas = app.draw(canvas);
+        if areas.is_empty() {
+            self.dirty = false;
+            return Ok(());
+        }
+        let mut stale: Vec<Option<Vec<PixelRect>>> =
+            self.slots.iter_mut().map(|s| s.stale.take()).collect();
+        let upload = plan_upload(&mut stale, index, &areas);
+        for (slot, st) in self.slots.iter_mut().zip(stale) {
+            slot.stale = st;
+        }
         let slot = &mut self.slots[index];
-        slot.file
-            .write_all_at(bytes, 0)
-            .map_err(|e| err("buffer write", e))?;
+        match upload {
+            Some(stale) => {
+                let stride = bw as usize * 4;
+                for a in stale {
+                    canvas.write_area_argb8888(a, bytes);
+                    let row = a.width.min(canvas.width.saturating_sub(a.x)) * 4;
+                    if row == 0 {
+                        continue;
+                    }
+                    for (i, chunk) in bytes.chunks(row).enumerate() {
+                        let at = (a.y + i) * stride + a.x * 4;
+                        slot.file
+                            .write_all_at(chunk, at as u64)
+                            .map_err(|e| err("buffer write", e))?;
+                    }
+                }
+            }
+            None => {
+                canvas.write_argb8888(bytes);
+                slot.file
+                    .write_all_at(bytes, 0)
+                    .map_err(|e| err("buffer write", e))?;
+            }
+        }
         slot.busy = true;
         self.surface.attach(Some(&slot.buffer), 0, 0);
         match (&self.viewport, fractional) {
@@ -272,7 +326,10 @@ impl State {
             }
             _ => self.surface.set_buffer_scale((bw / self.size.0).max(1)),
         }
-        self.surface.damage_buffer(0, 0, bw, bh);
+        for a in &areas {
+            self.surface
+                .damage_buffer(a.x as i32, a.y as i32, a.width as i32, a.height as i32);
+        }
         self.surface.frame(&self.qh, ());
         self.surface.commit();
         self.frame_pending = true;
@@ -910,5 +967,41 @@ mod tests {
         assert_eq!(integer_buffer_scale((MAX_LOGICAL, MAX_LOGICAL), 4), 1);
         assert_eq!(integer_buffer_scale((800, 600), 99), 4);
         assert_eq!(integer_buffer_scale((800, 600), -3), 1);
+    }
+
+    fn px(x: usize, y: usize) -> PixelRect {
+        PixelRect {
+            x,
+            y,
+            width: 4,
+            height: 4,
+        }
+    }
+
+    #[test]
+    fn a_buffer_gets_everything_that_changed_since_it_was_last_written() {
+        let mut stale: Vec<Option<Vec<PixelRect>>> = vec![None, None];
+        assert_eq!(plan_upload(&mut stale, 0, &[px(0, 0)]), None);
+        assert_eq!(plan_upload(&mut stale, 1, &[px(8, 8)]), None);
+        assert_eq!(
+            plan_upload(&mut stale, 0, &[px(16, 16)]),
+            Some(vec![px(8, 8), px(16, 16)])
+        );
+        assert_eq!(plan_upload(&mut stale, 1, &[]), Some(vec![px(16, 16)]));
+        assert_eq!(
+            plan_upload(&mut stale, 1, &[px(1, 1)]),
+            Some(vec![px(1, 1)])
+        );
+        assert_eq!(plan_upload(&mut stale, 5, &[px(1, 1)]), None);
+    }
+
+    #[test]
+    fn a_buffer_that_fell_too_far_behind_is_written_in_full() {
+        let mut stale: Vec<Option<Vec<PixelRect>>> = vec![Some(Vec::new()), Some(Vec::new())];
+        for i in 0..=MAX_STALE_AREAS {
+            plan_upload(&mut stale, 0, &[px(i, 0)]);
+        }
+        assert_eq!(plan_upload(&mut stale, 1, &[]), None);
+        assert_eq!(stale[1], Some(Vec::new()));
     }
 }

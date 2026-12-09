@@ -1,7 +1,8 @@
+use crate::damage::{Damage, Summary, diff, summarize};
 use crate::dom::{Document, NodeId, NodeRef, State};
 use crate::layout::TextMeasure;
 use crate::platform::{Button, Cursor, Event, Key, KeyEvent, Reply};
-use crate::raster::Canvas;
+use crate::raster::{Canvas, PixelRect};
 use crate::scroll::{Offsets, Scroller, bar_width};
 use crate::style::cascade::Stylist;
 use crate::{Frame, render_scrolled, rerender_scrolled};
@@ -41,6 +42,8 @@ pub struct View<M: TextMeasure> {
     queued: Vec<Action>,
     scroll: HashMap<NodeRef, (f32, f32)>,
     drag: Option<Drag>,
+    active: Vec<NodeRef>,
+    drawn: Option<(Summary, u64)>,
 }
 
 impl<M: TextMeasure> View<M> {
@@ -60,6 +63,8 @@ impl<M: TextMeasure> View<M> {
             queued: Vec::new(),
             scroll: HashMap::new(),
             drag: None,
+            active: Vec::new(),
+            drawn: None,
         }
     }
 
@@ -161,15 +166,20 @@ impl<M: TextMeasure> View<M> {
         let Some(h) = self.doc.handle(node) else {
             return false;
         };
-        let clamp = |v: f32, max: f32, on: bool| {
-            if on && v.is_finite() {
+        let now = self.scroll.get(&h).copied().unwrap_or(sc.offset);
+        let clamp = |v: f32, current: f32, max: f32, on: bool| {
+            if !on {
+                0.0
+            } else if v.is_finite() {
                 v.clamp(0.0, max)
             } else {
-                0.0
+                current
             }
         };
-        let now = self.scroll.get(&h).copied().unwrap_or(sc.offset);
-        let next = (clamp(x, sc.max.0, sc.axes.0), clamp(y, sc.max.1, sc.axes.1));
+        let next = (
+            clamp(x, now.0, sc.max.0, sc.axes.0),
+            clamp(y, now.1, sc.max.1, sc.axes.1),
+        );
         if next == now {
             return false;
         }
@@ -185,8 +195,28 @@ impl<M: TextMeasure> View<M> {
         self.scroll_to(node, now.0 + dx, now.1 + dy)
     }
 
+    fn containers(&self, start: Option<NodeId>) -> Vec<NodeId> {
+        let Some(frame) = &self.frame else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut at = start.filter(|n| self.doc.is_live(*n));
+        while let Some(n) = at {
+            if out.len() > self.doc.len() {
+                break;
+            }
+            out.push(n);
+            at = if frame.layout.get(n).is_some() {
+                frame.layout.containing_block(n)
+            } else {
+                self.doc.parent(n)
+            };
+        }
+        out
+    }
+
     fn scroll_chain(&mut self, start: Option<NodeId>, dx: f32, dy: f32) -> bool {
-        let mut chain = self.chain(start);
+        let mut chain = self.containers(start);
         if let Some(root) = self.frame.as_ref().map(|f| f.layout.root)
             && !chain.contains(&root)
         {
@@ -210,7 +240,7 @@ impl<M: TextMeasure> View<M> {
             return false;
         };
         let mut moved = false;
-        for n in self.chain(Some(node)).into_iter().skip(1) {
+        for n in self.containers(Some(node)).into_iter().skip(1) {
             let Some(sc) = self.scroller(n).copied() else {
                 continue;
             };
@@ -251,36 +281,63 @@ impl<M: TextMeasure> View<M> {
         if focused.is_some_and(|f| self.accepts_text(f)) {
             return false;
         }
-        let start = focused.or_else(|| self.pointer.and_then(|(x, y)| self.hit_test(x, y)));
-        let page = self
-            .chain(start)
+        let root = self.frame.as_ref().map(|f| f.layout.root);
+        let mut candidates: Vec<NodeId> = self
+            .containers(focused)
             .into_iter()
-            .find_map(|n| self.scroller(n))
-            .or_else(|| self.scrollers().first())
-            .map_or(self.viewport.1, |s| s.port.height);
-        let page = (page * 0.875).max(LINE_PX);
+            .filter(|n| Some(*n) != root)
+            .collect();
+        let under = self.pointer.and_then(|(x, y)| self.hit_test(x, y));
+        candidates.extend(
+            self.containers(under)
+                .into_iter()
+                .filter(|n| Some(*n) != root),
+        );
+        candidates.extend(root);
         let far = f32::MAX / 4.0;
-        let (dx, dy) = match key.key {
-            Key::Up => (0.0, -LINE_PX),
-            Key::Down => (0.0, LINE_PX),
-            Key::Left => (-LINE_PX, 0.0),
-            Key::Right => (LINE_PX, 0.0),
-            Key::PageUp => (0.0, -page),
-            Key::PageDown => (0.0, page),
-            Key::Space if key.modifiers.shift => (0.0, -page),
-            Key::Space => (0.0, page),
-            Key::Home => (0.0, -far),
-            Key::End => (0.0, far),
-            _ => return false,
-        };
-        self.scroll_chain(start, dx, dy)
+        let known = matches!(
+            key.key,
+            Key::Up
+                | Key::Down
+                | Key::Left
+                | Key::Right
+                | Key::PageUp
+                | Key::PageDown
+                | Key::Space
+                | Key::Home
+                | Key::End
+        );
+        if !known {
+            return false;
+        }
+        for n in candidates {
+            let Some(sc) = self.scroller(n).copied() else {
+                continue;
+            };
+            let page = (sc.port.height * 0.875).max(LINE_PX);
+            let (dx, dy) = match key.key {
+                Key::Up => (0.0, -LINE_PX),
+                Key::Down => (0.0, LINE_PX),
+                Key::Left => (-LINE_PX, 0.0),
+                Key::Right => (LINE_PX, 0.0),
+                Key::PageUp => (0.0, -page),
+                Key::Space if key.modifiers.shift => (0.0, -page),
+                Key::PageDown | Key::Space => (0.0, page),
+                Key::Home => (0.0, -far),
+                _ => (0.0, far),
+            };
+            if self.scroll_by(n, dx, dy) {
+                return true;
+            }
+        }
+        false
     }
 
     fn thumb_at(&self, x: f32, y: f32) -> Option<(NodeRef, bool, f32)> {
         let frame = self.frame.as_ref()?;
         let top = frame.display_list.hit_test(x, y);
-        let on_top =
-            |n: NodeId| top.is_some_and(|t| t == n || self.doc.ancestors(t).any(|a| a == n));
+        let above = self.containers(top);
+        let on_top = |n: NodeId| above.contains(&n);
         for sc in frame.layout.scrollers.iter().rev() {
             let Some(width) = frame
                 .styles
@@ -340,13 +397,36 @@ impl<M: TextMeasure> View<M> {
         }
     }
 
-    pub fn draw(&mut self, canvas: &mut Canvas) {
+    pub fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {
         if let Err(e) = self.update() {
             eprintln!("lattice: layout failed: {}", e.0);
         }
-        if let Some(frame) = &self.frame {
-            canvas.draw(&frame.display_list);
+        let Some(frame) = &self.frame else {
+            return Vec::new();
+        };
+        let scale = if canvas.scale > 0.0 {
+            canvas.scale
+        } else {
+            1.0
+        };
+        let area = (canvas.width as f32 / scale, canvas.height as f32 / scale);
+        let summary = summarize(&frame.display_list, area);
+        let damage = match &self.drawn {
+            Some((old, stamp)) if *stamp == canvas.stamp() => diff(old, &summary, area),
+            _ => Damage::Full,
+        };
+        let areas: Vec<PixelRect> = match damage {
+            Damage::Full => vec![canvas.full()],
+            Damage::Rects(rects) => rects
+                .into_iter()
+                .filter_map(|r| canvas.to_pixels(r))
+                .collect(),
+        };
+        if !areas.is_empty() {
+            canvas.redraw(&frame.display_list, &areas);
         }
+        self.drawn = Some((summary, canvas.stamp()));
+        areas
     }
 
     fn chain(&self, node: Option<NodeId>) -> Vec<NodeId> {
@@ -377,9 +457,54 @@ impl<M: TextMeasure> View<M> {
         true
     }
 
-    fn set_active(&mut self, node: Option<NodeId>, on: bool) {
+    fn set_active(&mut self, node: Option<NodeId>) {
+        self.clear_active();
         for n in self.chain(node) {
-            self.doc.set_state(n, State::ACTIVE, on);
+            self.doc.set_state(n, State::ACTIVE, true);
+            if let Some(h) = self.doc.handle(n) {
+                self.active.push(h);
+            }
+        }
+    }
+
+    fn clear_active(&mut self) {
+        for h in std::mem::take(&mut self.active) {
+            if let Some(n) = self.doc.resolve(h) {
+                self.doc.set_state(n, State::ACTIVE, false);
+            }
+        }
+    }
+
+    fn activates(&self, node: NodeId, key: &Key) -> bool {
+        let Some(el) = self.doc.element(node) else {
+            return false;
+        };
+        let kind = el
+            .get_attr("type")
+            .map(|t| t.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let role = el
+            .get_attr("role")
+            .map(|r| r.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let space = matches!(key, Key::Space);
+        match el.tag.as_str() {
+            "button" | "summary" => return true,
+            "a" if !space => return el.get_attr("href").is_some(),
+            "input" => {
+                return match kind.as_str() {
+                    "submit" | "button" | "reset" | "image" => true,
+                    "checkbox" | "radio" => space,
+                    _ => false,
+                };
+            }
+            _ => {}
+        }
+        match role.as_str() {
+            "button" | "tab" | "menuitem" | "menuitemcheckbox" | "menuitemradio" | "option" => true,
+            "link" => !space,
+            "checkbox" | "radio" | "switch" => space,
+            _ => false,
         }
     }
 
@@ -558,6 +683,7 @@ impl<M: TextMeasure> View<M> {
             }
             Event::PointerLeft => {
                 self.pointer = None;
+                self.drag = None;
                 reply.redraw = self.set_hover(None);
             }
             Event::PointerButton {
@@ -592,10 +718,8 @@ impl<M: TextMeasure> View<M> {
                     .pointer
                     .and_then(|(x, y)| self.hit_test(x, y))
                     .filter(|h| !self.inert(Some(*h)));
-                let pressed = self.pressed.and_then(|p| self.doc.resolve(p));
-                self.set_active(pressed, false);
                 self.pressed = hit.and_then(|h| self.doc.handle(h));
-                self.set_active(hit, true);
+                self.set_active(hit);
                 let target =
                     hit.and_then(|h| self.chain(Some(h)).into_iter().find(|n| self.focusable(*n)));
                 if self.focus(target, false) {
@@ -608,8 +732,8 @@ impl<M: TextMeasure> View<M> {
                 pressed: false,
             } => {
                 let hit = self.pointer.and_then(|(x, y)| self.hit_test(x, y));
+                self.clear_active();
                 if let Some(p) = self.pressed.take().and_then(|p| self.doc.resolve(p)) {
-                    self.set_active(Some(p), false);
                     let released = self.chain(hit);
                     if let Some(target) = self
                         .chain(Some(p))
@@ -633,12 +757,15 @@ impl<M: TextMeasure> View<M> {
                     }
                     actions.push(Action::FocusChanged(self.focused()));
                 } else if matches!(key.key, Key::Enter | Key::Space)
-                    && !key.repeat
+                    && !key.modifiers.ctrl
+                    && !key.modifiers.alt
                     && let Some(f) = self.focused()
-                    && !self.accepts_text(f)
+                    && self.activates(f, &key.key)
                     && !self.inert(Some(f))
                 {
-                    actions.push(Action::Click(f));
+                    if !key.repeat {
+                        actions.push(Action::Click(f));
+                    }
                 } else {
                     actions.push(Action::Key {
                         target: self.focused(),
@@ -649,8 +776,8 @@ impl<M: TextMeasure> View<M> {
             }
             Event::Focus(false) => {
                 self.drag = None;
-                let pressed = self.pressed.take().and_then(|p| self.doc.resolve(p));
-                self.set_active(pressed, false);
+                self.pressed = None;
+                self.clear_active();
                 reply.redraw = true;
             }
             Event::CloseRequested => actions.push(Action::CloseRequested),

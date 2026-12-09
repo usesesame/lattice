@@ -144,6 +144,12 @@ fn clean(v: f32, max: f32) -> f32 {
     }
 }
 
+fn fixed(styles: &StyleResult, node: NodeId) -> bool {
+    styles
+        .style(node)
+        .is_some_and(|s| s.layout.position == taffy::Position::Fixed)
+}
+
 pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offsets) {
     let n = layout.boxes.len();
     if layout.shift.len() != n {
@@ -163,6 +169,9 @@ pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offs
         let Some(parent) = layout.containing[node] else {
             continue;
         };
+        if fixed(styles, node) {
+            continue;
+        }
         let (cx, cy) = styles.style(node).map_or((false, false), clips);
         let give = (
             if cx { own.0 } else { far[node].0 },
@@ -231,11 +240,13 @@ pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offs
         .retain(|node, _| scrollers.iter().any(|s| s.node == *node));
     let mut next = vec![(0.0f32, 0.0f32); n];
     for &node in &layout.order {
-        let from = layout.containing[node].map_or((0.0, 0.0), |p| {
-            let (px, py) = next[p];
-            let (ox, oy) = applied.get(&p).copied().unwrap_or((0.0, 0.0));
-            (px - ox, py - oy)
-        });
+        let from = layout.containing[node]
+            .filter(|_| !fixed(styles, node))
+            .map_or((0.0, 0.0), |p| {
+                let (px, py) = next[p];
+                let (ox, oy) = applied.get(&p).copied().unwrap_or((0.0, 0.0));
+                (px - ox, py - oy)
+            });
         next[node] = from;
         let old = layout.shift[node];
         if let Some(b) = layout.boxes[node].as_mut() {

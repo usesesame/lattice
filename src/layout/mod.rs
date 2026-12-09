@@ -116,6 +116,10 @@ impl LayoutResult {
     pub fn get(&self, node: NodeId) -> Option<&LayoutBox> {
         self.boxes.get(node).and_then(|b| b.as_ref())
     }
+
+    pub fn containing_block(&self, node: NodeId) -> Option<NodeId> {
+        self.containing.get(node).copied().flatten()
+    }
 }
 
 #[derive(Debug)]

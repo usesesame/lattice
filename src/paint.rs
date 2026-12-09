@@ -358,7 +358,7 @@ fn z_of(s: &ComputedStyle, parent: &ComputedStyle) -> Option<i32> {
 }
 
 fn makes_context(s: &ComputedStyle, parent: &ComputedStyle) -> bool {
-    z_of(s, parent).is_some() || s.opacity < 1.0
+    z_of(s, parent).is_some() || s.opacity < 1.0 || s.layout.position == Position::Fixed
 }
 
 fn hides(o: Overflow) -> bool {
@@ -469,10 +469,10 @@ impl<'a> Painter<'a> {
             if cb.text.is_some() {
                 continue;
             }
-            let clips = if cs.layout.position == Position::Absolute {
-                abs.clone()
-            } else {
-                content.clone()
+            let clips = match cs.layout.position {
+                Position::Absolute => abs.clone(),
+                Position::Fixed => Clips::from([]),
+                _ => content.clone(),
             };
             let inner = with_clip(&clips, overflow_clip(cb, cs, self.layout.root));
             let inner_abs = if is_positioned(cs) {

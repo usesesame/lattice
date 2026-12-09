@@ -421,6 +421,7 @@ fn text_entry_follows_html_input_types_and_contenteditable_values() {
             d.root(),
             Element::new("div")
                 .attr("tabindex", "0")
+                .attr("role", "button")
                 .attr("contenteditable", "false"),
         );
         odd = d.append(d.root(), Element::new("input").attr("type", "foo"));

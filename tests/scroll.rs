@@ -19,6 +19,15 @@ const CSS: &str = "
 .red { scrollbar-color: rgb(255, 0, 0) rgb(0, 0, 255) }
 .cover { position: absolute; left: 0; top: 0; width: 400px; height: 300px }
 button { display: block; height: 30px; width: 100px }
+.pin { position: fixed; left: 300px; top: 40px; width: 50px; height: 20px }
+.low { top: 200px }
+.far { position: fixed; left: 0; top: 1000px; width: 10px; height: 10px }
+.pop { position: absolute; left: 250px; top: 0; width: 100px; height: 100px }
+.lid { position: absolute; left: 190px; top: 0; width: 10px; height: 100px }
+.wrap { padding: 10px }
+.top { position: relative; z-index: 10; height: 20px }
+.mid { position: absolute; left: 300px; top: 40px; width: 50px; height: 20px; z-index: 5 }
+.drop { position: absolute; left: 250px; top: 200px }
 ";
 
 fn view_with(css: &str, build: impl FnOnce(&mut Document)) -> View<FixedAdvance> {
@@ -112,7 +121,16 @@ fn offsets_stay_inside_the_scrollable_range_and_bad_deltas_do_nothing() {
         assert!(!send(&mut v, Event::Scroll { dx: bad, dy: bad }).0);
         assert_eq!(v.scroll_offset(boxed), (0.0, 20.0));
     }
-    assert!(!v.scroll_to(boxed, f32::NAN, f32::NAN) || v.scroll_offset(boxed) == (0.0, 0.0));
+    assert!(!v.scroll_to(boxed, f32::NAN, f32::NAN));
+    assert_eq!(v.scroll_offset(boxed), (0.0, 20.0));
+    assert!(v.scroll_to(boxed, f32::INFINITY, 10.0));
+    assert_eq!(v.scroll_offset(boxed), (0.0, 10.0));
+    assert!(!v.scroll_to(boxed, 0.0, f32::NEG_INFINITY));
+    assert_eq!(v.scroll_offset(boxed), (0.0, 10.0));
+    v.scroll_by(boxed, 0.0, f32::MAX);
+    assert_eq!(v.scroll_offset(boxed), (0.0, 20.0));
+    v.scroll_by(boxed, 0.0, -f32::MAX);
+    assert_eq!(v.scroll_offset(boxed), (0.0, 0.0));
 }
 
 #[test]
@@ -496,4 +514,172 @@ mod app {
         assert_eq!(rt.view().focused(), Some(find(&rt, "b1-9")));
         assert_eq!(rt.view().scroll_offset(one), (0.0, 200.0));
     }
+}
+
+#[test]
+fn fixed_boxes_ignore_every_scroll_offset_escape_clips_and_add_no_range() {
+    let (mut boxed, mut inside, mut outside) = (0, 0, 0);
+    let mut v = view_with(CSS, |d| {
+        let (b, _) = list(d, d.root(), "box", 10);
+        boxed = b;
+        inside = d.append(b, Element::new("div").class("pin"));
+        for _ in 0..20 {
+            d.append(d.root(), Element::new("div").class("item"));
+        }
+        outside = d.append(d.root(), Element::new("div").class("pin").class("low"));
+    });
+    let root = v.doc.root();
+    assert_eq!((top(&v, inside), top(&v, outside)), (40.0, 200.0));
+    assert!(wheel(&mut v, 50.0, 50.0, 50.0));
+    assert_eq!(v.scroll_offset(boxed), (0.0, 50.0));
+    assert!(wheel(&mut v, 380.0, 200.0, 100.0));
+    assert_eq!(v.scroll_offset(root), (0.0, 100.0));
+    assert_eq!((top(&v, inside), top(&v, outside)), (40.0, 200.0));
+    assert_eq!(v.hit_test(310.0, 50.0), Some(inside));
+    assert_eq!(v.hit_test(310.0, 210.0), Some(outside));
+
+    let mut far = 0;
+    let v = view_with(CSS, |d| {
+        far = d.append(d.root(), Element::new("div").class("far"));
+    });
+    assert!(v.scrollers().iter().all(|s| s.node != v.doc.root()));
+    assert_eq!(top(&v, far), 1000.0);
+}
+
+#[test]
+fn the_wheel_and_thumbs_follow_the_containing_block_chain_not_the_dom() {
+    let (mut boxed, mut pop) = (0, 0);
+    let mut v = view_with(CSS, |d| {
+        boxed = list(d, d.root(), "box", 10).0;
+        pop = d.append(boxed, Element::new("div").class("pop"));
+    });
+    assert!(!wheel(&mut v, 300.0, 50.0, 40.0));
+    assert_eq!(v.scroll_offset(boxed), (0.0, 0.0));
+    assert!(wheel(&mut v, 50.0, 50.0, 40.0));
+    assert_eq!(v.scroll_offset(boxed), (0.0, 40.0));
+
+    let mut v = view_with(CSS, |d| {
+        boxed = list(d, d.root(), "box", 10).0;
+        d.append(boxed, Element::new("div").class("lid"));
+    });
+    press(&mut v, 197.0, 10.0, true);
+    send(&mut v, Event::PointerMoved { x: 197.0, y: 80.0 });
+    press(&mut v, 197.0, 80.0, false);
+    assert_eq!(v.scroll_offset(boxed), (0.0, 0.0));
+}
+
+#[test]
+fn space_scrolls_a_focusable_scroller_and_a_held_space_on_a_button_does_nothing() {
+    let mut boxed = 0;
+    let mut v = view_with(CSS, |d| {
+        boxed = d.append(
+            d.root(),
+            Element::new("div").class("box").attr("tabindex", "0"),
+        );
+        for _ in 0..10 {
+            d.append(boxed, Element::new("div").class("item"));
+        }
+    });
+    v.focus(Some(boxed), true);
+    let (_, actions) = send(&mut v, Event::Key(key(Key::Space)));
+    let [Action::Key { event, .. }] = actions.as_slice() else {
+        panic!("{actions:?}");
+    };
+    assert!(v.default_key(event));
+    assert_eq!(v.scroll_offset(boxed), (0.0, 87.5));
+
+    let mut first = 0;
+    let mut v = view_with(CSS, |d| {
+        boxed = d.append(d.root(), Element::new("div").class("box"));
+        first = d.append(boxed, Element::new("button"));
+        for _ in 0..9 {
+            d.append(boxed, Element::new("button"));
+        }
+    });
+    v.focus(Some(first), true);
+    let mut held = key(Key::Space);
+    held.repeat = true;
+    assert_eq!(send(&mut v, Event::Key(held)).1, vec![]);
+    let mut enter = key(Key::Enter);
+    enter.repeat = true;
+    assert_eq!(send(&mut v, Event::Key(enter)).1, vec![]);
+    assert_eq!(v.scroll_offset(boxed), (0.0, 0.0));
+    assert_eq!(
+        send(&mut v, Event::Key(key(Key::Space))).1,
+        vec![Action::Click(first)]
+    );
+}
+
+#[test]
+fn scroll_keys_fall_back_from_focus_to_the_pointer_and_page_by_the_moved_scroller() {
+    let (mut lone, mut boxed) = (0, 0);
+    let mut v = view_with(CSS, |d| {
+        lone = d.append(d.root(), Element::new("button"));
+        boxed = list(d, d.root(), "box", 10).0;
+    });
+    v.focus(Some(lone), true);
+    send(&mut v, Event::PointerMoved { x: 50.0, y: 80.0 });
+    assert!(v.default_key(&key(Key::Down)));
+    assert_eq!(v.scroll_offset(boxed), (0.0, 40.0));
+    assert!(v.default_key(&key(Key::PageDown)));
+    assert_eq!(v.scroll_offset(boxed), (0.0, 127.5));
+    assert!(!v.default_key(&key(Key::Tab)));
+}
+
+#[test]
+fn a_drag_ends_when_the_pointer_leaves() {
+    let mut boxed = 0;
+    let mut v = view_with(CSS, |d| {
+        boxed = list(d, d.root(), "box", 10).0;
+    });
+    press(&mut v, 197.0, 10.0, true);
+    send(&mut v, Event::PointerLeft);
+    send(&mut v, Event::PointerMoved { x: 197.0, y: 80.0 });
+    assert_eq!(v.scroll_offset(boxed), (0.0, 0.0));
+}
+
+#[test]
+fn active_clears_on_release_after_the_pressed_node_is_removed() {
+    let (mut wrap, mut b) = (0, 0);
+    let mut v = view_with(CSS, |d| {
+        wrap = d.append(d.root(), Element::new("div").class("wrap"));
+        b = d.append(wrap, Element::new("button"));
+    });
+    press(&mut v, 20.0, 20.0, true);
+    assert!(v.doc.state(wrap).contains(State::ACTIVE));
+    v.doc.remove(b).expect("remove");
+    v.update().expect("layout");
+    press(&mut v, 20.0, 20.0, false);
+    assert!(!v.doc.state(wrap).contains(State::ACTIVE));
+    assert!(!v.doc.state(v.doc.root()).contains(State::ACTIVE));
+
+    let mut v = view_with(CSS, |d| {
+        wrap = d.append(d.root(), Element::new("div").class("wrap"));
+        b = d.append(wrap, Element::new("button"));
+    });
+    press(&mut v, 20.0, 20.0, true);
+    v.doc.remove(b).expect("remove");
+    send(&mut v, Event::Focus(false));
+    assert!(!v.doc.state(wrap).contains(State::ACTIVE));
+}
+
+#[test]
+fn a_fixed_box_stacks_its_children_and_focus_ignores_scrollers_it_escaped() {
+    let (mut child, mut mid) = (0, 0);
+    let v = view_with(CSS, |d| {
+        let pin = d.append(d.root(), Element::new("div").class("pin"));
+        child = d.append(pin, Element::new("div").class("top"));
+        mid = d.append(d.root(), Element::new("div").class("mid"));
+    });
+    assert_eq!(v.hit_test(310.0, 50.0), Some(mid));
+    assert_ne!(v.hit_test(310.0, 50.0), Some(child));
+
+    let (mut boxed, mut drop) = (0, 0);
+    let mut v = view_with(CSS, |d| {
+        boxed = list(d, d.root(), "box", 10).0;
+        drop = d.append(boxed, Element::new("button").class("drop"));
+    });
+    send(&mut v, Event::Key(key(Key::Tab)));
+    assert_eq!(v.focused(), Some(drop));
+    assert_eq!(v.scroll_offset(boxed), (0.0, 0.0));
 }

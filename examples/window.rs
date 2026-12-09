@@ -3,7 +3,7 @@ mod vault;
 
 use latticeui::css::sheet::{MediaEnv, Stylesheet};
 use latticeui::platform::{self, App, Event, Reply, WindowOptions};
-use latticeui::raster::Canvas;
+use latticeui::raster::{Canvas, PixelRect};
 use latticeui::style::cascade::Stylist;
 use latticeui::text::SystemText;
 use latticeui::ui::Runtime;
@@ -20,18 +20,23 @@ impl App for Timed {
         self.runtime.event(event)
     }
 
-    fn draw(&mut self, canvas: &mut Canvas) {
+    fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {
         let start = Instant::now();
-        self.runtime.draw(canvas);
+        let areas = self.runtime.draw(canvas);
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         self.frames += 1;
         self.slowest_ms = self.slowest_ms.max(ms);
         if std::env::var_os("LATTICE_FRAME_LOG").is_some() {
+            let pixels: usize = areas.iter().map(|a| a.width * a.height).sum();
             eprintln!(
-                "frame {} at {}x{}: {ms:.1} ms",
-                self.frames, canvas.width, canvas.height
+                "frame {} at {}x{}: {ms:.1} ms, {} areas, {pixels} pixels",
+                self.frames,
+                canvas.width,
+                canvas.height,
+                areas.len()
             );
         }
+        areas
     }
 }
 

@@ -1,0 +1,68 @@
+#[path = "shared/sesame.rs"]
+mod sesame;
+
+use latticeui::platform::{self, App, Event, Key, Reply, WindowOptions};
+use latticeui::raster::{Canvas, PixelRect};
+use latticeui::text::SystemText;
+use latticeui::ui::Runtime;
+use std::path::PathBuf;
+
+struct Window {
+    runtime: Runtime<sesame::Preview, SystemText>,
+}
+
+impl App for Window {
+    fn event(&mut self, event: &Event) -> Reply {
+        if let Event::Key(key) = event
+            && key.pressed
+            && key.modifiers.ctrl
+            && matches!(key.key, Key::Char('t' | 'T'))
+        {
+            self.runtime.program.dark = !self.runtime.program.dark;
+            sesame::apply_theme(&mut self.runtime);
+            return Reply {
+                redraw: true,
+                ..Reply::default()
+            };
+        }
+        self.runtime.event(event)
+    }
+
+    fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {
+        self.runtime.draw(canvas)
+    }
+}
+
+fn fail(message: String) -> ! {
+    eprintln!("{message}");
+    std::process::exit(1);
+}
+
+fn main() {
+    let dark = std::env::args().nth(1).as_deref() == Some("dark");
+    let Some(checkout) = std::env::var_os("SESAME_UI").map(PathBuf::from) else {
+        fail("set SESAME_UI to a Sesame desktop checkout".into());
+    };
+    let loaded = sesame::load(&checkout, &sesame::font_dir()).unwrap_or_else(|e| fail(e));
+    for w in &loaded.warnings {
+        eprintln!("warning: {w}");
+    }
+    let (width, height) = (1180, 760);
+    let stylist = sesame::stylist(loaded.sheet, width as f32, height as f32, dark);
+    let mut window = Window {
+        runtime: Runtime::new(sesame::Preview::new(dark), stylist, loaded.text),
+    };
+    sesame::start(&mut window.runtime);
+    for w in window.runtime.warnings() {
+        eprintln!("warning: {w}");
+    }
+    let options = WindowOptions {
+        title: "Sesame preview".into(),
+        app_id: "dev.lattice.sesame-preview".into(),
+        width,
+        height,
+    };
+    if let Err(e) = platform::run(options, &mut window) {
+        fail(format!("window failed: {e}"));
+    }
+}

@@ -1,5 +1,6 @@
 use crate::layout::Rect;
 use crate::paint::{DisplayList, Item, Radii};
+use crate::raster::Canvas;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 const MAX_RECTS: usize = 16;
@@ -166,7 +167,7 @@ fn grow(r: Rect, by: f32) -> Rect {
     }
 }
 
-fn reach(item: &Item) -> Option<Rect> {
+fn reach(item: &Item, canvas: &mut Canvas) -> Option<Rect> {
     match item {
         Item::Fill { rect, .. }
         | Item::LinearGradient { rect, .. }
@@ -183,25 +184,10 @@ fn reach(item: &Item) -> Option<Rect> {
         } else {
             grow(*rect, 1.5 * blur.max(0.0) + 2.0)
         }),
-        Item::Glyphs { x, y, runs, .. } => {
-            let mut out: Option<Rect> = None;
-            for run in runs {
-                let s = run.size.max(0.0);
-                for g in &run.glyphs {
-                    let r = Rect {
-                        x: x + g.x - s,
-                        y: y + g.y - 1.6 * s,
-                        width: 3.0 * s,
-                        height: 2.4 * s,
-                    };
-                    out = Some(match out {
-                        Some(o) => union(o, r),
-                        None => r,
-                    });
-                }
-            }
-            out
-        }
+        Item::Glyphs { x, y, runs, .. } => runs
+            .iter()
+            .filter_map(|run| canvas.glyph_ink(*x, *y, run))
+            .reduce(union),
         Item::PushClip { rect, .. } => Some(*rect),
         Item::PopClip | Item::PushLayer { .. } | Item::PopLayer => None,
     }
@@ -241,38 +227,65 @@ fn area(r: Rect) -> f32 {
     r.width * r.height
 }
 
-pub fn summarize(list: &DisplayList, viewport: (f32, f32)) -> Summary {
+fn mix(a: u64, b: u64) -> u64 {
+    let mut h = DefaultHasher::new();
+    a.hash(&mut h);
+    b.hash(&mut h);
+    h.finish()
+}
+
+pub fn area_of(canvas: &Canvas) -> (f32, f32) {
+    let s = if canvas.scale.is_finite() && canvas.scale > 0.0 {
+        canvas.scale
+    } else {
+        1.0
+    };
+    (canvas.width as f32 / s, canvas.height as f32 / s)
+}
+
+pub fn summarize(list: &DisplayList, canvas: &mut Canvas) -> Summary {
+    let viewport = area_of(canvas);
     let screen = Rect {
         x: 0.0,
         y: 0.0,
         width: viewport.0,
         height: viewport.1,
     };
+    let mut context: Vec<u64> = vec![0];
     let mut clips: Vec<Option<Rect>> = vec![Some(screen)];
     let mut layers: Vec<usize> = Vec::new();
     let mut entries: Vec<Entry> = Vec::with_capacity(list.items.len());
     for item in &list.items {
         let clip = clips.last().copied().flatten();
-        let visible = match reach(item) {
+        let visible = match reach(item, canvas) {
             Some(r) if finite(r) => clip.and_then(|c| intersect(c, r)),
             Some(_) => clip,
             None => None,
         };
         let at = entries.len();
+        let own = hash_item(item);
+        let around = *context.last().unwrap_or(&0);
         entries.push(Entry {
-            hash: hash_item(item),
+            hash: mix(own, around),
             bounds: visible,
         });
         match item {
-            Item::PushClip { .. } => clips.push(visible),
+            Item::PushClip { .. } => {
+                clips.push(visible);
+                context.push(mix(around, own));
+            }
             Item::PopClip => {
                 if clips.len() > 1 {
                     clips.pop();
+                    context.pop();
                 }
             }
-            Item::PushLayer { .. } => layers.push(at),
-            Item::PopLayer => {
-                layers.pop();
+            Item::PushLayer { .. } => {
+                layers.push(at);
+                context.push(mix(around, own));
+            }
+            Item::PopLayer if layers.pop().is_some() => {
+                context.pop();
             }
             _ => {}
         }

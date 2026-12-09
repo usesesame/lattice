@@ -149,7 +149,7 @@ fn main() {
             })))
     };
     let mut app_doc = Document::new();
-    let mut tree = latticeui::ui::Tree::new(app_doc.root());
+    let mut tree = latticeui::ui::Tree::new(&app_doc, app_doc.root());
     let t = Instant::now();
     tree.patch(&mut app_doc, build(0));
     let first_patch = t.elapsed();

@@ -215,6 +215,13 @@ impl<M: TextMeasure> View<M> {
         out
     }
 
+    fn fixed(&self, node: NodeId) -> bool {
+        self.frame
+            .as_ref()
+            .and_then(|f| f.styles.style(node))
+            .is_some_and(|s| s.layout.position == taffy::Position::Fixed)
+    }
+
     fn scroll_chain(&mut self, start: Option<NodeId>, dx: f32, dy: f32) -> bool {
         let mut chain = self.containers(start);
         if let Some(root) = self.frame.as_ref().map(|f| f.layout.root)
@@ -240,7 +247,10 @@ impl<M: TextMeasure> View<M> {
             return false;
         };
         let mut moved = false;
-        for n in self.containers(Some(node)).into_iter().skip(1) {
+        let chain = self.containers(Some(node));
+        let pinned = chain.iter().position(|n| self.fixed(*n));
+        let reach = pinned.map_or(chain.len(), |i| i + 1);
+        for &n in chain.iter().take(reach).skip(1) {
             let Some(sc) = self.scroller(n).copied() else {
                 continue;
             };
@@ -404,13 +414,8 @@ impl<M: TextMeasure> View<M> {
         let Some(frame) = &self.frame else {
             return Vec::new();
         };
-        let scale = if canvas.scale > 0.0 {
-            canvas.scale
-        } else {
-            1.0
-        };
-        let area = (canvas.width as f32 / scale, canvas.height as f32 / scale);
-        let summary = summarize(&frame.display_list, area);
+        let area = crate::damage::area_of(canvas);
+        let summary = summarize(&frame.display_list, canvas);
         let damage = match &self.drawn {
             Some((old, stamp)) if *stamp == canvas.stamp() => diff(old, &summary, area),
             _ => Damage::Full,
@@ -490,7 +495,7 @@ impl<M: TextMeasure> View<M> {
         let space = matches!(key, Key::Space);
         match el.tag.as_str() {
             "button" | "summary" => return true,
-            "a" if !space => return el.get_attr("href").is_some(),
+            "a" if !space && el.get_attr("href").is_some() => return true,
             "input" => {
                 return match kind.as_str() {
                     "submit" | "button" | "reset" | "image" => true,

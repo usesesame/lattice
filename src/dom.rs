@@ -401,14 +401,15 @@ impl Document {
         let name = name.to_ascii_lowercase();
         let at = el.attrs.iter().position(|(n, _)| *n == name);
         match (at, value) {
-            (Some(i), Some(v)) if el.attrs[i].1 == v => {}
+            (Some(i), Some(v)) if el.attrs[i].1 == v => return,
             (Some(i), Some(v)) => el.attrs[i].1 = v.to_string(),
             (None, Some(v)) => el.attrs.push((name, v.to_string())),
             (Some(i), None) => {
                 el.attrs.remove(i);
             }
-            (None, None) => {}
+            (None, None) => return,
         }
+        self.revision += 1;
     }
 
     pub fn set_attrs(&mut self, id: NodeId, attrs: &[(String, String)]) {
@@ -519,8 +520,9 @@ impl Document {
     }
 
     pub fn set_state(&mut self, id: NodeId, state: State, on: bool) {
-        if self.is_live(id) {
+        if self.is_live(id) && self.nodes[id].state.contains(state) != on {
             self.nodes[id].state.set(state, on);
+            self.revision += 1;
         }
     }
 

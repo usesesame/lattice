@@ -165,16 +165,16 @@ struct Mounted {
 }
 
 pub struct Tree<Msg> {
-    container: NodeId,
+    container: Option<NodeRef>,
     mounted: Vec<Mounted>,
     handlers: HashMap<NodeRef, Handlers<Msg>>,
     warnings: Vec<String>,
 }
 
 impl<Msg: 'static> Tree<Msg> {
-    pub fn new(container: NodeId) -> Self {
+    pub fn new(doc: &Document, container: NodeId) -> Self {
         Tree {
-            container,
+            container: doc.handle(container),
             mounted: Vec::new(),
             handlers: HashMap::new(),
             warnings: Vec::new(),
@@ -192,14 +192,14 @@ impl<Msg: 'static> Tree<Msg> {
     pub fn patch(&mut self, doc: &mut Document, root: El<Msg>) {
         self.handlers.clear();
         self.warnings.clear();
-        if !doc.is_live(self.container) {
+        let Some(container) = self.container.and_then(|h| doc.resolve(h)) else {
             self.warnings
                 .push("the app tree's container was removed, so nothing was built".into());
             self.mounted.clear();
             return;
-        }
+        };
         let old = std::mem::take(&mut self.mounted);
-        self.mounted = self.patch_children(doc, self.container, old, vec![Child::Element(root)]);
+        self.mounted = self.patch_children(doc, container, old, vec![Child::Element(root)]);
     }
 
     fn patch_children(
@@ -432,7 +432,7 @@ pub struct Runtime<P: Program, M: TextMeasure> {
 impl<P: Program, M: TextMeasure> Runtime<P, M> {
     pub fn new(program: P, stylist: Stylist, measure: M) -> Self {
         let doc = Document::new();
-        let mut tree = Tree::new(doc.root());
+        let mut tree = Tree::new(&doc, doc.root());
         let mut view = View::new(doc, stylist, measure);
         tree.patch(&mut view.doc, program.view());
         Runtime {

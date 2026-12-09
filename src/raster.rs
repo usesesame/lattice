@@ -12,8 +12,9 @@ pub struct Canvas {
     pub height: usize,
     pub scale: f32,
     data: Vec<Px>,
-    layers: Vec<(Vec<Px>, f32)>,
+    layers: Vec<Layer>,
     clips: Vec<Clip>,
+    clip_floor: usize,
     pub skipped_text: usize,
     pub glyphs: GlyphCache,
     background: Rgba,
@@ -32,6 +33,16 @@ pub struct PixelRect {
     pub y: usize,
     pub width: usize,
     pub height: usize,
+}
+
+struct Layer {
+    below: Vec<Px>,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    opacity: f32,
+    clip_depth: usize,
 }
 
 struct Clip {
@@ -156,6 +167,7 @@ impl Canvas {
             data: vec![premul(background, 1.0); width * height],
             layers: Vec::new(),
             clips: Vec::new(),
+            clip_floor: 0,
             skipped_text: 0,
             glyphs: GlyphCache::default(),
             background,
@@ -225,6 +237,7 @@ impl Canvas {
                 y1,
                 mask: None,
             });
+            self.clip_floor = self.clips.len();
             for item in &list.items {
                 self.draw_item(item);
             }
@@ -322,6 +335,7 @@ impl Canvas {
             self.draw_item(&Item::PopLayer);
         }
         self.clips.clear();
+        self.clip_floor = 0;
     }
 
     fn draw_item(&mut self, item: &Item) {
@@ -480,45 +494,107 @@ impl Canvas {
                 });
             }
             Item::PopClip => {
-                self.clips.pop();
+                let floor = self
+                    .layers
+                    .last()
+                    .map_or(self.clip_floor, |l| l.clip_depth.max(self.clip_floor));
+                if self.clips.len() > floor {
+                    self.clips.pop();
+                }
             }
             Item::PushLayer { opacity } => {
-                let fresh = vec![Px::default(); self.width * self.height];
-                let below = std::mem::replace(&mut self.data, fresh);
-                self.layers.push((below, *opacity));
+                let (x0, y0, x1, y1) = self
+                    .clips
+                    .last()
+                    .map_or((0, 0, self.width, self.height), |c| {
+                        (c.x0, c.y0, c.x1, c.y1)
+                    });
+                let (x1, y1) = (x1.min(self.width).max(x0), y1.min(self.height).max(y0));
+                let mut below = Vec::with_capacity((x1 - x0) * (y1 - y0));
+                for y in y0..y1 {
+                    let row = &mut self.data[y * self.width + x0..y * self.width + x1];
+                    below.extend_from_slice(row);
+                    row.fill(Px::default());
+                }
+                self.layers.push(Layer {
+                    below,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    opacity: *opacity,
+                    clip_depth: self.clips.len(),
+                });
             }
             Item::PopLayer => {
-                if let Some((mut below, opacity)) = self.layers.pop() {
-                    for (d, l) in below.iter_mut().zip(self.data.iter()) {
-                        let mut src = *l;
-                        src.0.iter_mut().for_each(|v| *v *= opacity);
-                        over(d, src);
+                if let Some(layer) = self.layers.pop() {
+                    let w = layer.x1 - layer.x0;
+                    for y in layer.y0..layer.y1 {
+                        let row =
+                            &mut self.data[y * self.width + layer.x0..y * self.width + layer.x1];
+                        let saved = &layer.below[(y - layer.y0) * w..(y - layer.y0 + 1) * w];
+                        for (d, b) in row.iter_mut().zip(saved) {
+                            let mut src = *d;
+                            src.0.iter_mut().for_each(|v| *v *= layer.opacity);
+                            *d = *b;
+                            over(d, src);
+                        }
                     }
-                    self.data = below;
                 }
             }
         }
     }
 
-    fn draw_run(&mut self, ox: f32, oy: f32, color: Rgba, run: &GlyphRun) {
+    pub fn glyph_ink(&mut self, ox: f32, oy: f32, run: &GlyphRun) -> Option<Rect> {
         let s = self.scale;
-        let ppem = run.size * s;
+        if !(s.is_finite() && s > 0.0) {
+            return None;
+        }
+        let mut ink: Option<(f32, f32, f32, f32)> = None;
         for g in &run.glyphs {
-            let gx = (ox + g.x) * s;
-            let gy = (oy + g.y) * s;
-            if !gx.is_finite() || !gy.is_finite() || gx.abs() > 1.0e7 || gy.abs() > 1.0e7 {
-                continue;
-            }
-            let base_x = gx.floor();
-            let step = ((gx - base_x) * SUBPIXEL_STEPS)
-                .floor()
-                .clamp(0.0, SUBPIXEL_STEPS - 1.0) as u8;
-            let base_y = gy.round();
-            let Some(mask) = self.glyphs.mask(run, g.id, ppem, step) else {
+            let Some((x0, y0, mask)) = self.place_glyph(ox, oy, run, g) else {
                 continue;
             };
-            let x0 = base_x + mask.left as f32;
-            let y0 = base_y + mask.top as f32;
+            let r = (x0, y0, x0 + mask.width as f32, y0 + mask.height as f32);
+            ink = Some(ink.map_or(r, |i| {
+                (i.0.min(r.0), i.1.min(r.1), i.2.max(r.2), i.3.max(r.3))
+            }));
+        }
+        ink.map(|(x0, y0, x1, y1)| Rect {
+            x: x0 / s,
+            y: y0 / s,
+            width: (x1 - x0) / s,
+            height: (y1 - y0) / s,
+        })
+    }
+
+    fn place_glyph(
+        &mut self,
+        ox: f32,
+        oy: f32,
+        run: &GlyphRun,
+        g: &crate::text::PlacedGlyph,
+    ) -> Option<(f32, f32, std::rc::Rc<crate::glyph::GlyphMask>)> {
+        let s = self.scale;
+        let gx = (ox + g.x) * s;
+        let gy = (oy + g.y) * s;
+        if !gx.is_finite() || !gy.is_finite() || gx.abs() > 1.0e7 || gy.abs() > 1.0e7 {
+            return None;
+        }
+        let base_x = gx.floor();
+        let step = ((gx - base_x) * SUBPIXEL_STEPS)
+            .floor()
+            .clamp(0.0, SUBPIXEL_STEPS - 1.0) as u8;
+        let base_y = gy.round();
+        let mask = self.glyphs.mask(run, g.id, run.size * s, step)?;
+        Some((base_x + mask.left as f32, base_y + mask.top as f32, mask))
+    }
+
+    fn draw_run(&mut self, ox: f32, oy: f32, color: Rgba, run: &GlyphRun) {
+        for g in &run.glyphs {
+            let Some((x0, y0, mask)) = self.place_glyph(ox, oy, run, g) else {
+                continue;
+            };
             let bounds = (x0, y0, x0 + mask.width as f32, y0 + mask.height as f32);
             self.for_each(bounds, None, |px, py| {
                 let ix = (px - x0).floor();

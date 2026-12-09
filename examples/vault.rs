@@ -16,7 +16,7 @@ fn main() {
     let mut text = SystemText::new();
     vault::load_fonts(&mut text);
     let mut doc = Document::new();
-    Tree::new(doc.root()).patch(&mut doc, vault::Vault::default().view());
+    Tree::new(&doc, doc.root()).patch(&mut doc, vault::Vault::default().view());
     if let Some(card) = doc
         .descendants(doc.root())
         .into_iter()

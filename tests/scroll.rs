@@ -683,3 +683,53 @@ fn a_fixed_box_stacks_its_children_and_focus_ignores_scrollers_it_escaped() {
     assert_eq!(v.focused(), Some(drop));
     assert_eq!(v.scroll_offset(boxed), (0.0, 0.0));
 }
+
+#[test]
+fn focusing_inside_a_fixed_panel_scrolls_only_scrollers_inside_it() {
+    let (mut deep, mut panel_list) = (0, 0);
+    let mut v = view_with(
+        &format!(
+            "{CSS} .tall {{ height: 2000px }} .side {{ position: fixed; left: 0; top: 0; width: 120px; height: 600px }} .gap {{ height: 400px }}"
+        ),
+        |d| {
+            d.append(d.root(), Element::new("div").class("tall"));
+            let side = d.append(d.root(), Element::new("div").class("side"));
+            d.append(side, Element::new("div").class("gap"));
+            deep = d.append(side, Element::new("button"));
+            panel_list = d.append(side, Element::new("div").class("box"));
+            for _ in 0..6 {
+                d.append(panel_list, Element::new("div").class("item"));
+            }
+            d.append(panel_list, Element::new("button"));
+        },
+    );
+    let root = v.doc.root();
+    assert!(v.scrollers().iter().any(|s| s.node == root));
+    v.scroll_into_view(deep);
+    assert_eq!(v.scroll_offset(root), (0.0, 0.0));
+    let last = *v.doc.children(panel_list).last().expect("button");
+    assert!(v.scroll_into_view(last));
+    assert_eq!(v.scroll_offset(root), (0.0, 0.0));
+    assert_eq!(v.scroll_offset(panel_list), (0.0, 110.0));
+}
+
+#[test]
+fn a_fixed_scroller_scrolls_its_own_content_into_view() {
+    let (mut panel, mut last) = (0, 0);
+    let mut v = view_with(
+        &format!(
+            "{CSS} .tall {{ height: 2000px }} .side {{ position: fixed; left: 0; top: 0; width: 120px; height: 100px; overflow-y: auto }}"
+        ),
+        |d| {
+            d.append(d.root(), Element::new("div").class("tall"));
+            panel = d.append(d.root(), Element::new("div").class("side"));
+            for _ in 0..6 {
+                d.append(panel, Element::new("div").class("item"));
+            }
+            last = d.append(panel, Element::new("button"));
+        },
+    );
+    assert!(v.scroll_into_view(last));
+    assert_eq!(v.scroll_offset(panel), (0.0, 110.0));
+    assert_eq!(v.scroll_offset(v.doc.root()), (0.0, 0.0));
+}

@@ -295,7 +295,7 @@ fn a_program_can_refuse_to_close() {
 
 fn patched(a: El<()>, b: El<()>) -> (Document, Tree<()>) {
     let mut doc = Document::new();
-    let mut tree = Tree::new(doc.root());
+    let mut tree = Tree::new(&doc, doc.root());
     tree.patch(&mut doc, a);
     tree.patch(&mut doc, b);
     (doc, tree)
@@ -303,7 +303,7 @@ fn patched(a: El<()>, b: El<()>) -> (Document, Tree<()>) {
 
 fn fresh(b: El<()>) -> Document {
     let mut doc = Document::new();
-    Tree::new(doc.root()).patch(&mut doc, b);
+    Tree::new(&doc, doc.root()).patch(&mut doc, b);
     doc
 }
 
@@ -326,7 +326,7 @@ fn a_duplicate_key_gets_its_own_node_and_a_warning() {
 #[test]
 fn a_changed_tag_or_kind_replaces_the_node() {
     let mut doc = Document::new();
-    let mut tree: Tree<()> = Tree::new(doc.root());
+    let mut tree: Tree<()> = Tree::new(&doc, doc.root());
     tree.patch(
         &mut doc,
         el("div")
@@ -431,7 +431,7 @@ fn all_handles(doc: &Document) -> Vec<latticeui::dom::NodeRef> {
 fn any_patch_gives_the_same_document_as_a_fresh_build() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut doc = Document::new();
-    let mut tree = Tree::new(doc.root());
+    let mut tree = Tree::new(&doc, doc.root());
     let mut slots_seen = 0;
     for round in 0..400 {
         let seed = rng.next();
@@ -475,7 +475,7 @@ fn any_patch_gives_the_same_document_as_a_fresh_build() {
 #[test]
 fn a_keyed_child_survives_a_patch_that_moves_it_and_changes_its_attributes() {
     let mut doc = Document::new();
-    let mut tree: Tree<()> = Tree::new(doc.root());
+    let mut tree: Tree<()> = Tree::new(&doc, doc.root());
     tree.patch(
         &mut doc,
         el("ul")
@@ -503,7 +503,7 @@ fn a_keyed_child_survives_a_patch_that_moves_it_and_changes_its_attributes() {
 #[test]
 fn a_node_removed_behind_the_trees_back_comes_back_and_a_stranger_is_swept() {
     let mut doc = Document::new();
-    let mut tree: Tree<()> = Tree::new(doc.root());
+    let mut tree: Tree<()> = Tree::new(&doc, doc.root());
     let view = || el("ul").children((0..3).map(|i| el("li").key(i).child(text("x"))));
     tree.patch(&mut doc, view());
     let ul = doc.children(doc.root())[0];
@@ -530,7 +530,7 @@ fn a_patch_that_changes_nothing_keeps_the_revision() {
             .child(text("hi"))
     };
     let mut doc = Document::new();
-    let mut tree: Tree<()> = Tree::new(doc.root());
+    let mut tree: Tree<()> = Tree::new(&doc, doc.root());
     tree.patch(&mut doc, build());
     let r = doc.revision();
     tree.patch(&mut doc, build());
@@ -548,7 +548,7 @@ fn a_duplicate_key_leaves_its_unkeyed_siblings_alone() {
             .child(el("input").id("plain"))
     };
     let mut doc = Document::new();
-    let mut tree: Tree<()> = Tree::new(doc.root());
+    let mut tree: Tree<()> = Tree::new(&doc, doc.root());
     tree.patch(&mut doc, build());
     let d = doc.children(doc.root())[0];
     let before = doc.children(d).to_vec();
@@ -560,7 +560,7 @@ fn a_duplicate_key_leaves_its_unkeyed_siblings_alone() {
 fn clearing_or_reversing_a_long_list_grows_linearly() {
     let time = |n: usize, reverse: bool| {
         let mut doc = Document::new();
-        let mut tree: Tree<()> = Tree::new(doc.root());
+        let mut tree: Tree<()> = Tree::new(&doc, doc.root());
         tree.patch(&mut doc, el("ul").children((0..n).map(|i| el("li").key(i))));
         let next = if reverse {
             el("ul").children((0..n).rev().map(|i| el("li").key(i)))
@@ -588,4 +588,19 @@ fn focusing_a_missing_id_keeps_the_current_focus() {
     rt.program.focus_after = Some("nope".into());
     rt.apply(vec![Action::Click(first)]);
     assert_eq!(rt.view().focused(), Some(first));
+}
+
+#[test]
+fn a_tree_never_builds_into_a_node_that_took_its_containers_slot() {
+    let mut doc = Document::new();
+    let host = doc.append(doc.root(), latticeui::dom::Element::new("div"));
+    let mut tree: Tree<()> = Tree::new(&doc, host);
+    tree.patch(&mut doc, el("p").text("app"));
+    doc.remove(host).expect("remove");
+    let stranger = doc.append(doc.root(), latticeui::dom::Element::new("section"));
+    assert_eq!(stranger, host);
+    let own = doc.append_text(stranger, "not the app's");
+    tree.patch(&mut doc, el("p").text("app"));
+    assert_eq!(doc.children(stranger), &[own][..]);
+    assert_eq!(tree.warnings().len(), 1);
 }

@@ -479,8 +479,9 @@ fn unshaped_text_that_changes_only_its_string_is_damaged() {
         warnings: Vec::new(),
     };
     let view = (320.0, 220.0);
-    let a = latticeui::damage::summarize(&text("ab"), view);
-    let b = latticeui::damage::summarize(&text("ba"), view);
+    let mut canvas = Canvas::new(320, 220, 1.0, Rgba::WHITE);
+    let a = latticeui::damage::summarize(&text("ab"), &mut canvas);
+    let b = latticeui::damage::summarize(&text("ba"), &mut canvas);
     assert!(!latticeui::damage::diff(&a, &b, view).is_empty());
     assert!(latticeui::damage::diff(&a, &a, view).is_empty());
 }
@@ -504,4 +505,204 @@ fn a_canvas_larger_than_the_viewport_is_kept_in_step_outside_it() {
     let areas = v.draw(&mut canvas);
     assert!(!areas.is_empty());
     assert!(pixels(&canvas) == full(&v, 320, 220, 1.0), "{areas:?}");
+}
+
+fn list(items: Vec<Item>) -> DisplayList {
+    DisplayList {
+        items,
+        hits: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
+fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+fn fill(r: Rect, color: Rgba) -> Item {
+    Item::Fill {
+        rect: r,
+        radii: Radii::default(),
+        color,
+    }
+}
+
+fn partial_after(
+    old: &DisplayList,
+    new: &DisplayList,
+    w: usize,
+    h: usize,
+) -> (Canvas, Vec<PixelRect>) {
+    let mut canvas = Canvas::new(w, h, 1.0, Rgba::WHITE);
+    canvas.redraw(old, &[canvas.full()]);
+    let view = (w as f32, h as f32);
+    let before = latticeui::damage::summarize(old, &mut canvas);
+    let after = latticeui::damage::summarize(new, &mut canvas);
+    let areas: Vec<PixelRect> = match latticeui::damage::diff(&before, &after, view) {
+        latticeui::damage::Damage::Full => vec![canvas.full()],
+        latticeui::damage::Damage::Rects(r) => {
+            r.into_iter().filter_map(|r| canvas.to_pixels(r)).collect()
+        }
+    };
+    canvas.redraw(new, &areas);
+    (canvas, areas)
+}
+
+fn whole(list: &DisplayList, w: usize, h: usize) -> Vec<u8> {
+    let mut c = Canvas::new(w, h, 1.0, Rgba::WHITE);
+    c.draw(list);
+    pixels(&c)
+}
+
+#[test]
+fn an_item_whose_surrounding_clip_or_layer_changed_is_redrawn_at_the_same_index() {
+    let clip = Item::PushClip {
+        rect: rect(20.0, 20.0, 100.0, 100.0),
+        radii: Radii([30.0; 4]),
+    };
+    let red = Rgba::new(1.0, 0.0, 0.0, 1.0);
+    let f = fill(rect(20.0, 20.0, 100.0, 100.0), red);
+    let dot = |x: f32, c: Rgba| fill(rect(x, 150.0, 4.0, 4.0), c);
+    let green = Rgba::new(0.0, 0.6, 0.0, 1.0);
+    let blue = Rgba::new(0.0, 0.0, 1.0, 1.0);
+    let old = list(vec![
+        clip.clone(),
+        dot(200.0, blue),
+        f.clone(),
+        Item::PopClip,
+        dot(250.0, blue),
+    ]);
+    let new = list(vec![
+        clip,
+        Item::PopClip,
+        f.clone(),
+        dot(250.0, green),
+        dot(260.0, green),
+    ]);
+    let (canvas, areas) = partial_after(&old, &new, 320, 220);
+    assert!(pixels(&canvas) == whole(&new, 320, 220), "{areas:?}");
+
+    let layer = Item::PushLayer { opacity: 0.4 };
+    let old = list(vec![
+        layer.clone(),
+        dot(200.0, blue),
+        f.clone(),
+        Item::PopLayer,
+        dot(250.0, blue),
+    ]);
+    let new = list(vec![
+        layer.clone(),
+        Item::PopLayer,
+        f.clone(),
+        dot(250.0, green),
+        dot(260.0, green),
+    ]);
+    let (canvas, areas) = partial_after(&old, &new, 320, 220);
+    assert!(pixels(&canvas) == whole(&new, 320, 220), "{areas:?}");
+
+    let under = fill(rect(20.0, 20.0, 100.0, 100.0), blue);
+    let old = list(vec![
+        layer.clone(),
+        under.clone(),
+        f.clone(),
+        Item::PopLayer,
+    ]);
+    let new = list(vec![layer, under, Item::PopLayer, f]);
+    let (canvas, areas) = partial_after(&old, &new, 320, 220);
+    assert!(pixels(&canvas) == whole(&new, 320, 220), "{areas:?}");
+}
+
+#[test]
+fn extra_pops_never_free_a_redraw_from_its_area_or_a_layer_from_its_clip() {
+    let glass = Rgba::new(0.0, 0.0, 1.0, 0.5);
+    let area = [PixelRect {
+        x: 10,
+        y: 10,
+        width: 10,
+        height: 10,
+    }];
+    for items in [
+        vec![Item::PopClip, fill(rect(0.0, 0.0, 100.0, 80.0), glass)],
+        vec![
+            Item::PushClip {
+                rect: rect(0.0, 0.0, 30.0, 30.0),
+                radii: Radii::default(),
+            },
+            Item::PushLayer { opacity: 0.5 },
+            Item::PopClip,
+            fill(rect(0.0, 0.0, 100.0, 80.0), glass),
+            Item::PopLayer,
+        ],
+    ] {
+        let items = list(items);
+        let want = whole(&items, 100, 80);
+        let mut part = Canvas::new(100, 80, 1.0, Rgba::WHITE);
+        part.draw(&items);
+        part.redraw(&items, &area);
+        assert!(pixels(&part) == want);
+        if items.items.len() > 2 {
+            assert_eq!(part.pixel(50, 50), [255, 255, 255, 255]);
+        }
+    }
+}
+
+#[test]
+fn a_small_partial_redraw_under_opacity_layers_costs_less_than_a_full_one() {
+    let (w, h) = (1600, 1000);
+    let mut items = Vec::new();
+    for i in 0..4 {
+        items.push(Item::PushLayer { opacity: 0.5 });
+        items.push(fill(
+            rect(100.0 * i as f32, 100.0, 50.0, 50.0),
+            Rgba::new(0.0, 0.0, 1.0, 1.0),
+        ));
+        items.push(Item::PopLayer);
+    }
+    let items = list(items);
+    let areas: Vec<PixelRect> = (0..16)
+        .map(|i| PixelRect {
+            x: 90 * i + 5,
+            y: 700,
+            width: 8,
+            height: 8,
+        })
+        .collect();
+    let mut canvas = Canvas::new(w, h, 1.0, Rgba::WHITE);
+    let start = std::time::Instant::now();
+    canvas.redraw(&items, &[canvas.full()]);
+    let full_time = start.elapsed();
+    let start = std::time::Instant::now();
+    canvas.redraw(&items, &areas);
+    let part = start.elapsed();
+    assert!(
+        part < full_time,
+        "16 small areas took {part:?}, the full canvas took {full_time:?}"
+    );
+}
+
+#[test]
+fn a_glyph_wider_than_its_neighbours_is_redrawn_in_full() {
+    for (family, text) in [
+        ("Noto Serif", "\u{2E3B}"),
+        ("serif", "\u{FDFD}"),
+        ("sans-serif", "W\u{2E3B}"),
+    ] {
+        let css = format!(
+            ".t {{ font-family: \"{family}\"; font-size: 40px; margin: 20px; color: #000 }} .t.on {{ color: #c00 }}"
+        );
+        changed(
+            &css,
+            |d| {
+                let t = d.append(d.root(), Element::new("div").class("t"));
+                d.append_text(t, text);
+                vec![t]
+            },
+            |v, n| toggle(&mut v.doc, n[0], "on"),
+        );
+    }
 }

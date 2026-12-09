@@ -71,6 +71,14 @@ fn plan_upload(
     upload
 }
 
+fn widen(a: PixelRect, width: usize) -> PixelRect {
+    if a.width.saturating_mul(2) >= width {
+        PixelRect { x: 0, width, ..a }
+    } else {
+        a
+    }
+}
+
 struct Repeat {
     code: u32,
     event: KeyEvent,
@@ -297,9 +305,16 @@ impl State {
             Some(stale) => {
                 let stride = bw as usize * 4;
                 for a in stale {
+                    let a = widen(a, canvas.width);
                     canvas.write_area_argb8888(a, bytes);
                     let row = a.width.min(canvas.width.saturating_sub(a.x)) * 4;
                     if row == 0 {
+                        continue;
+                    }
+                    if row == stride {
+                        slot.file
+                            .write_all_at(bytes, (a.y * stride) as u64)
+                            .map_err(|e| err("buffer write", e))?;
                         continue;
                     }
                     for (i, chunk) in bytes.chunks(row).enumerate() {
@@ -993,6 +1008,25 @@ mod tests {
             Some(vec![px(1, 1)])
         );
         assert_eq!(plan_upload(&mut stale, 5, &[px(1, 1)]), None);
+    }
+
+    #[test]
+    fn a_wide_area_becomes_whole_rows_and_a_narrow_one_stays() {
+        let a = PixelRect {
+            x: 10,
+            y: 3,
+            width: 50,
+            height: 7,
+        };
+        assert_eq!(
+            widen(a, 100),
+            PixelRect {
+                x: 0,
+                width: 100,
+                ..a
+            }
+        );
+        assert_eq!(widen(a, 101), a);
     }
 
     #[test]

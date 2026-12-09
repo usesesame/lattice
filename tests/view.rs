@@ -633,3 +633,81 @@ fn input_after_a_tree_change_hits_the_new_layout_not_a_reused_slot() {
     assert!(actions.contains(&Action::Click(ids.b)), "{actions:?}");
     assert!(!actions.contains(&Action::Click(late)), "{actions:?}");
 }
+
+#[test]
+fn a_link_with_a_button_role_activates_on_enter_and_space() {
+    let mut a = 0;
+    let mut v = plain_view(|d| {
+        a = d.append(
+            d.root(),
+            Element::new("a")
+                .attr("role", "button")
+                .attr("tabindex", "0"),
+        );
+    });
+    assert!(v.focus(Some(a), true));
+    assert_eq!(key(&mut v, Key::Space, false), vec![Action::Click(a)]);
+    assert_eq!(key(&mut v, Key::Enter, false), vec![Action::Click(a)]);
+}
+
+#[test]
+fn every_document_change_moves_the_revision_and_input_sees_it_before_the_next_draw() {
+    let mut a = 0;
+    let mut v = plain_view(|d| {
+        a = d.append(d.root(), Element::new("div").attr("tabindex", "0"));
+    });
+    type Change = Box<dyn Fn(&mut Document)>;
+    let changes: Vec<(bool, Change)> = vec![
+        (true, Box::new(move |d| d.set_attr(a, "data-off", Some("")))),
+        (
+            true,
+            Box::new(move |d| d.set_attrs(a, &[("title".into(), "t".into())])),
+        ),
+        (true, Box::new(move |d| d.set_classes(a, &["x".into()]))),
+        (true, Box::new(move |d| d.set_id(a, Some("i")))),
+        (
+            true,
+            Box::new(move |d| d.set_inline_style(a, Some("color: red"))),
+        ),
+        (true, Box::new(move |d| d.set_state(a, State::HOVER, true))),
+        (
+            false,
+            Box::new(move |d| {
+                d.append_text(a, "t");
+            }),
+        ),
+    ];
+    for (repeatable, change) in &changes {
+        let before = v.doc.revision();
+        change(&mut v.doc);
+        assert_ne!(v.doc.revision(), before);
+        let same = v.doc.revision();
+        change(&mut v.doc);
+        assert_eq!(*repeatable, v.doc.revision() == same);
+    }
+
+    let mut doc = Document::new();
+    let hidden = doc.append(doc.root(), Element::new("div").class("a"));
+    let mut stylist = Stylist::new(MediaEnv::default());
+    stylist.add_stylesheet(Stylesheet::parse(
+        ".a { width: 100px; height: 100px } .a[data-off] { display: none }",
+    ));
+    let mut v = View::new(doc, stylist, FixedAdvance);
+    v.update().expect("layout");
+    v.doc.set_attr(hidden, "data-off", Some(""));
+    let mut actions = Vec::new();
+    for e in [
+        Event::PointerMoved { x: 50.0, y: 50.0 },
+        Event::PointerButton {
+            button: Button::Left,
+            pressed: true,
+        },
+        Event::PointerButton {
+            button: Button::Left,
+            pressed: false,
+        },
+    ] {
+        v.handle(&e, &mut actions);
+    }
+    assert!(!actions.contains(&Action::Click(hidden)), "{actions:?}");
+}

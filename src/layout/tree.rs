@@ -1,0 +1,351 @@
+use crate::style::calc::CalcExpr;
+use crate::style::value::MAX_PX;
+use std::collections::HashMap;
+use std::rc::Rc;
+use taffy::{
+    AvailableSpace, BlockContext, Cache, CacheTree, CalcHandle, DetailedGridInfo,
+    DetailedLayoutInfo, Display, Layout, LayoutBlockContainer, LayoutContainingBlock,
+    LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
+    NodeId, RoundTree, RunMode, Size, Style, TraversePartialTree, TraverseTree,
+    compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
+    compute_hidden_layout, compute_leaf_layout, compute_oof_layout, compute_root_layout,
+    round_layout,
+};
+
+pub trait Measure: FnMut(usize, Size<Option<f32>>, Size<AvailableSpace>) -> Size<f32> {}
+
+impl<F: FnMut(usize, Size<Option<f32>>, Size<AvailableSpace>) -> Size<f32>> Measure for F {}
+
+pub struct Node {
+    pub style: Style,
+    pub children: Vec<NodeId>,
+    pub leaf: Option<usize>,
+    pub hoisted: Vec<NodeId>,
+    pub final_layout: Layout,
+    unrounded: Layout,
+    cache: Cache,
+    detail: DetailedLayoutInfo,
+}
+
+#[derive(Default)]
+pub struct Nodes {
+    nodes: Vec<Node>,
+    calcs: HashMap<u64, Rc<CalcExpr>>,
+}
+
+pub struct Tree<M> {
+    pub nodes: Vec<Node>,
+    calcs: HashMap<u64, Rc<CalcExpr>>,
+    measure: M,
+}
+
+fn calc_key(expr: &Rc<CalcExpr>) -> u64 {
+    calc_handle(expr).to_bits()
+}
+
+pub fn calc_handle(expr: &Rc<CalcExpr>) -> CalcHandle {
+    CalcHandle::from_ptr(Rc::as_ptr(expr) as *const ())
+}
+
+impl Nodes {
+    pub fn add_calcs<'c>(&mut self, calcs: impl IntoIterator<Item = &'c Rc<CalcExpr>>) {
+        for c in calcs {
+            self.calcs.entry(calc_key(c)).or_insert_with(|| c.clone());
+        }
+    }
+
+    pub fn push(&mut self, style: Style, children: Vec<NodeId>, leaf: Option<usize>) -> NodeId {
+        self.nodes.push(Node {
+            style,
+            children,
+            leaf,
+            hoisted: Vec::new(),
+            final_layout: Layout::new(),
+            unrounded: Layout::new(),
+            cache: Cache::new(),
+            detail: DetailedLayoutInfo::None,
+        });
+        NodeId::from(self.nodes.len() - 1)
+    }
+
+    pub fn into_tree<M: Measure>(self, measure: M) -> Tree<M> {
+        Tree {
+            nodes: self.nodes,
+            calcs: self.calcs,
+            measure,
+        }
+    }
+}
+
+impl<M: Measure> Tree<M> {
+    pub fn node(&self, id: NodeId) -> &Node {
+        &self.nodes[usize::from(id)]
+    }
+
+    fn node_mut(&mut self, id: NodeId) -> &mut Node {
+        &mut self.nodes[usize::from(id)]
+    }
+
+    pub fn compute(&mut self, root: NodeId, available: Size<AvailableSpace>) {
+        compute_root_layout(self, root, available);
+        round_layout(self, root);
+    }
+
+    fn resolve(&self, handle: CalcHandle, basis: f32) -> f32 {
+        self.calcs
+            .get(&handle.to_bits())
+            .map_or(0.0, |c| c.eval(basis))
+    }
+
+    fn layout_node(
+        &mut self,
+        id: NodeId,
+        mut inputs: LayoutInput,
+        block_ctx: Option<&mut BlockContext<'_>>,
+    ) -> LayoutOutput {
+        inputs.known_dimensions = inputs.known_dimensions.map(|v| v.map(bound_extent));
+        inputs.parent_size = inputs.parent_size.map(|v| v.map(bound_extent));
+        inputs.available_space = inputs.available_space.map(|v| match v {
+            AvailableSpace::Definite(x) => AvailableSpace::Definite(bound_offset(x)),
+            other => other,
+        });
+        if inputs.run_mode == RunMode::PerformHiddenLayout {
+            self.node_mut(id).final_layout = Layout::with_order(0);
+            return compute_hidden_layout(self, id);
+        }
+        compute_cached_layout(self, id, inputs, |tree, id, inputs| {
+            let display = tree.node(id).style.display;
+            let has_children = !tree.node(id).children.is_empty();
+            let mut output = match (display, has_children) {
+                (Display::None, _) => compute_hidden_layout(tree, id),
+                (Display::Block, true) => compute_block_layout(tree, id, inputs, block_ctx),
+                (Display::FlowRoot, true) => compute_block_layout(tree, id, inputs, None),
+                (Display::Flex, true) => compute_flexbox_layout(tree, id, inputs),
+                (Display::Grid, true) => compute_grid_layout(tree, id, inputs),
+                (_, false) => {
+                    let leaf = tree.node(id).leaf;
+                    let Tree {
+                        nodes,
+                        calcs,
+                        measure,
+                    } = tree;
+                    let style = &nodes[usize::from(id)].style;
+                    compute_leaf_layout(
+                        inputs,
+                        style,
+                        |h, basis| calcs.get(&h.to_bits()).map_or(0.0, |c| c.eval(basis)),
+                        |known, available| match leaf {
+                            Some(n) => measure(n, known, available),
+                            None => Size::ZERO,
+                        },
+                    )
+                }
+            };
+            if inputs.run_mode == RunMode::PerformLayout {
+                compute_oof_layout(tree, id, &mut output);
+            }
+            output.size = output.size.map(bound_extent);
+            output
+        })
+    }
+}
+
+fn bound_extent(v: f32) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(0.0, MAX_PX)
+    }
+}
+
+fn bound_offset(v: f32) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(-MAX_PX, MAX_PX)
+    }
+}
+
+pub struct ChildIter<'a>(std::slice::Iter<'a, NodeId>);
+
+impl Iterator for ChildIter<'_> {
+    type Item = NodeId;
+    fn next(&mut self) -> Option<NodeId> {
+        self.0.next().copied()
+    }
+}
+
+impl<M: Measure> TraversePartialTree for Tree<M> {
+    type ChildIter<'a>
+        = ChildIter<'a>
+    where
+        Self: 'a;
+
+    fn child_ids(&self, parent: NodeId) -> Self::ChildIter<'_> {
+        ChildIter(self.node(parent).children.iter())
+    }
+
+    fn child_count(&self, parent: NodeId) -> usize {
+        self.node(parent).children.len()
+    }
+
+    fn get_child_id(&self, parent: NodeId, index: usize) -> NodeId {
+        self.node(parent).children[index]
+    }
+}
+
+impl<M: Measure> TraverseTree for Tree<M> {}
+
+impl<M: Measure> LayoutPartialTree for Tree<M> {
+    type CoreContainerStyle<'a>
+        = &'a Style
+    where
+        Self: 'a;
+    type CustomIdent = String;
+
+    fn get_core_container_style(&self, id: NodeId) -> Self::CoreContainerStyle<'_> {
+        &self.node(id).style
+    }
+
+    fn resolve_calc_value(&self, val: CalcHandle, basis: f32) -> f32 {
+        self.resolve(val, basis)
+    }
+
+    fn set_unrounded_layout(&mut self, id: NodeId, layout: &Layout) {
+        self.node_mut(id).unrounded = *layout;
+    }
+
+    fn compute_child_layout(&mut self, id: NodeId, inputs: LayoutInput) -> LayoutOutput {
+        self.layout_node(id, inputs, None)
+    }
+}
+
+impl<M: Measure> LayoutContainingBlock for Tree<M> {
+    type OofItemStyle<'a>
+        = &'a Style
+    where
+        Self: 'a;
+
+    fn get_oof_item_style(&self, id: NodeId) -> Self::OofItemStyle<'_> {
+        &self.node(id).style
+    }
+
+    fn clear_hoisted_children(&mut self, id: NodeId) {
+        self.node_mut(id).hoisted.clear();
+    }
+
+    fn add_hoisted_children(&mut self, id: NodeId, hoisted: &[NodeId]) {
+        self.node_mut(id).hoisted.extend_from_slice(hoisted);
+    }
+
+    fn get_detailed_layout_info(&self, id: NodeId) -> &DetailedLayoutInfo {
+        &self.node(id).detail
+    }
+}
+
+impl<M: Measure> CacheTree for Tree<M> {
+    fn cache_get(&self, id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
+        self.node(id).cache.get(input)
+    }
+
+    fn cache_store(&mut self, id: NodeId, input: &LayoutInput, output: LayoutOutput) {
+        self.node_mut(id).cache.store(input, output)
+    }
+
+    fn cache_clear(&mut self, id: NodeId) {
+        self.node_mut(id).cache.clear();
+    }
+}
+
+impl<M: Measure> LayoutBlockContainer for Tree<M> {
+    type BlockContainerStyle<'a>
+        = &'a Style
+    where
+        Self: 'a;
+    type BlockItemStyle<'a>
+        = &'a Style
+    where
+        Self: 'a;
+
+    fn get_block_container_style(&self, id: NodeId) -> Self::BlockContainerStyle<'_> {
+        &self.node(id).style
+    }
+
+    fn get_block_child_style(&self, id: NodeId) -> Self::BlockItemStyle<'_> {
+        &self.node(id).style
+    }
+
+    fn compute_block_child_layout(
+        &mut self,
+        id: NodeId,
+        inputs: LayoutInput,
+        block_ctx: Option<&mut BlockContext<'_>>,
+    ) -> LayoutOutput {
+        self.layout_node(id, inputs, block_ctx)
+    }
+}
+
+impl<M: Measure> LayoutFlexboxContainer for Tree<M> {
+    type FlexboxContainerStyle<'a>
+        = &'a Style
+    where
+        Self: 'a;
+    type FlexboxItemStyle<'a>
+        = &'a Style
+    where
+        Self: 'a;
+
+    fn get_flexbox_container_style(&self, id: NodeId) -> Self::FlexboxContainerStyle<'_> {
+        &self.node(id).style
+    }
+
+    fn get_flexbox_child_style(&self, id: NodeId) -> Self::FlexboxItemStyle<'_> {
+        &self.node(id).style
+    }
+}
+
+impl<M: Measure> LayoutGridContainer for Tree<M> {
+    type GridContainerStyle<'a>
+        = &'a Style
+    where
+        Self: 'a;
+    type GridItemStyle<'a>
+        = &'a Style
+    where
+        Self: 'a;
+
+    fn get_grid_container_style(&self, id: NodeId) -> Self::GridContainerStyle<'_> {
+        &self.node(id).style
+    }
+
+    fn get_grid_child_style(&self, id: NodeId) -> Self::GridItemStyle<'_> {
+        &self.node(id).style
+    }
+
+    fn set_detailed_grid_info(&mut self, id: NodeId, info: DetailedGridInfo) {
+        self.node_mut(id).detail = DetailedLayoutInfo::Grid(Box::new(info));
+    }
+}
+
+impl<M: Measure> RoundTree for Tree<M> {
+    fn get_unrounded_layout(&self, id: NodeId) -> Layout {
+        self.node(id).unrounded
+    }
+
+    fn set_final_layout(&mut self, id: NodeId, layout: &Layout) {
+        self.node_mut(id).final_layout = *layout;
+    }
+
+    fn is_out_of_flow(&self, id: NodeId) -> bool {
+        let style = &self.node(id).style;
+        style.position.is_out_of_flow() && style.display != Display::None
+    }
+
+    fn hoisted_child_count(&self, id: NodeId) -> usize {
+        self.node(id).hoisted.len()
+    }
+
+    fn get_hoisted_child_id(&self, id: NodeId, index: usize) -> NodeId {
+        self.node(id).hoisted[index]
+    }
+}

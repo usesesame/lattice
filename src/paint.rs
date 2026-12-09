@@ -1,0 +1,903 @@
+use crate::css::token::{Tok, split_commas, words};
+use crate::dom::NodeId;
+use crate::layout::{LayoutBox, LayoutResult, Rect, TextMeasure};
+use crate::style::cascade::StyleResult;
+use crate::style::computed::{BorderStyle, ComputedStyle, Corner};
+use crate::style::value::MAX_PX;
+use crate::style::value::{Rgba, color_token, length_px};
+use crate::text::{GlyphRun, transform_text};
+use std::rc::Rc;
+use taffy::{Display, Overflow, Position};
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Radii(pub [f32; 4]);
+
+impl Radii {
+    pub fn is_zero(&self) -> bool {
+        self.0.iter().all(|r| *r <= 0.0)
+    }
+
+    pub fn shrink(&self, top: f32, right: f32, bottom: f32, left: f32) -> Radii {
+        let [tl, tr, br, bl] = self.0;
+        Radii([
+            (tl - top.max(left)).max(0.0),
+            (tr - top.max(right)).max(0.0),
+            (br - bottom.max(right)).max(0.0),
+            (bl - bottom.max(left)).max(0.0),
+        ])
+    }
+
+    pub fn grow(&self, by: f32) -> Radii {
+        Radii(self.0.map(|r| if r > 0.0 { (r + by).max(0.0) } else { r }))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GradientStop {
+    pub color: Rgba,
+    pub at: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    Fill {
+        rect: Rect,
+        radii: Radii,
+        color: Rgba,
+    },
+    LinearGradient {
+        rect: Rect,
+        radii: Radii,
+        angle_deg: f32,
+        stops: Vec<GradientStop>,
+    },
+    Border {
+        rect: Rect,
+        radii: Radii,
+        widths: [f32; 4],
+        colors: [Rgba; 4],
+    },
+    Shadow {
+        rect: Rect,
+        radii: Radii,
+        blur: f32,
+        color: Rgba,
+        inset: bool,
+        clip: Rect,
+        clip_radii: Radii,
+    },
+    Glyphs {
+        x: f32,
+        y: f32,
+        color: Rgba,
+        runs: Vec<GlyphRun>,
+    },
+    Text {
+        rect: Rect,
+        text: String,
+        color: Rgba,
+        font_size: f32,
+        font_weight: f32,
+        font_family: Vec<String>,
+    },
+    PushClip {
+        rect: Rect,
+        radii: Radii,
+    },
+    PopClip,
+    PushLayer {
+        opacity: f32,
+    },
+    PopLayer,
+}
+
+#[derive(Debug, Default)]
+pub struct DisplayList {
+    pub items: Vec<Item>,
+    pub hits: Vec<Hit>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipShape {
+    pub rect: Rect,
+    pub radii: Radii,
+}
+
+pub type Clips = Rc<[ClipShape]>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hit {
+    pub node: NodeId,
+    pub rect: Rect,
+    pub radii: Radii,
+    pub clip: Clips,
+}
+
+impl DisplayList {
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        self.hits
+            .iter()
+            .rev()
+            .find(|h| {
+                inside_rounded(h.rect, h.radii, x, y)
+                    && h.clip.iter().all(|c| inside_rounded(c.rect, c.radii, x, y))
+            })
+            .map(|h| h.node)
+    }
+}
+
+pub fn inside_rounded(rect: Rect, radii: Radii, x: f32, y: f32) -> bool {
+    rect.width > 0.0
+        && rect.height > 0.0
+        && rounded_distance(rect.x, rect.y, rect.width, rect.height, radii.0, x, y) <= 0.0
+}
+
+pub fn rounded_distance(x0: f32, y0: f32, w: f32, h: f32, r: [f32; 4], px: f32, py: f32) -> f32 {
+    let (hx, hy) = (w / 2.0, h / 2.0);
+    let (dx, dy) = (px - (x0 + hx), py - (y0 + hy));
+    if r.iter().all(|v| *v <= hx.min(hy)) {
+        let k = match (dx >= 0.0, dy >= 0.0) {
+            (false, false) => r[0],
+            (true, false) => r[1],
+            (true, true) => r[2],
+            (false, true) => r[3],
+        }
+        .min(hx.max(0.0))
+        .min(hy.max(0.0));
+        let qx = dx.abs() - hx + k;
+        let qy = dy.abs() - hy + k;
+        let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+        let inside = qx.max(qy).min(0.0);
+        return outside + inside - k;
+    }
+    let (x1, y1) = (x0 + w, y0 + h);
+    let ox = (x0 - px).max(px - x1);
+    let oy = (y0 - py).max(py - y1);
+    let mut d = if ox > 0.0 && oy > 0.0 {
+        (ox * ox + oy * oy).sqrt()
+    } else {
+        ox.max(oy)
+    };
+    let corners = [
+        (x0 + r[0], y0 + r[0], r[0], px < x0 + r[0] && py < y0 + r[0]),
+        (x1 - r[1], y0 + r[1], r[1], px > x1 - r[1] && py < y0 + r[1]),
+        (x1 - r[2], y1 - r[2], r[2], px > x1 - r[2] && py > y1 - r[2]),
+        (x0 + r[3], y1 - r[3], r[3], px < x0 + r[3] && py > y1 - r[3]),
+    ];
+    for (cx, cy, k, near) in corners {
+        if k > 0.0 && near {
+            let (ex, ey) = (px - cx, py - cy);
+            d = d.max((ex * ex + ey * ey).sqrt() - k);
+        }
+    }
+    d
+}
+
+pub fn resolve_radii(corners: &[Corner; 4], rect: Rect) -> Radii {
+    let r = corners.map(|c| c.px + c.percent / 100.0 * rect.width.min(rect.height));
+    let [tl, tr, br, bl] = r;
+    let mut f = 1.0f32;
+    for (sum, side) in [
+        (tl + tr, rect.width),
+        (bl + br, rect.width),
+        (tl + bl, rect.height),
+        (tr + br, rect.height),
+    ] {
+        if sum > side && sum > 0.0 {
+            f = f.min(side / sum);
+        }
+    }
+    Radii(r.map(|v| (v * f).max(0.0)))
+}
+
+fn parse_linear_gradient(
+    toks: &[Tok],
+    current: Rgba,
+    rect: Rect,
+) -> Option<(f32, Vec<GradientStop>)> {
+    let (name, args) = match words(toks).as_slice() {
+        [Tok::Func(n, a)] => (n.clone(), a.clone()),
+        _ => return None,
+    };
+    if name != "linear-gradient" {
+        return None;
+    }
+    let mut parts = split_commas(&args);
+    let mut angle = 180.0;
+    let first = words(&parts[0]).into_iter().cloned().collect::<Vec<_>>();
+    let direction = match first.as_slice() {
+        [Tok::Dim(v, u)] if u == "deg" => Some(*v),
+        [Tok::Dim(v, u)] if u == "turn" => Some(v * 360.0),
+        [Tok::Ident(to), rest @ ..] if to == "to" && !rest.is_empty() => {
+            let names: Vec<&str> = rest
+                .iter()
+                .filter_map(|t| {
+                    if let Tok::Ident(i) = t {
+                        Some(i.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if names.len() != rest.len() {
+                return None;
+            }
+            let has = |n: &str| names.contains(&n);
+            let (dx, dy): (f32, f32) = (
+                if has("right") {
+                    1.0
+                } else if has("left") {
+                    -1.0
+                } else {
+                    0.0
+                },
+                if has("bottom") {
+                    1.0
+                } else if has("top") {
+                    -1.0
+                } else {
+                    0.0
+                },
+            );
+            Some(if dx != 0.0 && dy != 0.0 {
+                (dx * rect.height).atan2(-dy * rect.width).to_degrees()
+            } else {
+                dx.atan2(-dy).to_degrees()
+            })
+        }
+        _ => None,
+    };
+    if let Some(a) = direction {
+        angle = a;
+        parts.remove(0);
+    }
+    if parts.len() < 2 {
+        return None;
+    }
+    let length = {
+        let rad = angle.to_radians();
+        (rect.width * rad.sin()).abs() + (rect.height * rad.cos()).abs()
+    };
+    let mut stops: Vec<(Rgba, Option<f32>)> = Vec::new();
+    for p in &parts {
+        let w = words(p);
+        let (color, positions): (&Tok, Vec<&Tok>) = match w.as_slice() {
+            [c, rest @ ..] if rest.len() <= 2 => (*c, rest.to_vec()),
+            _ => return None,
+        };
+        let color = color_token(color, current)?;
+        if positions.is_empty() {
+            stops.push((color, None));
+        }
+        for pos in positions {
+            let at = match pos {
+                Tok::Percent(v) => v / 100.0,
+                other => length_px(other)? / length.max(1e-3),
+            };
+            stops.push((color, Some(at)));
+        }
+    }
+    let n = stops.len();
+    if stops[0].1.is_none() {
+        stops[0].1 = Some(0.0);
+    }
+    if stops[n - 1].1.is_none() {
+        stops[n - 1].1 = Some(1.0);
+    }
+    let mut last = 0.0f32;
+    for s in stops.iter_mut() {
+        if let Some(v) = s.1.as_mut() {
+            *v = v.max(last);
+            last = *v;
+        }
+    }
+    let mut i = 0;
+    while i < n {
+        if stops[i].1.is_none() {
+            let start = i - 1;
+            let mut end = i;
+            while stops[end].1.is_none() {
+                end += 1;
+            }
+            let (a, b) = (stops[start].1.unwrap_or(0.0), stops[end].1.unwrap_or(1.0));
+            for (k, s) in stops[start + 1..end].iter_mut().enumerate() {
+                s.1 = Some(a + (b - a) * (k + 1) as f32 / (end - start) as f32);
+            }
+            i = end;
+        }
+        i += 1;
+    }
+    Some((
+        angle,
+        stops
+            .into_iter()
+            .map(|(color, at)| GradientStop {
+                color,
+                at: at.unwrap_or(0.0),
+            })
+            .collect(),
+    ))
+}
+
+struct Painter<'a> {
+    styles: &'a StyleResult,
+    layout: &'a LayoutResult,
+    measure: &'a mut dyn TextMeasure,
+    out: DisplayList,
+    clips: Vec<ClipShape>,
+    clip_snapshot: Option<Clips>,
+}
+
+struct Deferred {
+    z: i32,
+    order: usize,
+    node: NodeId,
+    context: bool,
+    clips: Clips,
+    abs_clips: Clips,
+}
+
+fn is_positioned(s: &ComputedStyle) -> bool {
+    s.layout.position != Position::Static
+}
+
+fn lays_out_items(s: &ComputedStyle) -> bool {
+    matches!(s.layout.display, Display::Flex | Display::Grid)
+}
+
+fn z_of(s: &ComputedStyle, parent: &ComputedStyle) -> Option<i32> {
+    if is_positioned(s) || lays_out_items(parent) {
+        s.z_index
+    } else {
+        None
+    }
+}
+
+fn makes_context(s: &ComputedStyle, parent: &ComputedStyle) -> bool {
+    z_of(s, parent).is_some() || s.opacity < 1.0
+}
+
+fn hides(o: Overflow) -> bool {
+    matches!(o, Overflow::Hidden | Overflow::Scroll)
+}
+
+fn overflow_clip(b: &LayoutBox, s: &ComputedStyle, root: NodeId) -> Option<ClipShape> {
+    let (x, y) = (s.layout.overflow.x, s.layout.overflow.y);
+    let clip_x = x != Overflow::Visible || hides(y);
+    let clip_y = y != Overflow::Visible || hides(x);
+    if b.node == root || !(clip_x || clip_y) {
+        return None;
+    }
+    let mut rect = b.padding_box();
+    if !clip_x {
+        rect.x = -MAX_PX;
+        rect.width = 2.0 * MAX_PX;
+    }
+    if !clip_y {
+        rect.y = -MAX_PX;
+        rect.height = 2.0 * MAX_PX;
+    }
+    let w = s.used_border_widths();
+    let radii = if clip_x && clip_y {
+        resolve_radii(&s.radii, b.border_box).shrink(w[0], w[1], w[2], w[3])
+    } else {
+        Radii::default()
+    };
+    Some(ClipShape { rect, radii })
+}
+
+fn with_clip(clips: &Clips, own: Option<ClipShape>) -> Clips {
+    match own {
+        Some(c) => clips.iter().copied().chain(std::iter::once(c)).collect(),
+        None => clips.clone(),
+    }
+}
+
+impl<'a> Painter<'a> {
+    fn record_hit(&mut self, node: NodeId, b: &LayoutBox, s: &ComputedStyle) {
+        if s.visible && s.pointer_events {
+            let clip = match &self.clip_snapshot {
+                Some(c) => c.clone(),
+                None => {
+                    let c: Clips = self.clips.as_slice().into();
+                    self.clip_snapshot = Some(c.clone());
+                    c
+                }
+            };
+            self.out.hits.push(Hit {
+                node,
+                rect: b.border_box,
+                radii: resolve_radii(&s.radii, b.border_box),
+                clip,
+            });
+        }
+    }
+
+    fn record_text_hit(&mut self, parent: NodeId, text: &LayoutBox, s: &ComputedStyle) {
+        if s.visible && s.pointer_events {
+            let rect = text.border_box;
+            let saved = self.out.hits.len();
+            self.record_hit(parent, text, s);
+            if let Some(h) = self.out.hits.get_mut(saved) {
+                h.rect = rect;
+                h.radii = Radii::default();
+            }
+        }
+    }
+
+    fn push_clip(&mut self, shape: ClipShape) {
+        self.out.items.push(Item::PushClip {
+            rect: shape.rect,
+            radii: shape.radii,
+        });
+        self.clips.push(shape);
+        self.clip_snapshot = None;
+    }
+
+    fn pop_clip(&mut self) {
+        self.out.items.push(Item::PopClip);
+        self.clips.pop();
+        self.clip_snapshot = None;
+    }
+
+    fn within(&mut self, clips: &Clips, f: impl FnOnce(&mut Self)) {
+        let saved = std::mem::take(&mut self.clips);
+        self.clip_snapshot = None;
+        for c in clips.iter() {
+            self.push_clip(*c);
+        }
+        f(self);
+        for _ in clips.iter() {
+            self.pop_clip();
+        }
+        self.clips = saved;
+        self.clip_snapshot = None;
+    }
+
+    fn collect(&self, node: NodeId, content: &Clips, abs: &Clips, out: &mut Vec<Deferred>) {
+        let (Some(b), Some(parent)) = (self.layout.get(node), self.styles.style(node)) else {
+            return;
+        };
+        for &child in &b.children {
+            let (Some(cb), Some(cs)) = (self.layout.get(child), self.styles.style(child)) else {
+                continue;
+            };
+            if cb.text.is_some() {
+                continue;
+            }
+            let clips = if cs.layout.position == Position::Absolute {
+                abs.clone()
+            } else {
+                content.clone()
+            };
+            let inner = with_clip(&clips, overflow_clip(cb, cs, self.layout.root));
+            let inner_abs = if is_positioned(cs) {
+                inner.clone()
+            } else {
+                abs.clone()
+            };
+            let context = makes_context(cs, parent);
+            if context || is_positioned(cs) {
+                out.push(Deferred {
+                    z: if context {
+                        z_of(cs, parent).unwrap_or(0)
+                    } else {
+                        0
+                    },
+                    order: out.len(),
+                    node: child,
+                    context,
+                    clips,
+                    abs_clips: inner_abs.clone(),
+                });
+            }
+            if !context {
+                self.collect(child, &inner, &inner_abs, out);
+            }
+        }
+    }
+
+    fn paint_box_decorations(&mut self, b: &LayoutBox, s: &ComputedStyle) {
+        let rect = b.border_box;
+        let radii = resolve_radii(&s.radii, rect);
+        for sh in s.box_shadow.iter().rev().filter(|sh| !sh.inset) {
+            let color = sh.color.unwrap_or(s.color);
+            if color.is_transparent() {
+                continue;
+            }
+            let r = Rect {
+                x: rect.x + sh.x - sh.spread,
+                y: rect.y + sh.y - sh.spread,
+                width: (rect.width + 2.0 * sh.spread).max(0.0),
+                height: (rect.height + 2.0 * sh.spread).max(0.0),
+            };
+            self.out.items.push(Item::Shadow {
+                rect: r,
+                radii: radii.grow(sh.spread),
+                blur: sh.blur,
+                color,
+                inset: false,
+                clip: rect,
+                clip_radii: radii,
+            });
+        }
+        if !s.background_color.is_transparent() {
+            self.out.items.push(Item::Fill {
+                rect,
+                radii,
+                color: s.background_color,
+            });
+        }
+        if !s.background_image.is_empty() {
+            match parse_linear_gradient(&s.background_image, s.color, rect) {
+                Some((angle_deg, stops)) => self.out.items.push(Item::LinearGradient {
+                    rect,
+                    radii,
+                    angle_deg,
+                    stops,
+                }),
+                None => self.out.warnings.push(format!(
+                    "background-image not painted: {}",
+                    crate::css::token::serialize(&s.background_image)
+                )),
+            }
+        }
+        let pad = b.padding_box();
+        let w = s.used_border_widths();
+        let inner_radii = radii.shrink(w[0], w[1], w[2], w[3]);
+        for sh in s.box_shadow.iter().rev().filter(|sh| sh.inset) {
+            let color = sh.color.unwrap_or(s.color);
+            if color.is_transparent() {
+                continue;
+            }
+            let r = Rect {
+                x: pad.x + sh.x + sh.spread,
+                y: pad.y + sh.y + sh.spread,
+                width: (pad.width - 2.0 * sh.spread).max(0.0),
+                height: (pad.height - 2.0 * sh.spread).max(0.0),
+            };
+            self.out.items.push(Item::Shadow {
+                rect: r,
+                radii: inner_radii.grow(-sh.spread),
+                blur: sh.blur,
+                color,
+                inset: true,
+                clip: pad,
+                clip_radii: inner_radii,
+            });
+        }
+        if w.iter().any(|v| *v > 0.0) {
+            for (i, st) in s.border_styles.iter().enumerate() {
+                if !matches!(
+                    st,
+                    BorderStyle::None | BorderStyle::Hidden | BorderStyle::Solid
+                ) && w[i] > 0.0
+                {
+                    self.out
+                        .warnings
+                        .push(format!("border style {st:?} painted as solid"));
+                }
+            }
+            self.out.items.push(Item::Border {
+                rect,
+                radii,
+                widths: w,
+                colors: std::array::from_fn(|i| s.border_color(i)),
+            });
+        }
+    }
+
+    fn paint_outline(&mut self, b: &LayoutBox, s: &ComputedStyle) {
+        if !s.outline_style.draws() || s.outline_width <= 0.0 {
+            return;
+        }
+        let grow = s.outline_offset + s.outline_width;
+        let rect = Rect {
+            x: b.border_box.x - grow,
+            y: b.border_box.y - grow,
+            width: b.border_box.width + 2.0 * grow,
+            height: b.border_box.height + 2.0 * grow,
+        };
+        let radii = resolve_radii(&s.radii, b.border_box).grow(grow);
+        let color = s.outline_color.unwrap_or(s.color);
+        self.out.items.push(Item::Border {
+            rect,
+            radii,
+            widths: [s.outline_width; 4],
+            colors: [color; 4],
+        });
+    }
+
+    fn paint_text(&mut self, b: &LayoutBox, s: &ComputedStyle) {
+        if let Some(text) = &b.text
+            && s.visible
+            && !s.color.is_transparent()
+        {
+            if let Some(shaped) = self.measure.shape(text, s, b.border_box.width) {
+                self.out.items.push(Item::Glyphs {
+                    x: b.border_box.x,
+                    y: b.border_box.y,
+                    color: s.color,
+                    runs: shaped.runs,
+                });
+                return;
+            }
+            self.out.items.push(Item::Text {
+                rect: b.border_box,
+                text: transform_text(text, s.text_transform),
+                color: s.color,
+                font_size: s.font_size,
+                font_weight: s.font_weight,
+                font_family: s.font_family.clone(),
+            });
+        }
+    }
+
+    fn paint_context(&mut self, node: NodeId, clips: Clips, abs: Clips) {
+        let (Some(b), Some(s)) = (self.layout.get(node), self.styles.style(node)) else {
+            return;
+        };
+        let layer = s.opacity < 1.0;
+        if layer {
+            self.out.items.push(Item::PushLayer { opacity: s.opacity });
+        }
+        self.within(&clips, |p| {
+            if s.visible {
+                p.paint_box_decorations(b, s);
+            }
+            p.record_hit(node, b, s);
+        });
+        let inner = with_clip(&clips, overflow_clip(b, s, self.layout.root));
+        let inner_abs = if is_positioned(s) { inner.clone() } else { abs };
+        let mut deferred = Vec::new();
+        self.collect(node, &inner, &inner_abs, &mut deferred);
+        deferred.sort_by_key(|d| (d.z, d.order));
+        let split = deferred.partition_point(|d| d.z < 0);
+        let rest = deferred.split_off(split);
+        for d in deferred {
+            self.paint_deferred(d);
+        }
+        self.within(&clips, |p| p.paint_flow(b, s));
+        for d in rest {
+            self.paint_deferred(d);
+        }
+        if s.visible {
+            self.within(&clips, |p| p.paint_outline(b, s));
+        }
+        if layer {
+            self.out.items.push(Item::PopLayer);
+        }
+    }
+
+    fn paint_deferred(&mut self, d: Deferred) {
+        if d.context {
+            self.paint_context(d.node, d.clips, d.abs_clips);
+            return;
+        }
+        let (Some(b), Some(s)) = (self.layout.get(d.node), self.styles.style(d.node)) else {
+            return;
+        };
+        self.within(&d.clips, |p| {
+            if s.visible {
+                p.paint_box_decorations(b, s);
+            }
+            p.record_hit(d.node, b, s);
+            p.paint_flow(b, s);
+            if s.visible {
+                p.paint_outline(b, s);
+            }
+        });
+    }
+
+    fn children(&self, b: &LayoutBox) -> Vec<(&'a LayoutBox, &'a ComputedStyle)> {
+        let (layout, styles) = (self.layout, self.styles);
+        b.children
+            .iter()
+            .filter_map(|&c| Some((layout.get(c)?, styles.style(c)?)))
+            .collect()
+    }
+
+    fn paint_flow(&mut self, b: &LayoutBox, s: &ComputedStyle) {
+        if lays_out_items(s) {
+            self.paint_items(b, s);
+        } else {
+            self.flow_backgrounds(b, s);
+            self.flow_content(b, s);
+        }
+    }
+
+    fn paint_items(&mut self, b: &LayoutBox, s: &ComputedStyle) {
+        let own = overflow_clip(b, s, self.layout.root);
+        if let Some(c) = own {
+            self.push_clip(c);
+        }
+        for (cb, cs) in self.children(b) {
+            if cb.text.is_some() {
+                self.paint_text(cb, cs);
+                self.record_text_hit(b.node, cb, cs);
+                continue;
+            }
+            if makes_context(cs, s) || is_positioned(cs) {
+                continue;
+            }
+            if cs.visible {
+                self.paint_box_decorations(cb, cs);
+            }
+            self.record_hit(cb.node, cb, cs);
+            self.paint_flow(cb, cs);
+            if cs.visible {
+                self.paint_outline(cb, cs);
+            }
+        }
+        if own.is_some() {
+            self.pop_clip();
+        }
+    }
+
+    fn flow_backgrounds(&mut self, b: &LayoutBox, s: &ComputedStyle) {
+        let own = overflow_clip(b, s, self.layout.root);
+        if let Some(c) = own {
+            self.push_clip(c);
+        }
+        for (cb, cs) in self.children(b) {
+            if cb.text.is_some() || makes_context(cs, s) || is_positioned(cs) {
+                continue;
+            }
+            if cs.visible {
+                self.paint_box_decorations(cb, cs);
+            }
+            self.record_hit(cb.node, cb, cs);
+            if !lays_out_items(cs) {
+                self.flow_backgrounds(cb, cs);
+            }
+        }
+        if own.is_some() {
+            self.pop_clip();
+        }
+    }
+
+    fn flow_content(&mut self, b: &LayoutBox, s: &ComputedStyle) {
+        let own = overflow_clip(b, s, self.layout.root);
+        if let Some(c) = own {
+            self.push_clip(c);
+        }
+        for (cb, cs) in self.children(b) {
+            if cb.text.is_some() {
+                self.paint_text(cb, cs);
+                self.record_text_hit(b.node, cb, cs);
+                continue;
+            }
+            if makes_context(cs, s) || is_positioned(cs) {
+                continue;
+            }
+            if lays_out_items(cs) {
+                self.paint_items(cb, cs);
+            } else {
+                self.flow_content(cb, cs);
+            }
+            if cs.visible {
+                self.paint_outline(cb, cs);
+            }
+        }
+        if own.is_some() {
+            self.pop_clip();
+        }
+    }
+}
+
+pub fn paint(
+    styles: &StyleResult,
+    layout: &LayoutResult,
+    measure: &mut dyn TextMeasure,
+) -> DisplayList {
+    let mut p = Painter {
+        styles,
+        layout,
+        measure,
+        out: DisplayList::default(),
+        clips: Vec::new(),
+        clip_snapshot: None,
+    };
+    let none: Clips = Rc::from(Vec::new());
+    p.paint_context(layout.root, none.clone(), none);
+    p.out.warnings.sort();
+    p.out.warnings.dedup();
+    p.out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::css::token::parse_str;
+
+    #[test]
+    fn radii_scale_down_when_they_overlap() {
+        let r = resolve_radii(
+            &[Corner {
+                px: 80.0,
+                percent: 0.0,
+            }; 4],
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 40.0,
+            },
+        );
+        assert_eq!(r.0, [20.0; 4]);
+        let pill = resolve_radii(
+            &[Corner {
+                px: 0.0,
+                percent: 50.0,
+            }; 4],
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 30.0,
+                height: 30.0,
+            },
+        );
+        assert_eq!(pill.0, [15.0; 4]);
+    }
+
+    #[test]
+    fn linear_gradient_stops_are_filled_in() {
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 50.0,
+        };
+        let (angle, stops) = parse_linear_gradient(
+            &parse_str("linear-gradient(to right, red, blue 40%, white)"),
+            Rgba::BLACK,
+            rect,
+        )
+        .expect("gradient");
+        assert_eq!(angle, 90.0);
+        assert_eq!(
+            stops.iter().map(|s| s.at).collect::<Vec<_>>(),
+            [0.0, 0.4, 1.0]
+        );
+        let (angle, _) = parse_linear_gradient(
+            &parse_str("linear-gradient(rgba(0, 0, 0, .06), rgba(0, 0, 0, .06))"),
+            Rgba::BLACK,
+            rect,
+        )
+        .expect("gradient");
+        assert_eq!(angle, 180.0);
+        let square = Rect {
+            width: 50.0,
+            ..rect
+        };
+        let (angle, _) = parse_linear_gradient(
+            &parse_str("linear-gradient(to bottom right, red, blue)"),
+            Rgba::BLACK,
+            square,
+        )
+        .expect("gradient");
+        assert!((angle - 135.0).abs() < 1e-3, "{angle}");
+        assert!(
+            parse_linear_gradient(&parse_str("conic-gradient(red, blue)"), Rgba::BLACK, rect)
+                .is_none()
+        );
+        assert!(
+            parse_linear_gradient(&parse_str("linear-gradient(red)"), Rgba::BLACK, rect).is_none()
+        );
+    }
+
+    #[test]
+    fn capitalize_upper_cases_word_starts() {
+        assert_eq!(
+            transform_text(
+                "hello  wide world",
+                crate::style::computed::TextTransform::Capitalize
+            ),
+            "Hello  Wide World"
+        );
+    }
+}

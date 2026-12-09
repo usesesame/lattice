@@ -1,0 +1,525 @@
+use latticeui::css::sheet::{MediaEnv, Stylesheet};
+use latticeui::dom::{Document, Element, NodeId, State};
+use latticeui::layout::FixedAdvance;
+use latticeui::platform::{Button, Cursor, Event, Key, KeyEvent, Modifiers};
+use latticeui::style::cascade::Stylist;
+use latticeui::view::{Action, View};
+
+const CSS: &str = "
+body, html { margin: 0 }
+.bar { display: flex; gap: 10px; padding: 10px }
+button { width: 80px; height: 30px; cursor: pointer }
+.gone { display: none }
+.clip { position: relative; width: 100px; height: 40px; overflow: hidden }
+.inner { width: 300px; height: 40px }
+.over { position: absolute; left: 0; top: 0; width: 400px; height: 200px; z-index: 5 }
+.ghost { pointer-events: none }
+.hidden { visibility: hidden }
+input { width: 120px; height: 24px }
+";
+
+struct Ids {
+    bar: NodeId,
+    a: NodeId,
+    b: NodeId,
+    gone: NodeId,
+    disabled: NodeId,
+    field: NodeId,
+    clip: NodeId,
+    inner: NodeId,
+}
+
+fn view() -> (View<FixedAdvance>, Ids) {
+    let mut doc = Document::new();
+    let bar = doc.append(doc.root(), Element::new("div").class("bar"));
+    let a = doc.append(bar, Element::new("button"));
+    doc.append_text(a, "One");
+    let b = doc.append(bar, Element::new("button"));
+    doc.append_text(b, "Two");
+    let gone = doc.append(bar, Element::new("button").class("gone"));
+    let disabled = doc.append(bar, Element::new("button").attr("disabled", ""));
+    let field = doc.append(bar, Element::new("input"));
+    let clip = doc.append(doc.root(), Element::new("div").class("clip"));
+    let inner = doc.append(clip, Element::new("div").class("inner"));
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 800.0,
+        height: 600.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(CSS));
+    let mut v = View::new(doc, stylist, FixedAdvance);
+    v.update().expect("layout");
+    (
+        v,
+        Ids {
+            bar,
+            a,
+            b,
+            gone,
+            disabled,
+            field,
+            clip,
+            inner,
+        },
+    )
+}
+
+fn centre(v: &View<FixedAdvance>, node: NodeId) -> (f32, f32) {
+    let r = v
+        .frame()
+        .and_then(|f| f.layout.get(node))
+        .expect("box")
+        .border_box;
+    (r.x + r.width / 2.0, r.y + r.height / 2.0)
+}
+
+fn send(v: &mut View<FixedAdvance>, event: Event) -> Vec<Action> {
+    let mut actions = Vec::new();
+    v.handle(&event, &mut actions);
+    v.update().expect("layout");
+    actions
+}
+
+fn move_to(v: &mut View<FixedAdvance>, (x, y): (f32, f32)) -> Vec<Action> {
+    send(v, Event::PointerMoved { x, y })
+}
+
+fn move_over(v: &mut View<FixedAdvance>, node: NodeId) -> Vec<Action> {
+    let at = centre(v, node);
+    move_to(v, at)
+}
+
+fn button(v: &mut View<FixedAdvance>, pressed: bool) -> Vec<Action> {
+    send(
+        v,
+        Event::PointerButton {
+            button: Button::Left,
+            pressed,
+        },
+    )
+}
+
+fn key(v: &mut View<FixedAdvance>, key: Key, shift: bool) -> Vec<Action> {
+    send(
+        v,
+        Event::Key(KeyEvent {
+            key,
+            pressed: true,
+            repeat: false,
+            text: None,
+            modifiers: Modifiers {
+                shift,
+                ..Modifiers::default()
+            },
+        }),
+    )
+}
+
+#[test]
+fn hover_covers_the_target_and_its_ancestors_and_moves_with_the_pointer() {
+    let (mut v, ids) = view();
+    let mut actions = Vec::new();
+    let at = centre(&v, ids.a);
+    let reply = v.handle(&Event::PointerMoved { x: at.0, y: at.1 }, &mut actions);
+    assert!(reply.redraw);
+    assert_eq!(reply.cursor, Some(Cursor::Pointer));
+    for n in [ids.a, ids.bar, v.doc.root()] {
+        assert!(v.doc.state(n).contains(State::HOVER), "{n}");
+    }
+    move_over(&mut v, ids.b);
+    assert!(!v.doc.state(ids.a).contains(State::HOVER));
+    assert!(v.doc.state(ids.b).contains(State::HOVER));
+    send(&mut v, Event::PointerLeft);
+    assert!(!v.doc.state(ids.b).contains(State::HOVER));
+    assert!(!v.doc.state(ids.bar).contains(State::HOVER));
+}
+
+#[test]
+fn a_button_clicks_only_when_press_and_release_both_land_on_it() {
+    let (mut v, ids) = view();
+    move_over(&mut v, ids.a);
+    button(&mut v, true);
+    assert!(v.doc.state(ids.a).contains(State::ACTIVE));
+    assert_eq!(v.focused(), Some(ids.a));
+    assert_eq!(button(&mut v, false), vec![Action::Click(ids.a)]);
+    assert!(!v.doc.state(ids.a).contains(State::ACTIVE));
+
+    button(&mut v, true);
+    move_over(&mut v, ids.b);
+    let released = button(&mut v, false);
+    assert!(
+        !released.contains(&Action::Click(ids.a)) && !released.contains(&Action::Click(ids.b)),
+        "{released:?}"
+    );
+    assert!(!v.doc.state(ids.a).contains(State::ACTIVE));
+}
+
+#[test]
+fn pressing_empty_space_clears_focus() {
+    let (mut v, ids) = view();
+    move_over(&mut v, ids.a);
+    button(&mut v, true);
+    button(&mut v, false);
+    assert!(v.doc.state(ids.a).contains(State::FOCUS));
+    move_to(&mut v, (700.0, 500.0));
+    button(&mut v, true);
+    assert_eq!(v.focused(), None);
+    assert!(!v.doc.state(ids.a).contains(State::FOCUS));
+}
+
+#[test]
+fn tab_follows_document_order_and_skips_hidden_and_disabled_controls() {
+    let (mut v, ids) = view();
+    assert!(v.frame().and_then(|f| f.layout.get(ids.gone)).is_none());
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        key(&mut v, Key::Tab, false);
+        seen.push(v.focused().expect("focus"));
+    }
+    assert_eq!(seen, [ids.a, ids.b, ids.field, ids.a]);
+    assert!(v.doc.state(ids.a).contains(State::FOCUS_VISIBLE));
+    assert!(!seen.contains(&ids.disabled));
+    key(&mut v, Key::Tab, true);
+    assert_eq!(v.focused(), Some(ids.field));
+}
+
+#[test]
+fn enter_clicks_a_focused_button_but_types_into_a_field() {
+    let (mut v, ids) = view();
+    key(&mut v, Key::Tab, false);
+    assert_eq!(key(&mut v, Key::Enter, false), vec![Action::Click(ids.a)]);
+    key(&mut v, Key::Tab, false);
+    key(&mut v, Key::Tab, false);
+    assert_eq!(v.focused(), Some(ids.field));
+    let typed = key(&mut v, Key::Enter, false);
+    assert!(
+        matches!(typed.as_slice(), [Action::Key { target: Some(t), .. }] if *t == ids.field),
+        "{typed:?}"
+    );
+}
+
+#[test]
+fn overflow_clips_hit_testing_like_it_clips_paint() {
+    let (v, ids) = view();
+    let clip = v
+        .frame()
+        .and_then(|f| f.layout.get(ids.clip))
+        .expect("box")
+        .border_box;
+    let y = clip.y + 20.0;
+    assert_eq!(v.hit_test(clip.x + 50.0, y), Some(ids.inner));
+    assert_eq!(v.hit_test(clip.x + 200.0, y), Some(v.doc.root()));
+}
+
+#[test]
+fn positioned_layers_win_and_pointer_events_none_falls_through() {
+    let (mut v, ids) = view();
+    let at = centre(&v, ids.a);
+    let over = v.doc.append(ids.clip, Element::new("div").class("over"));
+    v.update().expect("layout");
+    let over_box = v
+        .frame()
+        .and_then(|f| f.layout.get(over))
+        .expect("box")
+        .border_box;
+    let inside = (over_box.x + 10.0, over_box.y + 10.0);
+    assert_eq!(v.hit_test(inside.0, inside.1), Some(over));
+    v.doc
+        .element_mut(over)
+        .expect("el")
+        .classes
+        .push("ghost".into());
+    v.update().expect("layout");
+    assert_ne!(v.hit_test(inside.0, inside.1), Some(over));
+    v.doc.element_mut(over).expect("el").classes = vec!["over".into(), "hidden".into()];
+    v.update().expect("layout");
+    assert_ne!(v.hit_test(inside.0, inside.1), Some(over));
+    assert_eq!(v.hit_test(at.0, at.1), Some(ids.a));
+}
+
+#[test]
+fn resize_relays_out_at_the_new_viewport() {
+    let (mut v, ids) = view();
+    send(
+        &mut v,
+        Event::Resized {
+            width: 300.0,
+            height: 200.0,
+            scale: 2.0,
+        },
+    );
+    let frame = v.frame().expect("frame");
+    let bar = frame.layout.get(ids.bar).expect("box").border_box;
+    assert_eq!(bar.width, 300.0);
+    assert_eq!(v.stylist.env.width, 300.0);
+}
+
+#[test]
+fn hostile_pointer_input_never_panics() {
+    let (mut v, _) = view();
+    for (x, y) in [
+        (f32::NAN, 1.0),
+        (f32::INFINITY, f32::NEG_INFINITY),
+        (-1e30, 1e30),
+        (0.0, 0.0),
+        (f32::MAX, f32::MIN),
+    ] {
+        move_to(&mut v, (x, y));
+        button(&mut v, true);
+        button(&mut v, false);
+        send(&mut v, Event::Scroll { dx: x, dy: y });
+    }
+    send(
+        &mut v,
+        Event::Resized {
+            width: 0.0,
+            height: 0.0,
+            scale: 1.0,
+        },
+    );
+    send(
+        &mut v,
+        Event::Resized {
+            width: f32::NAN,
+            height: 1e30,
+            scale: f32::INFINITY,
+        },
+    );
+}
+
+#[test]
+fn disabled_controls_take_no_press_focus_or_click() {
+    let (mut v, ids) = view();
+    move_over(&mut v, ids.disabled);
+    let pressed = button(&mut v, true);
+    assert!(!v.doc.state(ids.disabled).contains(State::ACTIVE));
+    assert_eq!(v.focused(), None, "{pressed:?}");
+    let released = button(&mut v, false);
+    assert!(
+        !released.iter().any(|a| matches!(a, Action::Click(_))),
+        "{released:?}"
+    );
+}
+
+#[test]
+fn a_press_and_release_on_different_elements_clicks_their_common_ancestor() {
+    let (mut v, ids) = view();
+    move_over(&mut v, ids.a);
+    button(&mut v, true);
+    move_over(&mut v, ids.b);
+    assert_eq!(button(&mut v, false), vec![Action::Click(ids.bar)]);
+    let label = v.doc.append(ids.a, Element::new("span").class("label"));
+    v.doc.append_text(label, "x");
+    v.update().expect("layout");
+    move_over(&mut v, label);
+    button(&mut v, true);
+    let r = v
+        .frame()
+        .and_then(|f| f.layout.get(ids.a))
+        .expect("box")
+        .border_box;
+    move_to(&mut v, (r.x + 2.0, r.y + 2.0));
+    assert_eq!(button(&mut v, false), vec![Action::Click(ids.a)]);
+}
+
+#[test]
+fn space_clicks_a_checkbox_and_positive_tabindex_comes_first() {
+    let mut doc = Document::new();
+    let root = doc.root();
+    let check = doc.append(root, Element::new("input").attr("type", "checkbox"));
+    let text = doc.append(root, Element::new("input").attr("type", "Password"));
+    let late = doc.append(root, Element::new("div").attr("tabindex", "2"));
+    let early = doc.append(root, Element::new("div").attr("tabindex", "1"));
+    let mut stylist = Stylist::new(MediaEnv::default());
+    stylist.add_stylesheet(Stylesheet::parse(
+        "input, div { display: block; width: 50px; height: 20px }",
+    ));
+    let mut v = View::new(doc, stylist, FixedAdvance);
+    v.update().expect("layout");
+    let mut order = Vec::new();
+    for _ in 0..4 {
+        key(&mut v, Key::Tab, false);
+        order.push(v.focused().expect("focus"));
+    }
+    assert_eq!(order, [early, late, check, text]);
+    key(&mut v, Key::Tab, false);
+    key(&mut v, Key::Tab, false);
+    key(&mut v, Key::Tab, false);
+    assert_eq!(v.focused(), Some(check));
+    assert_eq!(key(&mut v, Key::Space, false), vec![Action::Click(check)]);
+    key(&mut v, Key::Tab, false);
+    assert!(matches!(
+        key(&mut v, Key::Space, false).as_slice(),
+        [Action::Key { target: Some(t), .. }] if *t == text
+    ));
+    assert!(!v.focusable(usize::MAX));
+    v.focus(Some(usize::MAX), true);
+    assert_eq!(v.focused(), None);
+}
+
+fn plain_view(build: impl FnOnce(&mut Document)) -> View<FixedAdvance> {
+    let mut doc = Document::new();
+    build(&mut doc);
+    let mut stylist = Stylist::new(MediaEnv::default());
+    stylist.add_stylesheet(Stylesheet::parse(
+        "button, input, div, a, fieldset, legend { display: block; width: 60px; height: 20px; margin: 0; padding: 0; border: 0 }",
+    ));
+    let mut v = View::new(doc, stylist, FixedAdvance);
+    v.update().expect("layout");
+    v
+}
+
+fn click(v: &mut View<FixedAdvance>, node: NodeId) -> Vec<Action> {
+    move_over(v, node);
+    let mut all = button(v, true);
+    all.extend(button(v, false));
+    all
+}
+
+#[test]
+fn a_control_disabled_while_focused_loses_focus_and_does_not_click() {
+    let mut b = 0;
+    let mut v = plain_view(|d| b = d.append(d.root(), Element::new("button")));
+    key(&mut v, Key::Tab, false);
+    assert_eq!(v.focused(), Some(b));
+    v.doc
+        .element_mut(b)
+        .expect("el")
+        .attrs
+        .push(("disabled".into(), String::new()));
+    v.update().expect("layout");
+    assert_eq!(
+        key(&mut v, Key::Enter, false)
+            .iter()
+            .filter(|a| matches!(a, Action::Click(_)))
+            .count(),
+        0
+    );
+    assert_eq!(v.focused(), None);
+}
+
+#[test]
+fn negative_tabindex_is_clickable_focus_but_skipped_by_tab() {
+    let (mut minus, mut zero) = (0, 0);
+    let mut v = plain_view(|d| {
+        minus = d.append(d.root(), Element::new("div").attr("tabindex", "-1"));
+        zero = d.append(d.root(), Element::new("div").attr("tabindex", "0"));
+    });
+    click(&mut v, minus);
+    assert_eq!(v.focused(), Some(minus));
+    key(&mut v, Key::Tab, false);
+    assert_eq!(v.focused(), Some(zero));
+    key(&mut v, Key::Tab, false);
+    assert_eq!(v.focused(), Some(zero));
+}
+
+#[test]
+fn text_entry_follows_html_input_types_and_contenteditable_values() {
+    let (mut off, mut odd) = (0, 0);
+    let mut v = plain_view(|d| {
+        off = d.append(
+            d.root(),
+            Element::new("div")
+                .attr("tabindex", "0")
+                .attr("contenteditable", "false"),
+        );
+        odd = d.append(d.root(), Element::new("input").attr("type", "foo"));
+    });
+    key(&mut v, Key::Tab, false);
+    assert_eq!(key(&mut v, Key::Enter, false), vec![Action::Click(off)]);
+    key(&mut v, Key::Tab, false);
+    assert_eq!(v.focused(), Some(odd));
+    assert!(matches!(
+        key(&mut v, Key::Space, false).as_slice(),
+        [Action::Key { .. }]
+    ));
+}
+
+#[test]
+fn a_disabled_fieldset_disables_its_controls_but_not_its_first_legend_or_links() {
+    let (mut legend_button, mut link, mut inner) = (0, 0, 0);
+    let mut v = plain_view(|d| {
+        let set = d.append(d.root(), Element::new("fieldset").attr("disabled", ""));
+        let legend = d.append(set, Element::new("legend"));
+        legend_button = d.append(legend, Element::new("button"));
+        link = d.append(set, Element::new("a").attr("href", "#"));
+        inner = d.append(set, Element::new("button"));
+    });
+    assert_eq!(
+        click(&mut v, legend_button),
+        vec![
+            Action::FocusChanged(Some(legend_button)),
+            Action::Click(legend_button)
+        ]
+    );
+    assert_eq!(
+        click(&mut v, link),
+        vec![Action::FocusChanged(Some(link)), Action::Click(link)]
+    );
+    let pressed = click(&mut v, inner);
+    assert!(!pressed.contains(&Action::Click(inner)), "{pressed:?}");
+}
+
+#[test]
+fn tabindex_values_follow_html_parsing_and_editable_or_hidden_elements_are_handled() {
+    let (mut bad, mut prefix, mut editable, mut hidden_input, mut invisible) = (0, 0, 0, 0, 0);
+    let mut v = plain_view(|d| {
+        let root = d.root();
+        bad = d.append(root, Element::new("button").attr("tabindex", "x"));
+        prefix = d.append(root, Element::new("div").attr("tabindex", " 1abc"));
+        editable = d.append(root, Element::new("div").attr("contenteditable", ""));
+        hidden_input = d.append(root, Element::new("input").attr("type", "hidden"));
+        invisible = d.append(root, Element::new("button").style("visibility: hidden"));
+    });
+    assert!(v.focusable(bad));
+    assert!(!v.focusable(hidden_input));
+    assert!(!v.focusable(invisible));
+    let mut order = Vec::new();
+    for _ in 0..3 {
+        key(&mut v, Key::Tab, false);
+        order.push(v.focused().expect("focus"));
+    }
+    assert_eq!(order, [prefix, bad, editable]);
+    assert!(matches!(
+        key(&mut v, Key::Enter, false).as_slice(),
+        [Action::Key { .. }]
+    ));
+}
+
+#[test]
+fn losing_focus_in_update_is_reported_and_tab_from_minus_one_moves_on_in_tree_order() {
+    let (mut first, mut middle, mut last) = (0, 0, 0);
+    let mut v = plain_view(|d| {
+        let root = d.root();
+        first = d.append(root, Element::new("button"));
+        middle = d.append(root, Element::new("div").attr("tabindex", "-1"));
+        last = d.append(root, Element::new("button"));
+    });
+    click(&mut v, middle);
+    assert_eq!(v.focused(), Some(middle));
+    key(&mut v, Key::Tab, false);
+    assert_eq!(v.focused(), Some(last));
+    v.doc
+        .element_mut(last)
+        .expect("el")
+        .attrs
+        .push(("disabled".into(), String::new()));
+    v.update().expect("layout");
+    assert_eq!(v.focused(), None);
+    let next = send(&mut v, Event::PointerLeft);
+    assert!(next.contains(&Action::FocusChanged(None)), "{next:?}");
+    let _ = first;
+}
+
+#[test]
+fn html_integers_parse_a_leading_number_and_saturate() {
+    use latticeui::view::html_integer;
+    assert_eq!(html_integer(" 1abc"), Some(1));
+    assert_eq!(html_integer("-1"), Some(-1));
+    assert_eq!(html_integer("+7"), Some(7));
+    assert_eq!(html_integer("x"), None);
+    assert_eq!(html_integer("-"), None);
+    assert_eq!(html_integer(""), None);
+    assert_eq!(html_integer("99999999999999999999"), Some(i32::MAX));
+    assert_eq!(html_integer("-99999999999999999999"), Some(i32::MIN));
+}

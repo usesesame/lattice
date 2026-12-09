@@ -1,0 +1,1325 @@
+use super::calc::CalcExpr;
+use super::computed::{
+    ComputedStyle, INHERITED, MathKind, expand, font_size_px, logical_alias, longhands_of,
+    math_range, set_longhand, transfer_longhand,
+};
+use super::value::{
+    CustomProps, LenCtx, absolutize, has_var, resolve_custom_props, substitute_vars,
+};
+use crate::css::selector::Specificity;
+use crate::css::sheet::{Declaration, MediaEnv, Stylesheet, parse_declarations};
+use crate::css::token::{Tok, words};
+use crate::dom::{Document, NodeId};
+use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
+
+pub const UA_STYLESHEET: &str = "
+root, div, section, main, header, footer, nav, aside, article, form, fieldset, ul, ol, li, p,
+h1, h2, h3, h4, h5, h6, dialog, figure, hr, pre, details, summary, dl, dt, dd { display: block }
+[hidden], head, script, style, template { display: none }
+h1 { font-size: 2em; font-weight: bold }
+h2 { font-size: 1.5em; font-weight: bold }
+h3 { font-size: 1.17em; font-weight: bold }
+strong, b { font-weight: bold }
+em, i { font-style: italic }
+button, input, select, textarea { display: inline-block; font: inherit }
+code, pre, kbd, samp { font-family: monospace }
+pre { white-space: pre }
+";
+
+#[derive(Clone, Debug)]
+pub struct Styled {
+    pub style: Rc<ComputedStyle>,
+    pub custom: Rc<CustomProps>,
+}
+
+#[derive(Debug, Default)]
+pub struct StyleResult {
+    pub styles: Vec<Option<Styled>>,
+    pub warnings: BTreeSet<String>,
+}
+
+impl StyleResult {
+    pub fn style(&self, node: NodeId) -> Option<&ComputedStyle> {
+        self.styles
+            .get(node)
+            .and_then(|s| s.as_ref())
+            .map(|s| s.style.as_ref())
+    }
+
+    pub fn custom(&self, node: NodeId, name: &str) -> Option<&Vec<Tok>> {
+        self.styles
+            .get(node)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.custom.get(name))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    sheet: u32,
+    rule: u32,
+    selector: u32,
+}
+
+#[derive(Default)]
+struct RuleIndex {
+    by_id: HashMap<String, Vec<Entry>>,
+    by_class: HashMap<String, Vec<Entry>>,
+    by_tag: HashMap<String, Vec<Entry>>,
+    rest: Vec<Entry>,
+}
+
+impl RuleIndex {
+    fn add(&mut self, si: usize, sheet: &Stylesheet) {
+        for (ri, rule) in sheet.rules.iter().enumerate() {
+            for (xi, sel) in rule.selectors.iter().enumerate() {
+                if sel.pseudo_element.is_some() {
+                    continue;
+                }
+                let entry = Entry {
+                    sheet: si as u32,
+                    rule: ri as u32,
+                    selector: xi as u32,
+                };
+                let Some((key, _)) = sel.parts.first() else {
+                    continue;
+                };
+                let bucket = if let Some(id) = &key.id {
+                    self.by_id.entry(id.clone()).or_default()
+                } else if let Some(class) = key.classes.first() {
+                    self.by_class.entry(class.clone()).or_default()
+                } else if let Some(tag) = &key.tag {
+                    self.by_tag.entry(tag.clone()).or_default()
+                } else {
+                    &mut self.rest
+                };
+                bucket.push(entry);
+            }
+        }
+    }
+}
+
+struct Parent<'a> {
+    style: &'a ComputedStyle,
+    custom: &'a Rc<CustomProps>,
+    root_font: f32,
+}
+
+struct Scratch<'a> {
+    initial: &'a ComputedStyle,
+    backup: &'a mut ComputedStyle,
+    warnings: &'a mut BTreeSet<String>,
+}
+
+type ShareKey = (usize, usize, Vec<(u32, u32, Specificity)>);
+
+pub struct Stylist {
+    sheets: Vec<Stylesheet>,
+    index: RuleIndex,
+    pub env: MediaEnv,
+}
+
+struct Candidate<'a> {
+    important: bool,
+    inline: bool,
+    specificity: Specificity,
+    order: (usize, usize, usize),
+    decl: &'a Declaration,
+}
+
+impl Stylist {
+    pub fn new(env: MediaEnv) -> Stylist {
+        let mut stylist = Stylist {
+            sheets: Vec::new(),
+            index: RuleIndex::default(),
+            env,
+        };
+        stylist.add_stylesheet(Stylesheet::parse(UA_STYLESHEET));
+        stylist
+    }
+
+    pub fn add_stylesheet(&mut self, sheet: Stylesheet) {
+        self.index.add(self.sheets.len(), &sheet);
+        self.sheets.push(sheet);
+    }
+
+    fn matched_rules(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        active: &[Vec<bool>],
+    ) -> Vec<(u32, u32, Specificity)> {
+        let mut matched: Vec<(u32, u32, Specificity)> = Vec::new();
+        let mut visit = |entries: &[Entry]| {
+            for e in entries {
+                if !active[e.sheet as usize][e.rule as usize] {
+                    continue;
+                }
+                let sel = &self.sheets[e.sheet as usize].rules[e.rule as usize].selectors
+                    [e.selector as usize];
+                if sel.matches(doc, node) {
+                    matched.push((e.sheet, e.rule, sel.specificity()));
+                }
+            }
+        };
+        if let Some(el) = doc.element(node) {
+            if let Some(entries) = el.id.as_ref().and_then(|id| self.index.by_id.get(id)) {
+                visit(entries);
+            }
+            for class in &el.classes {
+                if let Some(entries) = self.index.by_class.get(class) {
+                    visit(entries);
+                }
+            }
+            if let Some(entries) = self.index.by_tag.get(&el.tag.to_ascii_lowercase()) {
+                visit(entries);
+            }
+        }
+        visit(&self.index.rest);
+        matched.sort_by(|a, b| (a.0, a.1, b.2).cmp(&(b.0, b.1, a.2)));
+        matched.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        matched
+    }
+
+    pub fn sheet_warnings(&self) -> impl Iterator<Item = &String> {
+        self.sheets.iter().flat_map(|s| s.warnings.iter())
+    }
+
+    pub fn compute(&self, doc: &Document) -> StyleResult {
+        let mut result = StyleResult {
+            styles: vec![None; doc.len()],
+            warnings: self.sheet_warnings().cloned().collect(),
+        };
+        for (si, sheet) in self.sheets.iter().enumerate() {
+            for rule in &sheet.rules {
+                if rule.selectors.iter().any(|s| s.pseudo_element.is_some()) {
+                    result
+                        .warnings
+                        .insert(format!("pseudo-elements are not rendered yet (sheet {si})"));
+                }
+            }
+        }
+        let active: Vec<Vec<bool>> = self
+            .sheets
+            .iter()
+            .map(|sheet| {
+                sheet
+                    .rules
+                    .iter()
+                    .map(|r| r.conditions.iter().all(|c| c.matches(&self.env)))
+                    .collect()
+            })
+            .collect();
+        let root_style = Rc::new(ComputedStyle::default());
+        let root_custom = Rc::new(CustomProps::new());
+        let mut root_font = 16.0;
+        let mut shared: HashMap<ShareKey, Styled> = HashMap::new();
+        let initial = ComputedStyle::default();
+        let mut backup = ComputedStyle::default();
+        let mut text_styles: HashMap<usize, Rc<ComputedStyle>> = HashMap::new();
+        for node in doc.descendants(doc.root()) {
+            let parent = doc.parent(node).and_then(|p| result.styles[p].clone());
+            let (parent_style, parent_custom) = match &parent {
+                Some(p) => (p.style.clone(), p.custom.clone()),
+                None => (root_style.clone(), root_custom.clone()),
+            };
+            if doc.text(node).is_some() {
+                let style = text_styles
+                    .entry(Rc::as_ptr(&parent_style) as usize)
+                    .or_insert_with(|| {
+                        let mut text_style = inherit_from(&parent_style);
+                        text_style.display = super::computed::BoxDisplay::Inline;
+                        text_style.finish();
+                        Rc::new(text_style)
+                    })
+                    .clone();
+                result.styles[node] = Some(Styled {
+                    style,
+                    custom: parent_custom,
+                });
+                continue;
+            }
+            let matched = self.matched_rules(doc, node, &active);
+            let has_inline = doc.element(node).is_some_and(|e| e.inline_style.is_some());
+            let key = (!has_inline && node != doc.root()).then(|| {
+                (
+                    Rc::as_ptr(&parent_style) as usize,
+                    Rc::as_ptr(&parent_custom) as usize,
+                    matched.clone(),
+                )
+            });
+            if let Some(hit) = key.as_ref().and_then(|k| shared.get(k)) {
+                result.styles[node] = Some(hit.clone());
+                continue;
+            }
+            let styled = self.compute_element(
+                doc,
+                node,
+                &matched,
+                Parent {
+                    style: &parent_style,
+                    custom: &parent_custom,
+                    root_font,
+                },
+                Scratch {
+                    initial: &initial,
+                    backup: &mut backup,
+                    warnings: &mut result.warnings,
+                },
+            );
+            if let Some(k) = key {
+                shared.insert(k, styled.clone());
+            }
+            if node == doc.root() {
+                root_font = styled.style.font_size;
+            }
+            result.styles[node] = Some(styled);
+        }
+        result
+    }
+
+    fn compute_element(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        matched: &[(u32, u32, Specificity)],
+        parent: Parent<'_>,
+        scratch: Scratch<'_>,
+    ) -> Styled {
+        let Parent {
+            style: parent,
+            custom: parent_custom,
+            root_font,
+        } = parent;
+        let Scratch {
+            initial,
+            backup,
+            warnings,
+        } = scratch;
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for &(si, ri, specificity) in matched {
+            let rule = &self.sheets[si as usize].rules[ri as usize];
+            for (di, decl) in rule.declarations.iter().enumerate() {
+                candidates.push(Candidate {
+                    important: decl.important,
+                    inline: false,
+                    specificity,
+                    order: (si as usize, ri as usize, di),
+                    decl,
+                });
+            }
+        }
+        let mut inline_warnings = Vec::new();
+        let inline_decls = doc
+            .element(node)
+            .and_then(|e| e.inline_style.as_deref())
+            .map(|css| parse_declarations(css, &mut inline_warnings))
+            .unwrap_or_default();
+        warnings.extend(inline_warnings);
+        for (di, decl) in inline_decls.iter().enumerate() {
+            candidates.push(Candidate {
+                important: decl.important,
+                inline: true,
+                specificity: Specificity::default(),
+                order: (usize::MAX, 0, di),
+                decl,
+            });
+        }
+        candidates.sort_by(|a, b| {
+            (a.important, a.inline, a.specificity, a.order).cmp(&(
+                b.important,
+                b.inline,
+                b.specificity,
+                b.order,
+            ))
+        });
+
+        let mut custom = (**parent_custom).clone();
+        let mut custom_changed = false;
+        for c in &candidates {
+            if c.decl.name.starts_with("--") {
+                custom_changed = true;
+                match words(&c.decl.value).as_slice() {
+                    [Tok::Ident(k)] if k.eq_ignore_ascii_case("initial") => {
+                        custom.remove(&c.decl.name);
+                    }
+                    [Tok::Ident(k)]
+                        if matches!(
+                            k.to_ascii_lowercase().as_str(),
+                            "inherit" | "unset" | "revert"
+                        ) =>
+                    {
+                        match parent_custom.get(&c.decl.name) {
+                            Some(v) => custom.insert(c.decl.name.clone(), v.clone()),
+                            None => custom.remove(&c.decl.name),
+                        };
+                    }
+                    _ => {
+                        custom.insert(c.decl.name.clone(), c.decl.value.clone());
+                    }
+                }
+            }
+        }
+        if custom_changed {
+            resolve_custom_props(&mut custom);
+        }
+        let custom = if custom_changed {
+            Rc::new(custom)
+        } else {
+            parent_custom.clone()
+        };
+
+        let mut style = inherit_from(parent);
+        let mut resolved: Vec<(String, Option<Vec<Tok>>)> = Vec::new();
+        for c in &candidates {
+            if c.decl.name.starts_with("--") {
+                continue;
+            }
+            let name = logical_alias(&c.decl.name)
+                .unwrap_or(&c.decl.name)
+                .to_string();
+            let value = if has_var(&c.decl.value) {
+                substitute_vars(&c.decl.value, &custom)
+            } else {
+                Some(c.decl.value.clone())
+            };
+            if value.is_none() {
+                warnings.insert(format!("{name} has a var() with no value and no fallback"));
+            }
+            resolved.push((name, value));
+        }
+
+        let parent_ctx = LenCtx {
+            font_size: parent.font_size,
+            root_font_size: root_font,
+            viewport_width: self.env.width,
+            viewport_height: self.env.height,
+            parent_font_weight: parent.font_weight,
+        };
+        let is_root = node == doc.root();
+        let mut font_plans: Vec<Option<FontPlan>> = vec![None; resolved.len()];
+        let mut font_size = parent.font_size;
+        for (i, (name, value)) in resolved.iter().enumerate() {
+            let size = match name.as_str() {
+                "font-size" => match value {
+                    None => Some(parent.font_size),
+                    Some(t) => match css_wide(t).as_deref() {
+                        Some(k) => Some(wide_font_size(k, parent)),
+                        None => font_size_of(t, &parent_ctx),
+                    },
+                },
+                "font" => {
+                    let plan = plan_font(value.as_deref(), &parent_ctx, is_root, backup);
+                    let size = match &plan {
+                        FontPlan::Invalid => None,
+                        FontPlan::Wide(k) => Some(wide_font_size(k, parent)),
+                        FontPlan::Set { size, .. } => Some(*size),
+                    };
+                    font_plans[i] = Some(plan);
+                    size
+                }
+                _ => continue,
+            };
+            match size {
+                Some(v) => font_size = v,
+                None => {
+                    let shown = value
+                        .as_deref()
+                        .map(crate::css::token::serialize)
+                        .unwrap_or_default();
+                    warnings.insert(format!("unsupported value for {name}: {shown}"));
+                }
+            }
+        }
+        style.font_size = font_size;
+        let ctx = LenCtx {
+            font_size,
+            root_font_size: if is_root { font_size } else { root_font },
+            ..parent_ctx
+        };
+
+        for (i, (name, value)) in resolved.into_iter().enumerate() {
+            if name == "font-size" {
+                continue;
+            }
+            if let Some(plan) = font_plans[i].take() {
+                match plan {
+                    FontPlan::Invalid => {}
+                    FontPlan::Wide(k) => {
+                        for long in longhands_of("font") {
+                            if long == "font-size" {
+                                continue;
+                            }
+                            let src = if k == "initial" { initial } else { parent };
+                            transfer_longhand(long, &mut style, src);
+                        }
+                    }
+                    FontPlan::Set { parts, .. } => {
+                        for (long, toks) in parts {
+                            if !set_value(long, &toks, &mut style, &ctx) {
+                                warnings.insert(format!(
+                                    "unsupported value for {long}: {}",
+                                    crate::css::token::serialize(&toks)
+                                ));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let keyword = value.as_ref().and_then(|v| match words(v).as_slice() {
+                [Tok::Ident(k)] => Some(k.to_ascii_lowercase()),
+                _ => None,
+            });
+            let shorthand = longhands_of(&name);
+            let targets: Vec<&str> = if shorthand.is_empty() {
+                vec![name.as_str()]
+            } else {
+                shorthand.clone()
+            };
+            let reset = |style: &mut ComputedStyle,
+                         src: &ComputedStyle,
+                         warnings: &mut BTreeSet<String>| {
+                for t in &targets {
+                    if *t == "font-size" {
+                        continue;
+                    }
+                    if !transfer_longhand(t, style, src) {
+                        warnings.insert(format!("unsupported property {t}"));
+                    }
+                }
+            };
+            match (keyword.as_deref(), &value) {
+                (Some("initial"), _) => reset(&mut style, initial, warnings),
+                (Some("inherit"), _) => reset(&mut style, parent, warnings),
+                (Some("unset" | "revert"), _) | (_, None) => {
+                    for t in &targets {
+                        if *t == "font-size" {
+                            continue;
+                        }
+                        let src = if INHERITED.contains(t) {
+                            parent
+                        } else {
+                            initial
+                        };
+                        if !transfer_longhand(t, &mut style, src) {
+                            warnings.insert(format!("unsupported property {t}"));
+                        }
+                    }
+                }
+                (_, Some(raw)) => {
+                    let v = absolutize(raw, &ctx);
+                    let pairs: Vec<(&str, Vec<Tok>)> = if shorthand.is_empty() {
+                        vec![(name.as_str(), v.clone())]
+                    } else {
+                        match expand(&name, &v).flatten() {
+                            Some(e) => e,
+                            None => {
+                                warnings.insert(format!(
+                                    "unsupported value for {name}: {}",
+                                    crate::css::token::serialize(&v)
+                                ));
+                                continue;
+                            }
+                        }
+                    };
+                    let shorthand_pairs = pairs.len() > 1;
+                    let mut applied: Vec<&str> = Vec::new();
+                    for (long, toks) in &pairs {
+                        if *long == "font-size" {
+                            continue;
+                        }
+                        if shorthand_pairs {
+                            transfer_longhand(long, backup, &style);
+                            applied.push(long);
+                        }
+                        let toks = match words(toks).as_slice() {
+                            [Tok::Ident(k)] if k.eq_ignore_ascii_case("initial") => {
+                                transfer_longhand(long, &mut style, initial);
+                                continue;
+                            }
+                            _ => toks,
+                        };
+                        let set = if shorthand.is_empty() && is_math(raw) {
+                            set_value(long, raw, &mut style, &ctx)
+                        } else {
+                            set_longhand(long, toks, &mut style, &ctx)
+                        };
+                        if !set {
+                            for done in &applied {
+                                transfer_longhand(done, &mut style, backup);
+                            }
+                            let known = transfer_longhand(long, backup, initial);
+                            warnings.insert(if known {
+                                format!(
+                                    "unsupported value for {long}: {}",
+                                    crate::css::token::serialize(toks)
+                                )
+                            } else {
+                                format!("unsupported property {long}")
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for (name, _) in &style.unrendered {
+            warnings.insert(format!("{name} is parsed but not rendered yet"));
+        }
+        style.finish();
+        Styled {
+            style: Rc::new(style),
+            custom,
+        }
+    }
+}
+
+fn css_wide(toks: &[Tok]) -> Option<String> {
+    match words(toks).as_slice() {
+        [Tok::Ident(k)] => {
+            let k = k.to_ascii_lowercase();
+            matches!(k.as_str(), "initial" | "inherit" | "unset" | "revert").then_some(k)
+        }
+        _ => None,
+    }
+}
+
+fn wide_font_size(keyword: &str, parent: &ComputedStyle) -> f32 {
+    if keyword == "initial" {
+        ComputedStyle::default().font_size
+    } else {
+        parent.font_size
+    }
+}
+
+#[derive(Clone)]
+enum FontPlan {
+    Invalid,
+    Wide(String),
+    Set {
+        size: f32,
+        parts: Vec<(&'static str, Vec<Tok>)>,
+    },
+}
+
+fn is_math(toks: &[Tok]) -> bool {
+    matches!(words(toks).as_slice(), [Tok::Func(name, _)] if matches!(name.to_ascii_lowercase().as_str(), "calc" | "min" | "max" | "clamp"))
+}
+
+fn font_size_of(raw: &[Tok], parent_ctx: &LenCtx) -> Option<f32> {
+    let value = absolutize(raw, parent_ctx);
+    if is_math(raw) && matches!(words(&value).as_slice(), [Tok::Number(_)]) {
+        return None;
+    }
+    font_size_px(&value, parent_ctx.font_size, parent_ctx.root_font_size).or_else(|| {
+        match words(&value).as_slice() {
+            [Tok::Dim(v, _) | Tok::Percent(v)] if is_math(raw) && *v < 0.0 => Some(0.0),
+            [Tok::Func(name, inner)] if is_math(raw) => {
+                CalcExpr::parse(name, inner).map(|e| e.eval(parent_ctx.font_size).max(0.0))
+            }
+            _ => None,
+        }
+    })
+}
+
+fn set_value(long: &str, raw: &[Tok], style: &mut ComputedStyle, ctx: &LenCtx) -> bool {
+    let value = absolutize(raw, ctx);
+    if !is_math(raw) {
+        return set_longhand(long, &value, style, ctx);
+    }
+    let Some(range) = math_range(long) else {
+        return set_longhand(long, &value, style, ctx);
+    };
+    let fixed = match words(&value).as_slice() {
+        [Tok::Dim(v, u)] if range.kinds.contains(&MathKind::Length) => {
+            Tok::Dim(v.clamp(range.min, range.max), u.clone())
+        }
+        [Tok::Percent(v)] if range.kinds.contains(&MathKind::Length) => {
+            Tok::Percent(v.max(range.min.min(0.0)))
+        }
+        [Tok::Number(v)] if range.kinds.contains(&MathKind::Number) => {
+            Tok::Number(v.clamp(f64::from(range.min), f64::from(range.max)))
+        }
+        [Tok::Number(v)] if range.kinds.contains(&MathKind::Integer) => Tok::Number(
+            (v + 0.5)
+                .floor()
+                .clamp(f64::from(range.min), f64::from(range.max)),
+        ),
+        [Tok::Number(_)] => return false,
+        _ => return set_longhand(long, &value, style, ctx),
+    };
+    set_longhand(long, &[fixed], style, ctx)
+}
+
+fn plan_font(
+    value: Option<&[Tok]>,
+    parent_ctx: &LenCtx,
+    is_root: bool,
+    scratch: &mut ComputedStyle,
+) -> FontPlan {
+    let Some(value) = value else {
+        return FontPlan::Wide("unset".into());
+    };
+    if let Some(k) = css_wide(value) {
+        return FontPlan::Wide(k);
+    }
+    let Some(parts) = expand("font", value).flatten() else {
+        return FontPlan::Invalid;
+    };
+    if parts.iter().any(|(_, t)| css_wide(t).is_some()) {
+        return FontPlan::Invalid;
+    }
+    let Some(size) = parts
+        .iter()
+        .find(|(n, _)| *n == "font-size")
+        .and_then(|(_, t)| font_size_of(t, parent_ctx))
+    else {
+        return FontPlan::Invalid;
+    };
+    let ctx = LenCtx {
+        font_size: size,
+        root_font_size: if is_root {
+            size
+        } else {
+            parent_ctx.root_font_size
+        },
+        ..*parent_ctx
+    };
+    let rest: Vec<(&'static str, Vec<Tok>)> = parts
+        .into_iter()
+        .filter(|(n, _)| *n != "font-size")
+        .collect();
+    if rest.iter().all(|(n, t)| set_value(n, t, scratch, &ctx)) {
+        FontPlan::Set { size, parts: rest }
+    } else {
+        FontPlan::Invalid
+    }
+}
+
+fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
+    let mut s = ComputedStyle::default();
+    for name in INHERITED {
+        transfer_longhand(name, &mut s, parent);
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dom::{Element, State};
+    use crate::style::value::Rgba;
+    use taffy::{Dimension, LengthPercentage, LengthPercentageAuto};
+
+    fn run(
+        css: &str,
+        build: impl FnOnce(&mut Document) -> Vec<NodeId>,
+    ) -> (StyleResult, Vec<NodeId>) {
+        let mut doc = Document::new();
+        let ids = build(&mut doc);
+        let mut stylist = Stylist::new(MediaEnv::default());
+        stylist.add_stylesheet(Stylesheet::parse(css));
+        (stylist.compute(&doc), ids)
+    }
+
+    fn rgb(css: &str) -> Rgba {
+        crate::style::value::parse_color(&crate::css::token::parse_str(css), Rgba::BLACK)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn specificity_then_order_then_importance() {
+        let (r, ids) = run(
+            "#x { color: red } .a { color: blue } div { color: green } #x.a { color: orange !important } .b { color: purple !important } .a { color: pink !important }",
+            |d| vec![d.append(d.root(), Element::new("div").id("x").class("a b"))],
+        );
+        assert_eq!(r.style(ids[0]).map(|s| s.color), Some(rgb("orange")));
+    }
+
+    #[test]
+    fn inline_style_beats_selectors_but_not_important_rules() {
+        let (r, ids) = run("#x { width: 10px } #x { height: 5px !important }", |d| {
+            vec![
+                d.append(
+                    d.root(),
+                    Element::new("div")
+                        .id("x")
+                        .style("width: 20px; height: 30px"),
+                ),
+            ]
+        });
+        let s = r.style(ids[0]).cloned().unwrap_or_default();
+        assert_eq!(s.layout.size.width, Dimension::length(20.0));
+        assert_eq!(s.layout.size.height, Dimension::length(5.0));
+    }
+
+    #[test]
+    fn inherited_properties_flow_down_and_others_do_not() {
+        let (r, ids) = run(
+            ".p { color: red; padding: 4px; font-size: 20px } .c { margin: 1em }",
+            |d| {
+                let p = d.append(d.root(), Element::new("div").class("p"));
+                let c = d.append(p, Element::new("div").class("c"));
+                vec![p, c]
+            },
+        );
+        let c = r.style(ids[1]).cloned().unwrap_or_default();
+        assert_eq!(c.color, rgb("red"));
+        assert_eq!(c.layout.padding.top, LengthPercentage::length(0.0));
+        assert_eq!(c.font_size, 20.0);
+        assert_eq!(c.layout.margin.top, LengthPercentageAuto::length(20.0));
+    }
+
+    #[test]
+    fn custom_properties_inherit_and_feed_var() {
+        let (r, ids) = run(
+            ":root { --space: 8px; --accent: #336699 } .card { --space: 12px; padding: var(--space) calc(var(--space) * 2) } .card > * { color: var(--accent); margin-top: var(--missing, var(--space)) }",
+            |d| {
+                let card = d.append(d.root(), Element::new("div").class("card"));
+                let inner = d.append(card, Element::new("div"));
+                vec![card, inner]
+            },
+        );
+        let card = r.style(ids[0]).cloned().unwrap_or_default();
+        assert_eq!(card.layout.padding.top, LengthPercentage::length(12.0));
+        assert_eq!(card.layout.padding.right, LengthPercentage::length(24.0));
+        let inner = r.style(ids[1]).cloned().unwrap_or_default();
+        assert_eq!(inner.color, rgb("#336699"));
+        assert_eq!(inner.layout.margin.top, LengthPercentageAuto::length(12.0));
+    }
+
+    #[test]
+    fn an_invalid_var_falls_back_to_unset() {
+        let (r, ids) = run(
+            ".p { color: red } .c { color: blue; color: var(--nope); width: 5px; width: var(--nope) }",
+            |d| {
+                let p = d.append(d.root(), Element::new("div").class("p"));
+                vec![d.append(p, Element::new("div").class("c"))]
+            },
+        );
+        let c = r.style(ids[0]).cloned().unwrap_or_default();
+        assert_eq!(c.color, rgb("red"));
+        assert_eq!(c.layout.size.width, Dimension::auto());
+        assert!(r.warnings.iter().any(|w| w.contains("var() with no value")));
+    }
+
+    #[test]
+    fn an_unsupported_value_leaves_the_earlier_declaration_in_place() {
+        let (r, ids) = run(
+            ".c { margin: 4px; margin: 1px 2px 3px 4px 5px; display: flex; display: table }",
+            |d| vec![d.append(d.root(), Element::new("div").class("c"))],
+        );
+        let c = r.style(ids[0]).cloned().unwrap_or_default();
+        assert_eq!(c.layout.margin.left, LengthPercentageAuto::length(4.0));
+        assert_eq!(c.display, super::super::computed::BoxDisplay::Flex);
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("unsupported value for margin"))
+        );
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("unsupported value for display"))
+        );
+    }
+
+    #[test]
+    fn keywords_inherit_initial_and_unset() {
+        let (r, ids) = run(
+            ".p { color: red; padding: 9px } .a { padding: inherit; color: initial } .b { color: blue; color: unset; padding: 3px; padding: unset }",
+            |d| {
+                let p = d.append(d.root(), Element::new("div").class("p"));
+                vec![
+                    d.append(p, Element::new("div").class("a")),
+                    d.append(p, Element::new("div").class("b")),
+                ]
+            },
+        );
+        let a = r.style(ids[0]).cloned().unwrap_or_default();
+        assert_eq!(a.layout.padding.left, LengthPercentage::length(9.0));
+        assert_eq!(a.color, Rgba::BLACK);
+        let b = r.style(ids[1]).cloned().unwrap_or_default();
+        assert_eq!(b.color, rgb("red"));
+        assert_eq!(b.layout.padding.left, LengthPercentage::length(0.0));
+    }
+
+    #[test]
+    fn media_queries_follow_the_environment() {
+        let css = ".c { color: black } @media (prefers-color-scheme: dark) { .c { color: white } }";
+        let mut doc = Document::new();
+        let c = doc.append(doc.root(), Element::new("div").class("c"));
+        let mut stylist = Stylist::new(MediaEnv::default());
+        stylist.add_stylesheet(Stylesheet::parse(css));
+        assert_eq!(
+            stylist.compute(&doc).style(c).map(|s| s.color),
+            Some(Rgba::BLACK)
+        );
+        stylist.env.dark = true;
+        assert_eq!(
+            stylist.compute(&doc).style(c).map(|s| s.color),
+            Some(Rgba::WHITE)
+        );
+    }
+
+    #[test]
+    fn state_changes_restyle() {
+        let css = "button { background-color: gray } button:hover:not(:disabled) { background-color: blue }";
+        let mut doc = Document::new();
+        let b = doc.append(doc.root(), Element::new("button"));
+        let mut stylist = Stylist::new(MediaEnv::default());
+        stylist.add_stylesheet(Stylesheet::parse(css));
+        doc.set_state(b, State::HOVER, true);
+        assert_eq!(
+            stylist.compute(&doc).style(b).map(|s| s.background_color),
+            Some(rgb("blue"))
+        );
+        doc.set_state(b, State::DISABLED, true);
+        assert_eq!(
+            stylist.compute(&doc).style(b).map(|s| s.background_color),
+            Some(rgb("gray"))
+        );
+    }
+
+    #[test]
+    fn rem_follows_the_root_font_size() {
+        let (r, ids) = run(
+            ":root { font-size: 10px } .c { font-size: 1.5rem; width: 2rem; height: 2em }",
+            |d| vec![d.append(d.root(), Element::new("div").class("c"))],
+        );
+        let c = r.style(ids[0]).cloned().unwrap_or_default();
+        assert_eq!(c.font_size, 15.0);
+        assert_eq!(c.layout.size.width, Dimension::length(20.0));
+        assert_eq!(c.layout.size.height, Dimension::length(30.0));
+    }
+
+    #[test]
+    fn unknown_and_unrendered_properties_are_reported() {
+        let (r, _) = run(".c { frobnicate: 1; transform: rotate(4deg) }", |d| {
+            vec![d.append(d.root(), Element::new("div").class("c"))]
+        });
+        assert!(r.warnings.contains("unsupported property frobnicate"));
+        assert!(
+            r.warnings
+                .contains("transform is parsed but not rendered yet")
+        );
+    }
+
+    #[test]
+    fn text_nodes_take_inherited_style() {
+        let (r, ids) = run(".p { color: red; padding: 4px }", |d| {
+            let p = d.append(d.root(), Element::new("div").class("p"));
+            vec![d.append_text(p, "hello")]
+        });
+        let t = r.style(ids[0]).cloned().unwrap_or_default();
+        assert_eq!(t.color, rgb("red"));
+        assert_eq!(t.layout.padding.top, LengthPercentage::length(0.0));
+    }
+
+    #[test]
+    fn shared_styles_never_cross_different_matches() {
+        let (r, ids) = run(
+            ".row { width: 10px } .row:nth-child(2) { width: 20px } .row:hover { width: 30px } .alt .row { width: 40px } :is(.x) { height: 5px } #solo { height: 7px } span { height: 9px }",
+            |d| {
+                let list = d.append(d.root(), Element::new("div"));
+                let a = d.append(list, Element::new("div").class("row"));
+                let b = d.append(list, Element::new("div").class("row"));
+                let c = d.append(list, Element::new("div").class("row"));
+                let e = d.append(list, Element::new("div").class("row"));
+                d.set_state(e, State::HOVER, true);
+                let alt = d.append(d.root(), Element::new("div").class("alt"));
+                let f = d.append(alt, Element::new("div").class("row"));
+                let g = d.append(d.root(), Element::new("div").class("x"));
+                let h = d.append(d.root(), Element::new("div").id("solo"));
+                let i = d.append(d.root(), Element::new("span"));
+                let j = d.append(
+                    d.root(),
+                    Element::new("div").class("row").style("width: 50px"),
+                );
+                vec![a, b, c, e, f, g, h, i, j]
+            },
+        );
+        let w = |n: NodeId| r.style(n).map(|s| s.layout.size.width);
+        let h = |n: NodeId| r.style(n).map(|s| s.layout.size.height);
+        assert_eq!(w(ids[0]), Some(Dimension::length(10.0)));
+        assert_eq!(w(ids[1]), Some(Dimension::length(20.0)));
+        assert_eq!(w(ids[2]), Some(Dimension::length(10.0)));
+        assert_eq!(w(ids[3]), Some(Dimension::length(30.0)));
+        assert_eq!(w(ids[4]), Some(Dimension::length(40.0)));
+        assert_eq!(h(ids[5]), Some(Dimension::length(5.0)));
+        assert_eq!(h(ids[6]), Some(Dimension::length(7.0)));
+        assert_eq!(h(ids[7]), Some(Dimension::length(9.0)));
+        assert_eq!(w(ids[8]), Some(Dimension::length(50.0)));
+        let same = |a: NodeId, b: NodeId| {
+            Rc::ptr_eq(
+                &r.styles[a].as_ref().expect("a").style,
+                &r.styles[b].as_ref().expect("b").style,
+            )
+        };
+        assert!(same(ids[0], ids[2]));
+        assert!(!same(ids[0], ids[1]));
+    }
+
+    #[test]
+    fn a_selector_matches_through_any_of_its_classes() {
+        let (r, ids) = run(".b.a { width: 3px } div.c { height: 4px }", |d| {
+            vec![d.append(d.root(), Element::new("div").class("a b c"))]
+        });
+        let s = r.style(ids[0]).expect("style");
+        assert_eq!(s.layout.size.width, Dimension::length(3.0));
+        assert_eq!(s.layout.size.height, Dimension::length(4.0));
+    }
+
+    #[test]
+    fn a_shorthand_with_one_bad_part_changes_nothing() {
+        let (r, ids) = run(
+            ".a { margin: 1px 2px; margin: 3px bogus; padding: 4px; padding: 5px 6px 7px calc(1px * 2px) }",
+            |d| vec![d.append(d.root(), Element::new("div").class("a"))],
+        );
+        let s = r.style(ids[0]).expect("style");
+        assert_eq!(s.layout.margin.top, LengthPercentageAuto::length(1.0));
+        assert_eq!(s.layout.margin.right, LengthPercentageAuto::length(2.0));
+        assert_eq!(s.layout.padding.top, LengthPercentage::length(4.0));
+        assert_eq!(s.layout.padding.left, LengthPercentage::length(4.0));
+        assert!(
+            r.warnings.iter().any(|w| w.contains("margin-right")),
+            "{:?}",
+            r.warnings
+        );
+    }
+
+    #[test]
+    fn an_invalid_font_shorthand_changes_nothing_including_size() {
+        let (r, ids) = run(
+            ".a { font: 2000 20px serif; width: 1em } .b { font: italic -5px serif } .c { font: bold 20px/1.5 serif; width: 1em }",
+            |d| {
+                vec![
+                    d.append(d.root(), Element::new("div").class("a")),
+                    d.append(d.root(), Element::new("div").class("b")),
+                    d.append(d.root(), Element::new("div").class("c")),
+                ]
+            },
+        );
+        let a = r.style(ids[0]).expect("a");
+        assert_eq!(a.font_size, 16.0);
+        assert_eq!(a.layout.size.width, Dimension::length(16.0));
+        assert_eq!(a.font_family, vec!["sans-serif".to_string()]);
+        let b = r.style(ids[1]).expect("b");
+        assert_eq!(b.font_family, vec!["sans-serif".to_string()]);
+        assert!(!b.italic);
+        let c = r.style(ids[2]).expect("c");
+        assert_eq!(c.font_size, 20.0);
+        assert_eq!(c.layout.size.width, Dimension::length(20.0));
+        assert_eq!(c.font_weight, 700.0);
+        assert_eq!(c.font_family, vec!["serif".to_string()]);
+    }
+
+    #[test]
+    fn font_shorthand_cases_decide_the_same_in_both_passes() {
+        let css = ".p { font-size: 10px; font-weight: 300; font-family: mono }
+            .wide-inherit { font-size: 30px; font: inherit }
+            .wide-initial { font: initial }
+            .wide-unset { font-size: 30px; font: unset }
+            .em-size { font-size: 30px; font: bold calc(1em - 15px) serif }
+            .lh-bad { font-size: 30px; font: 20px/calc(15px - 1em) serif }
+            .lh-good { font-size: 30px; font: 20px/calc(1em - 15px) serif }
+            .part-wide { font-size: 30px; font: 20px/inherit serif }
+            .family-wide { font-size: 30px; font: 20px inherit }
+            .later-size { font: 12px serif; font-size: 20px; width: 1em }";
+        let names = [
+            "wide-inherit",
+            "wide-initial",
+            "wide-unset",
+            "em-size",
+            "lh-bad",
+            "lh-good",
+            "part-wide",
+            "family-wide",
+            "later-size",
+        ];
+        let (r, ids) = run(css, |d| {
+            let p = d.append(d.root(), Element::new("div").class("p"));
+            names
+                .iter()
+                .map(|n| d.append(p, Element::new("h1").class(n)))
+                .collect()
+        });
+        let s = |i: usize| r.style(ids[i]).expect("style");
+        let mono = vec!["mono".to_string()];
+        let serif = vec!["serif".to_string()];
+
+        assert_eq!(
+            (s(0).font_size, s(0).font_weight, &s(0).font_family),
+            (10.0, 300.0, &mono)
+        );
+        assert_eq!(s(1).font_size, 16.0);
+        assert_eq!(s(1).font_weight, 400.0);
+        assert_eq!((s(2).font_size, s(2).font_weight), (10.0, 300.0));
+        assert_eq!(
+            (s(3).font_size, s(3).font_weight, &s(3).font_family),
+            (0.0, 700.0, &serif)
+        );
+        assert_eq!((s(4).font_size, &s(4).font_family), (20.0, &serif));
+        assert_eq!(s(4).line_height_px(), 0.0);
+        assert_eq!((s(5).font_size, &s(5).font_family), (20.0, &serif));
+        assert_eq!(s(5).line_height_px(), 5.0);
+        assert_eq!((s(6).font_size, &s(6).font_family), (30.0, &mono));
+        assert_eq!((s(7).font_size, &s(7).font_family), (30.0, &mono));
+        assert_eq!((s(8).font_size, &s(8).font_family), (20.0, &serif));
+        assert_eq!(s(8).layout.size.width, Dimension::length(20.0));
+    }
+
+    #[test]
+    fn font_grammar_and_computed_values_follow_css_fonts() {
+        let css = ":root { font: 20px/2rem serif; padding: 1rem }
+            .p { font: 10px/2em mono; font-weight: 400 }
+            .heavy { font-weight: 900 }
+            .late { font: italic bold 20px/calc(1em - 15px) serif; font-size: 10px }
+            .bolder { font-weight: 900; font: bolder 12px serif }
+            .bolder-long { font-weight: 900; font-weight: bolder }
+            .lighter { font-weight: 100; font: lighter 12px serif }
+            .fam-wide { font: 12px serif, inherit }
+            .fam-default { font: 12px default }
+            .fam-long { font-family: serif, inherit }
+            .fam-quoted { font: 12px \"default\" }
+            .caps { font: Bold Italic 12px serif }
+            .large { font: LARGE serif }
+            .xxx { font: xxx-large serif }
+            .two-weights { font: bold 300 12px serif }
+            .two-styles { font: italic oblique 12px serif }
+            .rem { width: 1rem }";
+        let names = [
+            "late",
+            "bolder",
+            "bolder-long",
+            "fam-wide",
+            "fam-default",
+            "fam-long",
+            "fam-quoted",
+            "caps",
+            "large",
+            "xxx",
+            "two-weights",
+            "two-styles",
+            "rem",
+        ];
+        let (r, ids) = run(css, |d| {
+            let p = d.append(d.root(), Element::new("div").class("p"));
+            let heavy = d.append(d.root(), Element::new("div").class("heavy"));
+            let mut ids: Vec<NodeId> = names
+                .iter()
+                .map(|n| d.append(p, Element::new("div").class(n)))
+                .collect();
+            ids.push(d.append(heavy, Element::new("div").class("lighter")));
+            ids.push(d.root());
+            ids
+        });
+        let s = |i: usize| r.style(ids[i]).expect("style");
+        let mono = vec!["mono".to_string()];
+        let serif = vec!["serif".to_string()];
+
+        assert!(s(0).italic);
+        assert_eq!(
+            (s(0).font_size, s(0).font_weight, &s(0).font_family),
+            (10.0, 700.0, &serif)
+        );
+        assert_eq!(s(0).line_height_px(), 0.0);
+        assert_eq!(s(1).font_weight, 700.0);
+        assert_eq!(s(2).font_weight, 700.0);
+        for (i, name) in names.iter().enumerate().take(6).skip(3) {
+            assert_eq!(s(i).font_family, mono, "{name}");
+            assert_eq!(s(i).font_size, 10.0, "{name}");
+        }
+        assert_eq!(s(6).font_family, vec!["default".to_string()]);
+        assert!(s(7).italic);
+        assert_eq!(s(7).font_weight, 700.0);
+        assert_eq!(s(8).font_size, 18.0);
+        assert_eq!(s(9).font_size, 48.0);
+        assert_eq!((s(10).font_weight, &s(10).font_family), (400.0, &mono));
+        assert!(!s(11).italic);
+        assert_eq!(s(11).font_family, mono);
+        assert_eq!(s(12).layout.size.width, Dimension::length(20.0));
+        assert_eq!(s(13).font_weight, 700.0);
+        let root = s(14);
+        assert_eq!(root.font_size, 20.0);
+        assert_eq!(root.line_height_px(), 40.0);
+        assert_eq!(root.layout.padding.top, LengthPercentage::length(20.0));
+    }
+
+    #[test]
+    fn math_results_are_typed_and_clamped_to_each_range() {
+        let css = ".n { width: 7px; width: calc(-5); width: calc(0); letter-spacing: 2px; letter-spacing: calc(-5);
+                margin-top: 3px; margin-top: calc(-5); border: 4px solid red; border-top-width: calc(-1) }
+            .i { z-index: calc(-1.5); order: calc(-2.5) }
+            .j { z-index: calc(1.5) }
+            .w1 { font-weight: calc(-5) } .w2 { font-weight: calc(0.5) } .w3 { font-weight: calc(2000) }
+            .sh { border: calc(-1px) solid red; flex: calc(-1); flex: calc(2) }
+            .neg { width: 9px; width: -5px; padding-top: 2px; padding-top: -5px; gap: calc(-5px); min-width: calc(-5px) }
+            .ok { margin-top: calc(-5px); letter-spacing: calc(-1px); opacity: calc(5) }";
+        let names = ["n", "i", "j", "w1", "w2", "w3", "sh", "neg", "ok"];
+        let (r, ids) = run(css, |d| {
+            names
+                .iter()
+                .map(|n| d.append(d.root(), Element::new("div").class(n)))
+                .collect()
+        });
+        let s = |i: usize| r.style(ids[i]).expect("style");
+        assert_eq!(s(0).layout.size.width, Dimension::length(7.0));
+        assert_eq!(s(0).letter_spacing, 2.0);
+        assert_eq!(s(0).layout.margin.top, LengthPercentageAuto::length(3.0));
+        assert_eq!(s(0).border_widths[0], 4.0);
+        assert_eq!((s(1).z_index, s(1).order), (Some(-1), -2));
+        assert_eq!(s(2).z_index, Some(2));
+        assert_eq!(
+            [s(3).font_weight, s(4).font_weight, s(5).font_weight],
+            [1.0, 1.0, 1000.0]
+        );
+        assert_eq!(
+            s(6).border_styles[0],
+            crate::style::computed::BorderStyle::None
+        );
+        assert_eq!(s(6).layout.flex_grow, 2.0);
+        assert_eq!(s(7).layout.size.width, Dimension::length(9.0));
+        assert_eq!(s(7).layout.padding.top, LengthPercentage::length(2.0));
+        assert_eq!(s(7).layout.gap.width, LengthPercentage::length(0.0));
+        assert_eq!(
+            s(7).layout.min_size.width,
+            LengthPercentageAuto::length(0.0)
+        );
+        assert_eq!(s(8).layout.margin.top, LengthPercentageAuto::length(-5.0));
+        assert_eq!(s(8).letter_spacing, -1.0);
+        assert_eq!(s(8).opacity, 1.0);
+    }
+
+    #[test]
+    fn edge_values_resolve_to_finite_bounded_results() {
+        let css = ".p { font-size: 20px }
+            .grow { font-size: calc(100% + 2px) }
+            .shrink { font-size: calc(50% - 30px) }
+            .zero { aspect-ratio: 2; aspect-ratio: 0 / 1 }
+            .tiny { aspect-ratio: 1e-30 / 1e30 }
+            .wide { aspect-ratio: 3 / 2 }
+            .big { z-index: calc(8388609) }
+            .round { border-top-left-radius: 4px; border-top-left-radius: calc(-5px) }
+            .tall { font-size: 1e7px; line-height: 1e6% }";
+        let names = [
+            "grow", "shrink", "zero", "tiny", "wide", "big", "round", "tall",
+        ];
+        let (r, ids) = run(css, |d| {
+            let p = d.append(d.root(), Element::new("div").class("p"));
+            names
+                .iter()
+                .map(|n| d.append(p, Element::new("div").class(n)))
+                .collect()
+        });
+        let s = |i: usize| r.style(ids[i]).expect("style");
+        assert_eq!(s(0).font_size, 22.0);
+        assert_eq!(s(1).font_size, 0.0);
+        assert_eq!(s(2).layout.aspect_ratio, None);
+        assert_eq!(s(3).layout.aspect_ratio, Some(1.0e-4));
+        assert_eq!(s(4).layout.aspect_ratio, Some(1.5));
+        assert_eq!(s(5).z_index, Some(8_388_609));
+        assert_eq!(s(6).radii[0], Default::default());
+        let lh = s(7).line_height_px();
+        assert!(lh.is_finite() && lh <= crate::style::value::MAX_PX, "{lh}");
+    }
+
+    #[test]
+    fn calc_constants_mixing_and_integer_ranges_follow_css_values() {
+        let css = ".zero-first { width: 7px; width: calc(0 + 10px); margin-top: 3px; margin-top: calc(0 - 10px) }
+            .zero-last { width: 7px; width: calc(10px + 0) }
+            .pi { width: calc(pi * 10px); border-top-left-radius: calc(infinity * 1px) }
+            .top { z-index: 2147483647 } .near { z-index: 2100000000 } .ctop { z-index: calc(2147483647) }
+            .unitless { font-size: 1e7px; line-height: 1000000 }
+            .hue { color: hsl(1e39deg 50% 50%); background-color: hsl(calc(infinity * 1deg) 50% 50%) }";
+        let names = [
+            "zero-first",
+            "zero-last",
+            "pi",
+            "top",
+            "near",
+            "ctop",
+            "unitless",
+            "hue",
+        ];
+        let (r, ids) = run(css, |d| {
+            names
+                .iter()
+                .map(|n| d.append(d.root(), Element::new("div").class(n)))
+                .collect()
+        });
+        let s = |i: usize| r.style(ids[i]).expect("style");
+        assert_eq!(s(0).layout.size.width, Dimension::length(7.0));
+        assert_eq!(s(0).layout.margin.top, LengthPercentageAuto::length(3.0));
+        assert_eq!(s(1).layout.size.width, Dimension::length(7.0));
+        assert_eq!(
+            s(2).layout.size.width,
+            Dimension::length((std::f64::consts::PI * 10.0) as f32)
+        );
+        assert_ne!(s(2).radii[0], Default::default());
+        assert_eq!(s(3).z_index, Some(i32::MAX));
+        assert_eq!(s(4).z_index, Some(2_100_000_000));
+        assert_eq!(s(5).z_index, Some(i32::MAX));
+        let (r, ids) = run(
+            ".a { width: calc(1e8px - 9.5e7px) } .b { width: 3px; width: min(NaN * 1px, 5px) }
+             .c { width: 3px; width: max(5px, NaN * 1px) } .d { width: clamp(1px, NaN * 1px, 10px) }",
+            |d| {
+                ["a", "b", "c", "d"]
+                    .iter()
+                    .map(|n| d.append(d.root(), Element::new("div").class(n)))
+                    .collect()
+            },
+        );
+        let w = |i: usize| r.style(ids[i]).expect("style").layout.size.width;
+        assert_eq!(w(0), Dimension::length(5.0e6));
+        assert_eq!([w(1), w(2), w(3)], [Dimension::length(0.0); 3]);
+        let (r, ids) = run(
+            ".a { aspect-ratio: 3e9 / 1e9; opacity: 0.5; opacity: calc(3000000000 / 3e9) }
+             .b { width: calc(2px * 3000000000 / 1000000000); aspect-ratio: 3000000000 / 1000000000 }",
+            |d| {
+                ["a", "b"]
+                    .iter()
+                    .map(|n| d.append(d.root(), Element::new("div").class(n)))
+                    .collect()
+            },
+        );
+        let a = r.style(ids[0]).expect("style");
+        let b = r.style(ids[1]).expect("style");
+        assert_eq!((a.layout.aspect_ratio, a.opacity), (Some(3.0), 1.0));
+        assert_eq!(b.layout.size.width, Dimension::length(6.0));
+        assert_eq!(b.layout.aspect_ratio, Some(3.0));
+        let (r, ids) = run(
+            ".a { z-index: 2147483646; order: 16777217 } .b { z-index: -2147483648; order: -16777217 }",
+            |d| {
+                ["a", "b"]
+                    .iter()
+                    .map(|n| d.append(d.root(), Element::new("div").class(n)))
+                    .collect()
+            },
+        );
+        let a = r.style(ids[0]).expect("style");
+        let b = r.style(ids[1]).expect("style");
+        assert_eq!((a.z_index, a.order), (Some(2_147_483_646), 16_777_217));
+        assert_eq!((b.z_index, b.order), (Some(i32::MIN), -16_777_217));
+        let (r, ids) = run(
+            ".a { z-index: calc(2147483647 - 1); order: 2147483647 } .b { z-index: 3000000000; width: 4px; width: calc(1px -(2px)) }",
+            |d| {
+                ["a", "b"]
+                    .iter()
+                    .map(|n| d.append(d.root(), Element::new("div").class(n)))
+                    .collect()
+            },
+        );
+        let a = r.style(ids[0]).expect("style");
+        let b = r.style(ids[1]).expect("style");
+        assert_eq!((a.z_index, a.order), (Some(2_147_483_646), i32::MAX));
+        assert_eq!(b.z_index, Some(i32::MAX));
+        assert_eq!(b.layout.size.width, Dimension::length(4.0));
+        assert!(s(6).line_height_px() <= crate::style::value::MAX_PX);
+        for c in [s(7).color, s(7).background_color] {
+            assert!([c.r, c.g, c.b, c.a].iter().all(|v| v.is_finite()), "{c:?}");
+        }
+    }
+}

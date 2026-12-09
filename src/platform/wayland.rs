@@ -1,0 +1,885 @@
+use super::xkb::{Keyboard, MAX_KEYMAP_BYTES};
+use super::{App, Button, Cursor, Event, KeyEvent, PlatformError, Reply, WindowOptions};
+use crate::raster::Canvas;
+use crate::style::value::Rgba;
+use rustix::event::{PollFd, PollFlags, Timespec};
+use rustix::fs::{MemfdFlags, SealFlags};
+use std::fs::File;
+use std::os::fd::AsFd;
+use std::os::unix::fs::FileExt;
+use std::time::{Duration, Instant};
+use wayland_client::backend::WaylandError;
+use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::{
+    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool, wl_surface,
+};
+use wayland_client::{Connection, Dispatch, DispatchError, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1::{self, Shape},
+    wp_cursor_shape_manager_v1,
+};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+pub const MAX_LOGICAL: i32 = 16_384;
+pub const MAX_BUFFER_PIXELS: i64 = 8192 * 4096;
+const MAX_SCALE: f64 = 4.0;
+const MIN_SCALE: f64 = 0.25;
+const MAX_SLOTS: usize = 3;
+const MAX_RETIRED: usize = 4;
+const MAX_REPEAT_RATE: i32 = 100;
+const MAX_REPEAT_DELAY_MS: i32 = 5_000;
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+const BTN_MIDDLE: u32 = 0x112;
+
+struct Slot {
+    buffer: wl_buffer::WlBuffer,
+    file: File,
+    width: i32,
+    height: i32,
+    busy: bool,
+}
+
+struct Repeat {
+    code: u32,
+    event: KeyEvent,
+    next: Instant,
+}
+
+struct State {
+    qh: QueueHandle<State>,
+    shm: wl_shm::WlShm,
+    surface: wl_surface::WlSurface,
+    viewport: Option<wp_viewport::WpViewport>,
+    cursor_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    cursor_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+    pointer_serial: Option<u32>,
+    cursor: Cursor,
+    configured: bool,
+    size: (i32, i32),
+    pending_size: Option<(i32, i32)>,
+    fractional_scale: Option<f64>,
+    integer_scale: i32,
+    slots: Vec<Slot>,
+    retired: Vec<Slot>,
+    frame_pending: bool,
+    dirty: bool,
+    events: Vec<Event>,
+    xkb: Option<Keyboard>,
+    repeat: Option<Repeat>,
+    repeat_rate: i32,
+    repeat_delay: i32,
+    sent: Option<(i32, i32, u64)>,
+}
+
+fn err(context: &str, e: impl std::fmt::Display) -> PlatformError {
+    PlatformError(format!("{context}: {e}"))
+}
+
+pub fn clamp_logical(width: i32, height: i32, fallback: (i32, i32)) -> (i32, i32) {
+    let pick = |v: i32, f: i32| if v > 0 { v } else { f };
+    let w = pick(width, fallback.0).clamp(1, MAX_LOGICAL) as i64;
+    let h = pick(height, fallback.1).clamp(1, MAX_LOGICAL) as i64;
+    if w * h <= MAX_BUFFER_PIXELS {
+        return (w as i32, h as i32);
+    }
+    let k = (MAX_BUFFER_PIXELS as f64 / (w * h) as f64).sqrt();
+    (
+        ((w as f64 * k).floor() as i32).max(1),
+        ((h as f64 * k).floor() as i32).max(1),
+    )
+}
+
+pub fn starting_size(options: &WindowOptions) -> (i32, i32) {
+    clamp_logical(
+        i32::try_from(options.width).unwrap_or(MAX_LOGICAL),
+        i32::try_from(options.height).unwrap_or(MAX_LOGICAL),
+        (800, 600),
+    )
+}
+
+pub fn buffer_size(size: (i32, i32), scale: f64) -> (i32, i32, f32) {
+    let (w, h) = (size.0.max(1) as f64, size.1.max(1) as f64);
+    let mut scale = if scale.is_finite() {
+        scale.clamp(MIN_SCALE, MAX_SCALE)
+    } else {
+        1.0
+    };
+    let limit = MAX_BUFFER_PIXELS as f64;
+    if w * h * scale * scale > limit {
+        scale = (limit / (w * h)).sqrt();
+    }
+    let bw = ((w * scale).round() as i64).clamp(1, MAX_BUFFER_PIXELS);
+    let bh = ((h * scale).round() as i64).clamp(1, MAX_BUFFER_PIXELS / bw);
+    let effective = (bw as f64 / w).min(bh as f64 / h) as f32;
+    (bw as i32, bh as i32, effective)
+}
+
+pub fn integer_buffer_scale(size: (i32, i32), scale: i32) -> i32 {
+    let mut s = scale.clamp(1, MAX_SCALE as i32);
+    let pixels = |s: i32| size.0 as i64 * size.1 as i64 * (s as i64) * (s as i64);
+    while s > 1 && pixels(s) > MAX_BUFFER_PIXELS {
+        s -= 1;
+    }
+    s
+}
+
+impl State {
+    fn scale_key(&self) -> u64 {
+        match self.fractional_scale {
+            Some(s) if self.viewport.is_some() => s.to_bits(),
+            _ => self.integer_scale as u64,
+        }
+    }
+
+    fn logical_scale(&self) -> f64 {
+        match self.fractional_scale {
+            Some(s) if self.viewport.is_some() => s,
+            _ => integer_buffer_scale(self.size, self.integer_scale) as f64,
+        }
+    }
+
+    fn note_resize(&mut self) {
+        let key = (self.size.0, self.size.1, self.scale_key());
+        if self.sent != Some(key) {
+            self.sent = Some(key);
+            let (_, _, scale) = buffer_size(self.size, self.logical_scale());
+            self.events.push(Event::Resized {
+                width: self.size.0 as f32,
+                height: self.size.1 as f32,
+                scale,
+            });
+        }
+        self.dirty = true;
+    }
+
+    fn apply_cursor(&mut self) {
+        if let (Some(device), Some(serial)) = (&self.cursor_device, self.pointer_serial) {
+            device.set_shape(
+                serial,
+                match self.cursor {
+                    Cursor::Default => Shape::Default,
+                    Cursor::Pointer => Shape::Pointer,
+                    Cursor::Text => Shape::Text,
+                    Cursor::NotAllowed => Shape::NotAllowed,
+                    Cursor::Grab => Shape::Grab,
+                    Cursor::Move => Shape::Move,
+                },
+            );
+        }
+    }
+
+    fn slot_for(&mut self, width: i32, height: i32) -> Result<Option<usize>, PlatformError> {
+        let (keep, old): (Vec<Slot>, Vec<Slot>) = std::mem::take(&mut self.slots)
+            .into_iter()
+            .partition(|s| s.width == width && s.height == height);
+        self.slots = keep;
+        for slot in old {
+            if slot.busy {
+                self.retired.push(slot);
+            } else {
+                slot.buffer.destroy();
+            }
+        }
+        if let Some(i) = self.slots.iter().position(|s| !s.busy) {
+            return Ok(Some(i));
+        }
+        if self.slots.len() >= MAX_SLOTS || self.retired.len() >= MAX_RETIRED {
+            return Ok(None);
+        }
+        let stride = width
+            .checked_mul(4)
+            .ok_or_else(|| err("buffer", "too wide"))?;
+        let bytes = stride
+            .checked_mul(height)
+            .ok_or_else(|| err("buffer", "too large"))?;
+        let fd = rustix::fs::memfd_create(
+            "lattice-frame",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )
+        .map_err(|e| err("memfd_create", e))?;
+        let file = File::from(fd);
+        file.set_len(bytes as u64)
+            .map_err(|e| err("buffer size", e))?;
+        rustix::fs::fcntl_add_seals(&file, SealFlags::SHRINK | SealFlags::SEAL)
+            .map_err(|e| err("buffer seal", e))?;
+        let pool = self.shm.create_pool(file.as_fd(), bytes, &self.qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            width,
+            height,
+            stride,
+            wl_shm::Format::Argb8888,
+            &self.qh,
+            (),
+        );
+        pool.destroy();
+        self.slots.push(Slot {
+            buffer,
+            file,
+            width,
+            height,
+            busy: false,
+        });
+        Ok(Some(self.slots.len() - 1))
+    }
+
+    fn draw(
+        &mut self,
+        app: &mut dyn App,
+        canvas: &mut Canvas,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), PlatformError> {
+        let fractional = self.fractional_scale.filter(|_| self.viewport.is_some());
+        let (bw, bh, scale) = match fractional {
+            Some(s) => buffer_size(self.size, s),
+            None => {
+                let s = integer_buffer_scale(self.size, self.integer_scale);
+                (self.size.0 * s, self.size.1 * s, s as f32)
+            }
+        };
+        let Some(index) = self.slot_for(bw, bh)? else {
+            return Ok(());
+        };
+        canvas.reset(bw as usize, bh as usize, scale, Rgba::WHITE);
+        app.draw(canvas);
+        canvas.write_argb8888(bytes);
+        let slot = &mut self.slots[index];
+        slot.file
+            .write_all_at(bytes, 0)
+            .map_err(|e| err("buffer write", e))?;
+        slot.busy = true;
+        self.surface.attach(Some(&slot.buffer), 0, 0);
+        match (&self.viewport, fractional) {
+            (Some(vp), Some(_)) => {
+                self.surface.set_buffer_scale(1);
+                vp.set_destination(self.size.0, self.size.1);
+            }
+            _ => self.surface.set_buffer_scale((bw / self.size.0).max(1)),
+        }
+        self.surface.damage_buffer(0, 0, bw, bh);
+        self.surface.frame(&self.qh, ());
+        self.surface.commit();
+        self.frame_pending = true;
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn stop_repeat(&mut self) {
+        self.repeat = None;
+    }
+}
+
+fn poll_timeout(next: Option<Instant>) -> Option<Timespec> {
+    next.map(|t| {
+        let d = t.saturating_duration_since(Instant::now());
+        Timespec {
+            tv_sec: d.as_secs() as i64,
+            tv_nsec: d.subsec_nanos() as i64,
+        }
+    })
+}
+
+pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformError> {
+    let conn = Connection::connect_to_env().map_err(|e| err("wayland connect", e))?;
+    let (globals, mut queue) =
+        registry_queue_init::<State>(&conn).map_err(|e| err("wayland registry", e))?;
+    let qh = queue.handle();
+    let compositor: wl_compositor::WlCompositor = globals
+        .bind(&qh, 4..=6, ())
+        .map_err(|e| err("wl_compositor", e))?;
+    let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).map_err(|e| err("wl_shm", e))?;
+    let wm_base: xdg_wm_base::XdgWmBase = globals
+        .bind(&qh, 1..=6, ())
+        .map_err(|e| err("xdg_wm_base", e))?;
+    let seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=7, ()).ok();
+    let decorations: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1> =
+        globals.bind(&qh, 1..=1, ()).ok();
+    let cursor_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1> =
+        globals.bind(&qh, 1..=1, ()).ok();
+    let fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1> =
+        globals.bind(&qh, 1..=1, ()).ok();
+    let viewporter: Option<wp_viewporter::WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
+
+    let surface = compositor.create_surface(&qh, ());
+    let xdg = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg.get_toplevel(&qh, ());
+    toplevel.set_title(options.title.clone());
+    toplevel.set_app_id(options.app_id.clone());
+    let decoration = decorations.as_ref().map(|m| {
+        let d = m.get_toplevel_decoration(&toplevel, &qh, ());
+        d.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        d
+    });
+    let (viewport, fraction) = match (&viewporter, &fractional) {
+        (Some(v), Some(f)) => (
+            Some(v.get_viewport(&surface, &qh, ())),
+            Some(f.get_fractional_scale(&surface, &qh, ())),
+        ),
+        _ => (None, None),
+    };
+    surface.commit();
+    let fallback = starting_size(&options);
+
+    let mut state = State {
+        qh: qh.clone(),
+        shm,
+        surface,
+        viewport,
+        cursor_manager,
+        pointer: None,
+        keyboard: None,
+        cursor_device: None,
+        pointer_serial: None,
+        cursor: Cursor::Default,
+        configured: false,
+        size: fallback,
+        pending_size: None,
+        fractional_scale: None,
+        integer_scale: 1,
+        slots: Vec::new(),
+        retired: Vec::new(),
+        frame_pending: false,
+        dirty: true,
+        events: Vec::new(),
+        xkb: Keyboard::new(),
+        repeat: None,
+        repeat_rate: 25,
+        repeat_delay: 600,
+        sent: None,
+    };
+    if seat.is_none() {
+        eprintln!("lattice: no wl_seat, so the window takes no input");
+    }
+    let mut canvas = Canvas::new(1, 1, 1.0, Rgba::WHITE);
+    let mut bytes = Vec::new();
+
+    let result = event_loop(&conn, &mut queue, &mut state, app, &mut canvas, &mut bytes);
+    if let Some(d) = decoration {
+        d.destroy();
+    }
+    if let Some(f) = fraction {
+        f.destroy();
+    }
+    toplevel.destroy();
+    xdg.destroy();
+    let _ = conn.flush();
+    result
+}
+
+fn event_loop(
+    conn: &Connection,
+    queue: &mut wayland_client::EventQueue<State>,
+    state: &mut State,
+    app: &mut dyn App,
+    canvas: &mut Canvas,
+    bytes: &mut Vec<u8>,
+) -> Result<(), PlatformError> {
+    let dispatch = |e: DispatchError| err("wayland dispatch", e);
+    loop {
+        queue.dispatch_pending(state).map_err(dispatch)?;
+        if let Some(r) = state.repeat.as_mut()
+            && Instant::now() >= r.next
+        {
+            let rate = state.repeat_rate.clamp(1, MAX_REPEAT_RATE);
+            r.next += Duration::from_millis(1000 / rate as u64);
+            if r.next < Instant::now() {
+                r.next = Instant::now() + Duration::from_millis(1000 / rate as u64);
+            }
+            state.events.push(Event::Key(r.event.clone()));
+        }
+        let mut reply = Reply::default();
+        for event in std::mem::take(&mut state.events) {
+            let r = app.event(&event);
+            reply.redraw |= r.redraw;
+            reply.close |= r.close;
+            reply.cursor = r.cursor.or(reply.cursor);
+        }
+        if reply.close {
+            return Ok(());
+        }
+        if let Some(c) = reply.cursor
+            && c != state.cursor
+        {
+            state.cursor = c;
+            state.apply_cursor();
+        }
+        state.dirty |= reply.redraw;
+        if state.configured && state.dirty && !state.frame_pending {
+            state.draw(app, canvas, bytes)?;
+        }
+        let want_write = match conn.flush() {
+            Ok(()) => false,
+            Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => true,
+            Err(e) => return Err(err("wayland flush", e)),
+        };
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        let timeout = poll_timeout(state.repeat.as_ref().map(|r| r.next));
+        let ready = {
+            let fd = guard.connection_fd();
+            let mut flags = PollFlags::IN | PollFlags::ERR;
+            if want_write {
+                flags |= PollFlags::OUT;
+            }
+            let mut fds = [PollFd::new(&fd, flags)];
+            match rustix::event::poll(&mut fds, timeout.as_ref()) {
+                Ok(n) => n > 0,
+                Err(rustix::io::Errno::INTR) => false,
+                Err(e) => return Err(err("poll", e)),
+            }
+        };
+        if ready {
+            match guard.read() {
+                Ok(_) => {}
+                Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(err("wayland read", e)),
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+delegate_noop!(State: ignore wl_compositor::WlCompositor);
+delegate_noop!(State: ignore wl_shm::WlShm);
+delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(State: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+delegate_noop!(State: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
+delegate_noop!(State: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
+delegate_noop!(State: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
+delegate_noop!(State: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
+delegate_noop!(State: ignore wp_viewporter::WpViewporter);
+delegate_noop!(State: ignore wp_viewport::WpViewport);
+
+impl Dispatch<wl_buffer::WlBuffer, ()> for State {
+    fn event(
+        state: &mut Self,
+        buffer: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            if let Some(slot) = state.slots.iter_mut().find(|s| &s.buffer == buffer) {
+                slot.busy = false;
+            } else if let Some(i) = state.retired.iter().position(|s| &s.buffer == buffer) {
+                state.retired.swap_remove(i).buffer.destroy();
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            state.frame_pending = false;
+        }
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_surface::Event::PreferredBufferScale { factor } = event {
+            state.integer_scale = factor.clamp(1, MAX_SCALE as i32);
+            if state.configured {
+                state.note_resize();
+            }
+        }
+    }
+}
+
+impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state.fractional_scale = Some((scale as f64 / 120.0).clamp(MIN_SCALE, MAX_SCALE));
+            if state.configured {
+                state.note_resize();
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for State {
+    fn event(
+        _: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for State {
+    fn event(
+        state: &mut Self,
+        xdg: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg.ack_configure(serial);
+            if let Some(size) = state.pending_size.take() {
+                state.size = size;
+            }
+            state.configured = true;
+            state.note_resize();
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel::Event::Configure { width, height, .. } => {
+                state.pending_size = Some(clamp_logical(width, height, state.size));
+            }
+            xdg_toplevel::Event::Close => state.events.push(Event::CloseRequested),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for State {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        else {
+            return;
+        };
+        let has_pointer = caps.contains(wl_seat::Capability::Pointer);
+        if has_pointer && state.pointer.is_none() {
+            let pointer = seat.get_pointer(qh, ());
+            state.cursor_device = state
+                .cursor_manager
+                .as_ref()
+                .map(|m| m.get_pointer(&pointer, qh, ()));
+            state.pointer = Some(pointer);
+        } else if !has_pointer && let Some(p) = state.pointer.take() {
+            if let Some(d) = state.cursor_device.take() {
+                d.destroy();
+            }
+            state.pointer_serial = None;
+            state.events.push(Event::PointerLeft);
+            if seat_version(seat) >= 3 {
+                p.release();
+            }
+        }
+        let has_keyboard = caps.contains(wl_seat::Capability::Keyboard);
+        if has_keyboard && state.keyboard.is_none() {
+            state.keyboard = Some(seat.get_keyboard(qh, ()));
+        } else if !has_keyboard && let Some(k) = state.keyboard.take() {
+            state.stop_repeat();
+            if let Some(kb) = &state.xkb {
+                kb.reset_compose();
+            }
+            state.events.push(Event::Focus(false));
+            if seat_version(seat) >= 3 {
+                k.release();
+            }
+        }
+    }
+}
+
+fn seat_version(seat: &wl_seat::WlSeat) -> u32 {
+    wayland_client::Proxy::version(seat)
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                serial,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer_serial = Some(serial);
+                state.apply_cursor();
+                state.events.push(Event::PointerMoved {
+                    x: surface_x as f32,
+                    y: surface_y as f32,
+                });
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => state.events.push(Event::PointerMoved {
+                x: surface_x as f32,
+                y: surface_y as f32,
+            }),
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer_serial = None;
+                state.events.push(Event::PointerLeft);
+            }
+            wl_pointer::Event::Button {
+                button,
+                state: WEnum::Value(pressed),
+                ..
+            } => state.events.push(Event::PointerButton {
+                button: match button {
+                    BTN_LEFT => Button::Left,
+                    BTN_RIGHT => Button::Right,
+                    BTN_MIDDLE => Button::Middle,
+                    other => Button::Other(other),
+                },
+                pressed: pressed == wl_pointer::ButtonState::Pressed,
+            }),
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(axis),
+                value,
+                ..
+            } => {
+                let v = value as f32;
+                if !v.is_finite() {
+                    return;
+                }
+                state.events.push(match axis {
+                    wl_pointer::Axis::HorizontalScroll => Event::Scroll { dx: v, dy: 0.0 },
+                    _ => Event::Scroll { dx: 0.0, dy: v },
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd,
+                size,
+            } => {
+                state.repeat = None;
+                let size = size as usize;
+                let Some(kb) = state.xkb.as_mut() else {
+                    return;
+                };
+                if size == 0 || size > MAX_KEYMAP_BYTES {
+                    eprintln!("lattice: keymap of {size} bytes refused");
+                    return;
+                }
+                let file = File::from(fd);
+                let mut text = vec![0u8; size];
+                if file.read_exact_at(&mut text, 0).is_err() || !kb.set_keymap(&text) {
+                    eprintln!("lattice: could not load the keymap");
+                }
+            }
+            wl_keyboard::Event::Enter { .. } => state.events.push(Event::Focus(true)),
+            wl_keyboard::Event::Leave { .. } => {
+                state.stop_repeat();
+                if let Some(kb) = &state.xkb {
+                    kb.reset_compose();
+                }
+                state.events.push(Event::Focus(false));
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                if let Some(kb) = state.xkb.as_mut() {
+                    kb.update_modifiers(mods_depressed, mods_latched, mods_locked, group);
+                    let modifiers = kb.modifiers();
+                    if let Some(r) = state.repeat.as_mut() {
+                        r.event.modifiers = modifiers;
+                    }
+                }
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(key_state),
+                ..
+            } => {
+                let Some(kb) = state.xkb.as_mut() else {
+                    return;
+                };
+                let pressed = key_state == wl_keyboard::KeyState::Pressed;
+                let modifiers = kb.modifiers();
+                if pressed {
+                    let Some(press) = kb.press(key) else {
+                        return;
+                    };
+                    let event = KeyEvent {
+                        key: press.key,
+                        pressed: true,
+                        repeat: false,
+                        text: press.text,
+                        modifiers,
+                    };
+                    state.repeat = (press.repeats && state.repeat_rate > 0).then(|| Repeat {
+                        code: key,
+                        event: KeyEvent {
+                            repeat: true,
+                            ..event.clone()
+                        },
+                        next: Instant::now()
+                            + Duration::from_millis(
+                                state.repeat_delay.clamp(0, MAX_REPEAT_DELAY_MS) as u64,
+                            ),
+                    });
+                    state.events.push(Event::Key(event));
+                } else {
+                    if state.repeat.as_ref().is_some_and(|r| r.code == key) {
+                        state.repeat = None;
+                    }
+                    if let Some(k) = kb.key(key) {
+                        state.events.push(Event::Key(KeyEvent {
+                            key: k,
+                            pressed: false,
+                            repeat: false,
+                            text: None,
+                            modifiers,
+                        }));
+                    }
+                }
+            }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                state.repeat_rate = rate.clamp(0, MAX_REPEAT_RATE);
+                state.repeat_delay = delay.clamp(0, MAX_REPEAT_DELAY_MS);
+                if state.repeat_rate == 0 {
+                    state.stop_repeat();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compositor_sizes_are_bounded() {
+        assert_eq!(clamp_logical(0, 0, (800, 600)), (800, 600));
+        assert_eq!(clamp_logical(-5, i32::MAX, (800, 600)), (800, MAX_LOGICAL));
+        assert_eq!(clamp_logical(1, 1, (800, 600)), (1, 1));
+        let (w, h) = clamp_logical(MAX_LOGICAL, MAX_LOGICAL, (800, 600));
+        assert!(w as i64 * h as i64 <= MAX_BUFFER_PIXELS && w > 4000 && w == h);
+    }
+
+    #[test]
+    fn the_starting_size_is_bounded_like_a_configure() {
+        for (width, height) in [
+            (u32::MAX, u32::MAX),
+            (16_384, 16_384),
+            (0, 0),
+            (1, u32::MAX),
+        ] {
+            let (w, h) = starting_size(&WindowOptions {
+                title: String::new(),
+                app_id: String::new(),
+                width,
+                height,
+            });
+            assert!(w >= 1 && h >= 1);
+            assert!(w as i64 * h as i64 <= MAX_BUFFER_PIXELS, "{width}x{height}");
+        }
+    }
+
+    #[test]
+    fn buffers_stay_under_the_pixel_limit() {
+        assert_eq!(buffer_size((100, 50), 1.5), (150, 75, 1.5));
+        for (size, scale) in [
+            ((MAX_LOGICAL, MAX_LOGICAL), 4.0),
+            ((MAX_LOGICAL, 1), 4.0),
+            ((1, MAX_LOGICAL), f64::NAN),
+            ((3000, 2000), f64::INFINITY),
+            ((1, 1), 0.0),
+        ] {
+            let (w, h, s) = buffer_size(size, scale);
+            assert!(w >= 1 && h >= 1, "{size:?} {scale}");
+            assert!(w as i64 * h as i64 <= MAX_BUFFER_PIXELS, "{size:?} {scale}");
+            assert!(s.is_finite() && s > 0.0, "{size:?} {scale}");
+        }
+        assert_eq!(integer_buffer_scale((1920, 1080), 2), 2);
+        assert_eq!(integer_buffer_scale((MAX_LOGICAL, MAX_LOGICAL), 4), 1);
+        assert_eq!(integer_buffer_scale((800, 600), 99), 4);
+        assert_eq!(integer_buffer_scale((800, 600), -3), 1);
+    }
+}

@@ -1,0 +1,138 @@
+use latticeui::css::sheet::{MediaEnv, Stylesheet};
+use latticeui::dom::{Document, Element, NodeId};
+use latticeui::paint::Item;
+use latticeui::raster::Canvas;
+use latticeui::style::cascade::Stylist;
+use latticeui::style::value::Rgba;
+use latticeui::text::SystemText;
+use latticeui::{Frame, render};
+
+fn frame(css: &str, build: impl FnOnce(&mut Document) -> Vec<NodeId>) -> (Frame, Vec<NodeId>) {
+    let mut doc = Document::new();
+    let ids = build(&mut doc);
+    let mut stylist = Stylist::new(MediaEnv::default());
+    stylist.add_stylesheet(Stylesheet::parse(css));
+    let f = render(&doc, &stylist, (800.0, 600.0), &mut SystemText::new()).expect("render");
+    (f, ids)
+}
+
+fn glyph_lines(f: &Frame) -> Vec<usize> {
+    f.display_list
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Glyphs { runs, .. } => {
+                let mut ys: Vec<i64> = runs
+                    .iter()
+                    .flat_map(|r| r.glyphs.iter().map(|g| (g.y * 10.0).round() as i64))
+                    .collect();
+                ys.sort();
+                ys.dedup();
+                Some(ys.len())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn shrink_wrapped_text_paints_on_the_lines_it_was_measured_on() {
+    let css = ".row { display: flex; justify-content: space-between; font-size: 30px }
+        .card { display: flex; width: 300px } .info { display: flex; flex-direction: column }";
+    let (f, _) = frame(css, |d| {
+        let row = d.append(d.root(), Element::new("div").class("row"));
+        let a = d.append(row, Element::new("h1"));
+        d.append_text(a, "All items");
+        let b = d.append(row, Element::new("span"));
+        d.append_text(b, "6 items");
+        let card = d.append(d.root(), Element::new("div").class("card"));
+        let info = d.append(card, Element::new("div").class("info"));
+        for t in ["Contoso Bank", "Woodgrove Notes", "a.rivera"] {
+            let n = d.append(info, Element::new("div"));
+            d.append_text(n, t);
+        }
+        vec![]
+    });
+    let lines = glyph_lines(&f);
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    assert!(lines.iter().all(|n| *n == 1), "{lines:?}");
+}
+
+#[test]
+fn wrapping_text_grows_its_box_and_paints_every_line() {
+    let css = ".w { width: 120px; font-size: 16px; line-height: 20px }";
+    let (f, ids) = frame(css, |d| {
+        let w = d.append(d.root(), Element::new("div").class("w"));
+        d.append_text(w, "one two three four five six seven eight");
+        vec![w]
+    });
+    let h = f.layout.get(ids[0]).expect("box").border_box.height;
+    let lines = glyph_lines(&f);
+    assert!(h >= 60.0 && (h / 20.0).fract() == 0.0, "{h}");
+    assert_eq!(lines, vec![(h / 20.0) as usize]);
+}
+
+#[test]
+fn glyphs_put_ink_inside_their_box_and_none_outside() {
+    let css = ":root { background-color: white } .t { position: absolute; left: 20px; top: 20px; font-size: 24px; color: black }";
+    let (f, ids) = frame(css, |d| {
+        let t = d.append(d.root(), Element::new("div").class("t"));
+        d.append_text(t, "Sesame");
+        vec![t]
+    });
+    let b = f.layout.get(ids[0]).expect("box").border_box;
+    let mut canvas = Canvas::new(200, 100, 1.0, Rgba::WHITE);
+    canvas.draw(&f.display_list);
+    let mut inside = 0;
+    let mut outside = 0;
+    for y in 0..100 {
+        for x in 0..200 {
+            let dark = canvas.pixel(x, y)[0] < 128;
+            let within = (x as f32) >= b.x - 2.0
+                && (x as f32) <= b.x + b.width + 2.0
+                && (y as f32) >= b.y - 2.0
+                && (y as f32) <= b.y + b.height + 2.0;
+            match (dark, within) {
+                (true, true) => inside += 1,
+                (true, false) => outside += 1,
+                _ => {}
+            }
+        }
+    }
+    assert!(inside > 100, "{inside}");
+    assert_eq!(outside, 0);
+}
+
+#[test]
+fn hostile_text_shapes_without_panic_or_non_finite_values() {
+    let long = "x".repeat(200_000);
+    let marks = format!("a{}", "\u{301}".repeat(5_000));
+    let samples = [
+        "",
+        "\u{0}\u{1}\u{7f}\u{feff}\u{200b}\u{202e}reversed\u{202c}",
+        long.as_str(),
+        marks.as_str(),
+        "مرحبا بالعالم and English",
+        "\u{1F511}\u{200D}\u{1F512} 🔑",
+        "\u{FFFD}\u{E000}\u{10FFFF}",
+    ];
+    for s in samples {
+        for css in [
+            ".t { font-size: 16px }",
+            ".t { font-size: 1e7px }",
+            ".t { font-size: 0 }",
+            ".t { letter-spacing: 1e7px }",
+            ".t { white-space: pre; font-family: nonexistent-family-x }",
+        ] {
+            let (f, _) = frame(css, |d| {
+                let t = d.append(d.root(), Element::new("div").class("t"));
+                d.append_text(t, s);
+                vec![t]
+            });
+            let text = format!("{:?}", f.display_list.items);
+            assert!(!text.contains("inf") && !text.contains("NaN"), "{css}");
+            let mut canvas = Canvas::new(64, 48, 1.0, Rgba::WHITE);
+            canvas.draw(&f.display_list);
+        }
+    }
+}

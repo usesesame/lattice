@@ -1,0 +1,1905 @@
+use super::calc::CalcExpr;
+use super::value::{LenCtx, Rgba, color_token, length_px, number, parse_color};
+use crate::css::token::{Tok, serialize, split_commas, words};
+use std::rc::Rc;
+use std::str::FromStr;
+use taffy::{
+    Dimension, Display, GridAutoTracks, GridPlacement, GridTemplateArea, GridTemplateAreas,
+    GridTemplateComponent, GridTemplateTracks, LengthPercentage, LengthPercentageAuto, Overflow,
+    Position,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoxDisplay {
+    None,
+    Contents,
+    Block,
+    FlowRoot,
+    Flex,
+    Grid,
+    Inline,
+    InlineBlock,
+    InlineFlex,
+    InlineGrid,
+}
+
+impl BoxDisplay {
+    pub fn layout_display(self) -> Display {
+        match self {
+            BoxDisplay::None | BoxDisplay::Contents => Display::None,
+            BoxDisplay::Block | BoxDisplay::Inline | BoxDisplay::InlineBlock => Display::Block,
+            BoxDisplay::FlowRoot => Display::FlowRoot,
+            BoxDisplay::Flex | BoxDisplay::InlineFlex => Display::Flex,
+            BoxDisplay::Grid | BoxDisplay::InlineGrid => Display::Grid,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BorderStyle {
+    None,
+    Hidden,
+    Solid,
+    Dashed,
+    Dotted,
+    Double,
+}
+
+impl BorderStyle {
+    fn parse(t: &Tok) -> Option<BorderStyle> {
+        let Tok::Ident(i) = t else { return None };
+        Some(match i.to_ascii_lowercase().as_str() {
+            "none" => BorderStyle::None,
+            "hidden" => BorderStyle::Hidden,
+            "solid" => BorderStyle::Solid,
+            "dashed" => BorderStyle::Dashed,
+            "dotted" => BorderStyle::Dotted,
+            "double" => BorderStyle::Double,
+            _ => return None,
+        })
+    }
+
+    pub fn draws(self) -> bool {
+        !matches!(self, BorderStyle::None | BorderStyle::Hidden)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Corner {
+    pub px: f32,
+    pub percent: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadow {
+    pub inset: bool,
+    pub x: f32,
+    pub y: f32,
+    pub blur: f32,
+    pub spread: f32,
+    pub color: Option<Rgba>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LineHeight {
+    Normal,
+    Px(f32),
+    Number(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextAlign {
+    Start,
+    End,
+    Left,
+    Right,
+    Center,
+    Justify,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhiteSpace {
+    Normal,
+    Nowrap,
+    Pre,
+    PreWrap,
+    PreLine,
+    BreakSpaces,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextTransform {
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComputedStyle {
+    pub display: BoxDisplay,
+    pub layout: taffy::Style,
+    pub border_widths: [f32; 4],
+    pub border_styles: [BorderStyle; 4],
+    pub border_colors: [Option<Rgba>; 4],
+    pub radii: [Corner; 4],
+    pub color: Rgba,
+    pub background_color: Rgba,
+    pub background_image: Vec<Tok>,
+    pub opacity: f32,
+    pub visible: bool,
+    pub z_index: Option<i32>,
+    pub order: i32,
+    pub box_shadow: Vec<Shadow>,
+    pub outline_width: f32,
+    pub outline_style: BorderStyle,
+    pub outline_color: Option<Rgba>,
+    pub outline_offset: f32,
+    pub font_family: Vec<String>,
+    pub font_size: f32,
+    pub font_weight: f32,
+    pub italic: bool,
+    pub line_height: LineHeight,
+    pub letter_spacing: f32,
+    pub text_align: TextAlign,
+    pub white_space: WhiteSpace,
+    pub text_transform: TextTransform,
+    pub text_overflow_ellipsis: bool,
+    pub cursor: String,
+    pub pointer_events: bool,
+    pub user_select: bool,
+    pub unrendered: Vec<(String, Vec<Tok>)>,
+    pub calcs: Vec<Rc<CalcExpr>>,
+}
+
+impl Default for ComputedStyle {
+    fn default() -> Self {
+        let layout = taffy::Style {
+            display: Display::Block,
+            position: Position::Static,
+            box_sizing: taffy::BoxSizing::ContentBox,
+            ..taffy::Style::DEFAULT
+        };
+        ComputedStyle {
+            display: BoxDisplay::Inline,
+            layout,
+            border_widths: [3.0; 4],
+            border_styles: [BorderStyle::None; 4],
+            border_colors: [None; 4],
+            radii: [Corner::default(); 4],
+            color: Rgba::BLACK,
+            background_color: Rgba::TRANSPARENT,
+            background_image: Vec::new(),
+            opacity: 1.0,
+            visible: true,
+            z_index: None,
+            order: 0,
+            box_shadow: Vec::new(),
+            outline_width: 3.0,
+            outline_style: BorderStyle::None,
+            outline_color: None,
+            outline_offset: 0.0,
+            font_family: vec!["sans-serif".into()],
+            font_size: 16.0,
+            font_weight: 400.0,
+            italic: false,
+            line_height: LineHeight::Normal,
+            letter_spacing: 0.0,
+            text_align: TextAlign::Start,
+            white_space: WhiteSpace::Normal,
+            text_transform: TextTransform::None,
+            text_overflow_ellipsis: false,
+            cursor: "auto".into(),
+            pointer_events: true,
+            user_select: true,
+            unrendered: Vec::new(),
+            calcs: Vec::new(),
+        }
+    }
+}
+
+impl ComputedStyle {
+    pub fn same_layout(&self, other: &ComputedStyle) -> bool {
+        self.display == other.display
+            && self.layout == other.layout
+            && self.order == other.order
+            && self.font_family == other.font_family
+            && self.font_size == other.font_size
+            && self.font_weight == other.font_weight
+            && self.italic == other.italic
+            && self.line_height == other.line_height
+            && self.letter_spacing == other.letter_spacing
+            && self.text_align == other.text_align
+            && self.white_space == other.white_space
+            && self.text_transform == other.text_transform
+    }
+
+    pub fn finish(&mut self) {
+        self.layout.display = self.display.layout_display();
+        let widths = std::array::from_fn::<f32, 4, _>(|i| {
+            if self.border_styles[i].draws() {
+                self.border_widths[i]
+            } else {
+                0.0
+            }
+        });
+        self.layout.border = taffy::Rect {
+            top: LengthPercentage::length(widths[0]),
+            right: LengthPercentage::length(widths[1]),
+            bottom: LengthPercentage::length(widths[2]),
+            left: LengthPercentage::length(widths[3]),
+        };
+    }
+
+    pub fn used_border_widths(&self) -> [f32; 4] {
+        std::array::from_fn(|i| {
+            if self.border_styles[i].draws() {
+                self.border_widths[i]
+            } else {
+                0.0
+            }
+        })
+    }
+
+    pub fn border_color(&self, side: usize) -> Rgba {
+        self.border_colors[side].unwrap_or(self.color)
+    }
+
+    pub fn line_height_px(&self) -> f32 {
+        match self.line_height {
+            LineHeight::Normal => super::value::finite_px(self.font_size * 1.2),
+            LineHeight::Px(v) => v,
+            LineHeight::Number(n) => super::value::finite_px(n * self.font_size),
+        }
+    }
+}
+
+pub const INHERITED: &[&str] = &[
+    "color",
+    "font-family",
+    "font-size",
+    "font-weight",
+    "font-style",
+    "line-height",
+    "letter-spacing",
+    "text-align",
+    "white-space",
+    "text-transform",
+    "visibility",
+    "cursor",
+    "pointer-events",
+];
+
+pub const UNRENDERED: &[&str] = &[
+    "transition",
+    "transition-property",
+    "transition-duration",
+    "transition-timing-function",
+    "transition-delay",
+    "animation",
+    "animation-name",
+    "animation-duration",
+    "animation-timing-function",
+    "animation-delay",
+    "animation-iteration-count",
+    "animation-direction",
+    "animation-fill-mode",
+    "animation-play-state",
+    "transform",
+    "transform-origin",
+    "filter",
+    "backdrop-filter",
+    "mask-image",
+    "text-decoration",
+    "font-variant-numeric",
+    "font-variation-settings",
+    "font-optical-sizing",
+    "font-synthesis",
+    "word-break",
+    "overflow-wrap",
+    "scroll-behavior",
+    "scrollbar-width",
+    "scrollbar-color",
+    "scrollbar-gutter",
+    "overscroll-behavior",
+    "overscroll-behavior-x",
+    "overscroll-behavior-y",
+    "touch-action",
+    "resize",
+    "appearance",
+    "accent-color",
+    "color-scheme",
+    "object-fit",
+    "content-visibility",
+    "contain-intrinsic-size",
+    "container-type",
+    "will-change",
+    "list-style",
+    "unicode-bidi",
+    "text-rendering",
+    "-webkit-font-smoothing",
+    "-moz-osx-font-smoothing",
+];
+
+macro_rules! transfer {
+    ($name:expr, $dst:ident, $src:ident, { $($n:literal => ($($f:tt)+)),* $(,)? }) => {
+        match $name {
+            $($n => { $dst.$($f)+ = $src.$($f)+.clone(); true })*
+            _ => false,
+        }
+    };
+}
+
+pub fn transfer_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bool {
+    if CALC_PROPERTIES.contains(&name) {
+        for c in &src.calcs {
+            if !dst.calcs.iter().any(|d| Rc::ptr_eq(d, c)) {
+                dst.calcs.push(c.clone());
+            }
+        }
+    }
+    if transfer!(name, dst, src, {
+        "display" => (display),
+        "position" => (layout.position),
+        "box-sizing" => (layout.box_sizing),
+        "top" => (layout.inset.top),
+        "right" => (layout.inset.right),
+        "bottom" => (layout.inset.bottom),
+        "left" => (layout.inset.left),
+        "width" => (layout.size.width),
+        "height" => (layout.size.height),
+        "min-width" => (layout.min_size.width),
+        "min-height" => (layout.min_size.height),
+        "max-width" => (layout.max_size.width),
+        "max-height" => (layout.max_size.height),
+        "aspect-ratio" => (layout.aspect_ratio),
+        "margin-top" => (layout.margin.top),
+        "margin-right" => (layout.margin.right),
+        "margin-bottom" => (layout.margin.bottom),
+        "margin-left" => (layout.margin.left),
+        "padding-top" => (layout.padding.top),
+        "padding-right" => (layout.padding.right),
+        "padding-bottom" => (layout.padding.bottom),
+        "padding-left" => (layout.padding.left),
+        "row-gap" => (layout.gap.height),
+        "column-gap" => (layout.gap.width),
+        "flex-direction" => (layout.flex_direction),
+        "flex-wrap" => (layout.flex_wrap),
+        "flex-grow" => (layout.flex_grow),
+        "flex-shrink" => (layout.flex_shrink),
+        "flex-basis" => (layout.flex_basis),
+        "align-items" => (layout.align_items),
+        "align-self" => (layout.align_self),
+        "align-content" => (layout.align_content),
+        "justify-content" => (layout.justify_content),
+        "justify-items" => (layout.justify_items),
+        "justify-self" => (layout.justify_self),
+        "grid-auto-flow" => (layout.grid_auto_flow),
+        "grid-auto-rows" => (layout.grid_auto_rows),
+        "grid-auto-columns" => (layout.grid_auto_columns),
+        "grid-template-areas" => (layout.grid_template_areas),
+        "grid-row-start" => (layout.grid_row.start),
+        "grid-row-end" => (layout.grid_row.end),
+        "grid-column-start" => (layout.grid_column.start),
+        "grid-column-end" => (layout.grid_column.end),
+        "overflow-x" => (layout.overflow.x),
+        "overflow-y" => (layout.overflow.y),
+        "border-top-width" => (border_widths[0]),
+        "border-right-width" => (border_widths[1]),
+        "border-bottom-width" => (border_widths[2]),
+        "border-left-width" => (border_widths[3]),
+        "border-top-style" => (border_styles[0]),
+        "border-right-style" => (border_styles[1]),
+        "border-bottom-style" => (border_styles[2]),
+        "border-left-style" => (border_styles[3]),
+        "border-top-color" => (border_colors[0]),
+        "border-right-color" => (border_colors[1]),
+        "border-bottom-color" => (border_colors[2]),
+        "border-left-color" => (border_colors[3]),
+        "border-top-left-radius" => (radii[0]),
+        "border-top-right-radius" => (radii[1]),
+        "border-bottom-right-radius" => (radii[2]),
+        "border-bottom-left-radius" => (radii[3]),
+        "color" => (color),
+        "background-color" => (background_color),
+        "background-image" => (background_image),
+        "opacity" => (opacity),
+        "visibility" => (visible),
+        "z-index" => (z_index),
+        "order" => (order),
+        "box-shadow" => (box_shadow),
+        "outline-width" => (outline_width),
+        "outline-style" => (outline_style),
+        "outline-color" => (outline_color),
+        "outline-offset" => (outline_offset),
+        "font-family" => (font_family),
+        "font-size" => (font_size),
+        "font-weight" => (font_weight),
+        "font-style" => (italic),
+        "line-height" => (line_height),
+        "letter-spacing" => (letter_spacing),
+        "text-align" => (text_align),
+        "white-space" => (white_space),
+        "text-transform" => (text_transform),
+        "text-overflow" => (text_overflow_ellipsis),
+        "cursor" => (cursor),
+        "pointer-events" => (pointer_events),
+        "user-select" => (user_select),
+    }) {
+        return true;
+    }
+    match name {
+        "grid-template-columns" => {
+            dst.layout.grid_template_columns = src.layout.grid_template_columns.clone();
+            dst.layout.grid_template_column_names = src.layout.grid_template_column_names.clone();
+            true
+        }
+        "grid-template-rows" => {
+            dst.layout.grid_template_rows = src.layout.grid_template_rows.clone();
+            dst.layout.grid_template_row_names = src.layout.grid_template_row_names.clone();
+            true
+        }
+        _ if UNRENDERED.contains(&name) => {
+            dst.unrendered.retain(|(n, _)| n != name);
+            if let Some(v) = src.unrendered.iter().find(|(n, _)| n == name) {
+                dst.unrendered.push(v.clone());
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn tparse<T: FromStr>(toks: &[Tok]) -> Option<T> {
+    serialize(toks).parse().ok()
+}
+
+fn zero_px(toks: &[Tok]) -> Vec<Tok> {
+    toks.iter()
+        .map(|t| match t {
+            Tok::Number(v) if *v == 0.0 => Tok::Dim(0.0, "px".into()),
+            Tok::Func(name, inner) => Tok::Func(name.clone(), zero_px(inner)),
+            other => other.clone(),
+        })
+        .collect()
+}
+
+fn tlen<T: FromStr>(toks: &[Tok]) -> Option<T> {
+    tparse(&zero_px(toks))
+}
+
+fn ident(toks: &[Tok]) -> Option<String> {
+    match words(toks).as_slice() {
+        [Tok::Ident(i)] => Some(i.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+fn single(toks: &[Tok]) -> Option<&Tok> {
+    match words(toks).as_slice() {
+        [t] => Some(*t),
+        _ => None,
+    }
+}
+
+fn line_width(t: &Tok) -> Option<f32> {
+    match t {
+        Tok::Ident(i) => match i.to_ascii_lowercase().as_str() {
+            "thin" => Some(1.0),
+            "medium" => Some(3.0),
+            "thick" => Some(5.0),
+            _ => None,
+        },
+        other => length_px(other).filter(|v| *v >= 0.0),
+    }
+}
+
+const CALC_PROPERTIES: &[&str] = &[
+    "top",
+    "right",
+    "bottom",
+    "left",
+    "width",
+    "height",
+    "min-width",
+    "min-height",
+    "max-width",
+    "max-height",
+    "margin-top",
+    "margin-right",
+    "margin-bottom",
+    "margin-left",
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+    "row-gap",
+    "column-gap",
+    "flex-basis",
+];
+
+trait FromCalc: Sized {
+    fn from_calc(handle: taffy::CalcHandle) -> Self;
+}
+
+impl FromCalc for Dimension {
+    fn from_calc(handle: taffy::CalcHandle) -> Self {
+        Dimension::calc(handle)
+    }
+}
+
+impl FromCalc for LengthPercentage {
+    fn from_calc(handle: taffy::CalcHandle) -> Self {
+        LengthPercentage::calc(handle)
+    }
+}
+
+impl FromCalc for LengthPercentageAuto {
+    fn from_calc(handle: taffy::CalcHandle) -> Self {
+        LengthPercentageAuto::calc(handle)
+    }
+}
+
+fn clen<T: FromStr + FromCalc>(
+    toks: &[Tok],
+    calcs: &mut Vec<Rc<CalcExpr>>,
+    nonneg: bool,
+) -> Option<T> {
+    if nonneg
+        && match single(toks)? {
+            Tok::Dim(v, _) | Tok::Percent(v) => *v < 0.0,
+            Tok::Number(v) => *v < 0.0,
+            _ => false,
+        }
+    {
+        return None;
+    }
+    if let Some(v) = tlen(toks) {
+        return Some(v);
+    }
+    let Tok::Func(name, inner) = single(toks)? else {
+        return None;
+    };
+    let parsed = CalcExpr::parse(name, inner)?;
+    let expr = intern_calc(if nonneg {
+        CalcExpr::Max(vec![
+            parsed,
+            CalcExpr::Linear {
+                px: 0.0,
+                percent: 0.0,
+            },
+        ])
+    } else {
+        parsed
+    });
+    let handle = crate::layout::tree::calc_handle(&expr);
+    calcs.push(expr);
+    Some(T::from_calc(handle))
+}
+
+const MAX_INTERNED_CALCS: usize = 4096;
+
+thread_local! {
+    static CALC_INTERN: std::cell::RefCell<Vec<Rc<CalcExpr>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn intern_calc(expr: CalcExpr) -> Rc<CalcExpr> {
+    CALC_INTERN.with(|table| {
+        let mut table = table.borrow_mut();
+        if let Some(found) = table.iter().find(|e| ***e == expr) {
+            return found.clone();
+        }
+        let rc = Rc::new(expr);
+        if table.len() >= MAX_INTERNED_CALCS {
+            table.clear();
+        }
+        table.push(rc.clone());
+        rc
+    })
+}
+
+fn lpa(toks: &[Tok], calcs: &mut Vec<Rc<CalcExpr>>, nonneg: bool) -> Option<LengthPercentageAuto> {
+    clen(toks, calcs, nonneg)
+}
+
+fn lp(toks: &[Tok], calcs: &mut Vec<Rc<CalcExpr>>) -> Option<LengthPercentage> {
+    match single(toks)? {
+        Tok::Ident(i) if i.eq_ignore_ascii_case("normal") => Some(LengthPercentage::length(0.0)),
+        _ => clen(toks, calcs, true),
+    }
+}
+
+fn max_size(toks: &[Tok], calcs: &mut Vec<Rc<CalcExpr>>) -> Option<LengthPercentageAuto> {
+    match ident(toks).as_deref() {
+        Some("none") => Some(LengthPercentageAuto::auto()),
+        _ => lpa(toks, calcs, true),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum MathKind {
+    Length,
+    Number,
+    Integer,
+}
+
+pub struct MathRange {
+    pub kinds: &'static [MathKind],
+    pub min: f32,
+    pub max: f32,
+}
+
+pub const MIN_RATIO: f64 = 1.0e-4;
+pub const MAX_RATIO: f64 = 1.0e4;
+
+fn ratio(a: f64, b: f64) -> Option<f32> {
+    let r = a / b;
+    if a == 0.0 || b == 0.0 || !r.is_finite() {
+        None
+    } else {
+        Some(r.clamp(MIN_RATIO, MAX_RATIO) as f32)
+    }
+}
+
+pub fn math_range(name: &str) -> Option<MathRange> {
+    use MathKind::*;
+    let any = super::value::MAX_PX;
+    let (kinds, min, max): (&'static [MathKind], f32, f32) = match name {
+        "width"
+        | "height"
+        | "min-width"
+        | "min-height"
+        | "max-width"
+        | "max-height"
+        | "padding-top"
+        | "padding-right"
+        | "padding-bottom"
+        | "padding-left"
+        | "row-gap"
+        | "column-gap"
+        | "flex-basis"
+        | "border-top-width"
+        | "border-right-width"
+        | "border-bottom-width"
+        | "border-left-width"
+        | "outline-width"
+        | "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-right-radius"
+        | "border-bottom-left-radius"
+        | "font-size" => (&[Length], 0.0, any),
+        "top" | "right" | "bottom" | "left" | "margin-top" | "margin-right" | "margin-bottom"
+        | "margin-left" | "letter-spacing" | "outline-offset" => (&[Length], -any, any),
+        "line-height" => (&[Length, Number], 0.0, any),
+        "flex-grow" | "flex-shrink" => (&[Number], 0.0, MAX_FACTOR),
+        "opacity" => (&[Number], 0.0, 1.0),
+        "font-weight" => (&[Number], 1.0, 1000.0),
+        "z-index" | "order" => (&[Integer], i32::MIN as f32, i32::MAX as f32),
+        _ => return None,
+    };
+    Some(MathRange { kinds, min, max })
+}
+
+const MAX_FACTOR: f32 = 1.0e6;
+
+fn nonneg(v: f32) -> Option<f32> {
+    (v >= 0.0).then_some(v)
+}
+
+const MAX_TEMPLATE_TRACKS: usize = 1000;
+const MAX_TEMPLATE_CELLS: usize = 4096;
+
+fn parse_template_areas(toks: &[Tok]) -> Option<Option<GridTemplateAreas<String>>> {
+    if ident(toks).as_deref() == Some("none") {
+        return Some(None);
+    }
+    let rows: Vec<Vec<String>> = words(toks)
+        .into_iter()
+        .map(|t| match t {
+            Tok::Str(s) => Some(
+                s.split_ascii_whitespace()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let columns = rows.first()?.len();
+    if columns == 0
+        || columns > MAX_TEMPLATE_TRACKS
+        || rows.len() > MAX_TEMPLATE_TRACKS
+        || rows.len() * columns > MAX_TEMPLATE_CELLS
+        || rows.iter().any(|r| r.len() != columns)
+    {
+        return None;
+    }
+    let mut areas: Vec<GridTemplateArea<String>> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for (r, row) in rows.iter().enumerate() {
+        for (c, name) in row.iter().enumerate() {
+            if name.chars().all(|ch| ch == '.') || seen.contains(name) {
+                continue;
+            }
+            seen.push(name.clone());
+            let width = row[c..].iter().take_while(|n| *n == name).count();
+            let height = rows[r..].iter().take_while(|row| row[c] == *name).count();
+            let cells = rows
+                .iter()
+                .flat_map(|row| row.iter())
+                .filter(|n| *n == name)
+                .count();
+            if cells != width * height {
+                return None;
+            }
+            for row in &rows[r..r + height] {
+                if row[c..c + width].iter().any(|n| n != name) {
+                    return None;
+                }
+            }
+            areas.push(GridTemplateArea {
+                name: name.clone(),
+                row_start: r as u16 + 1,
+                row_end: (r + height) as u16 + 1,
+                column_start: c as u16 + 1,
+                column_end: (c + width) as u16 + 1,
+            });
+        }
+    }
+    Some(Some(GridTemplateAreas {
+        areas,
+        row_count: rows.len() as u16,
+        column_count: columns as u16,
+    }))
+}
+
+fn parse_shadows(toks: &[Tok]) -> Option<Vec<Shadow>> {
+    if ident(toks).as_deref() == Some("none") {
+        return Some(Vec::new());
+    }
+    split_commas(toks)
+        .iter()
+        .map(|part| {
+            let mut inset = false;
+            let mut lengths = Vec::new();
+            let mut color = None;
+            for t in words(part) {
+                if matches!(t, Tok::Ident(i) if i.eq_ignore_ascii_case("inset")) {
+                    if inset {
+                        return None;
+                    }
+                    inset = true;
+                } else if let Some(v) = length_px(t) {
+                    if color.is_some() && lengths.is_empty() {
+                        return None;
+                    }
+                    lengths.push(v);
+                } else {
+                    let c = color_token(t, Rgba::BLACK)?;
+                    if color.is_some() {
+                        return None;
+                    }
+                    let is_current =
+                        matches!(t, Tok::Ident(i) if i.eq_ignore_ascii_case("currentcolor"));
+                    color = Some(if is_current { None } else { Some(c) });
+                }
+            }
+            if !(2..=4).contains(&lengths.len()) || lengths.get(2).is_some_and(|b| *b < 0.0) {
+                return None;
+            }
+            Some(Shadow {
+                inset,
+                x: lengths[0],
+                y: lengths[1],
+                blur: lengths.get(2).copied().unwrap_or(0.0),
+                spread: lengths.get(3).copied().unwrap_or(0.0),
+                color: color.unwrap_or(None),
+            })
+        })
+        .collect()
+}
+
+fn color_or_current(toks: &[Tok]) -> Option<Option<Rgba>> {
+    let t = single(toks)?;
+    if matches!(t, Tok::Ident(i) if i.eq_ignore_ascii_case("currentcolor")) {
+        return Some(None);
+    }
+    color_token(t, Rgba::BLACK).map(Some)
+}
+
+fn corner(toks: &[Tok]) -> Option<Corner> {
+    match words(toks).as_slice() {
+        [Tok::Percent(p)] if *p >= 0.0 => Some(Corner {
+            px: 0.0,
+            percent: *p,
+        }),
+        [t] => length_px(t)
+            .and_then(nonneg)
+            .map(|px| Corner { px, percent: 0.0 }),
+        _ => None,
+    }
+}
+
+pub fn set_longhand(name: &str, toks: &[Tok], s: &mut ComputedStyle, ctx: &LenCtx) -> bool {
+    let set = |ok: Option<()>| ok.is_some();
+    match name {
+        "display" => set(ident(toks).and_then(|v| {
+            s.display = match v.as_str() {
+                "none" => BoxDisplay::None,
+                "contents" => BoxDisplay::Contents,
+                "block" => BoxDisplay::Block,
+                "flow-root" => BoxDisplay::FlowRoot,
+                "flex" => BoxDisplay::Flex,
+                "grid" => BoxDisplay::Grid,
+                "inline" => BoxDisplay::Inline,
+                "inline-block" => BoxDisplay::InlineBlock,
+                "inline-flex" => BoxDisplay::InlineFlex,
+                "inline-grid" => BoxDisplay::InlineGrid,
+                _ => return None,
+            };
+            Some(())
+        })),
+        "position" => set(ident(toks).and_then(|v| {
+            s.layout.position = match v.as_str() {
+                "static" => Position::Static,
+                "relative" | "sticky" => Position::Relative,
+                "absolute" | "fixed" => Position::Absolute,
+                _ => return None,
+            };
+            Some(())
+        })),
+        "box-sizing" => set(tparse(toks).map(|v| s.layout.box_sizing = v)),
+        "top" => set(lpa(toks, &mut s.calcs, false).map(|v| s.layout.inset.top = v)),
+        "right" => set(lpa(toks, &mut s.calcs, false).map(|v| s.layout.inset.right = v)),
+        "bottom" => set(lpa(toks, &mut s.calcs, false).map(|v| s.layout.inset.bottom = v)),
+        "left" => set(lpa(toks, &mut s.calcs, false).map(|v| s.layout.inset.left = v)),
+        "width" => {
+            set(clen::<Dimension>(toks, &mut s.calcs, true).map(|v| s.layout.size.width = v))
+        }
+        "height" => {
+            set(clen::<Dimension>(toks, &mut s.calcs, true).map(|v| s.layout.size.height = v))
+        }
+        "min-width" => set(lpa(toks, &mut s.calcs, true).map(|v| s.layout.min_size.width = v)),
+        "min-height" => set(lpa(toks, &mut s.calcs, true).map(|v| s.layout.min_size.height = v)),
+        "max-width" => set(max_size(toks, &mut s.calcs).map(|v| s.layout.max_size.width = v)),
+        "max-height" => set(max_size(toks, &mut s.calcs).map(|v| s.layout.max_size.height = v)),
+        "aspect-ratio" => set(match words(toks).as_slice() {
+            [Tok::Ident(i)] if i.eq_ignore_ascii_case("auto") => Some(None),
+            [Tok::Number(a)] if *a >= 0.0 => Some(ratio(*a, 1.0)),
+            [Tok::Number(a), Tok::Delim('/'), Tok::Number(b)] if *a >= 0.0 && *b >= 0.0 => {
+                Some(ratio(*a, *b))
+            }
+            _ => None,
+        }
+        .map(|v| s.layout.aspect_ratio = v)),
+        "margin-top" => set(lpa(toks, &mut s.calcs, false).map(|v| s.layout.margin.top = v)),
+        "margin-right" => set(lpa(toks, &mut s.calcs, false).map(|v| s.layout.margin.right = v)),
+        "margin-bottom" => set(lpa(toks, &mut s.calcs, false).map(|v| s.layout.margin.bottom = v)),
+        "margin-left" => set(lpa(toks, &mut s.calcs, false).map(|v| s.layout.margin.left = v)),
+        "padding-top" => set(lp(toks, &mut s.calcs).map(|v| s.layout.padding.top = v)),
+        "padding-right" => set(lp(toks, &mut s.calcs).map(|v| s.layout.padding.right = v)),
+        "padding-bottom" => set(lp(toks, &mut s.calcs).map(|v| s.layout.padding.bottom = v)),
+        "padding-left" => set(lp(toks, &mut s.calcs).map(|v| s.layout.padding.left = v)),
+        "row-gap" => set(lp(toks, &mut s.calcs).map(|v| s.layout.gap.height = v)),
+        "column-gap" => set(lp(toks, &mut s.calcs).map(|v| s.layout.gap.width = v)),
+        "flex-direction" => set(tparse(toks).map(|v| s.layout.flex_direction = v)),
+        "flex-wrap" => set(tparse(toks).map(|v| s.layout.flex_wrap = v)),
+        "flex-grow" => set(single(toks)
+            .and_then(number)
+            .and_then(nonneg)
+            .map(|v| s.layout.flex_grow = v.min(MAX_FACTOR))),
+        "flex-shrink" => set(single(toks)
+            .and_then(number)
+            .and_then(nonneg)
+            .map(|v| s.layout.flex_shrink = v.min(MAX_FACTOR))),
+        "flex-basis" => set(match ident(toks).as_deref() {
+            Some("content") => Some(Dimension::max_content()),
+            _ => clen::<Dimension>(toks, &mut s.calcs, true),
+        }
+        .map(|v| s.layout.flex_basis = v)),
+        "align-items" => set(tparse(toks).map(|v| s.layout.align_items = v)),
+        "justify-items" => set(tparse(toks).map(|v| s.layout.justify_items = v)),
+        "align-self" => set(match ident(toks).as_deref() {
+            Some("auto") => Some(None),
+            _ => tparse(toks).map(Some),
+        }
+        .map(|v| s.layout.align_self = v)),
+        "justify-self" => set(match ident(toks).as_deref() {
+            Some("auto") => Some(None),
+            _ => tparse(toks).map(Some),
+        }
+        .map(|v| s.layout.justify_self = v)),
+        "align-content" => set(tparse(toks).map(|v| s.layout.align_content = v)),
+        "justify-content" => set(tparse(toks).map(|v| s.layout.justify_content = v)),
+        "grid-template-columns" | "grid-template-rows" => {
+            let parsed: Option<GridTemplateTracks<String, GridTemplateComponent<String>>> =
+                if ident(toks).as_deref() == Some("none") {
+                    Some(GridTemplateTracks::default())
+                } else {
+                    tlen(toks)
+                };
+            set(parsed.map(|t| {
+                if name == "grid-template-columns" {
+                    s.layout.grid_template_columns = t.tracks;
+                    s.layout.grid_template_column_names = t.line_names;
+                } else {
+                    s.layout.grid_template_rows = t.tracks;
+                    s.layout.grid_template_row_names = t.line_names;
+                }
+            }))
+        }
+        "grid-template-areas" => {
+            set(parse_template_areas(toks).map(|v| s.layout.grid_template_areas = v))
+        }
+        "grid-auto-flow" => set(tparse(toks).map(|v| s.layout.grid_auto_flow = v)),
+        "grid-auto-rows" => {
+            set(tlen::<GridAutoTracks>(toks).map(|v| s.layout.grid_auto_rows = v.0))
+        }
+        "grid-auto-columns" => {
+            set(tlen::<GridAutoTracks>(toks).map(|v| s.layout.grid_auto_columns = v.0))
+        }
+        "grid-row-start" => set(tparse::<GridPlacement>(toks).map(|v| s.layout.grid_row.start = v)),
+        "grid-row-end" => set(tparse::<GridPlacement>(toks).map(|v| s.layout.grid_row.end = v)),
+        "grid-column-start" => {
+            set(tparse::<GridPlacement>(toks).map(|v| s.layout.grid_column.start = v))
+        }
+        "grid-column-end" => {
+            set(tparse::<GridPlacement>(toks).map(|v| s.layout.grid_column.end = v))
+        }
+        "overflow-x" | "overflow-y" => set(ident(toks).and_then(|v| {
+            let o = match v.as_str() {
+                "visible" => Overflow::Visible,
+                "hidden" => Overflow::Hidden,
+                "clip" => Overflow::Clip,
+                "scroll" | "auto" => Overflow::Scroll,
+                _ => return None,
+            };
+            if name == "overflow-x" {
+                s.layout.overflow.x = o;
+            } else {
+                s.layout.overflow.y = o;
+            }
+            Some(())
+        })),
+        "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" => {
+            set(single(toks)
+                .and_then(line_width)
+                .map(|v| s.border_widths[side_index(name)] = v))
+        }
+        "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style" => {
+            set(single(toks)
+                .and_then(BorderStyle::parse)
+                .map(|v| s.border_styles[side_index(name)] = v))
+        }
+        "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
+            set(color_or_current(toks).map(|v| s.border_colors[side_index(name)] = v))
+        }
+        "border-top-left-radius" => set(corner(toks).map(|v| s.radii[0] = v)),
+        "border-top-right-radius" => set(corner(toks).map(|v| s.radii[1] = v)),
+        "border-bottom-right-radius" => set(corner(toks).map(|v| s.radii[2] = v)),
+        "border-bottom-left-radius" => set(corner(toks).map(|v| s.radii[3] = v)),
+        "color" => set(parse_color(toks, s.color).map(|v| s.color = v)),
+        "background-color" => set(parse_color(toks, s.color).map(|v| s.background_color = v)),
+        "background-image" => set(match single(toks) {
+            Some(Tok::Ident(i)) if i.eq_ignore_ascii_case("none") => Some(Vec::new()),
+            Some(Tok::Func(f, _)) if f.ends_with("-gradient") => Some(toks.to_vec()),
+            _ => None,
+        }
+        .map(|v| s.background_image = v)),
+        "opacity" => set(match single(toks) {
+            Some(Tok::Number(v)) => Some(*v as f32),
+            Some(Tok::Percent(v)) => Some(v / 100.0),
+            _ => None,
+        }
+        .map(|v| s.opacity = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) })),
+        "visibility" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "visible" => Some(true),
+                "hidden" | "collapse" => Some(false),
+                _ => None,
+            })
+            .map(|v| s.visible = v)),
+        "z-index" => set(match single(toks) {
+            Some(Tok::Ident(i)) if i.eq_ignore_ascii_case("auto") => Some(None),
+            Some(Tok::Number(v)) if v.fract() == 0.0 => Some(Some(*v as i32)),
+            _ => None,
+        }
+        .map(|v| s.z_index = v)),
+        "order" => set(match single(toks) {
+            Some(Tok::Number(v)) if v.fract() == 0.0 => Some(*v as i32),
+            _ => None,
+        }
+        .map(|v| s.order = v)),
+        "box-shadow" => set(parse_shadows(toks).map(|v| s.box_shadow = v)),
+        "outline-width" => set(single(toks)
+            .and_then(line_width)
+            .map(|v| s.outline_width = v)),
+        "outline-style" => set(match single(toks) {
+            Some(Tok::Ident(i)) if i.eq_ignore_ascii_case("auto") => Some(BorderStyle::Solid),
+            Some(t) => BorderStyle::parse(t),
+            None => None,
+        }
+        .map(|v| s.outline_style = v)),
+        "outline-color" => set(color_or_current(toks).map(|v| s.outline_color = v)),
+        "outline-offset" => set(single(toks)
+            .and_then(length_px)
+            .map(|v| s.outline_offset = v)),
+        "font-family" => set(split_commas(toks)
+            .iter()
+            .map(|p| match words(p).as_slice() {
+                [Tok::Str(s)] => Some(s.clone()),
+                ws if !ws.is_empty()
+                    && ws
+                        .iter()
+                        .all(|t| matches!(t, Tok::Ident(i) if !reserved_family_word(i))) =>
+                {
+                    Some(
+                        ws.iter()
+                            .filter_map(|t| {
+                                if let Tok::Ident(i) = t {
+                                    Some(i.as_str())
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    )
+                }
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|v| s.font_family = v)),
+        "font-size" => true,
+        "font-weight" => set(match single(toks) {
+            Some(Tok::Number(v)) if (1.0..=1000.0).contains(v) => Some(*v as f32),
+            Some(Tok::Ident(i)) => match i.to_ascii_lowercase().as_str() {
+                "normal" => Some(400.0),
+                "bold" => Some(700.0),
+                "bolder" => Some(bolder(ctx.parent_font_weight)),
+                "lighter" => Some(lighter(ctx.parent_font_weight)),
+                _ => None,
+            },
+            _ => None,
+        }
+        .map(|v| s.font_weight = v)),
+        "font-style" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "normal" => Some(false),
+                "italic" | "oblique" => Some(true),
+                _ => None,
+            })
+            .map(|v| s.italic = v)),
+        "line-height" => set(match single(toks) {
+            Some(Tok::Ident(i)) if i.eq_ignore_ascii_case("normal") => Some(LineHeight::Normal),
+            Some(Tok::Number(v)) if *v >= 0.0 => {
+                Some(LineHeight::Number((*v as f32).min(MAX_FACTOR)))
+            }
+            Some(Tok::Percent(p)) if *p >= 0.0 => Some(LineHeight::Px(super::value::finite_px(
+                p / 100.0 * ctx.font_size,
+            ))),
+            Some(t) => length_px(t)
+                .and_then(nonneg)
+                .map(|v| LineHeight::Px(super::value::finite_px(v))),
+            None => None,
+        }
+        .map(|v| s.line_height = v)),
+        "letter-spacing" => set(match single(toks) {
+            Some(Tok::Ident(i)) if i.eq_ignore_ascii_case("normal") => Some(0.0),
+            Some(t) => length_px(t),
+            None => None,
+        }
+        .map(|v| s.letter_spacing = v)),
+        "text-align" => set(ident(toks)
+            .and_then(|v| {
+                Some(match v.as_str() {
+                    "start" => TextAlign::Start,
+                    "end" => TextAlign::End,
+                    "left" => TextAlign::Left,
+                    "right" => TextAlign::Right,
+                    "center" => TextAlign::Center,
+                    "justify" => TextAlign::Justify,
+                    _ => return None,
+                })
+            })
+            .map(|v| s.text_align = v)),
+        "white-space" => set(ident(toks)
+            .and_then(|v| {
+                Some(match v.as_str() {
+                    "normal" => WhiteSpace::Normal,
+                    "nowrap" => WhiteSpace::Nowrap,
+                    "pre" => WhiteSpace::Pre,
+                    "pre-wrap" => WhiteSpace::PreWrap,
+                    "pre-line" => WhiteSpace::PreLine,
+                    "break-spaces" => WhiteSpace::BreakSpaces,
+                    _ => return None,
+                })
+            })
+            .map(|v| s.white_space = v)),
+        "text-transform" => set(ident(toks)
+            .and_then(|v| {
+                Some(match v.as_str() {
+                    "none" => TextTransform::None,
+                    "uppercase" => TextTransform::Uppercase,
+                    "lowercase" => TextTransform::Lowercase,
+                    "capitalize" => TextTransform::Capitalize,
+                    _ => return None,
+                })
+            })
+            .map(|v| s.text_transform = v)),
+        "text-overflow" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "clip" => Some(false),
+                "ellipsis" => Some(true),
+                _ => None,
+            })
+            .map(|v| s.text_overflow_ellipsis = v)),
+        "cursor" => set(ident(toks).map(|v| s.cursor = v)),
+        "pointer-events" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "auto" => Some(true),
+                "none" => Some(false),
+                _ => None,
+            })
+            .map(|v| s.pointer_events = v)),
+        "user-select" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "auto" | "text" | "all" => Some(true),
+                "none" => Some(false),
+                _ => None,
+            })
+            .map(|v| s.user_select = v)),
+        _ if UNRENDERED.contains(&name) => {
+            s.unrendered.retain(|(n, _)| n != name);
+            s.unrendered.push((name.to_string(), toks.to_vec()));
+            true
+        }
+        _ => false,
+    }
+}
+
+fn bolder(w: f32) -> f32 {
+    if w < 350.0 {
+        400.0
+    } else if w < 550.0 {
+        700.0
+    } else {
+        900.0f32.max(w)
+    }
+}
+
+fn lighter(w: f32) -> f32 {
+    if w < 550.0 {
+        100.0f32.min(w)
+    } else if w < 750.0 {
+        400.0
+    } else {
+        700.0
+    }
+}
+
+fn side_index(name: &str) -> usize {
+    if name.contains("-top") {
+        0
+    } else if name.contains("-right") {
+        1
+    } else if name.contains("-bottom") {
+        2
+    } else {
+        3
+    }
+}
+
+const FONT_SIZE_KEYWORDS: &[&str] = &[
+    "xx-small",
+    "x-small",
+    "small",
+    "medium",
+    "large",
+    "x-large",
+    "xx-large",
+    "xxx-large",
+    "smaller",
+    "larger",
+];
+
+fn reserved_family_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
+    )
+}
+
+pub fn font_size_px(toks: &[Tok], parent: f32, root: f32) -> Option<f32> {
+    let t = single(toks)?;
+    let v = match t {
+        Tok::Ident(i) => match i.to_ascii_lowercase().as_str() {
+            "xx-small" => 9.0,
+            "x-small" => 10.0,
+            "small" => 13.0,
+            "medium" => 16.0,
+            "large" => 18.0,
+            "x-large" => 24.0,
+            "xx-large" => 32.0,
+            "xxx-large" => 48.0,
+            "smaller" => parent / 1.2,
+            "larger" => parent * 1.2,
+            _ => return None,
+        },
+        Tok::Percent(p) => parent * p / 100.0,
+        Tok::Dim(v, u) => match u.as_str() {
+            "em" => v * parent,
+            "rem" => v * root,
+            other => super::value::unit_to_px(
+                *v,
+                other,
+                &LenCtx {
+                    font_size: parent,
+                    root_font_size: root,
+                    ..LenCtx::default()
+                },
+            )?,
+        },
+        Tok::Number(z) if *z == 0.0 => 0.0,
+        Tok::Func(..) => {
+            let ctx = LenCtx {
+                font_size: parent,
+                root_font_size: root,
+                ..LenCtx::default()
+            };
+            return match super::value::absolutize(std::slice::from_ref(t), &ctx).as_slice() {
+                [resolved] => length_px(resolved).and_then(nonneg),
+                _ => None,
+            };
+        }
+        _ => return None,
+    };
+    nonneg(v).map(super::value::finite_px)
+}
+
+fn boxes(toks: &[Tok]) -> Option<[Vec<Tok>; 4]> {
+    let w: Vec<Vec<Tok>> = words(toks).into_iter().map(|t| vec![t.clone()]).collect();
+    let [a, b, c, d] = match w.len() {
+        1 => [0, 0, 0, 0],
+        2 => [0, 1, 0, 1],
+        3 => [0, 1, 2, 1],
+        4 => [0, 1, 2, 3],
+        _ => return None,
+    };
+    Some([w[a].clone(), w[b].clone(), w[c].clone(), w[d].clone()])
+}
+
+fn pair(toks: &[Tok]) -> Option<[Vec<Tok>; 2]> {
+    let w: Vec<Vec<Tok>> = words(toks).into_iter().map(|t| vec![t.clone()]).collect();
+    match w.len() {
+        1 => Some([w[0].clone(), w[0].clone()]),
+        2 => Some([w[0].clone(), w[1].clone()]),
+        _ => None,
+    }
+}
+
+fn tok_list(t: &Tok) -> Vec<Tok> {
+    vec![t.clone()]
+}
+
+fn kw(s: &str) -> Vec<Tok> {
+    vec![Tok::Ident(s.into())]
+}
+
+pub type Expansion = Vec<(&'static str, Vec<Tok>)>;
+
+const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+const MARGINS: [&str; 4] = ["margin-top", "margin-right", "margin-bottom", "margin-left"];
+const PADDINGS: [&str; 4] = [
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+];
+const BORDER_WIDTHS: [&str; 4] = [
+    "border-top-width",
+    "border-right-width",
+    "border-bottom-width",
+    "border-left-width",
+];
+const BORDER_STYLES: [&str; 4] = [
+    "border-top-style",
+    "border-right-style",
+    "border-bottom-style",
+    "border-left-style",
+];
+const BORDER_COLORS: [&str; 4] = [
+    "border-top-color",
+    "border-right-color",
+    "border-bottom-color",
+    "border-left-color",
+];
+
+fn border_parts(toks: &[Tok]) -> Option<(Vec<Tok>, Vec<Tok>, Vec<Tok>)> {
+    let mut width = None;
+    let mut style = None;
+    let mut color = None;
+    for t in words(toks) {
+        if width.is_none() && line_width(t).is_some() {
+            width = Some(tok_list(t));
+        } else if style.is_none()
+            && (BorderStyle::parse(t).is_some() || matches!(t, Tok::Ident(i) if i == "auto"))
+        {
+            style = Some(tok_list(t));
+        } else if color.is_none() && color_token(t, Rgba::BLACK).is_some() {
+            color = Some(tok_list(t));
+        } else {
+            return None;
+        }
+    }
+    Some((
+        width.unwrap_or_else(|| kw("medium")),
+        style.unwrap_or_else(|| kw("none")),
+        color.unwrap_or_else(|| kw("currentcolor")),
+    ))
+}
+
+pub fn longhands_of(name: &str) -> Vec<&'static str> {
+    match name {
+        "margin" => MARGINS.to_vec(),
+        "padding" => PADDINGS.to_vec(),
+        "inset" => vec!["top", "right", "bottom", "left"],
+        "border-width" => BORDER_WIDTHS.to_vec(),
+        "border-style" => BORDER_STYLES.to_vec(),
+        "border-color" => BORDER_COLORS.to_vec(),
+        "border-radius" => vec![
+            "border-top-left-radius",
+            "border-top-right-radius",
+            "border-bottom-right-radius",
+            "border-bottom-left-radius",
+        ],
+        "border" => {
+            let mut v = BORDER_WIDTHS.to_vec();
+            v.extend(BORDER_STYLES);
+            v.extend(BORDER_COLORS);
+            v
+        }
+        "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            let side = &name["border-".len()..];
+            let i = SIDES.iter().position(|s| *s == side).unwrap_or(0);
+            vec![BORDER_WIDTHS[i], BORDER_STYLES[i], BORDER_COLORS[i]]
+        }
+        "gap" => vec!["row-gap", "column-gap"],
+        "flex" => vec!["flex-grow", "flex-shrink", "flex-basis"],
+        "flex-flow" => vec!["flex-direction", "flex-wrap"],
+        "place-items" => vec!["align-items", "justify-items"],
+        "place-content" => vec!["align-content", "justify-content"],
+        "place-self" => vec!["align-self", "justify-self"],
+        "grid-area" => vec![
+            "grid-row-start",
+            "grid-column-start",
+            "grid-row-end",
+            "grid-column-end",
+        ],
+        "grid-row" => vec!["grid-row-start", "grid-row-end"],
+        "grid-column" => vec!["grid-column-start", "grid-column-end"],
+        "overflow" => vec!["overflow-x", "overflow-y"],
+        "outline" => vec!["outline-width", "outline-style", "outline-color"],
+        "background" => vec!["background-color", "background-image"],
+        "font" => vec![
+            "font-style",
+            "font-weight",
+            "font-size",
+            "line-height",
+            "font-family",
+        ],
+        "margin-block" => vec!["margin-top", "margin-bottom"],
+        "margin-inline" => vec!["margin-left", "margin-right"],
+        "padding-block" => vec!["padding-top", "padding-bottom"],
+        "padding-inline" => vec!["padding-left", "padding-right"],
+        "inset-block" => vec!["top", "bottom"],
+        "inset-inline" => vec!["left", "right"],
+        _ => Vec::new(),
+    }
+}
+
+pub fn logical_alias(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "margin-block-start" => "margin-top",
+        "margin-block-end" => "margin-bottom",
+        "margin-inline-start" => "margin-left",
+        "margin-inline-end" => "margin-right",
+        "padding-block-start" => "padding-top",
+        "padding-block-end" => "padding-bottom",
+        "padding-inline-start" => "padding-left",
+        "padding-inline-end" => "padding-right",
+        "inset-block-start" => "top",
+        "inset-block-end" => "bottom",
+        "inset-inline-start" => "left",
+        "inset-inline-end" => "right",
+        "inline-size" => "width",
+        "block-size" => "height",
+        "min-inline-size" => "min-width",
+        "min-block-size" => "min-height",
+        "max-inline-size" => "max-width",
+        "max-block-size" => "max-height",
+        "grid-gap" => "gap",
+        "grid-row-gap" => "row-gap",
+        "grid-column-gap" => "column-gap",
+        "word-wrap" => "overflow-wrap",
+        _ => return None,
+    })
+}
+
+fn is_custom_ident(toks: &[Tok]) -> bool {
+    matches!(words(toks).as_slice(), [Tok::Ident(i)] if !matches!(i.to_ascii_lowercase().as_str(), "auto" | "span"))
+}
+
+fn grid_lines(toks: &[Tok], parts: usize) -> Option<Vec<Vec<Tok>>> {
+    let mut out: Vec<Vec<Tok>> = vec![Vec::new()];
+    for t in toks {
+        if matches!(t, Tok::Delim('/')) {
+            out.push(Vec::new());
+        } else if let Some(last) = out.last_mut() {
+            last.push(t.clone());
+        }
+    }
+    let out: Vec<Vec<Tok>> = out.into_iter().map(crate::css::token::trim).collect();
+    if out.len() > parts || out.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    Some(out)
+}
+
+pub fn expand(name: &str, toks: &[Tok]) -> Option<Option<Expansion>> {
+    let names = longhands_of(name);
+    if names.is_empty() {
+        return None;
+    }
+    let zip = |vals: Vec<Vec<Tok>>| -> Option<Expansion> {
+        (vals.len() == names.len()).then(|| names.iter().copied().zip(vals).collect())
+    };
+    Some(match name {
+        "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color"
+        | "border-radius" => {
+            if words(toks).iter().any(|t| matches!(t, Tok::Delim('/'))) {
+                None
+            } else {
+                boxes(toks).and_then(|b| zip(b.to_vec()))
+            }
+        }
+        "margin-block" | "margin-inline" | "padding-block" | "padding-inline" | "inset-block"
+        | "inset-inline" | "gap" | "overflow" => pair(toks).and_then(|p| zip(p.to_vec())),
+        "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
+            border_parts(toks).and_then(|(w, s, c)| {
+                let sides = names.len() / 3;
+                let mut vals = vec![w; sides];
+                vals.extend(vec![s; sides]);
+                vals.extend(vec![c; sides]);
+                zip(vals)
+            })
+        }
+        "outline" => border_parts(toks).and_then(|(w, s, c)| zip(vec![w, s, c])),
+        "flex" => {
+            let w = words(toks);
+            let num = |t: &Tok| matches!(t, Tok::Number(_));
+            let vals = match w.as_slice() {
+                [Tok::Ident(i)] if i.eq_ignore_ascii_case("none") => {
+                    Some(vec![kw("0"), kw("0"), kw("auto")])
+                }
+                [Tok::Ident(i)] if i.eq_ignore_ascii_case("auto") => {
+                    Some(vec![kw("1"), kw("1"), kw("auto")])
+                }
+                [g] if num(g) => Some(vec![tok_list(g), kw("1"), vec![Tok::Percent(0.0)]]),
+                [b] => Some(vec![kw("1"), kw("1"), tok_list(b)]),
+                [g, s] if num(g) && num(s) => {
+                    Some(vec![tok_list(g), tok_list(s), vec![Tok::Percent(0.0)]])
+                }
+                [g, b] if num(g) => Some(vec![tok_list(g), kw("1"), tok_list(b)]),
+                [g, s, b] if num(g) && num(s) => Some(vec![tok_list(g), tok_list(s), tok_list(b)]),
+                _ => None,
+            };
+            vals.map(|v| {
+                v.into_iter()
+                    .map(|t| match t.as_slice() {
+                        [Tok::Ident(i)] if i.parse::<f32>().is_ok() => {
+                            vec![Tok::Number(i.parse().unwrap_or(0.0))]
+                        }
+                        _ => t,
+                    })
+                    .collect()
+            })
+            .and_then(zip)
+        }
+        "flex-flow" => {
+            let mut dir = None;
+            let mut wrap = None;
+            let mut ok = true;
+            for t in words(toks) {
+                match t {
+                    Tok::Ident(i)
+                        if matches!(
+                            i.as_str(),
+                            "row" | "row-reverse" | "column" | "column-reverse"
+                        ) && dir.is_none() =>
+                    {
+                        dir = Some(tok_list(t))
+                    }
+                    Tok::Ident(i)
+                        if matches!(i.as_str(), "nowrap" | "wrap" | "wrap-reverse")
+                            && wrap.is_none() =>
+                    {
+                        wrap = Some(tok_list(t))
+                    }
+                    _ => ok = false,
+                }
+            }
+            if ok && (dir.is_some() || wrap.is_some()) {
+                zip(vec![
+                    dir.unwrap_or_else(|| kw("row")),
+                    wrap.unwrap_or_else(|| kw("nowrap")),
+                ])
+            } else {
+                None
+            }
+        }
+        "place-items" | "place-content" | "place-self" => {
+            let w = words(toks);
+            match w.as_slice() {
+                [a] => zip(vec![tok_list(a), tok_list(a)]),
+                [a, b] => zip(vec![tok_list(a), tok_list(b)]),
+                _ => None,
+            }
+        }
+        "grid-row" | "grid-column" => grid_lines(toks, 2).and_then(|parts| {
+            let end = match parts.get(1) {
+                Some(e) => e.clone(),
+                None if is_custom_ident(&parts[0]) => parts[0].clone(),
+                None => kw("auto"),
+            };
+            zip(vec![parts[0].clone(), end])
+        }),
+        "grid-area" => grid_lines(toks, 4).and_then(|parts| {
+            let get = |i: usize, fallback: usize| -> Vec<Tok> {
+                match parts.get(i) {
+                    Some(p) => p.clone(),
+                    None if is_custom_ident(&parts[fallback]) => parts[fallback].clone(),
+                    None => kw("auto"),
+                }
+            };
+            let row_start = parts[0].clone();
+            let col_start = get(1, 0);
+            let row_end = get(2, 0);
+            let col_end = match parts.get(3) {
+                Some(p) => p.clone(),
+                None if is_custom_ident(&col_start) => col_start.clone(),
+                None => kw("auto"),
+            };
+            zip(vec![row_start, col_start, row_end, col_end])
+        }),
+        "background" => match words(toks).as_slice() {
+            [Tok::Ident(i)] if i.eq_ignore_ascii_case("none") => {
+                zip(vec![kw("transparent"), kw("none")])
+            }
+            [t] if color_token(t, Rgba::BLACK).is_some() => zip(vec![tok_list(t), kw("none")]),
+            [Tok::Func(f, _)] if f.ends_with("-gradient") => {
+                zip(vec![kw("transparent"), toks.to_vec()])
+            }
+            _ => None,
+        },
+        "font" => {
+            let w = words(toks);
+            let lower = |t: &Tok| match t {
+                Tok::Ident(i) => Some(i.to_ascii_lowercase()),
+                _ => None,
+            };
+            let mut style: Option<Vec<Tok>> = None;
+            let mut weight: Option<Vec<Tok>> = None;
+            let mut i = 0;
+            while i < w.len() && i < 4 {
+                let t = w[i];
+                match (t, lower(t).as_deref()) {
+                    (_, Some("italic" | "oblique")) if style.is_none() => style = Some(tok_list(t)),
+                    (_, Some("bold" | "bolder" | "lighter")) | (Tok::Number(_), _)
+                        if weight.is_none() && !matches!(t, Tok::Number(n) if *n == 0.0) =>
+                    {
+                        weight = Some(tok_list(t))
+                    }
+                    (_, Some("normal")) => {}
+                    _ => break,
+                }
+                i += 1;
+            }
+            let size_tok = *w.get(i)?;
+            let size_like = match size_tok {
+                Tok::Dim(..) | Tok::Percent(_) => true,
+                Tok::Number(n) => *n == 0.0,
+                Tok::Func(name, _) => matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "calc" | "min" | "max" | "clamp"
+                ),
+                Tok::Ident(_) => FONT_SIZE_KEYWORDS.contains(&lower(size_tok)?.as_str()),
+                _ => false,
+            };
+            if !size_like {
+                return None;
+            }
+            let (line_height, family_at) = match (w.get(i + 1), w.get(i + 2)) {
+                (Some(Tok::Delim('/')), Some(lh)) => (tok_list(lh), i + 3),
+                (Some(Tok::Delim('/')), None) => return None,
+                _ => (kw("normal"), i + 1),
+            };
+            let first_family = *w.get(family_at)?;
+            let family_start = toks.iter().position(|t| std::ptr::eq(t, first_family))?;
+            zip(vec![
+                style.unwrap_or_else(|| kw("normal")),
+                weight.unwrap_or_else(|| kw("normal")),
+                tok_list(size_tok),
+                line_height,
+                toks[family_start..].to_vec(),
+            ])
+        }
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::css::token::parse_str;
+
+    fn apply(name: &str, css: &str) -> (bool, ComputedStyle) {
+        let mut s = ComputedStyle::default();
+        let ok = set_longhand(name, &parse_str(css), &mut s, &LenCtx::default());
+        (ok, s)
+    }
+
+    #[test]
+    fn every_longhand_named_by_a_shorthand_can_be_set_and_transferred() {
+        for sh in [
+            "margin",
+            "padding",
+            "inset",
+            "border",
+            "border-radius",
+            "gap",
+            "flex",
+            "flex-flow",
+            "place-items",
+            "place-content",
+            "place-self",
+            "grid-area",
+            "overflow",
+            "outline",
+            "background",
+            "font",
+        ] {
+            for long in longhands_of(sh) {
+                let mut a = ComputedStyle::default();
+                let b = ComputedStyle::default();
+                assert!(
+                    transfer_longhand(long, &mut a, &b),
+                    "{long} from {sh} cannot be transferred"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inherited_properties_are_transferable() {
+        for name in INHERITED {
+            let mut a = ComputedStyle::default();
+            assert!(
+                transfer_longhand(name, &mut a, &ComputedStyle::default()),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn box_shorthands_follow_the_clockwise_rule() {
+        let e = expand("margin", &parse_str("1px 2px 3px"))
+            .flatten()
+            .unwrap_or_default();
+        let v: Vec<String> = e
+            .iter()
+            .map(|(n, t)| format!("{n}:{}", serialize(t)))
+            .collect();
+        assert_eq!(
+            v,
+            [
+                "margin-top:1px",
+                "margin-right:2px",
+                "margin-bottom:3px",
+                "margin-left:2px"
+            ]
+        );
+        assert!(
+            expand("margin", &parse_str("1px 2px 3px 4px 5px"))
+                .flatten()
+                .is_none()
+        );
+        assert!(
+            expand("border-radius", &parse_str("4px / 2px"))
+                .flatten()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn border_shorthand_resets_missing_parts() {
+        let e = expand("border", &parse_str("solid red"))
+            .flatten()
+            .unwrap_or_default();
+        assert_eq!(e.len(), 12);
+        assert_eq!(e[0], ("border-top-width", kw("medium")));
+        assert_eq!(e[4].1, kw("solid"));
+        assert!(
+            expand("border", &parse_str("solid dashed"))
+                .flatten()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn flex_shorthand_matches_the_spec_table() {
+        let f = |css: &str| {
+            expand("flex", &parse_str(css)).flatten().map(|e| {
+                e.iter()
+                    .map(|(_, t)| serialize(t))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+        };
+        assert_eq!(f("1").as_deref(), Some("1 1 0%"));
+        assert_eq!(f("none").as_deref(), Some("0 0 auto"));
+        assert_eq!(f("auto").as_deref(), Some("1 1 auto"));
+        assert_eq!(f("2 3").as_deref(), Some("2 3 0%"));
+        assert_eq!(f("0 0 240px").as_deref(), Some("0 0 240px"));
+        assert_eq!(f("200px").as_deref(), Some("1 1 200px"));
+    }
+
+    #[test]
+    fn grid_line_shorthands() {
+        let g = |sh: &str, css: &str| {
+            expand(sh, &parse_str(css))
+                .flatten()
+                .map(|e| e.iter().map(|(_, t)| serialize(t)).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            g("grid-column", "1 / -1"),
+            Some(vec!["1".into(), "-1".into()])
+        );
+        assert_eq!(
+            g("grid-column", "span 2"),
+            Some(vec!["span 2".into(), "auto".into()])
+        );
+        assert_eq!(
+            g("grid-row", "main"),
+            Some(vec!["main".into(), "main".into()])
+        );
+        assert_eq!(
+            g("grid-area", "side"),
+            Some(vec![
+                "side".into(),
+                "side".into(),
+                "side".into(),
+                "side".into()
+            ])
+        );
+        assert!(g("grid-column", "1 / 2 / 3").is_none());
+    }
+
+    #[test]
+    fn font_shorthand_subset() {
+        let e = expand(
+            "font",
+            &parse_str("italic 600 14px/1.4 \"Fraunces Variable\", serif"),
+        )
+        .flatten()
+        .unwrap_or_default();
+        let v: Vec<String> = e.iter().map(|(_, t)| serialize(t)).collect();
+        assert_eq!(
+            v,
+            [
+                "italic",
+                "600",
+                "14px",
+                "1.4",
+                "\"Fraunces Variable\", serif"
+            ]
+        );
+        assert!(expand("font", &parse_str("bold")).flatten().is_none());
+    }
+
+    #[test]
+    fn layout_longhands_reach_taffy() {
+        let (ok, s) = apply(
+            "grid-template-columns",
+            "[full-start] repeat(auto-fill, minmax(192px, 1fr)) [full-end]",
+        );
+        assert!(ok);
+        assert_eq!(s.layout.grid_template_columns.len(), 1);
+        assert_eq!(s.layout.grid_template_column_names.len(), 2);
+        let (ok, s) = apply("grid-template-columns", "max(0, 1fr) auto");
+        assert!(!ok, "{:?}", s.layout.grid_template_columns);
+        assert!(apply("width", "50%").0);
+        assert!(apply("width", "fit-content(200px)").0);
+        let (ok, s) = apply("width", "calc(100% - 52px)");
+        assert!(ok && s.calcs.len() == 1);
+        assert!(!apply("width", "calc(1px * 2px)").0);
+        assert!(apply("max-width", "none").0);
+        assert!(apply("align-items", "center").0);
+        assert!(apply("justify-content", "space-between").0);
+        assert!(apply("grid-column-start", "span 2").0);
+        assert!(!apply("flex-grow", "-1").0);
+        assert!(apply("grid-template-columns", "minmax(0, 1fr) auto").0);
+        assert!(apply("margin-top", "0").0);
+        assert!(apply("width", "0").0);
+        assert!(!apply("width", "5").0);
+        assert!(!apply("display", "table").0);
+    }
+
+    #[test]
+    fn template_areas_must_be_rectangles() {
+        let (ok, s) = apply("grid-template-areas", "\"head head\" \"side main\"");
+        assert!(ok);
+        let areas = s.layout.grid_template_areas.expect("areas parse");
+        assert_eq!((areas.row_count, areas.column_count), (2, 2));
+        let head = areas.areas.iter().find(|a| a.name == "head").cloned();
+        assert_eq!(
+            head.map(|a| (a.row_start, a.row_end, a.column_start, a.column_end)),
+            Some((1, 2, 1, 3))
+        );
+        assert!(!apply("grid-template-areas", "\"a b\" \"b a\"").0);
+        assert!(!apply("grid-template-areas", "\"a b\" \"c\"").0);
+        assert!(apply("grid-template-areas", "\". a\" \". a\"").0);
+        let wide = format!("\"{}\"", vec!["a"; 1001].join(" "));
+        assert!(!apply("grid-template-areas", &wide).0);
+        let tall = vec!["\"a\""; 1001].join(" ");
+        assert!(!apply("grid-template-areas", &tall).0);
+    }
+
+    #[test]
+    fn shadows() {
+        let (ok, s) = apply(
+            "box-shadow",
+            "inset 0 1px 0 #fff, 0 0 0 3px rgba(0, 0, 0, .5)",
+        );
+        assert!(ok);
+        assert_eq!(s.box_shadow.len(), 2);
+        assert!(s.box_shadow[0].inset);
+        assert_eq!(s.box_shadow[1].spread, 3.0);
+        assert!(!apply("box-shadow", "1px").0);
+        assert!(!apply("box-shadow", "0 0 -2px red").0);
+        assert!(apply("box-shadow", "none").0);
+    }
+
+    #[test]
+    fn font_size_resolution() {
+        assert_eq!(font_size_px(&parse_str("1.5em"), 10.0, 16.0), Some(15.0));
+        assert_eq!(font_size_px(&parse_str("2rem"), 10.0, 16.0), Some(32.0));
+        assert_eq!(font_size_px(&parse_str("150%"), 10.0, 16.0), Some(15.0));
+        assert_eq!(
+            font_size_px(&parse_str("calc(1rem + 2px)"), 10.0, 16.0),
+            Some(18.0)
+        );
+        assert_eq!(font_size_px(&parse_str("-1px"), 10.0, 16.0), None);
+    }
+
+    #[test]
+    fn border_widths_only_count_when_a_style_draws() {
+        let mut s = ComputedStyle::default();
+        set_longhand(
+            "border-top-width",
+            &parse_str("2px"),
+            &mut s,
+            &LenCtx::default(),
+        );
+        s.finish();
+        assert_eq!(s.used_border_widths(), [0.0; 4]);
+        set_longhand(
+            "border-top-style",
+            &parse_str("solid"),
+            &mut s,
+            &LenCtx::default(),
+        );
+        s.finish();
+        assert_eq!(s.used_border_widths(), [2.0, 0.0, 0.0, 0.0]);
+    }
+}

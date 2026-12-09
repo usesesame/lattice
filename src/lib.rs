@@ -1,0 +1,102 @@
+pub mod css;
+pub mod dom;
+pub mod glyph;
+pub mod layout;
+pub mod paint;
+pub mod platform;
+pub mod png;
+pub mod raster;
+pub mod style;
+pub mod text;
+pub mod view;
+
+use dom::Document;
+use layout::{LayoutError, LayoutResult, TextMeasure};
+use paint::DisplayList;
+use style::cascade::{StyleResult, Stylist};
+
+pub struct Frame {
+    pub styles: StyleResult,
+    pub layout: LayoutResult,
+    pub display_list: DisplayList,
+    pub warnings: Vec<String>,
+    pub layout_reused: bool,
+    viewport: (f32, f32),
+    content_version: u64,
+    measure_generation: u64,
+}
+
+pub fn render(
+    doc: &Document,
+    stylist: &Stylist,
+    viewport: (f32, f32),
+    measure: &mut dyn TextMeasure,
+) -> Result<Frame, LayoutError> {
+    let generation = measure.generation();
+    finish(
+        doc,
+        stylist.compute(doc),
+        None,
+        viewport,
+        (measure, generation),
+    )
+}
+
+pub fn rerender(
+    previous: Frame,
+    doc: &Document,
+    stylist: &Stylist,
+    viewport: (f32, f32),
+    measure: &mut dyn TextMeasure,
+) -> Result<Frame, LayoutError> {
+    let generation = measure.generation();
+    let styles = stylist.compute(doc);
+    let reusable = previous.viewport == viewport
+        && previous.content_version == doc.content_version()
+        && previous.measure_generation == generation
+        && previous.styles.styles.len() == styles.styles.len()
+        && previous
+            .styles
+            .styles
+            .iter()
+            .zip(&styles.styles)
+            .all(|(a, b)| match (a, b) {
+                (Some(a), Some(b)) => {
+                    std::rc::Rc::ptr_eq(&a.style, &b.style) || a.style.same_layout(&b.style)
+                }
+                (None, None) => true,
+                _ => false,
+            });
+    let kept = reusable.then_some(previous.layout);
+    finish(doc, styles, kept, viewport, (measure, generation))
+}
+
+fn finish(
+    doc: &Document,
+    styles: StyleResult,
+    kept: Option<LayoutResult>,
+    viewport: (f32, f32),
+    (measure, measure_generation): (&mut dyn TextMeasure, u64),
+) -> Result<Frame, LayoutError> {
+    let layout_reused = kept.is_some();
+    let layout = match kept {
+        Some(l) => l,
+        None => layout::layout(doc, &styles, viewport, measure)?,
+    };
+    let display_list = paint::paint(&styles, &layout, measure);
+    let mut warnings: Vec<String> = styles.warnings.iter().cloned().collect();
+    warnings.extend(layout.warnings.iter().cloned());
+    warnings.extend(display_list.warnings.iter().cloned());
+    warnings.sort();
+    warnings.dedup();
+    Ok(Frame {
+        styles,
+        layout,
+        display_list,
+        warnings,
+        layout_reused,
+        viewport,
+        content_version: doc.content_version(),
+        measure_generation,
+    })
+}

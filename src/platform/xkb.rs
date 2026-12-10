@@ -279,6 +279,7 @@ pub fn key_of(sym: u32, utf32: u32) -> Key {
         keysyms::Page_Up | keysyms::KP_Page_Up => Key::PageUp,
         keysyms::Page_Down | keysyms::KP_Page_Down => Key::PageDown,
         keysyms::space | keysyms::KP_Space => Key::Space,
+        keysyms::Insert | keysyms::KP_Insert => Key::Insert,
         _ => match char::from_u32(utf32) {
             Some(c) if utf32 != 0 && !c.is_control() => Key::Char(c),
             _ => Key::Other(sym),

@@ -1,9 +1,13 @@
 #[cfg(target_os = "linux")]
+pub mod transfer;
+#[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
 mod xkb;
 
 use crate::raster::Canvas;
+use crate::secret::Secret;
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Modifiers {
@@ -29,6 +33,7 @@ pub enum Key {
     PageUp,
     PageDown,
     Space,
+    Insert,
     Char(char),
     Other(u32),
 }
@@ -77,6 +82,7 @@ pub enum Event {
     Modifiers(Modifiers),
     Focus(bool),
     CloseRequested,
+    Pasted(Secret),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -110,9 +116,20 @@ pub struct Reply {
     pub cursor: Option<Cursor>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClipboardRequest {
+    Copy {
+        text: Secret,
+        sensitive: bool,
+        clear_after: Option<Duration>,
+    },
+    Paste,
+}
+
 pub trait App {
     fn event(&mut self, event: &Event) -> Reply;
     fn draw(&mut self, canvas: &mut Canvas) -> Vec<crate::raster::PixelRect>;
+    fn clipboard(&mut self) -> Vec<ClipboardRequest>;
 }
 
 #[derive(Clone, Debug)]

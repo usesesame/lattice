@@ -65,24 +65,39 @@ struct Login {
 
 enum Msg {
     Password(Secret),
+    Generate,
 }
+
+const GENERATE: Key = Key::Other(77);
 
 impl Program for Login {
     type Msg = Msg;
 
     fn view(&self) -> El<Msg> {
-        el("form").child(
-            el("input")
-                .id("p")
-                .attr("type", "password")
-                .attr("maxlength", "16")
-                .secret_value(&self.password)
-                .on_secret_input(Msg::Password),
-        )
+        el("form")
+            .on_key(|e| (e.key == GENERATE).then_some(Msg::Generate))
+            .child(
+                el("input")
+                    .id("p")
+                    .attr("type", "password")
+                    .attr("maxlength", "16")
+                    .secret_value(&self.password)
+                    .on_secret_input(Msg::Password),
+            )
     }
 
     fn update(&mut self, msg: Msg, _: &mut Context) {
-        let Msg::Password(s) = msg;
+        let s = match msg {
+            Msg::Password(s) => s,
+            Msg::Generate => {
+                let mut fresh = Secret::new();
+                for i in 0..5 {
+                    fresh.push(marker(20 + i));
+                }
+                self.password = fresh;
+                return;
+            }
+        };
         match self.mode {
             Mode::Accept => self.password = s,
             Mode::Refuse => {}
@@ -198,6 +213,12 @@ fn session() {
     d.key(Key::Tab, false, false);
     d.typed(2);
     assert_eq!(d.rt.program.password.expose().chars().count(), 2);
+    d.key(GENERATE, false, false);
+    assert_eq!(d.rt.program.password.expose().chars().count(), 5);
+    d.key(Key::End, false, false);
+    d.typed(1);
+    d.key(GENERATE, false, false);
+    assert_eq!(d.rt.program.password.expose().chars().count(), 5);
     let warnings = d.rt.warnings().len();
     assert_eq!(warnings, 0);
 }
@@ -251,9 +272,57 @@ fn freed_memory_never_holds_a_typed_password() {
         0,
         "rejected bytes are wiped"
     );
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        hits_during(pastes),
+        0,
+        "pasted bytes are wiped on every path"
+    );
     assert_eq!(
         hits_during(session),
         0,
         "typing never leaves a password in freed memory"
     );
+}
+
+#[cfg(target_os = "linux")]
+fn pastes() {
+    use latticeui::platform::transfer::{Pump, Reader, TRANSFER_TIMEOUT};
+    use rustix::pipe::{PipeFlags, pipe_with};
+    use std::time::Instant;
+    for tail in [None, Some(0xffu8), Some(b'.')] {
+        let (r, w) = pipe_with(PipeFlags::CLOEXEC).expect("pipe");
+        let now = Instant::now();
+        let mut reader = Reader::new(r, now).expect("reader");
+        let mut buf = [0u8; 4];
+        for i in 0..6 {
+            marker(i).encode_utf8(&mut buf);
+            rustix::io::write(&w, &buf).expect("write");
+        }
+        let expect_text = match tail {
+            None => {
+                drop(w);
+                true
+            }
+            Some(b'.') => {
+                assert_eq!(reader.pump(now), Pump::Pending);
+                assert_eq!(reader.pump(now + TRANSFER_TIMEOUT), Pump::Done(None));
+                drop(w);
+                continue;
+            }
+            Some(b) => {
+                rustix::io::write(&w, &[b]).expect("write");
+                drop(w);
+                false
+            }
+        };
+        let got = loop {
+            if let Pump::Done(v) = reader.pump(Instant::now()) {
+                break v;
+            }
+        };
+        assert_eq!(got.is_some(), expect_text);
+        drop(got);
+        drop(reader);
+    }
 }

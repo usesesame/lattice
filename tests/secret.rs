@@ -279,6 +279,24 @@ fn a_password_field_sends_edits_only_as_secrets() {
     type_into(&mut rt, "secret", "ab");
     assert_eq!(rt.program.secret.expose(), "ab");
     assert!(rt.program.ancestor.is_empty());
+    let doc = &rt.view().doc;
+    for n in doc.descendants(doc.root()) {
+        if let Some(e) = doc.element(n) {
+            assert!(
+                e.attrs
+                    .iter()
+                    .all(|(name, v)| name != "value" || !v.contains("ab")),
+                "{:?}",
+                e.attrs
+            );
+        }
+    }
+    let styles = stylist("input[value=\"ab\"] { opacity: 0.5 }").compute(doc);
+    for n in doc.descendants(doc.root()) {
+        if doc.element(n).is_some() {
+            assert_ne!(styles.style(n).map(|s| s.opacity), Some(0.5));
+        }
+    }
 
     type_into(&mut rt, "plain", "cd");
     assert_eq!(rt.program.plain, "cd");

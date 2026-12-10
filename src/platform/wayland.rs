@@ -1,6 +1,13 @@
+use super::transfer::{
+    MAX_PASTE_BYTES, MAX_WRITERS, Owner, Pump, Reader, Writer, add_mime, data_for, offered_mimes,
+    pick_mime,
+};
 use super::xkb::{Keyboard, MAX_KEYMAP_BYTES};
-use super::{App, Button, Cursor, Event, KeyEvent, PlatformError, Reply, WindowOptions};
+use super::{
+    App, Button, ClipboardRequest, Cursor, Event, KeyEvent, PlatformError, Reply, WindowOptions,
+};
 use crate::raster::{Canvas, PixelRect};
+use crate::secret::Secret;
 use crate::style::value::Rgba;
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::fs::{MemfdFlags, SealFlags};
@@ -11,10 +18,13 @@ use std::time::{Duration, Instant};
 use wayland_client::backend::WaylandError;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-    wl_shm_pool, wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+    wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, DispatchError, QueueHandle, WEnum, delegate_noop};
+use wayland_client::{
+    Connection, Dispatch, DispatchError, Proxy, QueueHandle, WEnum, delegate_noop,
+    event_created_child,
+};
 use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1::{self, Shape},
     wp_cursor_shape_manager_v1,
@@ -116,6 +126,146 @@ struct State {
     repeat_rate: i32,
     repeat_delay: i32,
     sent: Option<(i32, i32, u64)>,
+    clip: Clip,
+}
+
+struct Held {
+    source: wl_data_source::WlDataSource,
+    id: u64,
+    text: Secret,
+    sensitive: bool,
+}
+
+#[derive(Default)]
+struct Clip {
+    manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+    device: Option<wl_data_device::WlDataDevice>,
+    input_serial: Option<u32>,
+    offers: Vec<(wl_data_offer::WlDataOffer, Vec<String>)>,
+    selection: Option<wl_data_offer::WlDataOffer>,
+    dnd: Option<wl_data_offer::WlDataOffer>,
+    held: Option<Held>,
+    next_id: u64,
+    owner: Owner,
+    reader: Option<Reader>,
+    writers: Vec<Writer>,
+}
+
+impl Clip {
+    fn forget_offers(&mut self) {
+        let keep = |o: &wl_data_offer::WlDataOffer| {
+            self.selection.as_ref() == Some(o) || self.dnd.as_ref() == Some(o)
+        };
+        let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.offers)
+            .into_iter()
+            .partition(|(o, _)| keep(o));
+        for (o, _) in gone {
+            o.destroy();
+        }
+        self.offers = kept;
+    }
+
+    fn release(&mut self) {
+        if let Some(h) = self.held.take() {
+            self.owner.cancelled(h.id);
+            h.source.destroy();
+        }
+        self.writers.clear();
+    }
+
+    fn copy(
+        &mut self,
+        qh: &QueueHandle<State>,
+        text: Secret,
+        sensitive: bool,
+        clear_after: Option<Duration>,
+    ) {
+        let (Some(manager), Some(device), Some(serial)) =
+            (&self.manager, &self.device, self.input_serial)
+        else {
+            eprintln!("lattice: no clipboard on this seat yet, so nothing was copied");
+            return;
+        };
+        if text.len() > MAX_PASTE_BYTES {
+            eprintln!("lattice: the copy is larger than the clipboard limit");
+            return;
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        let source = manager.create_data_source(qh, id);
+        for mime in offered_mimes(sensitive) {
+            source.offer(mime.to_string());
+        }
+        device.set_selection(Some(&source), serial);
+        self.release();
+        self.held = Some(Held {
+            source,
+            id,
+            text,
+            sensitive,
+        });
+        self.owner.set(id, Instant::now(), clear_after);
+    }
+
+    fn paste(&mut self, events: &mut Vec<Event>) {
+        if let Some(h) = &self.held {
+            events.push(Event::Pasted(h.text.clone()));
+            return;
+        }
+        if self.reader.is_some() {
+            return;
+        }
+        let Some(offer) = &self.selection else {
+            return;
+        };
+        let Some(mime) = self
+            .offers
+            .iter()
+            .find(|(o, _)| o == offer)
+            .and_then(|(_, m)| pick_mime(m))
+        else {
+            return;
+        };
+        let pipe = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC);
+        let Ok((r, w)) = pipe else {
+            eprintln!("lattice: could not open a pipe for the paste");
+            return;
+        };
+        offer.receive(mime.clone(), w.as_fd());
+        drop(w);
+        match Reader::new(r, Instant::now()) {
+            Ok(reader) => self.reader = Some(reader),
+            Err(e) => eprintln!("lattice: could not read the paste: {e}"),
+        }
+    }
+
+    fn pump(&mut self, events: &mut Vec<Event>) {
+        let now = Instant::now();
+        if let Some(id) = self.owner.due(now)
+            && self.held.as_ref().is_some_and(|h| h.id == id)
+        {
+            self.release();
+        }
+        if let Some(r) = self.reader.as_mut()
+            && let Pump::Done(text) = r.pump(now)
+        {
+            self.reader = None;
+            match text {
+                Some(t) => events.push(Event::Pasted(t)),
+                None => eprintln!("lattice: the paste was refused or did not finish"),
+            }
+        }
+        self.writers.retain_mut(|w| w.pump(now) == Pump::Pending);
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.owner
+            .next()
+            .into_iter()
+            .chain(self.reader.as_ref().map(Reader::deadline))
+            .chain(self.writers.iter().map(Writer::deadline))
+            .min()
+    }
 }
 
 fn err(context: &str, e: impl std::fmt::Display) -> PlatformError {
@@ -387,6 +537,12 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
     let fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1> =
         globals.bind(&qh, 1..=1, ()).ok();
     let viewporter: Option<wp_viewporter::WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
+    let data_manager: Option<wl_data_device_manager::WlDataDeviceManager> =
+        globals.bind(&qh, 1..=3, ()).ok();
+    let data_device = match (&data_manager, &seat) {
+        (Some(m), Some(s)) => Some(m.get_data_device(s, &qh, ())),
+        _ => None,
+    };
 
     let surface = compositor.create_surface(&qh, ());
     let xdg = wm_base.get_xdg_surface(&surface, &qh, ());
@@ -436,6 +592,11 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         repeat_rate: 25,
         repeat_delay: 600,
         sent: None,
+        clip: Clip {
+            manager: data_manager,
+            device: data_device,
+            ..Clip::default()
+        },
     };
     if seat.is_none() {
         eprintln!("lattice: no wl_seat, so the window takes no input");
@@ -444,6 +605,16 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
     let mut bytes = Vec::new();
 
     let result = event_loop(&conn, &mut queue, &mut state, app, &mut canvas, &mut bytes);
+    state.clip.release();
+    state.clip.reader = None;
+    state.clip.selection = None;
+    state.clip.dnd = None;
+    state.clip.forget_offers();
+    if let Some(d) = state.clip.device.take()
+        && d.version() >= 2
+    {
+        d.release();
+    }
     if let Some(d) = decoration {
         d.destroy();
     }
@@ -477,12 +648,26 @@ fn event_loop(
             }
             state.events.push(Event::Key(r.event.clone()));
         }
+        state.clip.pump(&mut state.events);
         let mut reply = Reply::default();
         for event in std::mem::take(&mut state.events) {
             let r = app.event(&event);
             reply.redraw |= r.redraw;
             reply.close |= r.close;
             reply.cursor = r.cursor.or(reply.cursor);
+        }
+        for request in app.clipboard() {
+            match request {
+                ClipboardRequest::Copy {
+                    text,
+                    sensitive,
+                    clear_after,
+                } => state.clip.copy(&state.qh, text, sensitive, clear_after),
+                ClipboardRequest::Paste => state.clip.paste(&mut state.events),
+            }
+        }
+        if !state.events.is_empty() {
+            continue;
         }
         if reply.close {
             return Ok(());
@@ -505,16 +690,32 @@ fn event_loop(
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
-        let timeout = poll_timeout(state.repeat.as_ref().map(|r| r.next));
+        let next = state
+            .repeat
+            .as_ref()
+            .map(|r| r.next)
+            .into_iter()
+            .chain(state.clip.next_deadline())
+            .min();
+        let timeout = poll_timeout(next);
         let ready = {
             let fd = guard.connection_fd();
             let mut flags = PollFlags::IN | PollFlags::ERR;
             if want_write {
                 flags |= PollFlags::OUT;
             }
-            let mut fds = [PollFd::new(&fd, flags)];
+            let reader = state.clip.reader.as_ref().map(Reader::fd);
+            let writers: Vec<_> = state.clip.writers.iter().map(Writer::fd).collect();
+            let mut fds = vec![PollFd::new(&fd, flags)];
+            fds.extend(reader.iter().map(|r| PollFd::new(r, PollFlags::IN)));
+            fds.extend(writers.iter().map(|w| PollFd::new(w, PollFlags::OUT)));
             match rustix::event::poll(&mut fds, timeout.as_ref()) {
-                Ok(n) => n > 0,
+                Ok(n) => {
+                    n > 0
+                        && fds[0]
+                            .revents()
+                            .intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP)
+                }
                 Err(rustix::io::Errno::INTR) => false,
                 Err(e) => return Err(err("poll", e)),
             }
@@ -551,6 +752,97 @@ delegate_noop!(State: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 delegate_noop!(State: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
 delegate_noop!(State: ignore wp_viewporter::WpViewporter);
 delegate_noop!(State: ignore wp_viewport::WpViewport);
+delegate_noop!(State: ignore wl_data_device_manager::WlDataDeviceManager);
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let clip = &mut state.clip;
+        match event {
+            wl_data_device::Event::DataOffer { id } => clip.offers.push((id, Vec::new())),
+            wl_data_device::Event::Selection { id } => {
+                clip.selection = id;
+                clip.forget_offers();
+            }
+            wl_data_device::Event::Enter { id, .. } => {
+                clip.dnd = id;
+                clip.forget_offers();
+            }
+            wl_data_device::Event::Leave | wl_data_device::Event::Drop => {
+                clip.dnd = None;
+                clip.forget_offers();
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(State, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, ()> for State {
+    fn event(
+        state: &mut Self,
+        offer: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Offer { mime_type } = event
+            && let Some((_, list)) = state.clip.offers.iter_mut().find(|(o, _)| o == offer)
+        {
+            add_mime(list, mime_type);
+        }
+    }
+}
+
+impl Dispatch<wl_data_source::WlDataSource, u64> for State {
+    fn event(
+        state: &mut Self,
+        source: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        id: &u64,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let clip = &mut state.clip;
+        let current = clip.held.as_ref().filter(|h| h.id == *id);
+        match event {
+            wl_data_source::Event::Send { mime_type, fd } => {
+                let Some(h) = current else {
+                    return;
+                };
+                if clip.writers.len() >= MAX_WRITERS {
+                    return;
+                }
+                let Some(data) = data_for(&mime_type, &h.text, h.sensitive) else {
+                    return;
+                };
+                match Writer::new(fd, data, Instant::now()) {
+                    Ok(w) => clip.writers.push(w),
+                    Err(e) => eprintln!("lattice: could not send the copy: {e}"),
+                }
+            }
+            wl_data_source::Event::Cancelled => {
+                if current.is_some() {
+                    clip.held = None;
+                    clip.owner.cancelled(*id);
+                    clip.writers.clear();
+                }
+                source.destroy();
+            }
+            _ => {}
+        }
+    }
+}
 
 impl Dispatch<wl_buffer::WlBuffer, ()> for State {
     fn event(
@@ -766,17 +1058,21 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             }
             wl_pointer::Event::Button {
                 button,
+                serial,
                 state: WEnum::Value(pressed),
                 ..
-            } => state.events.push(Event::PointerButton {
-                button: match button {
-                    BTN_LEFT => Button::Left,
-                    BTN_RIGHT => Button::Right,
-                    BTN_MIDDLE => Button::Middle,
-                    other => Button::Other(other),
-                },
-                pressed: pressed == wl_pointer::ButtonState::Pressed,
-            }),
+            } => {
+                state.clip.input_serial = Some(serial);
+                state.events.push(Event::PointerButton {
+                    button: match button {
+                        BTN_LEFT => Button::Left,
+                        BTN_RIGHT => Button::Right,
+                        BTN_MIDDLE => Button::Middle,
+                        other => Button::Other(other),
+                    },
+                    pressed: pressed == wl_pointer::ButtonState::Pressed,
+                })
+            }
             wl_pointer::Event::AxisSource {
                 axis_source: WEnum::Value(source),
             } => state.wheel = source == wl_pointer::AxisSource::Wheel,
@@ -848,7 +1144,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                     eprintln!("lattice: could not load the keymap");
                 }
             }
-            wl_keyboard::Event::Enter { .. } => state.events.push(Event::Focus(true)),
+            wl_keyboard::Event::Enter { serial, .. } => {
+                state.clip.input_serial = Some(serial);
+                state.events.push(Event::Focus(true));
+            }
             wl_keyboard::Event::Leave { .. } => {
                 state.stop_repeat();
                 if let Some(kb) = &state.xkb {
@@ -874,9 +1173,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             }
             wl_keyboard::Event::Key {
                 key,
+                serial,
                 state: WEnum::Value(key_state),
                 ..
             } => {
+                state.clip.input_serial = Some(serial);
                 let Some(kb) = state.xkb.as_mut() else {
                     return;
                 };

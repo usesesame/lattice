@@ -82,6 +82,17 @@ impl Secret {
     }
 }
 
+pub(crate) fn extend_wiped(bytes: &mut Vec<u8>, more: &[u8]) {
+    let need = bytes.len().saturating_add(more.len());
+    if need > bytes.capacity() {
+        let mut grown = Vec::with_capacity(need.max(bytes.capacity().saturating_mul(2)));
+        grown.extend_from_slice(bytes);
+        bytes.zeroize();
+        *bytes = grown;
+    }
+    bytes.extend_from_slice(more);
+}
+
 impl Drop for Secret {
     fn drop(&mut self) {
         self.text.zeroize();

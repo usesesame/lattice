@@ -2,7 +2,7 @@
 mod vault;
 
 use latticeui::css::sheet::{MediaEnv, Stylesheet};
-use latticeui::platform::{self, App, Event, Reply, WindowOptions};
+use latticeui::platform::{self, App, ClipboardRequest, Event, Reply, WindowOptions};
 use latticeui::raster::{Canvas, PixelRect};
 use latticeui::style::cascade::Stylist;
 use latticeui::text::SystemText;
@@ -18,6 +18,10 @@ struct Timed {
 impl App for Timed {
     fn event(&mut self, event: &Event) -> Reply {
         self.runtime.event(event)
+    }
+
+    fn clipboard(&mut self) -> Vec<ClipboardRequest> {
+        self.runtime.clipboard()
     }
 
     fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {

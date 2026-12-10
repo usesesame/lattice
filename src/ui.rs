@@ -1,6 +1,6 @@
 use crate::dom::{Document, Element, NodeId, NodeRef};
 use crate::layout::TextMeasure;
-use crate::platform::{self, KeyEvent, PlatformError, Reply, WindowOptions};
+use crate::platform::{self, ClipboardRequest, KeyEvent, PlatformError, Reply, WindowOptions};
 use crate::raster::Canvas;
 use crate::secret::Secret;
 use crate::style::cascade::Stylist;
@@ -470,6 +470,7 @@ impl<Msg: 'static> Tree<Msg> {
 pub struct Context {
     focus: Option<Option<String>>,
     close: bool,
+    clipboard: Vec<ClipboardRequest>,
 }
 
 impl Context {
@@ -483,6 +484,22 @@ impl Context {
 
     pub fn close(&mut self) {
         self.close = true;
+    }
+
+    pub fn copy_text(&mut self, text: &str) {
+        self.clipboard.push(ClipboardRequest::Copy {
+            text: Secret::from(text),
+            sensitive: false,
+            clear_after: None,
+        });
+    }
+
+    pub fn copy_secret(&mut self, text: &Secret, clear_after: Option<std::time::Duration>) {
+        self.clipboard.push(ClipboardRequest::Copy {
+            text: text.clone(),
+            sensitive: true,
+            clear_after,
+        });
     }
 }
 
@@ -503,6 +520,7 @@ pub struct Runtime<P: Program, M: TextMeasure> {
     view: View<M>,
     tree: Tree<P::Msg>,
     actions: Vec<Action>,
+    clipboard: Vec<ClipboardRequest>,
 }
 
 impl<P: Program, M: TextMeasure> Runtime<P, M> {
@@ -516,6 +534,7 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
             view,
             tree,
             actions: Vec::new(),
+            clipboard: Vec::new(),
         }
     }
 
@@ -592,7 +611,14 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
             None => {}
         }
         reply.close |= cx.close;
+        self.clipboard.extend(self.view.take_clipboard());
+        self.clipboard.append(&mut cx.clipboard);
         reply
+    }
+
+    pub fn take_clipboard(&mut self) -> Vec<ClipboardRequest> {
+        self.clipboard.extend(self.view.take_clipboard());
+        std::mem::take(&mut self.clipboard)
     }
 
     fn find_id(&self, id: &str) -> Option<NodeId> {
@@ -610,6 +636,10 @@ impl<P: Program, M: TextMeasure> platform::App for Runtime<P, M> {
 
     fn draw(&mut self, canvas: &mut Canvas) -> Vec<crate::raster::PixelRect> {
         self.view.draw(canvas)
+    }
+
+    fn clipboard(&mut self) -> Vec<ClipboardRequest> {
+        self.take_clipboard()
     }
 }
 

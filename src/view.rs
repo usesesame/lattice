@@ -2,9 +2,10 @@ use crate::damage::{Damage, Summary, diff, summarize};
 use crate::dom::{Document, NodeId, NodeRef, State};
 use crate::field::{self, Edit, Field, Motion, Rules};
 use crate::layout::TextMeasure;
-use crate::platform::{Button, Cursor, Event, Key, KeyEvent, Modifiers, Reply};
+use crate::platform::{Button, ClipboardRequest, Cursor, Event, Key, KeyEvent, Modifiers, Reply};
 use crate::raster::{Canvas, PixelRect};
 use crate::scroll::{Offsets, Scroller, bar_width};
+use crate::secret::Secret;
 use crate::style::cascade::Stylist;
 use crate::{Frame, render_live};
 use std::collections::HashMap;
@@ -72,6 +73,8 @@ pub struct View<M: TextMeasure> {
     selecting: Option<NodeRef>,
     modifiers: Modifiers,
     window_focused: bool,
+    pending_paste: Option<NodeRef>,
+    clipboard: Vec<ClipboardRequest>,
 }
 
 impl<M: TextMeasure> View<M> {
@@ -97,6 +100,8 @@ impl<M: TextMeasure> View<M> {
             selecting: None,
             modifiers: Modifiers::default(),
             window_focused: true,
+            pending_paste: None,
+            clipboard: Vec::new(),
         }
     }
 
@@ -653,6 +658,9 @@ impl<M: TextMeasure> View<M> {
             self.doc.set_state(n, State::FOCUS_VISIBLE, visible);
         }
         self.focused = node.and_then(|n| self.doc.handle(n));
+        if self.pending_paste != self.focused {
+            self.pending_paste = None;
+        }
         true
     }
 
@@ -856,6 +864,7 @@ impl<M: TextMeasure> View<M> {
                 reply.redraw = true;
             }
             Event::CloseRequested => actions.push(Action::CloseRequested),
+            Event::Pasted(text) => reply.redraw = self.paste(text, actions),
             _ => {}
         }
         reply
@@ -905,6 +914,9 @@ impl<M: TextMeasure> View<M> {
         let Some(node) = self.focused().filter(|f| !self.inert(Some(*f))) else {
             return false;
         };
+        if let Some(clip) = clipboard_key(key) {
+            return self.clipboard_key(node, clip, actions);
+        }
         let (Some(rules), Some(edit)) = (self.field_rules(node), field_edit(key)) else {
             return false;
         };
@@ -912,6 +924,71 @@ impl<M: TextMeasure> View<M> {
             return false;
         };
         if let Some(value) = f.apply(&edit, rules) {
+            actions.push(Action::Input {
+                target: node,
+                value,
+            });
+        }
+        true
+    }
+
+    pub fn take_clipboard(&mut self) -> Vec<ClipboardRequest> {
+        std::mem::take(&mut self.clipboard)
+    }
+
+    fn clipboard_key(&mut self, node: NodeId, clip: Clip, actions: &mut Vec<Action>) -> bool {
+        let Some(rules) = self.field_rules(node) else {
+            return false;
+        };
+        if clip == Clip::Paste {
+            if !rules.read_only {
+                self.pending_paste = self.doc.handle(node);
+                self.clipboard.push(ClipboardRequest::Paste);
+            }
+            return true;
+        }
+        if rules.masked {
+            return true;
+        }
+        let Some(f) = self.field_at(node) else {
+            return true;
+        };
+        let (start, end) = f.selection();
+        if start == end {
+            return true;
+        }
+        let text = Secret::from(&f.value()[start..end]);
+        let cut = (clip == Clip::Cut && !rules.read_only)
+            .then(|| f.apply(&Edit::Delete { word: false }, rules))
+            .flatten();
+        self.clipboard.push(ClipboardRequest::Copy {
+            text,
+            sensitive: false,
+            clear_after: None,
+        });
+        if let Some(value) = cut {
+            actions.push(Action::Input {
+                target: node,
+                value,
+            });
+        }
+        true
+    }
+
+    fn paste(&mut self, text: &Secret, actions: &mut Vec<Action>) -> bool {
+        let Some(node) = self.pending_paste.take().and_then(|h| self.doc.resolve(h)) else {
+            return false;
+        };
+        if self.focused() != Some(node) || self.inert(Some(node)) {
+            return false;
+        }
+        let Some(rules) = self.field_rules(node).filter(|r| !r.read_only) else {
+            return false;
+        };
+        let Some(f) = self.field_at(node) else {
+            return false;
+        };
+        if let Some(value) = f.apply(&Edit::Insert(text.clone()), rules) {
             actions.push(Action::Input {
                 target: node,
                 value,
@@ -997,6 +1074,32 @@ impl<M: TextMeasure> View<M> {
                 || self.editable(node)
                 || el.get_attr("role") == Some("textbox")
         })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Clip {
+    Copy,
+    Cut,
+    Paste,
+}
+
+fn clipboard_key(key: &KeyEvent) -> Option<Clip> {
+    let m = key.modifiers;
+    if m.alt || m.logo {
+        return None;
+    }
+    match &key.key {
+        Key::Char(c) if m.ctrl && !m.shift => match c.to_ascii_lowercase() {
+            'c' => Some(Clip::Copy),
+            'x' => Some(Clip::Cut),
+            'v' => Some(Clip::Paste),
+            _ => None,
+        },
+        Key::Insert if m.ctrl && !m.shift => Some(Clip::Copy),
+        Key::Insert if m.shift && !m.ctrl => Some(Clip::Paste),
+        Key::Delete if m.shift && !m.ctrl => Some(Clip::Cut),
+        _ => None,
     }
 }
 

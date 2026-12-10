@@ -110,6 +110,18 @@ pub enum Msg {
     Search(String),
     ClearSearch,
     Select(usize),
+    CopyUsername(usize),
+    CopyPassword(usize),
+}
+
+const CLEAR_COPIED_PASSWORD: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn demo_password(login: &Login) -> Secret {
+    let mut s = Secret::with_capacity(32);
+    s.push_str("demo-");
+    s.push_str(login.initials);
+    s.push_str("-correct-horse-42");
+    s
 }
 
 pub struct Preview {
@@ -380,8 +392,18 @@ impl Preview {
             el("section")
                 .class("credentials-panel")
                 .attr("aria-label", "Login details")
-                .child(credential("Username", username, false))
-                .child(credential("Password", "••••••••••••••••", true)),
+                .child(credential(
+                    "Username",
+                    username,
+                    false,
+                    Msg::CopyUsername(self.selected.unwrap_or(0)),
+                ))
+                .child(credential(
+                    "Password",
+                    "••••••••••••••••",
+                    true,
+                    Msg::CopyPassword(self.selected.unwrap_or(0)),
+                )),
         )
     }
 
@@ -487,7 +509,7 @@ impl Preview {
     }
 }
 
-fn credential(label: &str, value: &str, concealed: bool) -> El<Msg> {
+fn credential(label: &str, value: &str, concealed: bool, copy: Msg) -> El<Msg> {
     el("div")
         .key(label)
         .class("credential-row")
@@ -497,6 +519,14 @@ fn credential(label: &str, value: &str, concealed: bool) -> El<Msg> {
                 .child(el("span").text(label)),
         )
         .child(el("code").class_if("concealed", concealed).text(value))
+        .child(
+            el("button")
+                .attr("type", "button")
+                .class("credential-button")
+                .attr("aria-label", &format!("Copy {label}"))
+                .text("Copy")
+                .on_click(copy),
+        )
 }
 
 impl Program for Preview {
@@ -554,6 +584,11 @@ impl Program for Preview {
                 cx.focus(SEARCH_ID);
             }
             Msg::Select(i) => self.selected = Some(i.min(LOGINS.len() - 1)),
+            Msg::CopyUsername(i) => cx.copy_text(LOGINS[i.min(LOGINS.len() - 1)].username),
+            Msg::CopyPassword(i) => cx.copy_secret(
+                &demo_password(&LOGINS[i.min(LOGINS.len() - 1)]),
+                Some(CLEAR_COPIED_PASSWORD),
+            ),
         }
     }
 }

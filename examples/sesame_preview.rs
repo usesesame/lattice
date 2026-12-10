@@ -1,7 +1,7 @@
 #[path = "shared/sesame.rs"]
 mod sesame;
 
-use latticeui::platform::{self, App, Event, Key, Reply, WindowOptions};
+use latticeui::platform::{self, App, ClipboardRequest, Event, Key, Reply, WindowOptions};
 use latticeui::raster::{Canvas, PixelRect};
 use latticeui::text::SystemText;
 use latticeui::ui::Runtime;
@@ -26,6 +26,10 @@ impl App for Window {
             };
         }
         self.runtime.event(event)
+    }
+
+    fn clipboard(&mut self) -> Vec<ClipboardRequest> {
+        self.runtime.clipboard()
     }
 
     fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {

@@ -224,6 +224,14 @@ fn paste_inserts_cleaned_text_and_reaches_a_password_field_as_a_secret() {
     assert_eq!(rt.clipboard(), vec![ClipboardRequest::Paste]);
     send(&mut rt, Event::Pasted(Secret::from("b\nc\u{7}")));
     assert_eq!(rt.program.plain, "abcd");
+    key(&mut rt, Key::Char('v'), true, false);
+    rt.clipboard();
+    let reply = rt.event(&Event::Pasted(Secret::from("\u{7}\n")));
+    assert!(
+        !reply.redraw,
+        "a paste that changes nothing asks for no redraw"
+    );
+    assert_eq!(rt.program.plain, "abcd");
     select_all(&mut rt);
     key(&mut rt, Key::Insert, false, true);
     assert_eq!(rt.clipboard(), vec![ClipboardRequest::Paste]);

@@ -49,7 +49,7 @@ pub fn add_mime(list: &mut Vec<String>, mime: String) -> bool {
     true
 }
 
-pub fn copy_target<M, D>(
+pub(crate) fn copy_target<M, D>(
     manager: Option<M>,
     device: Option<D>,
     serial: Option<u32>,
@@ -66,13 +66,13 @@ pub fn copy_target<M, D>(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum PasteFrom<O> {
+pub(crate) enum PasteFrom<O> {
     Own(Secret),
     Offer(O, String),
     Refused(&'static str),
 }
 
-pub fn paste_from<O: Clone + PartialEq>(
+pub(crate) fn paste_from<O: Clone + PartialEq>(
     held: Option<&Secret>,
     reading: bool,
     selection: Option<&O>,
@@ -85,7 +85,7 @@ pub fn paste_from<O: Clone + PartialEq>(
         return PasteFrom::Refused("another paste is still being read");
     }
     let Some(offer) = selection else {
-        return PasteFrom::Refused("nothing is copied");
+        return PasteFrom::Refused("the clipboard is empty");
     };
     match offers
         .iter()

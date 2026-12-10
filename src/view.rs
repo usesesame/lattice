@@ -985,12 +985,13 @@ impl<M: TextMeasure> View<M> {
         let Some(f) = self.field_at(node) else {
             return false;
         };
-        if let Some(value) = f.apply(&Edit::Insert(text.clone()), rules) {
-            actions.push(Action::Input {
-                target: node,
-                value,
-            });
-        }
+        let Some(value) = f.apply(&Edit::Insert(text.clone()), rules) else {
+            return false;
+        };
+        actions.push(Action::Input {
+            target: node,
+            value,
+        });
         true
     }
 

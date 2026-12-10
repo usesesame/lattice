@@ -1,6 +1,6 @@
 use super::transfer::{
-    MAX_PASTE_BYTES, MAX_WRITERS, Owner, Pump, Reader, Writer, add_mime, data_for, offered_mimes,
-    pick_mime,
+    MAX_WRITERS, Owner, PasteFrom, Pump, Reader, Writer, add_mime, copy_target, data_for,
+    offered_mimes, paste_from,
 };
 use super::xkb::{Keyboard, MAX_KEYMAP_BYTES};
 use super::{
@@ -180,16 +180,18 @@ impl Clip {
         sensitive: bool,
         clear_after: Option<Duration>,
     ) {
-        let (Some(manager), Some(device), Some(serial)) =
-            (&self.manager, &self.device, self.input_serial)
-        else {
-            eprintln!("lattice: no clipboard on this seat yet, so nothing was copied");
-            return;
+        let (manager, device, serial) = match copy_target(
+            self.manager.as_ref(),
+            self.device.as_ref(),
+            self.input_serial,
+            text.len(),
+        ) {
+            Ok(t) => t,
+            Err(why) => {
+                eprintln!("lattice: {why}, so nothing was copied");
+                return;
+            }
         };
-        if text.len() > MAX_PASTE_BYTES {
-            eprintln!("lattice: the copy is larger than the clipboard limit");
-            return;
-        }
         self.next_id += 1;
         let id = self.next_id;
         let source = manager.create_data_source(qh, id);
@@ -208,30 +210,29 @@ impl Clip {
     }
 
     fn paste(&mut self, events: &mut Vec<Event>) {
-        if let Some(h) = &self.held {
-            events.push(Event::Pasted(h.text.clone()));
-            return;
-        }
-        if self.reader.is_some() {
-            return;
-        }
-        let Some(offer) = &self.selection else {
-            return;
-        };
-        let Some(mime) = self
-            .offers
-            .iter()
-            .find(|(o, _)| o == offer)
-            .and_then(|(_, m)| pick_mime(m))
-        else {
-            return;
+        let from = paste_from(
+            self.held.as_ref().map(|h| &h.text),
+            self.reader.is_some(),
+            self.selection.as_ref(),
+            &self.offers,
+        );
+        let (offer, mime) = match from {
+            PasteFrom::Own(text) => {
+                events.push(Event::Pasted(text));
+                return;
+            }
+            PasteFrom::Offer(offer, mime) => (offer, mime),
+            PasteFrom::Refused(why) => {
+                eprintln!("lattice: {why}, so nothing was pasted");
+                return;
+            }
         };
         let pipe = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC);
         let Ok((r, w)) = pipe else {
             eprintln!("lattice: could not open a pipe for the paste");
             return;
         };
-        offer.receive(mime.clone(), w.as_fd());
+        offer.receive(mime, w.as_fd());
         drop(w);
         match Reader::new(r, Instant::now()) {
             Ok(reader) => self.reader = Some(reader),

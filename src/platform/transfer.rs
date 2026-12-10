@@ -49,6 +49,54 @@ pub fn add_mime(list: &mut Vec<String>, mime: String) -> bool {
     true
 }
 
+pub fn copy_target<M, D>(
+    manager: Option<M>,
+    device: Option<D>,
+    serial: Option<u32>,
+    len: usize,
+) -> Result<(M, D, u32), &'static str> {
+    if len > MAX_PASTE_BYTES {
+        return Err("the copy is larger than the clipboard limit");
+    }
+    match (manager, device, serial) {
+        (Some(m), Some(d), Some(s)) => Ok((m, d, s)),
+        (None, _, _) | (_, None, _) => Err("this seat has no clipboard"),
+        (_, _, None) => Err("no input event has arrived yet"),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PasteFrom<O> {
+    Own(Secret),
+    Offer(O, String),
+    Refused(&'static str),
+}
+
+pub fn paste_from<O: Clone + PartialEq>(
+    held: Option<&Secret>,
+    reading: bool,
+    selection: Option<&O>,
+    offers: &[(O, Vec<String>)],
+) -> PasteFrom<O> {
+    if let Some(text) = held {
+        return PasteFrom::Own(text.clone());
+    }
+    if reading {
+        return PasteFrom::Refused("another paste is still being read");
+    }
+    let Some(offer) = selection else {
+        return PasteFrom::Refused("nothing is copied");
+    };
+    match offers
+        .iter()
+        .find(|(o, _)| o == offer)
+        .and_then(|(_, m)| pick_mime(m))
+    {
+        Some(mime) => PasteFrom::Offer(offer.clone(), mime.clone()),
+        None => PasteFrom::Refused("the clipboard holds no text"),
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Pump<T> {
     Pending,
@@ -329,6 +377,49 @@ mod tests {
         );
         assert_eq!(pick_mime(&["image/png".to_string()]), None);
         assert_eq!(pick_mime(&["TEXT".to_string()]), None);
+    }
+
+    #[test]
+    fn a_copy_needs_a_clipboard_and_an_input_serial() {
+        assert_eq!(copy_target(Some(1), Some(2), Some(7), 3), Ok((1, 2, 7)));
+        assert!(copy_target(None::<u8>, Some(2), Some(7), 3).is_err());
+        assert!(copy_target(Some(1), None::<u8>, Some(7), 3).is_err());
+        assert!(copy_target(Some(1), Some(2), None, 3).is_err());
+        assert!(copy_target(Some(1), Some(2), Some(7), MAX_PASTE_BYTES + 1).is_err());
+        assert!(copy_target(Some(1), Some(2), Some(7), MAX_PASTE_BYTES).is_ok());
+    }
+
+    #[test]
+    fn our_own_entry_is_pasted_without_a_pipe() {
+        let own = Secret::from("ours");
+        let offers = vec![
+            (1u8, vec!["text/plain".to_string()]),
+            (2, vec!["image/png".to_string()]),
+        ];
+        assert_eq!(
+            paste_from(Some(&own), true, Some(&1), &offers),
+            PasteFrom::Own(own.clone())
+        );
+        assert_eq!(
+            paste_from(None, false, Some(&1), &offers),
+            PasteFrom::Offer(1, "text/plain".into())
+        );
+        assert!(matches!(
+            paste_from(None, true, Some(&1), &offers),
+            PasteFrom::Refused(_)
+        ));
+        assert!(matches!(
+            paste_from(None, false, None, &offers),
+            PasteFrom::Refused(_)
+        ));
+        assert!(matches!(
+            paste_from(None, false, Some(&2), &offers),
+            PasteFrom::Refused(_)
+        ));
+        assert!(matches!(
+            paste_from(None, false, Some(&3), &offers),
+            PasteFrom::Refused(_)
+        ));
     }
 
     #[test]

@@ -298,6 +298,7 @@ fn pastes() {
         for i in 0..6 {
             marker(i).encode_utf8(&mut buf);
             rustix::io::write(&w, &buf).expect("write");
+            assert_eq!(reader.pump(now), Pump::Pending);
         }
         let expect_text = match tail {
             None => {

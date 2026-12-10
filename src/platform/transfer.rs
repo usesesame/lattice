@@ -94,9 +94,6 @@ impl Reader {
             }
         };
         chunk.zeroize();
-        if matches!(out, Pump::Done(_)) {
-            self.bytes.zeroize();
-        }
         out
     }
 }

@@ -958,7 +958,7 @@ impl<M: TextMeasure> View<M> {
             return true;
         }
         let text = Secret::from(&f.value()[start..end]);
-        let cut = (clip == Clip::Cut && !rules.read_only)
+        let cut = (clip == Clip::Cut)
             .then(|| f.apply(&Edit::Delete { word: false }, rules))
             .flatten();
         self.clipboard.push(ClipboardRequest::Copy {
@@ -979,10 +979,7 @@ impl<M: TextMeasure> View<M> {
         let Some(node) = self.pending_paste.take().and_then(|h| self.doc.resolve(h)) else {
             return false;
         };
-        if self.focused() != Some(node) || self.inert(Some(node)) {
-            return false;
-        }
-        let Some(rules) = self.field_rules(node).filter(|r| !r.read_only) else {
+        let Some(rules) = self.field_rules(node) else {
             return false;
         };
         let Some(f) = self.field_at(node) else {

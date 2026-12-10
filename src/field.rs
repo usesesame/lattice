@@ -1,4 +1,5 @@
 use crate::dom::Element;
+use crate::secret::Secret;
 use icu_segmenter::GraphemeClusterSegmenter;
 
 pub const BULLET: char = '\u{2022}';
@@ -33,7 +34,10 @@ pub fn is_masked(el: &Element) -> bool {
 }
 
 pub fn value_of(el: &Element) -> &str {
-    el.get_attr("value").unwrap_or("")
+    match &el.secret {
+        Some(s) => s.expose(),
+        None => el.get_attr("value").unwrap_or(""),
+    }
 }
 
 pub fn boundaries(text: &str) -> Vec<usize> {
@@ -125,7 +129,7 @@ pub enum Motion {
 pub enum Edit {
     Move { to: Motion, extend: bool },
     SelectAll,
-    Insert(String),
+    Insert(Secret),
     Backspace { word: bool },
     Delete { word: bool },
 }
@@ -139,11 +143,11 @@ pub struct Rules {
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Field {
-    value: String,
+    value: Secret,
     pub anchor: usize,
     pub caret: usize,
     pub scroll: f32,
-    pending: Option<(String, usize, usize)>,
+    pending: Option<(Secret, usize, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -154,10 +158,20 @@ pub struct Live {
     pub scroll: f32,
 }
 
+fn kept(c: char) -> bool {
+    !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 pub fn clean(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
-        .collect()
+    text.chars().filter(|c| kept(*c)).collect()
+}
+
+pub fn clean_secret(text: &str) -> Secret {
+    let mut out = Secret::with_capacity(text.len());
+    for c in text.chars().filter(|c| kept(*c)) {
+        out.push(c);
+    }
+    out
 }
 
 fn units(text: &str) -> usize {
@@ -199,7 +213,7 @@ impl Field {
     pub fn new(value: &str) -> Field {
         let end = value.len();
         Field {
-            value: value.to_string(),
+            value: Secret::from(value),
             anchor: end,
             caret: end,
             scroll: 0.0,
@@ -208,7 +222,7 @@ impl Field {
     }
 
     pub fn value(&self) -> &str {
-        &self.value
+        self.value.expose()
     }
 
     pub fn selection(&self) -> (usize, usize) {
@@ -216,18 +230,18 @@ impl Field {
     }
 
     pub fn select(&mut self, anchor: usize, caret: usize) {
-        let bounds = boundaries(&self.value);
+        let bounds = boundaries(self.value.expose());
         self.anchor = floor(&bounds, anchor.min(self.value.len()));
         self.caret = floor(&bounds, caret.min(self.value.len()));
     }
 
     pub fn sync(&mut self, dom: &str) {
         let pending = self.pending.take();
-        if dom == self.value {
+        if dom == self.value.expose() {
             return;
         }
         let caret = match pending {
-            Some((value, anchor, caret)) if value == dom => {
+            Some((value, anchor, caret)) if value.expose() == dom => {
                 self.value = value;
                 self.anchor = anchor;
                 self.caret = caret;
@@ -236,7 +250,7 @@ impl Field {
             Some((_, _, caret)) => caret,
             None => self.caret,
         };
-        self.value = dom.to_string();
+        self.value = Secret::from(dom);
         let caret = caret.min(self.value.len());
         self.select(caret, caret);
     }
@@ -244,7 +258,7 @@ impl Field {
     fn target(&self, bounds: &[usize], to: Motion, masked: bool) -> usize {
         let i = index_of(bounds, self.caret);
         let last = bounds.len().saturating_sub(1);
-        let grapheme = |k: usize| &self.value[bounds[k]..bounds[k + 1]];
+        let grapheme = |k: usize| &self.value.expose()[bounds[k]..bounds[k + 1]];
         match to {
             Motion::Left => bounds[i.saturating_sub(1)],
             Motion::Right => bounds[(i + 1).min(last)],
@@ -275,15 +289,11 @@ impl Field {
         }
     }
 
-    pub fn apply(&mut self, edit: &Edit, rules: Rules) -> Option<String> {
-        let bounds = boundaries(&self.value);
+    pub fn apply(&mut self, edit: &Edit, rules: Rules) -> Option<Secret> {
+        let bounds = boundaries(self.value.expose());
         let (start, end) = self.selection();
         let replace = |field: &Field, from: usize, to: usize, with: &str| {
-            let mut v = String::with_capacity(field.value.len() + with.len());
-            v.push_str(&field.value[..from]);
-            v.push_str(with);
-            v.push_str(&field.value[to..]);
-            (v, from + with.len())
+            (field.value.spliced(from, to, with), from + with.len())
         };
         let (value, caret) = match edit {
             Edit::Move { to, extend } => {
@@ -305,15 +315,15 @@ impl Field {
             }
             _ if rules.read_only => return None,
             Edit::Insert(text) => {
-                let mut text = clean(text);
+                let mut text = clean_secret(text.expose());
                 if let Some(max) = rules.max_units {
-                    let room =
-                        max.saturating_sub(units(&self.value) - units(&self.value[start..end]));
-                    if units(&text) > room {
+                    let value = self.value.expose();
+                    let room = max.saturating_sub(units(value) - units(&value[start..end]));
+                    if units(text.expose()) > room {
                         let mut cut = 0;
                         let mut used = 0;
-                        for pair in boundaries(&text).windows(2) {
-                            used += units(&text[pair[0]..pair[1]]);
+                        for pair in boundaries(text.expose()).windows(2) {
+                            used += units(&text.expose()[pair[0]..pair[1]]);
                             if used > room {
                                 break;
                             }
@@ -325,7 +335,7 @@ impl Field {
                 if text.is_empty() && start == end {
                     return None;
                 }
-                replace(self, start, end, &text)
+                replace(self, start, end, text.expose())
             }
             Edit::Backspace { word } => {
                 if start != end {
@@ -369,7 +379,7 @@ impl Field {
     }
 
     pub fn place(&mut self, at: usize, extend: bool) {
-        let at = floor(&boundaries(&self.value), at.min(self.value.len()));
+        let at = floor(&boundaries(self.value.expose()), at.min(self.value.len()));
         self.caret = at;
         if !extend {
             self.anchor = at;
@@ -390,9 +400,9 @@ mod tests {
     fn run(f: &mut Field, e: Edit, rules: Rules) -> Option<String> {
         let out = f.apply(&e, rules);
         if let Some(v) = &out {
-            f.sync(v);
+            f.sync(v.expose());
         }
-        out
+        out.map(|v| v.expose().to_string())
     }
 
     #[test]
@@ -472,7 +482,8 @@ mod tests {
         let mut f = field("ab", 2);
         assert_eq!(
             f.apply(&Edit::Insert("c".into()), Rules::default())
-                .as_deref(),
+                .as_ref()
+                .map(Secret::expose),
             Some("abc")
         );
         f.sync("ab");

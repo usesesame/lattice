@@ -3,6 +3,7 @@
 use latticeui::css::sheet::{FontFace, FontSource, MediaEnv, Stylesheet};
 use latticeui::layout::TextMeasure;
 use latticeui::platform::{Key, KeyEvent};
+use latticeui::secret::Secret;
 use latticeui::style::cascade::Stylist;
 use latticeui::text::SystemText;
 use latticeui::ui::{Context, El, Program, Runtime, el};
@@ -102,7 +103,7 @@ const PASSWORD_ID: &str = "master-password";
 
 #[derive(Clone, Debug)]
 pub enum Msg {
-    Password(String),
+    Password(Secret),
     Unlock,
     Lock,
     Navigate(&'static str),
@@ -113,7 +114,7 @@ pub enum Msg {
 
 pub struct Preview {
     unlocked: bool,
-    password: String,
+    password: Secret,
     error: Option<&'static str>,
     view: &'static str,
     query: String,
@@ -133,7 +134,7 @@ impl Preview {
     pub fn new(dark: bool) -> Preview {
         Preview {
             unlocked: false,
-            password: String::new(),
+            password: Secret::new(),
             error: None,
             view: "vault",
             query: String::new(),
@@ -177,10 +178,10 @@ impl Preview {
                     .attr("name", PASSWORD_ID)
                     .attr("type", "password")
                     .attr("spellcheck", "false")
-                    .attr("value", &self.password)
+                    .secret_value(&self.password)
                     .attr_if("aria-invalid", "true", self.error.is_some())
                     .on_key(on_enter(Msg::Unlock))
-                    .on_input(Msg::Password),
+                    .on_secret_input(Msg::Password),
             );
         if let Some(error) = self.error {
             form = form.child(
@@ -535,7 +536,7 @@ impl Program for Preview {
             }
             Msg::Unlock => {
                 self.unlocked = true;
-                self.password.clear();
+                self.password.wipe();
                 self.error = None;
                 self.view = "vault";
                 cx.focus(SEARCH_ID);

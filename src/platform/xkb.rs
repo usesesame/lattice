@@ -1,4 +1,5 @@
 use super::{Key, Modifiers};
+use crate::secret::Secret;
 use std::ffi::{CString, c_char};
 use std::ptr::NonNull;
 use xkbcommon_dl::{
@@ -8,13 +9,14 @@ use xkbcommon_dl::{
     xkb_context_flags, xkb_keymap, xkb_keymap_compile_flags, xkb_keymap_format, xkb_state,
     xkb_state_component,
 };
+use zeroize::Zeroize;
 
 pub const MAX_KEYMAP_BYTES: usize = 8 << 20;
 const MAX_KEY_TEXT: usize = 64;
 
 pub struct KeyPress {
     pub key: Key,
-    pub text: Option<String>,
+    pub text: Option<Secret>,
     pub repeats: bool,
 }
 
@@ -192,12 +194,12 @@ impl Keyboard {
         };
         Some(KeyPress {
             key,
-            text: text.filter(|t| !t.chars().any(char::is_control)),
+            text: text.filter(|t| !t.expose().chars().any(char::is_control)),
             repeats,
         })
     }
 
-    fn key_text(&self, state: NonNull<xkb_state>, code: u32) -> Option<String> {
+    fn key_text(&self, state: NonNull<xkb_state>, code: u32) -> Option<Secret> {
         let mut buf = [0u8; MAX_KEY_TEXT];
         let n = unsafe {
             (self.lib.xkb_state_key_get_utf8)(
@@ -207,7 +209,9 @@ impl Keyboard {
                 buf.len(),
             )
         };
-        utf8_from(&buf, n)
+        let text = utf8_from(&buf, n);
+        buf.zeroize();
+        text
     }
 
     fn compose_feed(&self, sym: u32) -> Composed {
@@ -231,7 +235,9 @@ impl Keyboard {
                         buf.len(),
                     );
                     (c.lib.xkb_compose_state_reset)(s);
-                    Composed::Done(utf8_from(&buf, n))
+                    let text = utf8_from(&buf, n);
+                    buf.zeroize();
+                    Composed::Done(text)
                 }
                 xkb_compose_status::XKB_COMPOSE_CANCELLED => {
                     (c.lib.xkb_compose_state_reset)(s);
@@ -246,15 +252,15 @@ impl Keyboard {
 enum Composed {
     Plain,
     Pending,
-    Done(Option<String>),
+    Done(Option<Secret>),
 }
 
-fn utf8_from(buf: &[u8], written: i32) -> Option<String> {
+fn utf8_from(buf: &[u8], written: i32) -> Option<Secret> {
     let n = usize::try_from(written).ok()?;
     if n == 0 || n >= buf.len() {
         return None;
     }
-    std::str::from_utf8(&buf[..n]).ok().map(str::to_owned)
+    std::str::from_utf8(&buf[..n]).ok().map(Secret::from)
 }
 
 pub fn key_of(sym: u32, utf32: u32) -> Key {
@@ -303,7 +309,10 @@ mod tests {
 
     #[test]
     fn key_text_is_bounded_and_valid_utf8() {
-        assert_eq!(utf8_from(b"ab\0", 2).as_deref(), Some("ab"));
+        assert_eq!(
+            utf8_from(b"ab\0", 2).as_ref().map(Secret::expose),
+            Some("ab")
+        );
         assert_eq!(utf8_from(&[0xff, 0, 0], 1), None);
         assert_eq!(utf8_from(&[b'a'; 4], 4), None);
         assert_eq!(utf8_from(b"a", -1), None);
@@ -349,11 +358,17 @@ mod tests {
         assert!(kb.set_keymap(&compiled_keymap("us")));
         let a = kb.press(30).expect("a");
         assert_eq!(a.key, Key::Char('a'));
-        assert_eq!(a.text.as_deref(), Some("a"));
+        assert_eq!(a.text.as_ref().map(Secret::expose), Some("a"));
         assert!(a.repeats);
         kb.update_modifiers(1, 0, 0, 0);
         assert!(kb.modifiers().shift);
-        assert_eq!(kb.press(30).and_then(|p| p.text).as_deref(), Some("A"));
+        assert_eq!(
+            kb.press(30)
+                .and_then(|p| p.text)
+                .as_ref()
+                .map(Secret::expose),
+            Some("A")
+        );
         kb.update_modifiers(4, 0, 0, 0);
         assert!(kb.modifiers().ctrl);
         let ctrl_a = kb.press(30).expect("ctrl a");
@@ -366,7 +381,13 @@ mod tests {
         assert!(!kb.set_keymap(b"xkb_keymap { garbage"));
         assert_eq!(kb.press(30).map(|p| p.key), Some(Key::Char('a')));
         assert!(kb.set_keymap(&compiled_keymap("lt")));
-        assert_eq!(kb.press(3).and_then(|p| p.text).as_deref(), Some("č"));
+        assert_eq!(
+            kb.press(3)
+                .and_then(|p| p.text)
+                .as_ref()
+                .map(Secret::expose),
+            Some("č")
+        );
     }
 
     #[test]

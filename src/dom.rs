@@ -1,3 +1,5 @@
+use crate::secret::Secret;
+
 pub type NodeId = usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -31,6 +33,7 @@ pub struct Element {
     pub classes: Vec<String>,
     pub attrs: Vec<(String, String)>,
     pub inline_style: Option<String>,
+    pub secret: Option<Secret>,
 }
 
 impl Element {
@@ -64,6 +67,11 @@ impl Element {
 
     pub fn style(mut self, css: &str) -> Self {
         self.inline_style = Some(css.to_string());
+        self
+    }
+
+    pub fn secret_value(mut self, value: &Secret) -> Self {
+        self.secret = Some(value.clone());
         self
     }
 
@@ -418,6 +426,16 @@ impl Document {
         };
         if el.attrs != attrs {
             el.attrs = attrs.to_vec();
+            self.revision += 1;
+        }
+    }
+
+    pub fn set_secret(&mut self, id: NodeId, value: Option<Secret>) {
+        let Some(el) = self.live_element_mut(id) else {
+            return;
+        };
+        if el.secret != value {
+            el.secret = value;
             self.revision += 1;
         }
     }

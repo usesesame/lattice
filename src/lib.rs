@@ -9,6 +9,7 @@ pub mod platform;
 pub mod png;
 pub mod raster;
 pub mod scroll;
+pub mod secret;
 pub mod style;
 pub mod text;
 pub mod ui;

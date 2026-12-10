@@ -105,7 +105,7 @@ impl Program for List {
     fn view(&self) -> El<Msg> {
         el("div")
             .class("list")
-            .on_key(|e: &KeyEvent| e.text.clone().map(Msg::Typed))
+            .on_key(|e: &KeyEvent| e.text.as_ref().map(|t| Msg::Typed(t.expose().to_string())))
             .children(self.items.iter().map(|i| {
                 el("button")
                     .key(i)
@@ -192,7 +192,7 @@ fn type_char(rt: &mut Runtime<List, FixedAdvance>, c: char) {
         key: Key::Char(c),
         pressed: true,
         repeat: false,
-        text: Some(c.to_string()),
+        text: Some(c.to_string().into()),
         modifiers: Modifiers::default(),
     }));
     rt.view_mut().update().expect("layout");

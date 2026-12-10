@@ -4,6 +4,7 @@ use latticeui::layout::{FixedAdvance, Rect, TextMeasure};
 use latticeui::paint::Item;
 use latticeui::platform::{Button, Event, Key, KeyEvent, Modifiers};
 use latticeui::raster::Canvas;
+use latticeui::secret::Secret;
 use latticeui::style::cascade::Stylist;
 use latticeui::style::value::Rgba;
 use latticeui::text::SystemText;
@@ -58,11 +59,14 @@ impl Program for Form {
             .on_key(|e| (e.key == REFRESH || e.key == Key::Char('#')).then_some(Msg::Refresh))
             .children(self.fields.iter().map(|f| {
                 let key = f.key.clone();
-                let mut e: El<String> = el("input")
-                    .key(&f.key)
-                    .id(&f.key)
-                    .attr("value", &f.value)
-                    .on_input(|v| v);
+                let password = f.attrs.iter().any(|(n, v)| n == "type" && v == "password");
+                let e: El<String> = el("input").key(&f.key).id(&f.key);
+                let mut e = if password {
+                    e.secret_value(&Secret::from(f.value.as_str()))
+                        .on_secret_input(|v| v.expose().to_string())
+                } else {
+                    e.attr("value", &f.value).on_input(|v| v)
+                };
                 for (n, v) in &f.attrs {
                     e = match n.as_str() {
                         "class" => e.class(v),
@@ -171,7 +175,7 @@ fn press<M: TextMeasure>(rt: &mut Rt<M>, k: Key, modifiers: Modifiers) {
             key: k,
             pressed: true,
             repeat: false,
-            text,
+            text: text.map(Into::into),
             modifiers,
         }),
     );
@@ -669,7 +673,7 @@ fn a_password_reaches_paint_and_debug_output_only_as_bullets() {
             key: Key::Char(c),
             pressed: true,
             repeat: false,
-            text: Some(c.to_string()),
+            text: Some(c.to_string().into()),
             modifiers: none(),
         };
         view.handle(&Event::Key(k.clone()), &mut actions);
@@ -677,7 +681,7 @@ fn a_password_reaches_paint_and_debug_output_only_as_bullets() {
     }
     assert!(actions.iter().any(|a| matches!(
         a,
-        Action::Input { target, value } if *target == p && value == "Z"
+        Action::Input { target, value } if *target == p && value.expose() == "Z"
     )));
     let dump = format!("{actions:?}");
     for leak in ["Q", "Z", "hunt"] {

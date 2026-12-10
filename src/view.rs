@@ -27,7 +27,7 @@ pub enum Action {
     },
     Input {
         target: NodeId,
-        value: String,
+        value: crate::secret::Secret,
     },
     FocusChanged(Option<NodeId>),
     CloseRequested,
@@ -1026,8 +1026,8 @@ fn field_edit(key: &KeyEvent) -> Option<Edit> {
         _ if m.ctrl => None,
         _ => key
             .text
-            .as_deref()
-            .map(field::clean)
+            .as_ref()
+            .map(|t| field::clean_secret(t.expose()))
             .filter(|t| !t.is_empty())
             .map(Edit::Insert),
     }

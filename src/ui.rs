@@ -2,6 +2,7 @@ use crate::dom::{Document, Element, NodeId, NodeRef};
 use crate::layout::TextMeasure;
 use crate::platform::{self, KeyEvent, PlatformError, Reply, WindowOptions};
 use crate::raster::Canvas;
+use crate::secret::Secret;
 use crate::style::cascade::Stylist;
 use crate::view::{Action, View};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -10,9 +11,10 @@ use std::rc::Rc;
 type ClickHandler<Msg> = Rc<dyn Fn() -> Msg>;
 type KeyHandler<Msg> = Rc<dyn Fn(&KeyEvent) -> Option<Msg>>;
 type InputHandler<Msg> = Rc<dyn Fn(String) -> Msg>;
+type SecretInputHandler<Msg> = Rc<dyn Fn(Secret) -> Msg>;
 
 pub enum Child<Msg> {
-    Element(El<Msg>),
+    Element(Box<El<Msg>>),
     Text(String),
 }
 
@@ -23,6 +25,7 @@ pub struct El<Msg> {
     on_click: Option<ClickHandler<Msg>>,
     on_key: Option<KeyHandler<Msg>>,
     on_input: Option<InputHandler<Msg>>,
+    on_secret_input: Option<SecretInputHandler<Msg>>,
 }
 
 pub fn el<Msg>(tag: &str) -> El<Msg> {
@@ -33,6 +36,7 @@ pub fn el<Msg>(tag: &str) -> El<Msg> {
         on_click: None,
         on_key: None,
         on_input: None,
+        on_secret_input: None,
     }
 }
 
@@ -42,7 +46,7 @@ pub fn text<Msg>(content: impl Into<String>) -> Child<Msg> {
 
 impl<Msg> From<El<Msg>> for Child<Msg> {
     fn from(el: El<Msg>) -> Self {
-        Child::Element(el)
+        Child::Element(Box::new(el))
     }
 }
 
@@ -92,6 +96,11 @@ impl<Msg: 'static> El<Msg> {
         self
     }
 
+    pub fn secret_value(mut self, value: &Secret) -> Self {
+        self.element = self.element.secret_value(value);
+        self
+    }
+
     pub fn child(mut self, child: impl Into<Child<Msg>>) -> Self {
         self.children.push(child.into());
         self
@@ -129,6 +138,11 @@ impl<Msg: 'static> El<Msg> {
         self
     }
 
+    pub fn on_secret_input(mut self, f: impl Fn(Secret) -> Msg + 'static) -> Self {
+        self.on_secret_input = Some(Rc::new(f));
+        self
+    }
+
     pub fn map<B: 'static>(self, f: impl Fn(Msg) -> B + 'static) -> El<B> {
         self.map_rc(&(Rc::new(f) as Rc<dyn Fn(Msg) -> B>))
     }
@@ -146,6 +160,10 @@ impl<Msg: 'static> El<Msg> {
             let f = f.clone();
             Rc::new(move |v: String| f(h(v))) as InputHandler<B>
         });
+        let on_secret_input = self.on_secret_input.map(|h| {
+            let f = f.clone();
+            Rc::new(move |v: Secret| f(h(v))) as SecretInputHandler<B>
+        });
         El {
             element: self.element,
             key: self.key,
@@ -153,13 +171,14 @@ impl<Msg: 'static> El<Msg> {
                 .children
                 .into_iter()
                 .map(|c| match c {
-                    Child::Element(e) => Child::Element(e.map_rc(f)),
+                    Child::Element(e) => Child::Element(Box::new(e.map_rc(f))),
                     Child::Text(t) => Child::Text(t),
                 })
                 .collect(),
             on_click,
             on_key,
             on_input,
+            on_secret_input,
         }
     }
 }
@@ -168,6 +187,13 @@ struct Handlers<Msg> {
     on_click: Option<ClickHandler<Msg>>,
     on_key: Option<KeyHandler<Msg>>,
     on_input: Option<InputHandler<Msg>>,
+    on_secret_input: Option<SecretInputHandler<Msg>>,
+}
+
+impl<Msg> Handlers<Msg> {
+    fn takes_input(&self) -> bool {
+        self.on_input.is_some() || self.on_secret_input.is_some()
+    }
 }
 
 #[derive(Debug)]
@@ -213,7 +239,8 @@ impl<Msg: 'static> Tree<Msg> {
             return;
         };
         let old = std::mem::take(&mut self.mounted);
-        self.mounted = self.patch_children(doc, container, old, vec![Child::Element(root)]);
+        self.mounted =
+            self.patch_children(doc, container, old, vec![Child::Element(Box::new(root))]);
     }
 
     fn patch_children(
@@ -294,7 +321,7 @@ impl<Msg: 'static> Tree<Msg> {
                         children: Vec::new(),
                     }
                 }
-                (Child::Element(e), Some(m)) => self.update_element(doc, m, e),
+                (Child::Element(e), Some(m)) => self.update_element(doc, m, *e),
                 (Child::Element(e), None) => {
                     let node = doc.append(parent, Element::new(&e.element.tag));
                     let fresh = Mounted {
@@ -303,7 +330,7 @@ impl<Msg: 'static> Tree<Msg> {
                         key: None,
                         children: Vec::new(),
                     };
-                    self.update_element(doc, fresh, e)
+                    self.update_element(doc, fresh, *e)
                 }
             };
             out.push(mounted);
@@ -338,19 +365,36 @@ impl<Msg: 'static> Tree<Msg> {
             on_click,
             on_key,
             on_input,
+            on_secret_input,
         } = e;
         let node = m.node.id();
+        if crate::field::is_text_field(&element) && crate::field::is_masked(&element) {
+            let name = element.id.as_deref().unwrap_or("without an id");
+            if element.get_attr("value").is_some() {
+                self.warnings.push(format!(
+                    "password field {name} has its value as an attribute; use secret_value"
+                ));
+            }
+            if on_input.is_some() && on_secret_input.is_none() {
+                self.warnings.push(format!(
+                    "password field {name} has on_input but no on_secret_input, so it takes no edits"
+                ));
+            }
+        }
         doc.set_id(node, element.id.as_deref());
         doc.set_classes(node, &element.classes);
         doc.set_attrs(node, &element.attrs);
+        doc.set_secret(node, element.secret);
         doc.set_inline_style(node, element.inline_style.as_deref());
-        if on_click.is_some() || on_key.is_some() || on_input.is_some() {
+        if on_click.is_some() || on_key.is_some() || on_input.is_some() || on_secret_input.is_some()
+        {
             self.handlers.insert(
                 m.node,
                 Handlers {
                     on_click,
                     on_key,
                     on_input,
+                    on_secret_input,
                 },
             );
         }
@@ -386,10 +430,13 @@ impl<Msg: 'static> Tree<Msg> {
                     }
                 }
                 Action::Input { target, value } => {
-                    if let Some(h) = self.innermost(doc, Some(*target), |h| h.on_input.is_some())
-                        && let Some(f) = &h.on_input
-                    {
-                        out.push(f(value.clone()));
+                    let masked = doc.element(*target).is_some_and(crate::field::is_masked);
+                    if let Some(h) = self.innermost(doc, Some(*target), Handlers::takes_input) {
+                        if let Some(f) = &h.on_secret_input {
+                            out.push(f(value.clone()));
+                        } else if let Some(f) = h.on_input.as_ref().filter(|_| !masked) {
+                            out.push(f(value.expose().to_string()));
+                        }
                     }
                 }
                 Action::FocusChanged(_) | Action::CloseRequested => {}

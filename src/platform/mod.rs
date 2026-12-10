@@ -38,7 +38,7 @@ pub struct KeyEvent {
     pub key: Key,
     pub pressed: bool,
     pub repeat: bool,
-    pub text: Option<String>,
+    pub text: Option<crate::secret::Secret>,
     pub modifiers: Modifiers,
 }
 

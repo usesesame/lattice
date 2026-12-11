@@ -122,6 +122,12 @@ pub(crate) struct Watcher {
 
 impl Watcher {
     pub(crate) fn start() -> Option<Watcher> {
+        Watcher::start_with(zbus::blocking::Connection::session)
+    }
+
+    fn start_with(
+        connect: impl FnOnce() -> zbus::Result<zbus::blocking::Connection> + Send + 'static,
+    ) -> Option<Watcher> {
         let (read, write) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).ok()?;
         let shared = Arc::new(Shared {
             latest: Mutex::new(None),
@@ -130,7 +136,11 @@ impl Watcher {
         let worker = shared.clone();
         std::thread::Builder::new()
             .name("lattice-settings".into())
-            .spawn(move || watch(&worker))
+            .spawn(move || {
+                if let Ok(conn) = connect() {
+                    watch(&conn, &worker);
+                }
+            })
             .ok()?;
         Some(Watcher { shared, read })
     }
@@ -166,11 +176,8 @@ fn proxy(conn: &zbus::blocking::Connection) -> zbus::Result<zbus::blocking::Prox
         .build()
 }
 
-fn watch(shared: &Shared) {
-    let Ok(conn) = zbus::blocking::Connection::session() else {
-        return;
-    };
-    let Ok(proxy) = proxy(&conn) else {
+fn watch(conn: &zbus::blocking::Connection, shared: &Shared) {
+    let Ok(proxy) = proxy(conn) else {
         return;
     };
     let Ok(changes) = proxy.receive_signal("SettingChanged") else {
@@ -230,6 +237,124 @@ mod tests {
         let inner = Value::Value(Box::new(Value::Value(Box::new(Value::U32(1)))));
         d.set(APPEARANCE, "reduced-motion", &inner);
         assert!(d.settings().reduced_motion);
+    }
+
+    struct Bus {
+        daemon: std::process::Child,
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for Bus {
+        fn drop(&mut self) {
+            let _ = self.daemon.kill();
+            let _ = self.daemon.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn private_bus() -> (Bus, String) {
+        let dir = std::env::temp_dir().join(format!("lattice-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("bus folder");
+        let socket = dir.join("bus");
+        let address = format!("unix:path={}", socket.display());
+        let daemon = std::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", &format!("--address={address}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("dbus-daemon must be installed to run this test");
+        let bus = Bus { daemon, dir };
+        let start = std::time::Instant::now();
+        while !socket.exists() {
+            assert!(start.elapsed().as_secs() < 10, "dbus-daemon did not start");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        (bus, address)
+    }
+
+    fn connect(address: &str) -> zbus::blocking::Connection {
+        zbus::blocking::connection::Builder::address(address)
+            .and_then(|b| b.build())
+            .expect("connect to the private bus")
+    }
+
+    fn emit(conn: &zbus::blocking::Connection, namespace: &str, key: &str, value: Value<'_>) {
+        conn.emit_signal(
+            None::<&str>,
+            PATH,
+            INTERFACE,
+            "SettingChanged",
+            &(namespace, key, value),
+        )
+        .expect("emit");
+    }
+
+    fn wait_for(watcher: &mut Watcher, mut done: impl FnMut(&Settings) -> bool) -> Settings {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(s) = watcher.take()
+                && done(&s)
+            {
+                return s;
+            }
+            assert!(start.elapsed().as_secs() < 10, "no settings arrived");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn only_the_portal_can_change_a_setting() {
+        let (_bus, address) = private_bus();
+        let portal = connect(&address);
+        portal.object_server();
+        portal
+            .request_name(DESTINATION)
+            .expect("own the portal name");
+        let impostor = connect(&address);
+        let for_watcher = address.clone();
+        let mut watcher = Watcher::start_with(move || {
+            zbus::blocking::connection::Builder::address(for_watcher.as_str())?.build()
+        })
+        .expect("watcher");
+        let start = std::time::Instant::now();
+        loop {
+            emit(
+                &portal,
+                INTERFACE_SETTINGS,
+                "cursor-blink-time",
+                Value::I32(900),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if watcher
+                .take()
+                .is_some_and(|s| (s.blink.period - 0.9).abs() < 1e-9)
+            {
+                break;
+            }
+            assert!(
+                start.elapsed().as_secs() < 10,
+                "the watcher never subscribed"
+            );
+        }
+        emit(&impostor, APPEARANCE, "reduced-motion", Value::U32(1));
+        emit(
+            &impostor,
+            INTERFACE_SETTINGS,
+            "cursor-blink",
+            Value::Bool(false),
+        );
+        emit(
+            &portal,
+            INTERFACE_SETTINGS,
+            "cursor-blink-time",
+            Value::I32(1000),
+        );
+        let s = wait_for(&mut watcher, |s| (s.blink.period - 1.0).abs() < 1e-9);
+        assert!(!s.reduced_motion);
+        assert!(s.blink.enabled);
+        emit(&portal, APPEARANCE, "reduced-motion", Value::U32(1));
+        let s = wait_for(&mut watcher, |s| s.reduced_motion);
+        assert!(s.blink.enabled);
     }
 
     #[test]

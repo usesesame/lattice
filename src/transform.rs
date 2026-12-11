@@ -271,6 +271,41 @@ fn mix(a: f64, b: f64, p: f64) -> f64 {
     a + (b - a) * p
 }
 
+fn rotation_arc(ink: Rect, k: f32, (x, y): (f32, f32), start: f64, end: f64) -> Rect {
+    let lo = start.min(end).rem_euclid(360.).to_radians();
+    let span = (start - end).abs().min(360.).to_radians();
+    let mut left = f64::INFINITY;
+    let mut right = f64::NEG_INFINITY;
+    let mut top = f64::INFINITY;
+    let mut bottom = f64::NEG_INFINITY;
+    for dx in [ink.x + k - x, ink.x + ink.width - k - x] {
+        for dy in [ink.y + k - y, ink.y + ink.height - k - y] {
+            let (dx, dy) = (dx as f64, dy as f64);
+            let radius = dx.hypot(dy);
+            let angle = lo + dy.atan2(dx);
+            let support = |axis: f64| {
+                let offset = (axis - angle).rem_euclid(std::f64::consts::TAU);
+                if offset <= span {
+                    radius
+                } else {
+                    radius * offset.cos().max((offset - span).cos())
+                }
+            };
+            use std::f64::consts::{FRAC_PI_2, PI};
+            left = left.min(-support(PI));
+            right = right.max(support(0.));
+            top = top.min(-support(-FRAC_PI_2));
+            bottom = bottom.max(support(FRAC_PI_2));
+        }
+    }
+    Rect {
+        x: x + left as f32 - k,
+        y: y + top as f32 - k,
+        width: (right - left) as f32 + 2. * k,
+        height: (bottom - top) as f32 + 2. * k,
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Transform(Vec<Op>);
 impl Transform {
@@ -314,8 +349,14 @@ impl Transform {
         radii: crate::paint::Radii,
     ) -> Option<Rect> {
         let mut extent = None;
-        for list in [self, other] {
-            let Some(i) = list.0.iter().position(|op| matches!(op, Rotate(_))) else {
+        for (list, target) in [(self, other), (other, self)] {
+            let Some((i, Rotate(start))) = list
+                .0
+                .iter()
+                .copied()
+                .enumerate()
+                .find(|(_, op)| matches!(op, Rotate(_)))
+            else {
                 continue;
             };
             let before = Self(list.0[..i].to_vec()).at(r, o);
@@ -331,17 +372,19 @@ impl Transform {
                 r.y + o.1.eval(r.height) as f32,
             );
 
-            let dx = (ink.x + k - x).abs().max((ink.x + ink.width - k - x).abs());
-            let dy = (ink.y + k - y)
-                .abs()
-                .max((ink.y + ink.height - k - y).abs());
-            let radius = dx.hypot(dy) + k;
-            let orbit = before.bounds(Rect {
-                x: x - radius,
-                y: y - radius,
-                width: radius * 2.,
-                height: radius * 2.,
-            });
+            let end = match target.0.get(i) {
+                Some(Rotate(end))
+                    if list.0[..i] == target.0[..i] && list.0[i + 1..] == target.0[i + 1..] =>
+                {
+                    Some(*end)
+                }
+                None if list.0.len() == i + 1 && list.0[..i] == target.0 => Some(0.),
+                _ => None,
+            };
+            if let Some(end) = end {
+                return Some(before.bounds(rotation_arc(ink, k, (x, y), start, end)));
+            }
+            let orbit = before.bounds(rotation_arc(ink, k, (x, y), 0., 360.));
             extent = Some(extent.map_or(orbit, |prev| crate::damage::union(prev, orbit)));
         }
         extent

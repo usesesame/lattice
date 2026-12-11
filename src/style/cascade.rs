@@ -140,6 +140,7 @@ fn invalid_transform(name: &str, value: &[Tok]) -> bool {
     fn invalid(tokens: &[Tok]) -> bool {
         tokens.iter().any(|t| match t {
             Tok::Ident(s) => super::value::math_constant(s).is_some_and(|n| !n.is_finite()),
+            Tok::Func(name, _) if name == "var" => false,
             Tok::Func(name, args) => {
                 matches!(
                     name.as_str(),
@@ -177,7 +178,18 @@ impl Stylist {
         stylist
     }
 
-    pub fn add_stylesheet(&mut self, sheet: Stylesheet) {
+    pub fn add_stylesheet(&mut self, mut sheet: Stylesheet) {
+        for frame in sheet.keyframes.iter_mut().flat_map(|k| &mut k.frames) {
+            frame.declarations.retain(|d| {
+                if invalid_transform(&d.name, &d.value) {
+                    sheet
+                        .warnings
+                        .push(format!("unsupported keyframe declaration for {}", d.name));
+                    return false;
+                }
+                true
+            });
+        }
         self.index.add(self.sheets.len(), &sheet);
         self.sheets.push(sheet);
         self.generation += 1;

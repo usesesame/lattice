@@ -707,6 +707,7 @@ fn transformed_scroll_thumb_tracks_the_pointer() {
     v.update().unwrap();
     let sc = v.scrollers().iter().find(|s| s.node == n).unwrap();
     let thumb = sc.thumb(true, 6.).unwrap();
+    let expected = sc.offset_for_thumb(true, 6., thumb.y + 30.).unwrap();
     let (x, y) = matrix(&v, n).point(thumb.x + 3., thumb.y + 5.);
     for e in [
         Event::PointerMoved { x, y },
@@ -718,7 +719,7 @@ fn transformed_scroll_thumb_tracks_the_pointer() {
     ] {
         v.handle(&e, &mut vec![]);
     }
-    assert!(v.scroll_offset(n).1 > 100.);
+    near(v.scroll_offset(n).1 as f64, expected as f64);
 }
 
 #[test]
@@ -733,4 +734,76 @@ fn singular_matrix_after_an_identity_prefix_is_discrete() {
     assert_ne!(v.hit_test(5., 10.), Some(n));
     at(&mut v, 1.8);
     assert_eq!(v.hit_test(5., 10.), Some(n));
+}
+
+#[test]
+fn unsupported_keyframe_property_warns_before_substitution() {
+    for name in [
+        "perspective",
+        "transform-style",
+        "transform-box",
+        "translate",
+        "rotate",
+        "scale",
+    ] {
+        let (v, _) = view(
+            &format!("@keyframes t{{to{{{name}:var(--missing)}}}}.box{{animation:t 1s infinite}}"),
+            "div",
+        );
+        assert!(
+            v.frame().unwrap().warnings.iter().any(|w| w.contains(name)),
+            "{name}"
+        );
+        assert_eq!(v.wake_time(), None);
+    }
+}
+
+#[test]
+fn unused_keyframes_warn_for_literal_3d_functions() {
+    let s = styles("@keyframes t{to{transform:rotateX(0)}}");
+    assert!(s.sheet_warnings().any(|w| w.contains("transform")));
+}
+
+#[test]
+fn small_offscreen_arcs_stay_asleep() {
+    for (from, to) in [
+        ("none", "rotate(5deg)"),
+        ("rotate(-5deg)", "none"),
+        ("rotate(365deg)", "rotate(355deg)"),
+        (
+            "translateX(10px) rotate(0)",
+            "translateX(10px) rotate(-5deg)",
+        ),
+    ] {
+        let (mut v, n) = view(
+            &format!(
+                "@keyframes t{{from{{transform:{from}}}to{{transform:{to}}}}}.box{{position:absolute;left:340px;top:100px;transform-origin:-100px 0;animation:t 1s linear infinite}}"
+            ),
+            "div",
+        );
+        for i in 0..=100 {
+            at(&mut v, i as f64 / 100.);
+            for x in [340., 380.] {
+                for y in [100., 120.] {
+                    assert!(matrix(&v, n).point(x, y).0 > 336.);
+                }
+            }
+            assert_eq!(v.wake_time(), None, "{from} to {to} at {i}");
+        }
+    }
+}
+
+#[test]
+fn partial_arc_can_enter_between_invisible_endpoints() {
+    for (from, to) in [(120, 240), (240, 120)] {
+        let (mut v, n) = view(
+            &format!(
+                "@keyframes t{{from{{transform:rotate({from}deg)}}to{{transform:rotate({to}deg)}}}}.box{{position:absolute;left:538px;top:120px;transform-origin:-100px 0;animation:t 1s linear infinite}}"
+            ),
+            "div",
+        );
+        assert!(v.wake_time().is_some());
+        at(&mut v, 0.5);
+        assert_eq!(v.hit_test(310., 110.), Some(n));
+    }
 }

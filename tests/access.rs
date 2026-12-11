@@ -23,6 +23,7 @@ ul, section, form, nav, main, fieldset { display: block }
 .seen { visibility: visible }
 .none { display: none }
 .pair { display: flex }
+#wrap { height: auto }
 ";
 
 #[derive(Default)]
@@ -35,6 +36,7 @@ struct Page {
     items: Vec<u32>,
     replace: bool,
     reveal: bool,
+    hide_go: bool,
 }
 
 #[derive(Clone)]
@@ -142,7 +144,19 @@ impl Page {
     fn controls(&self) -> El<Msg> {
         el("body")
             .child(el("h1").text("Vault"))
-            .child(el("button").id("go").text("Go").on_click(clicked("go")))
+            .child(
+                el("button")
+                    .id("go")
+                    .attr_if("hidden", "", self.hide_go)
+                    .text("Go")
+                    .on_click(clicked("go")),
+            )
+            .child(
+                el("button")
+                    .id("muted")
+                    .attr("aria-hidden", "true")
+                    .text("Muted"),
+            )
             .child(
                 el("button")
                     .id("off")
@@ -216,7 +230,12 @@ impl Page {
             .child(el("p").class("none").text("Display none"))
             .child(el("p").attr("hidden", "").text("Hidden attribute"))
             .child(el("p").attr("aria-hidden", "true").text("Aria hidden"))
-            .child(el("input").attr("type", "hidden").attr("value", "token"))
+            .child(
+                el("input")
+                    .attr("type", "hidden")
+                    .attr("role", "button")
+                    .attr("value", "token"),
+            )
             .child(
                 el("div")
                     .class("ghost")
@@ -685,8 +704,21 @@ fn disabled_read_only_stale_and_unknown_requests_change_nothing() {
     for target in [0, 1 << 40, u64::MAX, run] {
         at.act(target, AccessAction::Click);
     }
+    let focused = at.rt.view().focused();
     at.act(run, AccessAction::Focus);
+    assert_eq!(at.rt.view().focused(), focused);
     assert!(at.rt.program.clicks.is_empty());
+    at.act(go, AccessAction::Focus);
+    let go_node = node_of(&at.rt.view().doc, go);
+    assert_eq!(at.rt.view().focused(), go_node);
+    let heading = at
+        .infos()
+        .into_iter()
+        .find(|i| i.role == Role::Heading)
+        .expect("heading")
+        .id;
+    at.act(heading, AccessAction::Focus);
+    assert_eq!(at.rt.view().focused(), go_node);
     at.act(go, AccessAction::Click);
     assert_eq!(at.rt.program.clicks, ["go"]);
     for id in at.infos().into_iter().map(|i| i.id) {
@@ -703,6 +735,32 @@ fn disabled_read_only_stale_and_unknown_requests_change_nothing() {
             at.act(id, action);
         }
     }
+}
+
+#[test]
+fn a_target_hidden_since_the_last_update_refuses_actions() {
+    let mut at = At::new(Page {
+        layout: 1,
+        ..Page::default()
+    });
+    let go = at.id_of("go");
+    at.rt.program.hide_go = true;
+    at.rt.event(&Event::Key(KeyEvent {
+        key: REFRESH,
+        pressed: true,
+        repeat: false,
+        text: None,
+        modifiers: Modifiers::default(),
+    }));
+    at.rt.draw(&mut at.canvas);
+    for action in [AccessAction::Click, AccessAction::Focus] {
+        at.rt
+            .event(&Event::Access(AccessRequest { target: go, action }));
+    }
+    assert!(at.rt.program.clicks.is_empty());
+    assert_eq!(at.rt.view().focused(), None);
+    at.sync();
+    assert!(!at.has(go));
 }
 
 #[test]
@@ -760,9 +818,12 @@ fn hidden_content_is_left_out() {
 
 #[test]
 fn bounds_match_hit_regions_at_each_scale() {
-    for scale in [1.0f32, 1.5, 2.0] {
+    for (layout, scale) in [0, 1, 3]
+        .into_iter()
+        .flat_map(|l| [1.0f32, 1.5, 2.0].map(|s| (l, s)))
+    {
         let mut at = At::new(Page {
-            layout: 3,
+            layout,
             items: vec![1, 2],
             ..Page::default()
         });
@@ -774,13 +835,24 @@ fn bounds_match_hit_regions_at_each_scale() {
         let infos = at.infos();
         let doc = &at.rt.view().doc;
         let mut checked = 0;
+        let mut kinds = std::collections::HashSet::new();
         for info in &infos {
-            if !matches!(info.role, Role::Button) {
+            if info.role == Role::Window {
                 continue;
             }
             let b = info.bounds.expect("bounds");
-            let n = node_of(doc, info.id).expect("live");
-            let row7 = doc.element(n).and_then(|e| e.id.as_deref()) == Some("row-7");
+            let Some(n) = node_of(doc, info.id) else {
+                assert_eq!(info.role, Role::TextRun, "{info:?}");
+                continue;
+            };
+            let n = if doc.text(n).is_some() {
+                doc.parent(n).expect("text parent")
+            } else {
+                n
+            };
+            let row7 = std::iter::once(n)
+                .chain(doc.ancestors(n))
+                .any(|a| doc.element(a).and_then(|e| e.id.as_deref()) == Some("row-7"));
             if row7 {
                 assert!(
                     b.width() < 0.5 || b.height() < 0.5,
@@ -799,12 +871,14 @@ fn bounds_match_hit_regions_at_each_scale() {
             let inside = hit == n || doc.ancestors(hit).any(|a| a == n);
             assert!(
                 inside,
-                "scale {scale}: centre of {:?} hit {hit}",
+                "layout {layout} scale {scale}: centre of {:?} hit {hit}",
                 info.label
             );
             checked += 1;
+            kinds.insert(format!("{:?}", info.role));
         }
-        assert!(checked >= 4, "scale {scale}: {checked}");
+        assert!(checked >= 4, "layout {layout} scale {scale}: {checked}");
+        assert!(kinds.len() >= 3, "layout {layout} scale {scale}: {kinds:?}");
     }
 }
 
@@ -838,6 +912,17 @@ fn focus_value_and_selection_changes_are_sent_and_quiet_frames_send_nothing() {
     let quiet = at.sync();
     assert!(quiet.nodes.is_empty());
     assert_eq!(quiet.focus.0, short);
+    let muted = node_of(&at.rt.view().doc, at.id_of("muted"));
+    assert!(at.rt.view_mut().focus(muted, false));
+    let hidden_focus = at.sync();
+    assert_eq!(hidden_focus.focus.0, 0);
+    let renamed = at.rt.accessibility("Renamed window", false);
+    let root = renamed
+        .nodes
+        .iter()
+        .find(|(id, _)| id.0 == 0)
+        .expect("root");
+    assert_eq!(root.1.label(), Some("Renamed window"));
 }
 
 #[test]

@@ -13,14 +13,7 @@ const RUN_BIT: u64 = 1 << 63;
 const MAX_NAME_DEPTH: usize = 32;
 const MAX_NAME_BYTES: usize = 4096;
 
-type Stamp = (
-    u64,
-    u64,
-    String,
-    u32,
-    Option<NodeRef>,
-    Vec<(NodeRef, usize, usize)>,
-);
+type Stamp = (u64, u64, String);
 
 #[derive(Default)]
 pub(super) struct Sent {
@@ -917,20 +910,7 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
 
 impl<M: TextMeasure> View<M> {
     fn access_stamp(&self, title: &str) -> Stamp {
-        let mut fields: Vec<(NodeRef, usize, usize)> = self
-            .fields
-            .iter()
-            .map(|(h, f)| (*h, f.anchor, f.caret))
-            .collect();
-        fields.sort_by_key(|(h, _, _)| (h.id(), h.generation()));
-        (
-            self.frame_serial,
-            self.doc.revision(),
-            title.to_string(),
-            self.scale.to_bits(),
-            self.focused,
-            fields,
-        )
+        (self.frame_serial, self.doc.revision(), title.to_string())
     }
 
     pub fn accessibility(&mut self, title: &str, full: bool) -> ak::TreeUpdate {
@@ -963,9 +943,6 @@ impl<M: TextMeasure> View<M> {
         for n in emitted.keys() {
             if let Some(h) = self.doc.handle(*n) {
                 targets.insert(h.generation(), h);
-                if self.doc.element(*n).is_some_and(field::is_text_field) {
-                    targets.insert(h.generation() | RUN_BIT, h);
-                }
             }
         }
         let next: HashMap<ak::NodeId, ak::Node> = nodes.iter().cloned().collect();
@@ -1034,7 +1011,7 @@ impl<M: TextMeasure> View<M> {
                 true
             }
             AccessAction::Focus => {
-                if !self.focusable(node) || req.target & RUN_BIT != 0 {
+                if !self.focusable(node) {
                     return false;
                 }
                 if self.focus(Some(node), true) {
@@ -1048,7 +1025,7 @@ impl<M: TextMeasure> View<M> {
                 if value.len() > MAX_ACCESS_VALUE {
                     return false;
                 }
-                let Some(rules) = self.field_rules(node).filter(|r| !r.read_only) else {
+                let Some(rules) = self.field_rules(node) else {
                     return false;
                 };
                 let Some(f) = self.field_at(node) else {

@@ -470,6 +470,7 @@ impl Stylist {
 
         let mut style = inherit_from(parent);
         let mut resolved: Vec<(String, Option<Vec<Tok>>)> = Vec::new();
+        let mut weights: Vec<bool> = Vec::new();
         for c in &candidates {
             if c.decl.name.starts_with("--") {
                 continue;
@@ -486,6 +487,7 @@ impl Stylist {
                 warnings.insert(format!("{name} has a var() with no value and no fallback"));
             }
             resolved.push((name, value));
+            weights.push(c.important);
         }
 
         let parent_ctx = LenCtx {
@@ -588,13 +590,21 @@ impl Stylist {
                     }
                 }
             };
+            let important = weights[i];
             let own = |style: &mut ComputedStyle, long: &str, on: bool| {
-                if let Some(p) = Prop::from_name(long).filter(|p| p.inherited()) {
-                    if on {
-                        style.own |= p.bit();
-                    } else {
-                        style.own &= !p.bit();
-                    }
+                let Some(p) = Prop::from_name(long) else {
+                    return;
+                };
+                if important {
+                    style.important |= p.bit();
+                }
+                if !p.inherited() {
+                    return;
+                }
+                if on {
+                    style.own |= p.bit();
+                } else {
+                    style.own &= !p.bit();
                 }
             };
             match (keyword.as_deref(), &value) {

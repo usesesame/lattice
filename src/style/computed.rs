@@ -154,6 +154,7 @@ pub struct ComputedStyle {
     pub caret_color: Option<Rgba>,
     pub motion: crate::motion::spec::MotionStyle,
     pub own: u16,
+    pub important: u16,
     pub unrendered: Vec<(String, Vec<Tok>)>,
     pub calcs: Vec<Rc<CalcExpr>>,
 }
@@ -204,6 +205,7 @@ impl Default for ComputedStyle {
             caret_color: None,
             motion: crate::motion::spec::MotionStyle::default(),
             own: 0,
+            important: 0,
             unrendered: Vec::new(),
             calcs: Vec::new(),
         }

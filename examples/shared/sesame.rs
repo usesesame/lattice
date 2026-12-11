@@ -112,7 +112,11 @@ pub enum Msg {
     Select(usize),
     CopyUsername(usize),
     CopyPassword(usize),
+    ToggleSort,
+    Sort(usize),
 }
+
+const SORT_MODES: [&str; 4] = ["Name", "Recently used", "Recently changed", "Weakest first"];
 
 const CLEAR_COPIED_PASSWORD: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -131,6 +135,8 @@ pub struct Preview {
     view: &'static str,
     query: String,
     selected: Option<usize>,
+    sort: usize,
+    sort_open: bool,
     pub dark: bool,
 }
 
@@ -151,6 +157,8 @@ impl Preview {
             view: "vault",
             query: String::new(),
             selected: None,
+            sort: 0,
+            sort_open: false,
             dark,
         }
     }
@@ -482,6 +490,7 @@ impl Preview {
                                 ),
                             )
                             .child(search)
+                            .child(self.sort_control())
                             .child(list),
                     )
                     .child(
@@ -492,6 +501,38 @@ impl Preview {
                     )
                     .child(self.login_card()),
             )
+    }
+
+    fn sort_control(&self) -> El<Msg> {
+        let mut control = el("div").class("sort-control").child(
+            el("button")
+                .attr("type", "button")
+                .class("sort-select-trigger")
+                .attr("aria-haspopup", "listbox")
+                .attr(
+                    "aria-expanded",
+                    if self.sort_open { "true" } else { "false" },
+                )
+                .on_click(Msg::ToggleSort)
+                .child(el("span").text(SORT_MODES[self.sort])),
+        );
+        if self.sort_open {
+            control = control.child(
+                el("div")
+                    .class("sort-menu")
+                    .attr("role", "listbox")
+                    .attr("aria-label", "Sort items")
+                    .children(SORT_MODES.iter().enumerate().map(|(i, label)| {
+                        el("button")
+                            .attr("type", "button")
+                            .attr("role", "option")
+                            .class_if("selected", i == self.sort)
+                            .on_click(Msg::Sort(i))
+                            .text(*label)
+                    })),
+            );
+        }
+        el("div").class("vault-list-tools").child(control)
     }
 
     fn other_view(&self) -> El<Msg> {
@@ -584,6 +625,11 @@ impl Program for Preview {
                 cx.focus(SEARCH_ID);
             }
             Msg::Select(i) => self.selected = Some(i.min(LOGINS.len() - 1)),
+            Msg::ToggleSort => self.sort_open = !self.sort_open,
+            Msg::Sort(i) => {
+                self.sort = i.min(SORT_MODES.len() - 1);
+                self.sort_open = false;
+            }
             Msg::CopyUsername(i) => cx.copy_text(LOGINS[i.min(LOGINS.len() - 1)].username),
             Msg::CopyPassword(i) => cx.copy_secret(
                 &demo_password(&LOGINS[i.min(LOGINS.len() - 1)]),

@@ -273,6 +273,23 @@ fn changes_during_the_delay() {
 }
 
 #[test]
+fn an_animation_in_its_delay_sets_a_timer() {
+    let css =
+        "@keyframes k { from { opacity: 0 } to { opacity: 1 } } .a { animation: k 1s linear 2s }";
+    let (mut v, n) = one(css, "a");
+    at(&mut v, 0.5);
+    assert_eq!(
+        v.wake_time(),
+        Some(2.0),
+        "a timer for the start and no frames"
+    );
+    assert_eq!(style(&v, n).opacity, 1.0);
+    at(&mut v, 2.5);
+    assert!(near(style(&v, n).opacity, 0.5));
+    assert_eq!(v.wake_time(), Some(2.5));
+}
+
+#[test]
 fn hostile_durations_and_delays() {
     let css = ".a { background-color: rgb(0, 0, 0); transition: background-color 1e30s linear }
 .a.on { background-color: rgb(255, 255, 255) }
@@ -699,6 +716,35 @@ fn an_animated_property_ignores_base_changes() {
 }
 
 #[test]
+fn important_declarations_beat_animations_like_chromium() {
+    let css = "@keyframes k { from { opacity: 0; background-color: rgb(0, 0, 0) } to { opacity: 1; background-color: rgb(255, 255, 255) } }
+.a { opacity: 1 !important; animation: k 1s linear }
+.b { opacity: 1 !important; background-color: rgb(255, 0, 0); animation: k 1s linear }
+.c { opacity: 1 !important; transition: opacity 1s linear; animation: k 4s linear } .c.on { opacity: 0 !important }";
+    let (mut v, ids) = view_with(css, |d| {
+        ["a", "b", "c"]
+            .iter()
+            .map(|c| d.append(d.root(), Element::new("div").class(c)))
+            .collect()
+    });
+    at(&mut v, 0.5);
+    assert_eq!(style(&v, ids[0]).opacity, 1.0);
+    assert_eq!(v.wake_time(), Some(0.5), "the other animation still runs");
+    assert_eq!(style(&v, ids[1]).opacity, 1.0);
+    assert!(
+        near(bg(&v, ids[1]), 0.5),
+        "an unblocked property still animates"
+    );
+    classes(&mut v, ids[2], "c on");
+    at(&mut v, 0.5);
+    at(&mut v, 1.0);
+    assert!(
+        near(style(&v, ids[2]).opacity, 0.5),
+        "a transition runs above the important value"
+    );
+}
+
+#[test]
 fn hostile_timing_functions_and_overshoot() {
     let css = ".a { opacity: 1; background-color: rgb(0, 0, 0); width: 10px;
   transition: all 1s cubic-bezier(0.5, -3, 0.5, 4) }
@@ -834,8 +880,8 @@ fn size_animations_lay_out_again() {
 #[test]
 fn off_screen_motion_asks_for_no_frames() {
     let css = "@keyframes k { from { opacity: 0 } to { opacity: 1 } }
-.far { margin-top: 2000px; animation: k 1s linear infinite }
-.list { height: 50px; overflow-y: auto } .pad { height: 400px }
+.far { position: fixed; left: 0; top: 1000px; animation: k 1s linear infinite }
+.list { height: 50px; overflow-y: auto } .pad { height: 100px }
 .in { animation: k 1s linear infinite }";
     let (mut v, ids) = view_with(css, |d| {
         let list = d.append(d.root(), Element::new("div").class("list"));
@@ -845,15 +891,37 @@ fn off_screen_motion_asks_for_no_frames() {
         vec![far, list, inner]
     });
     at(&mut v, 0.1);
+    let inner = v
+        .frame()
+        .expect("frame")
+        .layout
+        .get(ids[2])
+        .expect("box")
+        .border_box;
+    assert!(
+        inner.y < 300.0,
+        "the inner box is inside the viewport but outside its list"
+    );
     at(&mut v, 0.2);
     assert_eq!(v.wake_time(), None, "nothing visible moves");
-    v.scroll_to(ids[1], 0.0, 380.0);
+    v.scroll_to(ids[1], 0.0, 80.0);
     at(&mut v, 0.3);
     assert_eq!(v.wake_time(), Some(0.3), "scrolled into view it runs");
     assert!(
         near(style(&v, ids[2]).opacity, 0.3),
         "at its place on the timeline"
     );
+}
+
+#[test]
+fn a_huge_delay_caps_the_wake_time() {
+    let css = ".a { background-color: rgb(0, 0, 0); transition: background-color 1s linear 1e30s }
+.a.on { background-color: rgb(255, 255, 255) }";
+    let (mut v, n) = one(css, "a");
+    classes(&mut v, n, "a on");
+    at(&mut v, 2.0);
+    assert_eq!(v.wake_time(), Some(2.0 + 86_400.0));
+    assert!(v.wake().is_some(), "the capped time fits in an Instant");
 }
 
 fn field_view(css: &str, kind: &str) -> (V, NodeId) {
@@ -942,6 +1010,32 @@ fn the_caret_blinks_on_the_gtk_cadence() {
     key(&mut v, Key::Left, None);
     at(&mut v, 11.0);
     assert!(v.wake_time().is_some(), "a caret move starts it again");
+}
+
+#[test]
+fn any_key_in_a_field_pends_the_blink_and_app_changes_do_not() {
+    let (mut v, f) = field_view("input { width: 120px; height: 20px }", "text");
+    key(&mut v, Key::Home, None);
+    at(&mut v, 0.7);
+    assert_eq!(v.caret_alpha(), 1.0);
+    at(&mut v, 1.4);
+    assert!(v.caret_alpha() < 1.0);
+    key(&mut v, Key::Backspace, None);
+    at(&mut v, 1.4);
+    assert_eq!(
+        v.caret_alpha(),
+        1.0,
+        "a key that changes nothing still pends, as in GTK"
+    );
+    at(&mut v, 3.0);
+    let before = v.caret_alpha();
+    v.doc.set_attr(f, "value", Some("fictional and longer"));
+    at(&mut v, 3.0);
+    assert_eq!(
+        v.caret_alpha(),
+        before,
+        "an app change keeps the cycle, as in GTK"
+    );
 }
 
 #[test]

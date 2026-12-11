@@ -157,11 +157,20 @@ fn read_one(proxy: &zbus::blocking::Proxy<'_>, namespace: &str, key: &str) -> Op
         .ok()
 }
 
+fn proxy(conn: &zbus::blocking::Connection) -> zbus::Result<zbus::blocking::Proxy<'static>> {
+    zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'static>>::new(conn)
+        .destination(DESTINATION)?
+        .path(PATH)?
+        .interface(INTERFACE)?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+}
+
 fn watch(shared: &Shared) {
     let Ok(conn) = zbus::blocking::Connection::session() else {
         return;
     };
-    let Ok(proxy) = zbus::blocking::Proxy::new(&conn, DESTINATION, PATH, INTERFACE) else {
+    let Ok(proxy) = proxy(&conn) else {
         return;
     };
     let Ok(changes) = proxy.receive_signal("SettingChanged") else {

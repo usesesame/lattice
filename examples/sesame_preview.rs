@@ -49,7 +49,21 @@ impl App for Window {
     }
 
     fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {
-        self.runtime.draw(canvas)
+        let areas = self.runtime.draw(canvas);
+        if std::env::var_os("LATTICE_FRAME_LOG").is_some() {
+            let pixels: usize = areas.iter().map(|a| a.width * a.height).sum();
+            let wall = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64());
+            let view = self.runtime.view();
+            eprintln!(
+                "frame clock {:.4} wall {wall:.4} areas {} pixels {pixels} caret {:.3}",
+                view.clock(),
+                areas.len(),
+                view.caret_alpha()
+            );
+        }
+        areas
     }
 }
 

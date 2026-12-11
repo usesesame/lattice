@@ -97,7 +97,7 @@ pub struct View<M: TextMeasure> {
     wake: Option<f64>,
     blink: Blink,
     blink_settings: BlinkSettings,
-    blink_seen: Option<(NodeRef, usize, usize, usize)>,
+    blink_seen: Option<NodeRef>,
     caret_alpha: f32,
 }
 
@@ -202,7 +202,7 @@ impl<M: TextMeasure> View<M> {
         styles
     }
 
-    fn blink_target(&self) -> Option<(NodeRef, usize, usize, usize)> {
+    fn blink_target(&self) -> Option<(NodeRef, bool)> {
         if !self.window_focused {
             return None;
         }
@@ -216,20 +216,19 @@ impl<M: TextMeasure> View<M> {
         }
         let h = self.doc.handle(node)?;
         let f = self.fields.get(&h)?;
-        Some((h, f.anchor, f.caret, f.value().len()))
+        Some((h, f.anchor == f.caret))
     }
 
     fn update_blink(&mut self) -> f32 {
         let target = self.blink_target();
         let composing =
             target.is_some_and(|t| self.preedit.as_ref().is_some_and(|(h, _)| *h == t.0));
-        match (self.blink_seen, target) {
-            (Some(old), Some(new)) if old.0 != new.0 => self.blink.restart(self.now),
-            (Some(old), Some(new)) if old != new => self.blink.pend(self.now, &self.blink_settings),
-            _ => {}
+        let handle = target.map(|t| t.0);
+        if self.blink_seen.is_some() && handle.is_some() && self.blink_seen != handle {
+            self.blink.restart(self.now);
         }
-        self.blink_seen = target;
-        let eligible = target.is_some_and(|t| t.1 == t.2)
+        self.blink_seen = handle;
+        let eligible = target.is_some_and(|t| t.1)
             && !composing
             && !self.stylist.env.reduced_motion
             && self.blink_settings.enabled;
@@ -1163,6 +1162,9 @@ impl<M: TextMeasure> View<M> {
         let Some(node) = self.focused().filter(|f| !self.inert(Some(*f))) else {
             return false;
         };
+        if self.doc.element(node).is_some_and(field::is_text_field) {
+            self.pend_blink();
+        }
         if let Some(clip) = clipboard_key(key) {
             return self.clipboard_key(node, clip, actions);
         }
@@ -1178,7 +1180,6 @@ impl<M: TextMeasure> View<M> {
                 value,
             });
         }
-        self.pend_blink();
         true
     }
 

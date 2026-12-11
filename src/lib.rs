@@ -303,4 +303,26 @@ mod tests {
         assert!(!paint.text.contains("Mq"));
         assert_eq!(paint.underline, None);
     }
+
+    #[test]
+    fn a_preedit_caret_never_fades() {
+        let state = field::Live {
+            anchor: 2,
+            caret: 2,
+            focused: true,
+            scroll: 0.0,
+            preedit: Some(Preedit {
+                text: Secret::from("Mq"),
+                cursor: Some((1, 1)),
+            }),
+            caret_dim: 1.0,
+        };
+        let plain = dom::Element::new("input").attr("value", "ab");
+        assert_eq!(field_paint(&plain, &state).caret_dim, 0.0);
+        let without = field::Live {
+            preedit: None,
+            ..state
+        };
+        assert_eq!(field_paint(&plain, &without).caret_dim, 1.0);
+    }
 }

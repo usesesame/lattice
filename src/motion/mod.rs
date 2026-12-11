@@ -74,7 +74,6 @@ struct Track {
 #[derive(Clone)]
 struct Resolved {
     base: Rc<ComputedStyle>,
-    generation: u64,
     tracks: Rc<Vec<Track>>,
 }
 
@@ -394,7 +393,6 @@ fn update_animations(entry: &mut NodeMotion, style: &ComputedStyle, now: f64) {
 fn tracks(a: &mut Animation, styled: &Styled, stylist: &Stylist, root_font: f32) -> Rc<Vec<Track>> {
     if let Some(r) = &a.resolved
         && Rc::ptr_eq(&r.base, &styled.style)
-        && r.generation == stylist.generation()
     {
         return r.tracks.clone();
     }
@@ -449,7 +447,6 @@ fn tracks(a: &mut Animation, styled: &Styled, stylist: &Stylist, root_font: f32)
     let tracks = Rc::new(by_prop);
     a.resolved = Some(Resolved {
         base: styled.style.clone(),
-        generation: stylist.generation(),
         tracks: tracks.clone(),
     });
     tracks
@@ -473,7 +470,7 @@ fn animated_props(
             bits |= t.prop.bit();
         }
     }
-    bits
+    bits & !styled.style.important
 }
 
 fn update_transitions(
@@ -579,7 +576,8 @@ fn evaluate(
         let local = a.hold.unwrap_or(now - a.origin);
         let (phase, sampled) = timing.sample(local);
         let tracks = tracks(a, styled, stylist, root_font);
-        if tracks.is_empty() {
+        let blocked = styled.style.important;
+        if tracks.iter().all(|t| blocked & t.prop.bit() != 0) {
             continue;
         }
         if a.hold.is_none() {
@@ -596,6 +594,9 @@ fn evaluate(
             continue;
         };
         for t in tracks.iter() {
+            if blocked & t.prop.bit() != 0 {
+                continue;
+            }
             if let Some(v) = sample_track(t, p, before, timing.easing) {
                 values.retain(|(q, _)| *q != t.prop);
                 values.push((t.prop, v));

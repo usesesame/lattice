@@ -355,6 +355,27 @@ mod tests {
         emit(&portal, APPEARANCE, "reduced-motion", Value::U32(1));
         let s = wait_for(&mut watcher, |s| s.reduced_motion);
         assert!(s.blink.enabled);
+
+        portal
+            .release_name(DESTINATION)
+            .expect("give up the portal name");
+        let next = connect(&address);
+        next.object_server();
+        next.request_name(DESTINATION).expect("own the portal name");
+        emit(
+            &portal,
+            INTERFACE_SETTINGS,
+            "cursor-blink",
+            Value::Bool(false),
+        );
+        emit(
+            &next,
+            INTERFACE_SETTINGS,
+            "cursor-blink-time",
+            Value::I32(1100),
+        );
+        let s = wait_for(&mut watcher, |s| (s.blink.period - 1.1).abs() < 1e-9);
+        assert!(s.blink.enabled, "the old owner no longer counts");
     }
 
     #[test]

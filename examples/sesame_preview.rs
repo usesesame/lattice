@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 struct Window {
     runtime: Runtime<sesame::Preview, SystemText>,
+    frame_log: bool,
 }
 
 impl App for Window {
@@ -50,7 +51,7 @@ impl App for Window {
 
     fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {
         let areas = self.runtime.draw(canvas);
-        if std::env::var_os("LATTICE_FRAME_LOG").is_some() {
+        if self.frame_log {
             let pixels: usize = areas.iter().map(|a| a.width * a.height).sum();
             let wall = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -85,6 +86,7 @@ fn main() {
     let stylist = sesame::stylist(loaded.sheet, width as f32, height as f32, dark);
     let mut window = Window {
         runtime: Runtime::new(sesame::Preview::new(dark), stylist, loaded.text),
+        frame_log: std::env::var_os("LATTICE_FRAME_LOG").is_some(),
     };
     sesame::start(&mut window.runtime);
     for w in window.runtime.warnings() {

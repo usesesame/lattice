@@ -80,7 +80,8 @@ fn assert_finite(s: &ComputedStyle) {
 const FADE: &str = ".a { background-color: rgb(0, 0, 0); transition: background-color 1s linear }
 .a.on { background-color: rgb(255, 255, 255) }
 .a.red { background-color: rgb(255, 0, 0) }
-.a.stop { transition: none }";
+.a.stop { transition: none }
+.a.zero { transition-duration: 0s }";
 
 #[test]
 fn a_transition_runs_from_the_shown_value_and_ends_exactly() {
@@ -338,6 +339,28 @@ fn a_cancelled_transition_shows_the_end_value_at_once() {
     at(&mut v, 1.3);
     assert_eq!(v.motion().transition_count(), 0);
     assert_eq!(bg(&v, n), 1.0);
+
+    let (mut v, n) = one(FADE, "a");
+    classes(&mut v, n, "a on");
+    at(&mut v, 1.0);
+    at(&mut v, 1.3);
+    classes(&mut v, n, "a on zero");
+    at(&mut v, 1.4);
+    assert_eq!(
+        v.motion().transition_count(),
+        1,
+        "a zero duration with the same end value keeps the transition"
+    );
+    assert!(near(bg(&v, n), 0.4), "{}", bg(&v, n));
+    classes(&mut v, n, "a red zero");
+    at(&mut v, 1.4);
+    assert_eq!(
+        v.motion().transition_count(),
+        0,
+        "a new end value with a zero duration cancels it"
+    );
+    let c = style(&v, n).background_color;
+    assert_eq!((c.r, c.g), (1.0, 0.0));
 }
 
 #[test]
@@ -920,6 +943,20 @@ fn off_screen_motion_asks_for_no_frames() {
     assert!(
         near(style(&v, ids[2]).opacity, 0.3),
         "at its place on the timeline"
+    );
+}
+
+#[test]
+fn off_screen_size_motion_still_asks_for_frames() {
+    let css = "@keyframes grow { from { width: 10px } to { width: 110px } }
+.far { position: fixed; left: 0; top: 1000px; height: 10px; animation: grow 1s linear infinite }";
+    let (mut v, _) = one(css, "far");
+    at(&mut v, 0.1);
+    at(&mut v, 0.2);
+    assert_eq!(
+        v.wake_time(),
+        Some(0.2),
+        "a size change can move content on screen"
     );
 }
 

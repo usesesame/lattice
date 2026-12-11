@@ -648,7 +648,7 @@ pub fn apply(
         styles: base.styles.clone(),
         warnings: base.warnings.clone(),
     };
-    let inherited = [Prop::Color, Prop::CaretColor, Prop::Visibility];
+    let inherited: Vec<Prop> = ALL.into_iter().filter(|p| p.inherited()).collect();
     for node in doc.descendants(doc.root()) {
         let Some(own) = base.styles.get(node).and_then(|s| s.clone()) else {
             continue;
@@ -664,7 +664,7 @@ pub fn apply(
         }
         let mut style = (*own.style).clone();
         if let Some(parent) = &parent {
-            for p in inherited {
+            for &p in &inherited {
                 if own.style.own & p.bit() == 0 {
                     write(&mut style, p, &read(parent, p));
                 }

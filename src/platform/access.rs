@@ -161,10 +161,21 @@ impl Access {
         if self.adapter.is_none() {
             return;
         }
-        let full = self.shared.take_full();
+        let shared = self.shared.clone();
         let title = self.title.clone();
-        self.guarded(|a| a.update_if_active(|| app.accessibility(&title, full)));
+        self.guarded(|a| {
+            a.update_if_active(tree_factory(&shared, |full| {
+                app.accessibility(&title, full)
+            }))
+        });
     }
+}
+
+fn tree_factory<'a>(
+    shared: &'a Shared,
+    build: impl FnOnce(bool) -> TreeUpdate + 'a,
+) -> impl FnOnce() -> TreeUpdate + 'a {
+    move || build(shared.take_full())
 }
 
 #[cfg(test)]
@@ -226,6 +237,24 @@ mod tests {
         let mut events = Vec::new();
         s.take(&mut events);
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn the_full_tree_flag_is_read_when_the_tree_is_built() {
+        let (_read, s) = shared();
+        let factory = tree_factory(&s, |full| TreeUpdate {
+            nodes: Vec::new(),
+            tree: full.then_some(accesskit::TreeInfo {
+                root: NodeId(0),
+                toolkit_name: None,
+                toolkit_version: None,
+            }),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        });
+        Activation(s.clone()).request_initial_tree();
+        assert!(factory().tree.is_some());
+        assert!(!s.take_full());
     }
 
     #[test]

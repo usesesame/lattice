@@ -23,7 +23,7 @@ ul, section, form, nav, main, fieldset { display: block }
 .seen { visibility: visible }
 .none { display: none }
 .pair { display: flex }
-#wrap { height: auto }
+#wrap, #key-heading, #bare-heading { height: auto }
 ";
 
 #[derive(Default)]
@@ -37,6 +37,7 @@ struct Page {
     replace: bool,
     reveal: bool,
     hide_go: bool,
+    ghost_go: bool,
 }
 
 #[derive(Clone)]
@@ -132,6 +133,27 @@ impl Page {
                     ),
                 )
                 .child(
+                    el("button")
+                        .id("wrap-echo")
+                        .attr("aria-labelledby", "wrap")
+                        .attr("aria-describedby", "wrap"),
+                )
+                .child(
+                    el("h2").id("key-heading").text("Key").child(
+                        el("input")
+                            .attr("type", "password")
+                            .attr("aria-label", "Heading key")
+                            .secret_value(&self.secret),
+                    ),
+                )
+                .child(
+                    el("h2").id("bare-heading").text("Bare").child(
+                        el("input")
+                            .attr("type", "password")
+                            .secret_value(&self.secret),
+                    ),
+                )
+                .child(
                     el("input")
                         .id("search")
                         .attr("aria-label", "Search")
@@ -148,6 +170,7 @@ impl Page {
                 el("button")
                     .id("go")
                     .attr_if("hidden", "", self.hide_go)
+                    .class_if("ghost", self.ghost_go)
                     .text("Go")
                     .on_click(clicked("go")),
             )
@@ -244,6 +267,14 @@ impl Page {
                     .child(el("p").class("seen").text("Seen inside ghost")),
             )
             .child(el("button").class("none").id("gone-button").text("Gone"))
+            .child(
+                el("button")
+                    .id("mixed")
+                    .child(el("span").attr("aria-hidden", "true").text("Icon"))
+                    .child(el("span").class("ghost").text("Ghostly"))
+                    .child(el("span").class("none").attr("aria-label", "Nothing"))
+                    .child(el("span").text("Lock")),
+            )
     }
 
     fn list(&self) -> El<Msg> {
@@ -517,6 +548,24 @@ fn a_password_never_reaches_the_tree() {
     assert_eq!(at.info("attr-pw").role, Role::PasswordInput);
     assert_eq!(at.info("attr-pw").text.as_deref(), Some("\u{2022}\u{2022}"));
     assert_eq!(at.info("inner-pw").label.as_deref(), Some("Wrapped"));
+    let wrap_echo = at.info("wrap-echo");
+    assert_eq!(wrap_echo.label.as_deref(), Some("Wrapped"));
+    assert_eq!(wrap_echo.description.as_deref(), Some("Wrapped"));
+    assert_eq!(
+        at.info("key-heading").label.as_deref(),
+        Some("Key Heading key")
+    );
+    assert_eq!(at.info("bare-heading").label.as_deref(), Some("Bare"));
+    let pw_selection = at
+        .updates
+        .iter()
+        .rev()
+        .flat_map(|u| u.nodes.iter())
+        .find(|(id, _)| id.0 == pw)
+        .and_then(|(_, n)| n.text_selection().copied())
+        .expect("selection");
+    assert_eq!(pw_selection.focus.character_index, 4);
+    assert_eq!(pw_selection.anchor.character_index, 4);
     at.rt.program.reveal = true;
     at.sync();
     let revealed = at.info("pw");
@@ -739,12 +788,19 @@ fn disabled_read_only_stale_and_unknown_requests_change_nothing() {
 
 #[test]
 fn a_target_hidden_since_the_last_update_refuses_actions() {
+    for ghost in [false, true] {
+        hidden_target_refuses_actions(ghost);
+    }
+}
+
+fn hidden_target_refuses_actions(ghost: bool) {
     let mut at = At::new(Page {
         layout: 1,
         ..Page::default()
     });
     let go = at.id_of("go");
-    at.rt.program.hide_go = true;
+    at.rt.program.hide_go = !ghost;
+    at.rt.program.ghost_go = ghost;
     at.rt.event(&Event::Key(KeyEvent {
         key: REFRESH,
         pressed: true,
@@ -814,6 +870,7 @@ fn hidden_content_is_left_out() {
     }
     let gone_button = at.id_of("gone-button");
     assert!(!at.has(gone_button));
+    assert_eq!(at.info("mixed").label.as_deref(), Some("Lock"));
 }
 
 #[test]
@@ -985,6 +1042,31 @@ fn requests_print_no_values_and_large_values_never_convert() {
             target_node: ak::NodeId(4),
             data: Some(ak::ActionData::Value("x".into())),
         })
+        .is_none()
+    );
+    let selection = ak::ActionData::SetTextSelection(ak::TextSelection {
+        anchor: ak::TextPosition {
+            node: ak::NodeId(5),
+            character_index: 0,
+        },
+        focus: ak::TextPosition {
+            node: ak::NodeId(5),
+            character_index: 1,
+        },
+    });
+    let select = |action, target_tree| ak::ActionRequest {
+        action,
+        target_tree,
+        target_node: ak::NodeId(4),
+        data: Some(selection.clone()),
+    };
+    assert!(access_request(select(ak::Action::SetTextSelection, ak::TreeId::ROOT)).is_some());
+    assert!(access_request(select(ak::Action::Click, ak::TreeId::ROOT)).is_none());
+    assert!(
+        access_request(select(
+            ak::Action::SetTextSelection,
+            ak::TreeId(ak::Uuid::from_u128(7))
+        ))
         .is_none()
     );
 }

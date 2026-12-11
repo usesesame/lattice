@@ -556,6 +556,7 @@ fn a_password_never_reaches_the_tree() {
         Some("Key Heading key")
     );
     assert_eq!(at.info("bare-heading").label.as_deref(), Some("Bare"));
+    at.key(Key::Left, None);
     let pw_selection = at
         .updates
         .iter()
@@ -564,8 +565,8 @@ fn a_password_never_reaches_the_tree() {
         .find(|(id, _)| id.0 == pw)
         .and_then(|(_, n)| n.text_selection().copied())
         .expect("selection");
-    assert_eq!(pw_selection.focus.character_index, 4);
-    assert_eq!(pw_selection.anchor.character_index, 4);
+    assert_eq!(pw_selection.focus.character_index, 3);
+    assert_eq!(pw_selection.anchor.character_index, 3);
     at.rt.program.reveal = true;
     at.sync();
     let revealed = at.info("pw");

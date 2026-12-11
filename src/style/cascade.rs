@@ -136,6 +136,35 @@ struct Candidate<'a> {
     decl: &'a Declaration,
 }
 
+fn invalid_transform(name: &str, value: &[Tok]) -> bool {
+    fn invalid(tokens: &[Tok]) -> bool {
+        tokens.iter().any(|t| match t {
+            Tok::Ident(s) => super::value::math_constant(s).is_some_and(|n| !n.is_finite()),
+            Tok::Func(name, args) => {
+                matches!(
+                    name.as_str(),
+                    "matrix3d"
+                        | "translate3d"
+                        | "translatez"
+                        | "scale3d"
+                        | "scalez"
+                        | "rotate3d"
+                        | "rotatex"
+                        | "rotatey"
+                        | "rotatez"
+                        | "perspective"
+                ) || invalid(args)
+            }
+            Tok::Paren(args) => invalid(args),
+            _ => false,
+        })
+    }
+    matches!(
+        name,
+        "translate" | "rotate" | "scale" | "transform-style" | "transform-box" | "perspective"
+    ) || (matches!(name, "transform" | "transform-origin") && invalid(value))
+}
+
 impl Stylist {
     pub fn new(env: MediaEnv) -> Stylist {
         let mut stylist = Stylist {
@@ -149,6 +178,19 @@ impl Stylist {
     }
 
     pub fn add_stylesheet(&mut self, sheet: Stylesheet) {
+        let mut sheet = sheet;
+        for frame in sheet.keyframes.iter_mut().flat_map(|k| &mut k.frames) {
+            frame.declarations.retain(|d| {
+                if invalid_transform(&d.name, &d.value) {
+                    sheet
+                        .warnings
+                        .push(format!("unsupported keyframe declaration for {}", d.name));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         self.index.add(self.sheets.len(), &sheet);
         self.sheets.push(sheet);
         self.generation += 1;
@@ -196,6 +238,9 @@ impl Stylist {
                 let Some(value) = value else {
                     continue;
                 };
+                if invalid_transform(&decl.name, &value) {
+                    continue;
+                }
                 if decl.name == "animation-timing-function" {
                     if let Some(e) = crate::motion::timing::Easing::parse(&value) {
                         easing = Some(e);
@@ -566,6 +611,10 @@ impl Stylist {
                         }
                     }
                 }
+                continue;
+            }
+            if value.as_ref().is_some_and(|v| invalid_transform(&name, v)) {
+                warnings.insert(format!("unsupported declaration for {name}"));
                 continue;
             }
             let keyword = value.as_ref().and_then(|v| match words(v).as_slice() {
@@ -1034,7 +1083,7 @@ mod tests {
         });
         assert!(r.warnings.contains("unsupported property frobnicate"));
         assert!(
-            r.warnings
+            !r.warnings
                 .contains("transform is parsed but not rendered yet")
         );
     }

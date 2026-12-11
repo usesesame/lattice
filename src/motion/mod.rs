@@ -294,6 +294,26 @@ fn shown(style: &ComputedStyle, prop: Prop) -> Value {
 }
 
 impl Engine {
+    pub(crate) fn transform_targets(
+        &self,
+        handle: NodeRef,
+    ) -> impl Iterator<Item = &crate::transform::Transform> {
+        self.nodes.get(&handle).into_iter().flat_map(|entry| {
+            let transitions = entry.transitions.iter().map(|t| &t.to);
+            let frames = entry
+                .animations
+                .iter()
+                .filter_map(|a| a.resolved.as_ref())
+                .flat_map(|r| r.tracks.iter())
+                .filter(|t| t.prop == Prop::Transform)
+                .flat_map(|t| t.frames.iter().map(|f| &f.value));
+            transitions.chain(frames).filter_map(|v| match v {
+                Value::Transform(t) => Some(t),
+                _ => None,
+            })
+        })
+    }
+
     pub fn transition_count(&self) -> usize {
         self.nodes.values().map(|n| n.transitions.len()).sum()
     }

@@ -765,10 +765,10 @@ fn a_clip_inside_a_changed_layer_damages_only_what_the_layer_paints() {
     assert_eq!(
         areas,
         vec![PixelRect {
-            x: 38,
-            y: 48,
-            width: 34,
-            height: 24
+            x: 40,
+            y: 50,
+            width: 30,
+            height: 20
         }]
     );
 

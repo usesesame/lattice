@@ -18,6 +18,7 @@ impl<F: FnMut(usize, Size<Option<f32>>, Size<AvailableSpace>) -> Size<f32>> Meas
 
 pub struct Node {
     pub style: Style,
+    pub transformed: bool,
     pub children: Vec<NodeId>,
     pub leaf: Option<usize>,
     pub hoisted: Vec<NodeId>,
@@ -57,6 +58,7 @@ impl Nodes {
     pub fn push(&mut self, style: Style, children: Vec<NodeId>, leaf: Option<usize>) -> NodeId {
         self.nodes.push(Node {
             style,
+            transformed: false,
             children,
             leaf,
             hoisted: Vec::new(),
@@ -198,13 +200,13 @@ impl<M: Measure> TraverseTree for Tree<M> {}
 
 impl<M: Measure> LayoutPartialTree for Tree<M> {
     type CoreContainerStyle<'a>
-        = &'a Style
+        = &'a Node
     where
         Self: 'a;
     type CustomIdent = String;
 
     fn get_core_container_style(&self, id: NodeId) -> Self::CoreContainerStyle<'_> {
-        &self.node(id).style
+        self.node(id)
     }
 
     fn resolve_calc_value(&self, val: CalcHandle, basis: f32) -> f32 {
@@ -347,5 +349,73 @@ impl<M: Measure> RoundTree for Tree<M> {
 
     fn get_hoisted_child_id(&self, id: NodeId, index: usize) -> NodeId {
         self.node(id).hoisted[index]
+    }
+}
+use taffy::geometry::{Point, Rect};
+use taffy::style::{
+    BoxGenerationMode, BoxSizing, Contain, ContainingBlockClaims, CoreStyle, Dimension, Direction,
+    LengthPercentage, LengthPercentageAuto, Overflow, Position,
+};
+impl CoreStyle for &Node {
+    type CustomIdent = String;
+    fn is_containing_block(&self) -> ContainingBlockClaims {
+        ContainingBlockClaims {
+            absolute: self.transformed || self.style.position.is_positioned(),
+            fixed: self.transformed,
+        }
+    }
+    fn box_generation_mode(&self) -> BoxGenerationMode {
+        self.style.box_generation_mode()
+    }
+    fn is_block(&self) -> bool {
+        self.style.is_block()
+    }
+    fn is_compressible_replaced(&self) -> bool {
+        self.style.is_compressible_replaced()
+    }
+    fn is_replaced(&self) -> bool {
+        self.style.is_replaced()
+    }
+    fn box_sizing(&self) -> BoxSizing {
+        self.style.box_sizing()
+    }
+    fn direction(&self) -> Direction {
+        self.style.direction()
+    }
+    fn overflow(&self) -> Point<Overflow> {
+        self.style.overflow()
+    }
+    fn scrollbar_width(&self) -> f32 {
+        self.style.scrollbar_width()
+    }
+    fn position(&self) -> Position {
+        self.style.position()
+    }
+    fn inset(&self) -> Rect<LengthPercentageAuto> {
+        self.style.inset()
+    }
+    fn size(&self) -> Size<Dimension> {
+        self.style.size()
+    }
+    fn min_size(&self) -> Size<LengthPercentageAuto> {
+        self.style.min_size()
+    }
+    fn max_size(&self) -> Size<LengthPercentageAuto> {
+        self.style.max_size()
+    }
+    fn aspect_ratio(&self) -> Option<f32> {
+        self.style.aspect_ratio()
+    }
+    fn margin(&self) -> Rect<LengthPercentageAuto> {
+        self.style.margin()
+    }
+    fn padding(&self) -> Rect<LengthPercentage> {
+        self.style.padding()
+    }
+    fn border(&self) -> Rect<LengthPercentage> {
+        self.style.border()
+    }
+    fn contain(&self) -> Contain {
+        self.style.contain()
     }
 }

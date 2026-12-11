@@ -41,6 +41,7 @@ pub struct GradientStop {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
+    SetTransform(crate::transform::Matrix),
     Fill {
         rect: Rect,
         radii: Radii,
@@ -133,6 +134,7 @@ pub struct DisplayList {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClipShape {
+    pub matrix: crate::transform::Matrix,
     pub rect: Rect,
     pub radii: Radii,
 }
@@ -141,6 +143,7 @@ pub type Clips = Rc<[ClipShape]>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hit {
+    pub matrix: crate::transform::Matrix,
     pub node: NodeId,
     pub rect: Rect,
     pub radii: Radii,
@@ -156,8 +159,15 @@ impl DisplayList {
             .iter()
             .rev()
             .find(|h| {
-                inside_rounded(h.rect, h.radii, x, y)
-                    && h.clip.iter().all(|c| inside_rounded(c.rect, c.radii, x, y))
+                h.matrix.inverse().is_some_and(|m| {
+                    let (x, y) = m.point(x, y);
+                    inside_rounded(h.rect, h.radii, x, y)
+                }) && h.clip.iter().all(|c| {
+                    c.matrix.inverse().is_some_and(|m| {
+                        let (x, y) = m.point(x, y);
+                        inside_rounded(c.rect, c.radii, x, y)
+                    })
+                })
             })
             .map(|h| h.node)
     }
@@ -363,6 +373,7 @@ struct Painter<'a> {
     fields: &'a HashMap<NodeId, FieldPaint>,
     field_scrolls: Vec<(NodeId, f32)>,
     out: DisplayList,
+    matrix: crate::transform::Matrix,
     clips: Vec<ClipShape>,
     clip_snapshot: Option<Clips>,
 }
@@ -400,11 +411,11 @@ fn hides(o: Overflow) -> bool {
     matches!(o, Overflow::Hidden | Overflow::Scroll)
 }
 
-fn overflow_clip(b: &LayoutBox, s: &ComputedStyle, root: NodeId) -> Option<ClipShape> {
+fn overflow_clip(b: &LayoutBox, s: &ComputedStyle, layout: &LayoutResult) -> Option<ClipShape> {
     let (x, y) = (s.layout.overflow.x, s.layout.overflow.y);
     let clip_x = x != Overflow::Visible || hides(y);
     let clip_y = y != Overflow::Visible || hides(x);
-    if b.node == root || !(clip_x || clip_y) {
+    if b.node == layout.root || !(clip_x || clip_y) {
         return None;
     }
     let mut rect = b.padding_box();
@@ -422,7 +433,11 @@ fn overflow_clip(b: &LayoutBox, s: &ComputedStyle, root: NodeId) -> Option<ClipS
     } else {
         Radii::default()
     };
-    Some(ClipShape { rect, radii })
+    Some(ClipShape {
+        rect,
+        radii,
+        matrix: layout.matrix(b.node),
+    })
 }
 
 fn with_clip(clips: &Clips, own: Option<ClipShape>) -> Clips {
@@ -444,6 +459,7 @@ impl<'a> Painter<'a> {
                 }
             };
             self.out.hits.push(Hit {
+                matrix: self.matrix,
                 node,
                 rect: b.border_box,
                 radii: resolve_radii(&s.radii, b.border_box),
@@ -465,10 +481,16 @@ impl<'a> Painter<'a> {
     }
 
     fn push_clip(&mut self, shape: ClipShape) {
+        if shape.matrix != self.matrix {
+            self.out.items.push(Item::SetTransform(shape.matrix));
+        }
         self.out.items.push(Item::PushClip {
             rect: shape.rect,
             radii: shape.radii,
         });
+        if shape.matrix != self.matrix {
+            self.out.items.push(Item::SetTransform(self.matrix));
+        }
         self.clips.push(shape);
         self.clip_snapshot = None;
     }
@@ -493,6 +515,25 @@ impl<'a> Painter<'a> {
         self.clip_snapshot = None;
     }
 
+    fn fixed_clips(&self, mut n: NodeId) -> Clips {
+        let mut chain = Vec::new();
+        loop {
+            if let (Some(b), Some(s)) = (self.layout.get(n), self.styles.style(n))
+                && let Some(c) = overflow_clip(b, s, self.layout)
+            {
+                chain.push(c);
+            }
+            if self.layout.pinned(self.styles, n) {
+                break;
+            }
+            let Some(p) = self.layout.containing_block(n) else {
+                break;
+            };
+            n = p;
+        }
+        chain.reverse();
+        chain.into()
+    }
     fn collect(&self, node: NodeId, content: &Clips, abs: &Clips, out: &mut Vec<Deferred>) {
         let (Some(b), Some(parent)) = (self.layout.get(node), self.styles.style(node)) else {
             return;
@@ -506,16 +547,20 @@ impl<'a> Painter<'a> {
             }
             let clips = match cs.layout.position {
                 Position::Absolute => abs.clone(),
-                Position::Fixed => Clips::from([]),
+                Position::Fixed => self
+                    .layout
+                    .containing_block(child)
+                    .filter(|p| self.layout.transformed[*p])
+                    .map_or_else(|| Clips::from([]), |p| self.fixed_clips(p)),
                 _ => content.clone(),
             };
-            let inner = with_clip(&clips, overflow_clip(cb, cs, self.layout.root));
-            let inner_abs = if is_positioned(cs) {
+            let inner = with_clip(&clips, overflow_clip(cb, cs, self.layout));
+            let inner_abs = if self.layout.transformed[child] || is_positioned(cs) {
                 inner.clone()
             } else {
                 abs.clone()
             };
-            let context = makes_context(cs, parent);
+            let context = self.layout.transformed[child] || makes_context(cs, parent);
             if context || is_positioned(cs) {
                 out.push(Deferred {
                     z: if context {
@@ -738,6 +783,7 @@ impl<'a> Painter<'a> {
         let (top, line) = field_line(content, s);
         let left = content.x - scroll;
         self.push_clip(ClipShape {
+            matrix: self.matrix,
             rect: content,
             radii: Radii::default(),
         });
@@ -828,6 +874,11 @@ impl<'a> Painter<'a> {
         let (Some(b), Some(s)) = (self.layout.get(node), self.styles.style(node)) else {
             return;
         };
+        let previous = self.matrix;
+        self.matrix = self.layout.matrix(node);
+        if self.matrix != previous {
+            self.out.items.push(Item::SetTransform(self.matrix));
+        }
         let layer = s.opacity < 1.0;
         if layer {
             self.out.items.push(Item::PushLayer { opacity: s.opacity });
@@ -838,8 +889,12 @@ impl<'a> Painter<'a> {
             }
             p.record_hit(node, b, s);
         });
-        let inner = with_clip(&clips, overflow_clip(b, s, self.layout.root));
-        let inner_abs = if is_positioned(s) { inner.clone() } else { abs };
+        let inner = with_clip(&clips, overflow_clip(b, s, self.layout));
+        let inner_abs = if self.layout.transformed[node] || is_positioned(s) {
+            inner.clone()
+        } else {
+            abs
+        };
         let mut deferred = Vec::new();
         self.collect(node, &inner, &inner_abs, &mut deferred);
         deferred.sort_by_key(|d| (d.z, d.order));
@@ -857,6 +912,10 @@ impl<'a> Painter<'a> {
         }
         if layer {
             self.out.items.push(Item::PopLayer);
+        }
+        if self.matrix != previous {
+            self.out.items.push(Item::SetTransform(previous));
+            self.matrix = previous;
         }
     }
 
@@ -899,7 +958,7 @@ impl<'a> Painter<'a> {
 
     fn paint_items(&mut self, b: &LayoutBox, s: &ComputedStyle) {
         self.paint_field(b, s);
-        let own = overflow_clip(b, s, self.layout.root);
+        let own = overflow_clip(b, s, self.layout);
         if let Some(c) = own {
             self.push_clip(c);
         }
@@ -909,7 +968,7 @@ impl<'a> Painter<'a> {
                 self.record_text_hit(b.node, cb, cs);
                 continue;
             }
-            if makes_context(cs, s) || is_positioned(cs) {
+            if self.layout.transformed[cb.node] || makes_context(cs, s) || is_positioned(cs) {
                 continue;
             }
             if cs.visible {
@@ -927,12 +986,16 @@ impl<'a> Painter<'a> {
     }
 
     fn flow_backgrounds(&mut self, b: &LayoutBox, s: &ComputedStyle) {
-        let own = overflow_clip(b, s, self.layout.root);
+        let own = overflow_clip(b, s, self.layout);
         if let Some(c) = own {
             self.push_clip(c);
         }
         for (cb, cs) in self.children(b) {
-            if cb.text.is_some() || makes_context(cs, s) || is_positioned(cs) {
+            if cb.text.is_some()
+                || self.layout.transformed[cb.node]
+                || makes_context(cs, s)
+                || is_positioned(cs)
+            {
                 continue;
             }
             if cs.visible {
@@ -950,7 +1013,7 @@ impl<'a> Painter<'a> {
 
     fn flow_content(&mut self, b: &LayoutBox, s: &ComputedStyle) {
         self.paint_field(b, s);
-        let own = overflow_clip(b, s, self.layout.root);
+        let own = overflow_clip(b, s, self.layout);
         if let Some(c) = own {
             self.push_clip(c);
         }
@@ -960,7 +1023,7 @@ impl<'a> Painter<'a> {
                 self.record_text_hit(b.node, cb, cs);
                 continue;
             }
-            if makes_context(cs, s) || is_positioned(cs) {
+            if self.layout.transformed[cb.node] || makes_context(cs, s) || is_positioned(cs) {
                 continue;
             }
             if lays_out_items(cs) {
@@ -999,6 +1062,7 @@ pub fn paint_with_fields(
         fields,
         field_scrolls: Vec::new(),
         out: DisplayList::default(),
+        matrix: crate::transform::Matrix::ID,
         clips: Vec::new(),
         clip_snapshot: None,
     };

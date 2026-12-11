@@ -119,12 +119,44 @@ pub struct LayoutResult {
     pub(crate) containing: Vec<Option<NodeId>>,
     pub(crate) order: Vec<NodeId>,
     pub(crate) shift: Vec<(f32, f32)>,
+    pub(crate) transformed: Vec<bool>,
+    pub(crate) world: Vec<crate::transform::Matrix>,
     pub scrollers: Vec<crate::scroll::Scroller>,
 }
 
 pub const MAX_BOX_DEPTH: usize = 128;
 
 impl LayoutResult {
+    pub fn matrix(&self, node: NodeId) -> crate::transform::Matrix {
+        self.world
+            .get(node)
+            .copied()
+            .unwrap_or(crate::transform::Matrix::ID)
+    }
+    pub(crate) fn pinned(&self, styles: &StyleResult, node: NodeId) -> bool {
+        styles
+            .style(node)
+            .is_some_and(|s| s.layout.position == taffy::Position::Fixed)
+            && !self
+                .containing_block(node)
+                .is_some_and(|p| self.transformed[p])
+    }
+    pub(crate) fn update_matrices(&mut self, styles: &StyleResult) {
+        for &node in &self.order {
+            let parent =
+                self.containing[node].map_or(crate::transform::Matrix::ID, |n| self.world[n]);
+            self.world[node] = if self.transformed[node] {
+                let s = styles.style(node).unwrap();
+                parent.compose(
+                    s.transform
+                        .at(self.get(node).unwrap().border_box, s.transform_origin),
+                )
+            } else {
+                parent
+            };
+        }
+    }
+
     pub fn get(&self, node: NodeId) -> Option<&LayoutBox> {
         self.boxes.get(node).and_then(|b| b.as_ref())
     }
@@ -352,6 +384,31 @@ pub fn layout(
             }
         },
     );
+    let mut transformed = vec![false; doc.len()];
+    let mut item = vec![false; doc.len()];
+    for (n, kids) in children.iter().enumerate() {
+        if styles.style(n).is_some_and(|s| {
+            matches!(
+                s.layout.display,
+                taffy::Display::Flex | taffy::Display::Grid
+            )
+        }) {
+            for &k in kids {
+                item[k] = true;
+            }
+        }
+    }
+    for (i, &n) in dom_of.iter().enumerate() {
+        if let Some(s) = styles.style(n) {
+            transformed[n] = s.transform.active()
+                && (n == doc.root()
+                    || item[n]
+                    || fields[n]
+                    || s.layout.position.is_out_of_flow()
+                    || s.display != crate::style::computed::BoxDisplay::Inline);
+            tree.nodes[i].transformed = transformed[n];
+        }
+    }
     tree.compute(
         root,
         Size {
@@ -368,6 +425,8 @@ pub fn layout(
         order: Vec::new(),
         shift: vec![(0.0, 0.0); doc.len()],
         scrollers: Vec::new(),
+        transformed,
+        world: vec![crate::transform::Matrix::ID; doc.len()],
     };
     if too_deep > 0 {
         result.warnings.push(format!(
@@ -410,6 +469,7 @@ pub fn layout(
             stack.push((c, x, y, Some(node)));
         }
     }
+    result.update_matrices(styles);
     Ok(result)
 }
 

@@ -261,7 +261,7 @@ impl<M: TextMeasure> View<M> {
                 .iter()
                 .map(|sh| sh.x.abs().max(sh.y.abs()) + 2.0 * sh.blur.max(0.0) + sh.spread.abs())
                 .fold(0.0f32, f32::max);
-            let grow = 4.0 + s.outline_width.max(0.0) + s.outline_offset.abs() + shadow;
+            let grow = s.outline_width.max(0.0) + s.outline_offset.abs() + shadow;
             let grow = if grow.is_finite() { grow } else { f32::MAX };
             let r = b.border_box;
             let r = Rect {
@@ -270,14 +270,49 @@ impl<M: TextMeasure> View<M> {
                 width: r.width + 2.0 * grow,
                 height: r.height + 2.0 * grow,
             };
+            let m = frame.layout.matrix(d);
+            let mut r = if grow == 0. {
+                m.rounded_bounds(r, crate::paint::resolve_radii(&s.radii, r))
+            } else {
+                m.bounds(r)
+            };
+            if d == node
+                && frame.layout.transformed[d]
+                && let Some(h) = self.doc.handle(d)
+            {
+                let parent = frame
+                    .layout
+                    .containing_block(d)
+                    .map_or(crate::transform::Matrix::ID, |p| frame.layout.matrix(p));
+                for target in self.motion.transform_targets(h) {
+                    let t = parent.compose(target.at(b.border_box, s.transform_origin));
+                    let end = t.rounded_bounds(
+                        b.border_box,
+                        crate::paint::resolve_radii(&s.radii, b.border_box),
+                    );
+                    r = crate::damage::union(r, end);
+                }
+            }
             if !overlaps(r, view) {
                 continue;
             }
-            let hidden = self
-                .containers(Some(d))
-                .into_iter()
-                .skip(1)
-                .any(|n| self.scroller(n).is_some_and(|sc| !overlaps(r, sc.port)));
+            let hidden = self.containers(Some(d)).into_iter().skip(1).any(|n| {
+                let Some(b) = frame.layout.get(n) else {
+                    return false;
+                };
+                let Some(s) = frame.styles.style(n) else {
+                    return false;
+                };
+                if n == frame.layout.root {
+                    return false;
+                }
+                let port = frame.layout.matrix(n).bounds(b.padding_box());
+                let clipped = |o| o != taffy::Overflow::Visible;
+                (clipped(s.layout.overflow.x)
+                    && (r.x >= port.x + port.width || r.x + r.width <= port.x))
+                    || (clipped(s.layout.overflow.y)
+                        && (r.y >= port.y + port.height || r.y + r.height <= port.y))
+            });
             if !hidden {
                 return true;
             }
@@ -515,8 +550,7 @@ impl<M: TextMeasure> View<M> {
     fn fixed(&self, node: NodeId) -> bool {
         self.frame
             .as_ref()
-            .and_then(|f| f.styles.style(node))
-            .is_some_and(|s| s.layout.position == taffy::Position::Fixed)
+            .is_some_and(|f| f.layout.pinned(&f.styles, node))
     }
 
     fn scroll_chain(&mut self, start: Option<NodeId>, dx: f32, dy: f32) -> bool {
@@ -547,7 +581,17 @@ impl<M: TextMeasure> View<M> {
         let chain = self.containers(Some(node));
         let pinned = chain.iter().position(|n| self.fixed(*n));
         let reach = pinned.map_or(chain.len(), |i| i + 1);
-        for &n in chain.iter().take(reach).skip(1) {
+        for pair in chain[..reach].windows(2) {
+            let (child, n) = (pair[0], pair[1]);
+            if let Some(frame) = &self.frame
+                && frame.layout.transformed[child]
+                && let (Some(b), Some(s)) = (frame.layout.get(child), frame.styles.style(child))
+            {
+                rect = s
+                    .transform
+                    .at(b.border_box, s.transform_origin)
+                    .bounds(rect);
+            }
             let Some(sc) = self.scroller(n).copied() else {
                 continue;
             };
@@ -653,6 +697,10 @@ impl<M: TextMeasure> View<M> {
             else {
                 continue;
             };
+            let Some(inv) = frame.layout.matrix(sc.node).inverse() else {
+                continue;
+            };
+            let (x, y) = inv.point(x, y);
             if !on_top(sc.node) {
                 continue;
             }
@@ -692,6 +740,14 @@ impl<M: TextMeasure> View<M> {
         else {
             return false;
         };
+        let Some(inv) = self
+            .frame
+            .as_ref()
+            .and_then(|f| f.layout.matrix(node).inverse())
+        else {
+            return false;
+        };
+        let (x, y) = inv.point(x, y);
         let at = if vertical { y } else { x } - grab;
         let Some(v) = sc.offset_for_thumb(vertical, width, at) else {
             return false;
@@ -1277,6 +1333,11 @@ impl<M: TextMeasure> View<M> {
             .handle(node)
             .and_then(|h| self.fields.get(&h))
             .map_or(0.0, |f| f.scroll);
+        let (x, _) = frame
+            .layout
+            .matrix(node)
+            .inverse()?
+            .point(x, self.pointer.map_or(0., |p| p.1));
         let local = x - b.content_box().x + scroll;
         let local = if local.is_nan() { 0.0 } else { local };
         let best = xs
@@ -1392,7 +1453,13 @@ impl<M: TextMeasure> View<M> {
         let scroll =
             crate::paint::field_scroll(f.scroll, paint.caret.map(|_| x_of(0)), full, content.width);
         let (top, line) = crate::paint::field_line(content, style);
-        CursorRect::around(content.x - scroll + x_of(1), top, 1.0, line)
+        let r = frame.layout.matrix(node).bounds(Rect {
+            x: content.x - scroll + x_of(1),
+            y: top,
+            width: 1.,
+            height: line,
+        });
+        CursorRect::around(r.x, r.y, r.width, r.height)
     }
 
     fn ime_event(&mut self, event: &ImeEvent, actions: &mut Vec<Action>) -> bool {

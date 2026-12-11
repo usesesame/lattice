@@ -3,6 +3,7 @@ use crate::layout::Rect;
 use crate::paint::{DisplayList, GradientStop, Item, Radii};
 use crate::style::value::Rgba;
 use crate::text::GlyphRun;
+use crate::transform::Matrix;
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 struct Px([f32; 4]);
@@ -11,6 +12,7 @@ pub struct Canvas {
     pub width: usize,
     pub height: usize,
     pub scale: f32,
+    pub(crate) matrix: Matrix,
     data: Vec<Px>,
     layers: Vec<Layer>,
     clips: Vec<Clip>,
@@ -109,6 +111,38 @@ impl Shape {
         (0.5 - self.sdf(px, py)).clamp(0.0, 1.0)
     }
 
+    fn transformed_coverage(self, x: f32, y: f32, inv: Option<Matrix>) -> f32 {
+        let Some(inv) = inv else { return 0. };
+        if inv == Matrix::ID {
+            return self.coverage(x, y);
+        }
+        if self.w <= 0. || self.h <= 0. {
+            return 0.;
+        }
+        let [a, b, c, d, ..] = inv.0.map(|v| v as f32);
+        if b == 0. && c == 0. && self.r == [0.; 4] {
+            let span = |pos: f32, start: f32, len: f32, step: f32| {
+                let half = 0.5 * step.abs();
+                ((pos + half).min(start + len) - (pos - half).max(start)).max(0.) / step.abs()
+            };
+            return span(x, self.x, self.w, a) * span(y, self.y, self.h, d);
+        }
+        let reach = 0.5 * (a.abs() + b.abs() + c.abs() + d.abs());
+        let dist = self.sdf(x, y);
+        if dist.abs() > reach {
+            return if dist < 0. { 1. } else { 0. };
+        }
+        let mut inside = 0;
+        for i in 0..4 {
+            for j in 0..4 {
+                let u = (i as f32 - 1.5) * 0.25;
+                let v = (j as f32 - 1.5) * 0.25;
+                inside += u32::from(self.sdf(x + a * u + c * v, y + b * u + d * v) <= 0.);
+            }
+        }
+        inside as f32 / 16.
+    }
+
     fn solid(&self) -> Area {
         let m = self.r.iter().fold(0.0f32, |a, b| a.max(*b)) + 0.5;
         Area {
@@ -164,6 +198,7 @@ impl Canvas {
             width,
             height,
             scale,
+            matrix: Matrix::ID,
             data: vec![premul(background, 1.0); width * height],
             layers: Vec::new(),
             clips: Vec::new(),
@@ -191,7 +226,7 @@ impl Canvas {
 
     pub fn to_pixels(&self, r: Rect) -> Option<PixelRect> {
         let s = self.scale;
-        let pad = 2.0;
+        let pad = 0.0;
         if ![r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite()) {
             return Some(self.full());
         }
@@ -290,6 +325,30 @@ impl Canvas {
         hole: Option<Area>,
         mut f: impl FnMut(f32, f32) -> Option<Px>,
     ) {
+        if self.matrix == Matrix::ID {
+            return self.pixels(bounds, hole, f);
+        }
+        let m = self.matrix.device(self.scale);
+        let Some(inv) = m.inverse() else { return };
+        let (x, y, right, bottom) = bounds;
+        let r = m.bounds(Rect {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        });
+        self.pixels((r.x, r.y, r.x + r.width, r.y + r.height), None, |x, y| {
+            let (x, y) = inv.point(x, y);
+            f(x, y)
+        });
+    }
+
+    fn pixels(
+        &mut self,
+        bounds: (f32, f32, f32, f32),
+        hole: Option<Area>,
+        mut f: impl FnMut(f32, f32) -> Option<Px>,
+    ) {
         let (x0, y0, x1, y1) = self.pixel_range(bounds);
         let masked = self.clips.last().is_some_and(|c| c.mask.is_some());
         for y in y0..y1 {
@@ -336,21 +395,26 @@ impl Canvas {
         }
         self.clips.clear();
         self.clip_floor = 0;
+        self.matrix = Matrix::ID;
     }
 
     fn draw_item(&mut self, item: &Item) {
         let s = self.scale;
+        let m = self.matrix.device(s);
+        let inv = m.inverse();
+        let coverage = |shape: Shape, x: f32, y: f32| shape.transformed_coverage(x, y, inv);
         match item {
+            Item::SetTransform(m) => self.matrix = *m,
             Item::Fill { rect, radii, color } => {
                 let shape = Shape::new(*rect, *radii, s);
                 let solid = shape.solid();
                 let full = premul(*color, 1.0);
                 let color = *color;
                 self.for_each(shape.bounds(1.0), None, |x, y| {
-                    if solid.contains(x, y) {
+                    if m == Matrix::ID && solid.contains(x, y) {
                         return Some(full);
                     }
-                    let c = shape.coverage(x, y);
+                    let c = coverage(shape, x, y);
                     (c > 0.0).then(|| premul(color, c))
                 });
             }
@@ -368,10 +432,10 @@ impl Canvas {
                 let stops = stops.clone();
                 let solid = shape.solid();
                 self.for_each(shape.bounds(1.0), None, |x, y| {
-                    let c = if solid.contains(x, y) {
+                    let c = if m == Matrix::ID && solid.contains(x, y) {
                         1.0
                     } else {
-                        shape.coverage(x, y)
+                        coverage(shape, x, y)
                     };
                     if c <= 0.0 {
                         return None;
@@ -404,7 +468,7 @@ impl Canvas {
                 let uniform = colors.iter().all(|c| *c == colors[0]);
                 let hole = (inner.w > 0.0 && inner.h > 0.0).then(|| inner.solid());
                 self.for_each(outer.bounds(1.0), hole, |x, y| {
-                    let ring = outer.coverage(x, y) * (1.0 - inner.coverage(x, y));
+                    let ring = coverage(outer, x, y) * (1.0 - coverage(inner, x, y));
                     if ring <= 0.0 {
                         return None;
                     }
@@ -444,7 +508,7 @@ impl Canvas {
                     if shape.w <= 0.0 || shape.h <= 0.0 {
                         0.0
                     } else if sigma < 0.01 {
-                        shape.coverage(x, y)
+                        coverage(shape, x, y)
                     } else {
                         0.5 * (1.0 - erf(shape.sdf(x, y) / (sigma * std::f32::consts::SQRT_2)))
                     }
@@ -457,9 +521,9 @@ impl Canvas {
                 let hole = (!inset && clip.w > 0.0 && clip.h > 0.0).then(|| clip.solid());
                 self.for_each(bounds, hole, |x, y| {
                     let c = if inset {
-                        (1.0 - soft(x, y)) * clip.coverage(x, y)
+                        (1.0 - soft(x, y)) * coverage(clip, x, y)
                     } else {
-                        soft(x, y) * (1.0 - clip.coverage(x, y))
+                        soft(x, y) * (1.0 - coverage(clip, x, y))
                     };
                     (c > 0.001).then(|| premul(color, c))
                 });
@@ -472,19 +536,34 @@ impl Canvas {
             }
             Item::PushClip { rect, radii } => {
                 let shape = Shape::new(*rect, *radii, s);
-                let (x0, y0, x1, y1) = self.pixel_range(shape.bounds(0.0));
-                let parent_masked = self.clips.last().is_some_and(|c| c.mask.is_some());
-                let mask = (parent_masked || !shape.is_pixel_aligned_rect()).then(|| {
-                    let mut m = Vec::with_capacity((x1 - x0) * (y1 - y0));
-                    for y in y0..y1 {
-                        for x in x0..x1 {
-                            m.push(
-                                self.clip_at(x, y) * shape.coverage(x as f32 + 0.5, y as f32 + 0.5),
-                            );
-                        }
-                    }
-                    m
+                let r = m.bounds(Rect {
+                    x: shape.x,
+                    y: shape.y,
+                    width: shape.w,
+                    height: shape.h,
                 });
+                let (x0, y0, x1, y1) = if inv.is_some() {
+                    self.pixel_range((r.x, r.y, r.x + r.width, r.y + r.height))
+                } else {
+                    (0, 0, 0, 0)
+                };
+                let parent_masked = self.clips.last().is_some_and(|c| c.mask.is_some());
+                let mask = (parent_masked || m != Matrix::ID || !shape.is_pixel_aligned_rect())
+                    .then(|| {
+                        let mut m = Vec::with_capacity((x1 - x0) * (y1 - y0));
+                        for y in y0..y1 {
+                            for x in x0..x1 {
+                                m.push(
+                                    self.clip_at(x, y)
+                                        * inv.map_or(0., |i| {
+                                            let (px, py) = i.point(x as f32 + 0.5, y as f32 + 0.5);
+                                            coverage(shape, px, py)
+                                        }),
+                                );
+                            }
+                        }
+                        m
+                    });
                 self.clips.push(Clip {
                     x0,
                     y0,
@@ -582,6 +661,22 @@ impl Canvas {
         if !gx.is_finite() || !gy.is_finite() || gx.abs() > 1.0e7 || gy.abs() > 1.0e7 {
             return None;
         }
+        if self.matrix != Matrix::ID {
+            let mut m = self.matrix.device(s);
+            m.inverse()?;
+            let (x, y) = m.point(gx, gy);
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            m.0[4] = (x - x.floor()) as f64;
+            m.0[5] = (y - y.floor()) as f64;
+            let mask = crate::glyph::transformed(run, g.id, run.size * s, m)?;
+            return Some((
+                x.floor() + mask.left as f32,
+                y.floor() + mask.top as f32,
+                mask,
+            ));
+        }
         let base_x = gx.floor();
         let step = ((gx - base_x) * SUBPIXEL_STEPS)
             .floor()
@@ -597,7 +692,7 @@ impl Canvas {
                 continue;
             };
             let bounds = (x0, y0, x0 + mask.width as f32, y0 + mask.height as f32);
-            self.for_each(bounds, None, |px, py| {
+            self.pixels(bounds, None, |px, py| {
                 let ix = (px - x0).floor();
                 let iy = (py - y0).floor();
                 if ix < 0.0 || iy < 0.0 {

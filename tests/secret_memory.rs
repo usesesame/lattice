@@ -239,7 +239,7 @@ impl Driver {
 
 const PLAIN: &str = "input { display: block; width: 200px; height: 20px; font-size: 16px }";
 
-const MOTION: &str = "@keyframes pulse { from { opacity: 0.3; border-color: rgb(0, 0, 0) } to { opacity: 1; border-color: rgb(200, 0, 0) } }
+const MOTION: &str = "form {transform:translateX(4px)} @keyframes pulse { from { transform:rotate(2deg);opacity: 0.3; border-color: rgb(0, 0, 0) } to { transform:rotate(-2deg) scale(.95);opacity: 1; border-color: rgb(200, 0, 0) } }
 input { display: block; width: 200px; height: 20px; font-size: 16px; border: 1px solid rgb(0, 0, 0);
   color: rgb(0, 0, 0); background-color: rgb(255, 255, 255);
   transition: all 0.3s linear; animation: pulse 0.5s infinite alternate }
@@ -277,6 +277,15 @@ fn run_session(css: &str, motion: bool) {
     if motion {
         let m = d.rt.view().motion();
         assert!(m.transition_count() > 0 && m.animation_count() > 0);
+        assert!(
+            d.rt.view()
+                .frame()
+                .unwrap()
+                .display_list
+                .hits
+                .iter()
+                .any(|h| h.matrix.0[1].abs() > 0.001)
+        );
     }
     for _ in 0..8 {
         d.typed(1);

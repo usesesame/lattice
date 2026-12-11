@@ -129,11 +129,11 @@ fn transitions_that_must_not_start() {
             "auto to a length",
         ),
         (
-            ".a { transition: all 1s } .a.on { padding: 10px; transform: translateX(10px); margin-left: 9px }",
+            ".a { transition: all 1s } .a.on { padding: 10px; transform: translateZ(10px); margin-left: 9px }",
             "properties Lattice cannot interpolate",
         ),
         (
-            ".a { background-color: black; transition: transform 1s } .a.on { background-color: white; transform: scale(2) }",
+            ".a { background-color: black; transition: transform 1s } .a.on { background-color: white; transform: scaleZ(2) }",
             "transform only",
         ),
     ];
@@ -524,7 +524,7 @@ fn keyframes_are_built_like_css() {
 #[test]
 fn keyframes_with_no_effect() {
     let css = "@keyframes empty { }
-@keyframes moves { to { transform: translateX(10px); margin-left: 5px } }
+@keyframes moves { to { transform: translateZ(10px); margin-left: 5px } }
 @keyframes twice { to { opacity: 0 } }
 @keyframes twice { to { opacity: 0.5 } }
 .a { animation: missing 1s infinite }

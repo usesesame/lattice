@@ -143,6 +143,8 @@ pub struct ComputedStyle {
     pub letter_spacing: f32,
     pub text_align: TextAlign,
     pub white_space: WhiteSpace,
+    pub transform: crate::transform::Transform,
+    pub transform_origin: crate::transform::Origin,
     pub text_transform: TextTransform,
     pub text_overflow_ellipsis: bool,
     pub cursor: String,
@@ -194,6 +196,8 @@ impl Default for ComputedStyle {
             letter_spacing: 0.0,
             text_align: TextAlign::Start,
             white_space: WhiteSpace::Normal,
+            transform: Default::default(),
+            transform_origin: Default::default(),
             text_transform: TextTransform::None,
             text_overflow_ellipsis: false,
             cursor: "auto".into(),
@@ -215,6 +219,7 @@ impl Default for ComputedStyle {
 impl ComputedStyle {
     pub fn same_layout(&self, other: &ComputedStyle) -> bool {
         self.display == other.display
+            && self.transform.active() == other.transform.active()
             && self.layout == other.layout
             && self.order == other.order
             && self.font_family == other.font_family
@@ -296,8 +301,6 @@ pub const INHERITED: &[&str] = &[
 ];
 
 pub const UNRENDERED: &[&str] = &[
-    "transform",
-    "transform-origin",
     "filter",
     "backdrop-filter",
     "mask-image",
@@ -428,6 +431,8 @@ pub fn transfer_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyl
         "letter-spacing" => (letter_spacing),
         "text-align" => (text_align),
         "white-space" => (white_space),
+        "transform" => (transform),
+        "transform-origin" => (transform_origin),
         "text-transform" => (text_transform),
         "text-overflow" => (text_overflow_ellipsis),
         "cursor" => (cursor),
@@ -838,6 +843,10 @@ fn corner(toks: &[Tok]) -> Option<Corner> {
 pub fn set_longhand(name: &str, toks: &[Tok], s: &mut ComputedStyle, ctx: &LenCtx) -> bool {
     let set = |ok: Option<()>| ok.is_some();
     match name {
+        "transform" => set(crate::transform::Transform::parse(toks).map(|v| s.transform = v)),
+        "transform-origin" => {
+            set(crate::transform::Origin::parse(toks).map(|v| s.transform_origin = v))
+        }
         "display" => set(ident(toks).and_then(|v| {
             s.display = match v.as_str() {
                 "none" => BoxDisplay::None,

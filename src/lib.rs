@@ -13,6 +13,7 @@ pub mod scroll;
 pub mod secret;
 pub mod style;
 pub mod text;
+pub mod transform;
 pub mod ui;
 pub mod view;
 

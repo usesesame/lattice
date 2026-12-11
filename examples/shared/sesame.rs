@@ -113,6 +113,8 @@ pub enum Msg {
     CopyUsername(usize),
     CopyPassword(usize),
     ToggleSort,
+    Filter(bool),
+    ToggleRefresh,
     Sort(usize),
 }
 
@@ -137,6 +139,8 @@ pub struct Preview {
     selected: Option<usize>,
     sort: usize,
     sort_open: bool,
+    flagged: bool,
+    refreshing: bool,
     pub dark: bool,
 }
 
@@ -159,6 +163,8 @@ impl Preview {
             selected: None,
             sort: 0,
             sort_open: false,
+            flagged: false,
+            refreshing: false,
             dark,
         }
     }
@@ -166,6 +172,7 @@ impl Preview {
     fn shown(&self) -> Vec<usize> {
         let q = self.query.trim().to_lowercase();
         (0..LOGINS.len())
+            .filter(|i| !self.flagged || LOGINS[*i].needs_work)
             .filter(|i| {
                 let l = &LOGINS[*i];
                 q.is_empty()
@@ -415,6 +422,59 @@ impl Preview {
         )
     }
 
+    fn filter(&self) -> El<Msg> {
+        let x = if self.flagged { 85 } else { 3 };
+        el("div")
+            .class("auto-lock-options")
+            .child(
+                el("span")
+                    .class("segment-marker")
+                    .attr("data-placed", "")
+                    .style(&format!(
+                        "width:80px;height:30px;transform:translate({x}px,3px)"
+                    )),
+            )
+            .children(
+                [(false, "All"), (true, "Flagged")]
+                    .into_iter()
+                    .map(|(flag, label)| {
+                        el("button")
+                            .class(if flag == self.flagged { "active" } else { "" })
+                            .attr(
+                                "aria-pressed",
+                                if flag == self.flagged {
+                                    "true"
+                                } else {
+                                    "false"
+                                },
+                            )
+                            .style(
+                                "width:80px;display:flex;align-items:center;justify-content:center",
+                            )
+                            .text(label)
+                            .on_click(Msg::Filter(flag))
+                    }),
+            )
+    }
+
+    fn refresh_notice(&self) -> El<Msg> {
+        el("div")
+            .class("toast")
+            .child(
+                el("span")
+                    .class("inline-spinner")
+                    .attr("aria-hidden", "true"),
+            )
+            .child(el("div").child(el("strong").text("Refreshing preview items")))
+            .child(
+                el("button")
+                    .attr("aria-label", "Dismiss")
+                    .text("×")
+                    .on_click(Msg::ToggleRefresh),
+            )
+            .child(el("div").class("toast-timer"))
+    }
+
     fn vault(&self) -> El<Msg> {
         let shown = self.shown();
         let count = match shown.len() {
@@ -467,6 +527,17 @@ impl Preview {
                 el("header")
                     .class("vault-view-header")
                     .child(el("div").child(el("h2").text("Vault")))
+                    .child(self.filter())
+                    .child(
+                        el("button")
+                            .class("secondary-button")
+                            .text(if self.refreshing {
+                                "Stop refresh"
+                            } else {
+                                "Refresh"
+                            })
+                            .on_click(Msg::ToggleRefresh),
+                    )
                     .child(
                         el("button")
                             .attr("type", "button")
@@ -591,7 +662,8 @@ impl Program for Preview {
             el("div")
                 .id("app")
                 .child(self.chrome())
-                .child(screen.key(if self.unlocked { "shell" } else { "unlock" })),
+                .child(screen.key(if self.unlocked { "shell" } else { "unlock" }))
+                .children((self.unlocked && self.refreshing).then(|| self.refresh_notice())),
         )
     }
 
@@ -614,6 +686,8 @@ impl Program for Preview {
             }
             Msg::Lock => {
                 self.unlocked = false;
+                self.flagged = false;
+                self.refreshing = false;
                 self.query.clear();
                 self.selected = None;
                 cx.focus(PASSWORD_ID);
@@ -625,6 +699,8 @@ impl Program for Preview {
                 cx.focus(SEARCH_ID);
             }
             Msg::Select(i) => self.selected = Some(i.min(LOGINS.len() - 1)),
+            Msg::Filter(flag) => self.flagged = flag,
+            Msg::ToggleRefresh => self.refreshing = !self.refreshing,
             Msg::ToggleSort => self.sort_open = !self.sort_open,
             Msg::Sort(i) => {
                 self.sort = i.min(SORT_MODES.len() - 1);

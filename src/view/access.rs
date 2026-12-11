@@ -585,10 +585,18 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
     }
 
     fn bounds(&self, owner: NodeId, rect: Rect) -> ak::Rect {
+        let local = rect;
+        let rect = self
+            .view
+            .frame
+            .as_ref()
+            .map_or(rect, |f| f.layout.matrix(owner).bounds(rect));
         let clip = self.hits.get(&owner).and_then(|hs| {
-            hs.iter()
-                .find(|h| h.rect == rect)
-                .map(|h| h.clip.iter().fold(rect, |acc, c| intersect(acc, c.rect)))
+            hs.iter().find(|h| h.rect == local).map(|h| {
+                h.clip
+                    .iter()
+                    .fold(rect, |acc, c| intersect(acc, c.matrix.bounds(c.rect)))
+            })
         });
         ak_rect(clip.unwrap_or(rect))
     }
@@ -764,7 +772,7 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
         let mut run = ak::Node::new(Role::TextRun);
         if let Some(b) = view.frame.as_ref().and_then(|f| f.layout.get(n)) {
             let clipped = self.bounds(n, b.border_box);
-            let content = ak_rect(b.content_box());
+            let content = self.bounds(n, b.content_box());
             let inner = ak::Rect::new(
                 content.x0.max(clipped.x0),
                 content.y0.max(clipped.y0),

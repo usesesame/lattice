@@ -100,13 +100,39 @@ impl GlyphCache {
         if self.masks.len() >= MAX_CACHED_GLYPHS {
             self.masks.clear();
         }
-        let mask = rasterize(run, glyph, ppem, f32::from(step) / SUBPIXEL_STEPS).map(Rc::new);
+        let mask = rasterize(run, glyph, ppem, f32::from(step) / SUBPIXEL_STEPS, None).map(Rc::new);
         self.masks.insert(key, mask.clone());
         mask
     }
 }
 
-fn rasterize(run: &GlyphRun, glyph: u32, ppem: f32, dx: f32) -> Option<GlyphMask> {
+pub(crate) fn transformed(
+    run: &GlyphRun,
+    glyph: u32,
+    ppem: f32,
+    m: crate::transform::Matrix,
+) -> Option<Rc<GlyphMask>> {
+    let [a, b, c, d, e, f] = m.0.map(|v| v as f32);
+    let extent = ppem * (a.abs() + c.abs()).max(b.abs() + d.abs());
+    if !extent.is_finite() || extent <= 0. || extent > MAX_GLYPH_PPEM || ppem > MAX_GLYPH_PPEM {
+        return None;
+    }
+    rasterize(
+        run,
+        glyph,
+        ppem,
+        0.,
+        Some(zeno::Transform::new(a, b, c, d, e, f)),
+    )
+    .map(Rc::new)
+}
+fn rasterize(
+    run: &GlyphRun,
+    glyph: u32,
+    ppem: f32,
+    dx: f32,
+    transform: Option<zeno::Transform>,
+) -> Option<GlyphMask> {
     let font = FontRef::from_index(run.font.data.data(), run.font.index).ok()?;
     let outline = font.outline_glyphs().get(GlyphId::new(glyph))?;
     let coords: Vec<NormalizedCoord> = run
@@ -132,7 +158,7 @@ fn rasterize(run: &GlyphRun, glyph: u32, ppem: f32, dx: f32) -> Option<GlyphMask
     if pen.commands.is_empty() {
         return None;
     }
-    let (coverage, placement) = Mask::new(&pen.commands).render();
+    let (coverage, placement) = Mask::new(&pen.commands).transform(transform).render();
     let (width, height) = (placement.width as usize, placement.height as usize);
     if width == 0 || height == 0 {
         return None;

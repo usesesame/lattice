@@ -151,42 +151,48 @@ fn clean(v: f32, max: f32) -> f32 {
     }
 }
 
-fn fixed(styles: &StyleResult, node: NodeId) -> bool {
-    styles
-        .style(node)
-        .is_some_and(|s| s.layout.position == taffy::Position::Fixed)
-}
-
 pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offsets) {
     let n = layout.boxes.len();
     if layout.shift.len() != n {
         layout.shift = vec![(0.0, 0.0); n];
     }
-    let mut far: Vec<(f32, f32)> = vec![(f32::NEG_INFINITY, f32::NEG_INFINITY); n];
-    let mut inner: Vec<(f32, f32)> = vec![(f32::NEG_INFINITY, f32::NEG_INFINITY); n];
+    let mut inner: Vec<Option<Rect>> = vec![None; n];
     for &node in layout.order.iter().rev() {
-        let Some(b) = layout.boxes[node].as_ref() else {
-            continue;
-        };
-        let (sx, sy) = layout.shift[node];
-        let r = b.border_box;
-        let own = (r.x - sx + r.width, r.y - sy + r.height);
-        let below = inner[node];
-        far[node] = (own.0.max(below.0), own.1.max(below.1));
         let Some(parent) = layout.containing[node] else {
             continue;
         };
-        if fixed(styles, node) {
+        if layout.pinned(styles, node) {
             continue;
         }
-        let (cx, cy) = styles.style(node).map_or((false, false), clips);
-        let give = (
-            if cx { own.0 } else { far[node].0 },
-            if cy { own.1 } else { far[node].1 },
-        );
-        let p = &mut inner[parent];
-        p.0 = p.0.max(give.0);
-        p.1 = p.1.max(give.1);
+        let Some(b) = layout.get(node) else { continue };
+        let (sx, sy) = layout.shift[node];
+        let r = Rect {
+            x: b.border_box.x - sx,
+            y: b.border_box.y - sy,
+            ..b.border_box
+        };
+        let mut extent = r;
+        if let Some(child) = inner[node] {
+            let (cx, cy) = styles.style(node).map_or((false, false), clips);
+            extent = crate::damage::union(r, child);
+            if cx {
+                extent.x = r.x;
+                extent.width = r.width
+            }
+            if cy {
+                extent.y = r.y;
+                extent.height = r.height
+            }
+        }
+        if layout.transformed[node]
+            && let Some(s) = styles.style(node)
+        {
+            let m = s.transform.at(r, s.transform_origin);
+            if m.inverse().is_some() {
+                extent = crate::damage::union(extent, m.bounds(extent));
+            }
+        }
+        inner[parent] = Some(inner[parent].map_or(extent, |v| crate::damage::union(v, extent)));
     }
     let mut scrollers = Vec::new();
     let mut applied: HashMap<NodeId, (f32, f32)> = HashMap::new();
@@ -205,7 +211,9 @@ pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offs
         let (sx, sy) = layout.shift[node];
         let port = b.padding_box();
         let base = (port.x - sx, port.y - sy);
-        let content = inner[node];
+        let content = inner[node].map_or((f32::NEG_INFINITY, f32::NEG_INFINITY), |r| {
+            (r.x + r.width, r.y + r.height)
+        });
         let max = (
             if axes.0 {
                 (content.0 + b.padding[1] - base.0 - port.width).max(0.0)
@@ -248,7 +256,7 @@ pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offs
     let mut next = vec![(0.0f32, 0.0f32); n];
     for &node in &layout.order {
         let from = layout.containing[node]
-            .filter(|_| !fixed(styles, node))
+            .filter(|_| !layout.pinned(styles, node))
             .map_or((0.0, 0.0), |p| {
                 let (px, py) = next[p];
                 let (ox, oy) = applied.get(&p).copied().unwrap_or((0.0, 0.0));
@@ -268,4 +276,5 @@ pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offs
     }
     layout.shift = next;
     layout.scrollers = scrollers;
+    layout.update_matrices(styles);
 }

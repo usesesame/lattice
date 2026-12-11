@@ -17,9 +17,10 @@ pub enum Prop {
     Width,
     Height,
     Visibility,
+    Transform,
 }
 
-pub const ALL: [Prop; 13] = [
+pub const ALL: [Prop; 14] = [
     Prop::Color,
     Prop::BackgroundColor,
     Prop::BorderTopColor,
@@ -33,11 +34,13 @@ pub const ALL: [Prop; 13] = [
     Prop::Width,
     Prop::Height,
     Prop::Visibility,
+    Prop::Transform,
 ];
 
 impl Prop {
     pub fn from_name(name: &str) -> Option<Prop> {
         Some(match name {
+            "transform" => Prop::Transform,
             "color" => Prop::Color,
             "background-color" => Prop::BackgroundColor,
             "border-top-color" => Prop::BorderTopColor,
@@ -57,6 +60,7 @@ impl Prop {
 
     pub fn name(self) -> &'static str {
         match self {
+            Prop::Transform => "transform",
             Prop::Color => "color",
             Prop::BackgroundColor => "background-color",
             Prop::BorderTopColor => "border-top-color",
@@ -114,6 +118,7 @@ pub enum Value {
     Number(f32),
     Size(Dimension),
     Visible(bool),
+    Transform(crate::transform::Transform),
 }
 
 pub fn read(style: &ComputedStyle, prop: Prop) -> Value {
@@ -131,6 +136,7 @@ pub fn read(style: &ComputedStyle, prop: Prop) -> Value {
         Prop::Opacity => Value::Number(style.opacity),
         Prop::Width => Value::Size(style.layout.size.width),
         Prop::Height => Value::Size(style.layout.size.height),
+        Prop::Transform => Value::Transform(style.transform.clone()),
         Prop::Visibility => Value::Visible(style.visible),
     }
 }
@@ -153,6 +159,7 @@ pub fn write(style: &mut ComputedStyle, prop: Prop, value: &Value) {
         (Prop::Opacity, Value::Number(n)) => style.opacity = *n,
         (Prop::Width, Value::Size(d)) => style.layout.size.width = *d,
         (Prop::Height, Value::Size(d)) => style.layout.size.height = *d,
+        (Prop::Transform, Value::Transform(t)) => style.transform = t.clone(),
         (Prop::Visibility, Value::Visible(v)) => style.visible = *v,
         _ => {}
     }
@@ -253,6 +260,7 @@ fn mix_size(a: Dimension, b: Dimension, p: f64) -> Option<Dimension> {
 
 pub fn interpolable(a: &Value, b: &Value) -> bool {
     match (a, b) {
+        (Value::Transform(_), Value::Transform(_)) => true,
         (Value::Color(_), Value::Color(_)) | (Value::Number(_), Value::Number(_)) => true,
         (Value::Visible(x), Value::Visible(y)) => x | y,
         (Value::Shadows(x), Value::Shadows(y)) => mix_shadows(x, y, 0.5).is_some(),
@@ -265,6 +273,7 @@ pub fn interpolate(a: &Value, b: &Value, p: f64) -> Value {
     let p = if p.is_finite() { p } else { 1.0 };
     let discrete = || if p < 0.5 { a.clone() } else { b.clone() };
     match (a, b) {
+        (Value::Transform(x), Value::Transform(y)) => Value::Transform(x.interpolate(y, p)),
         (Value::Color(x), Value::Color(y)) => Value::Color(mix_color(*x, *y, p)),
         (Value::Number(x), Value::Number(y)) => Value::Number(mix(*x, *y, p).clamp(0.0, 1.0)),
         (Value::Visible(x), Value::Visible(y)) if x | y => Value::Visible(if p <= 0.0 {

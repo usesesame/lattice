@@ -154,6 +154,7 @@ fn hash_item(item: &Item) -> u64 {
             radii(&mut h, q);
         }
         Item::PushLayer { opacity } => f(&mut h, *opacity),
+        Item::SetTransform(m) => m.0.map(f64::to_bits).hash(&mut h),
         Item::PopClip | Item::PopLayer => {}
     }
     h.finish()
@@ -169,27 +170,32 @@ fn grow(r: Rect, by: f32) -> Rect {
 }
 
 fn reach(item: &Item, canvas: &mut Canvas) -> Option<Rect> {
+    let m = canvas.matrix;
+    m.inverse()?;
     match item {
-        Item::Fill { rect, .. }
-        | Item::LinearGradient { rect, .. }
-        | Item::Border { rect, .. }
-        | Item::Text { rect, .. } => Some(*rect),
+        Item::SetTransform(_) => None,
+        Item::Fill { rect, radii, .. }
+        | Item::LinearGradient { rect, radii, .. }
+        | Item::Border { rect, radii, .. }
+        | Item::PushClip { rect, radii } => Some(m.rounded_bounds(*rect, *radii)),
+        Item::Text { rect, .. } => Some(m.bounds(*rect)),
+
         Item::Shadow {
             rect,
             blur,
             inset,
             clip,
             ..
-        } => Some(if *inset {
+        } => Some(m.bounds(if *inset {
             *clip
         } else {
             grow(*rect, 1.5 * blur.max(0.0) + 2.0)
-        }),
+        })),
         Item::Glyphs { x, y, runs, .. } => runs
             .iter()
             .filter_map(|run| canvas.glyph_ink(*x, *y, run))
             .reduce(union),
-        Item::PushClip { rect, .. } => Some(*rect),
+
         Item::PopClip | Item::PushLayer { .. } | Item::PopLayer => None,
     }
 }
@@ -211,7 +217,7 @@ fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     })
 }
 
-fn union(a: Rect, b: Rect) -> Rect {
+pub(crate) fn union(a: Rect, b: Rect) -> Rect {
     let x0 = a.x.min(b.x);
     let y0 = a.y.min(b.y);
     let x1 = (a.x + a.width).max(b.x + b.width);
@@ -257,6 +263,10 @@ pub fn summarize(list: &DisplayList, canvas: &mut Canvas) -> Summary {
     let mut layers: Vec<usize> = Vec::new();
     let mut entries: Vec<Entry> = Vec::with_capacity(list.items.len());
     for item in &list.items {
+        if let Item::SetTransform(m) = item {
+            canvas.matrix = *m;
+            continue;
+        }
         let clip = clips.last().copied().flatten();
         let visible = match reach(item, canvas) {
             Some(r) if finite(r) => clip.and_then(|c| intersect(c, r)),
@@ -264,7 +274,10 @@ pub fn summarize(list: &DisplayList, canvas: &mut Canvas) -> Summary {
             None => None,
         };
         let at = entries.len();
-        let own = hash_item(item);
+        let own = mix(
+            hash_item(item),
+            hash_item(&Item::SetTransform(canvas.matrix)),
+        );
         let around = *context.last().unwrap_or(&0);
         let paints = !matches!(item, Item::PushClip { .. });
         let painted = visible.filter(|_| paints);
@@ -301,6 +314,7 @@ pub fn summarize(list: &DisplayList, canvas: &mut Canvas) -> Summary {
             }
         }
     }
+    canvas.matrix = crate::transform::Matrix::ID;
     Summary { entries }
 }
 

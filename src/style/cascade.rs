@@ -10,6 +10,7 @@ use crate::css::selector::Specificity;
 use crate::css::sheet::{Declaration, MediaEnv, Stylesheet, parse_declarations};
 use crate::css::token::{Tok, words};
 use crate::dom::{Document, NodeId};
+use crate::motion::value::Prop;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
@@ -33,7 +34,7 @@ pub struct Styled {
     pub custom: Rc<CustomProps>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct StyleResult {
     pub styles: Vec<Option<Styled>>,
     pub warnings: BTreeSet<String>,
@@ -117,7 +118,14 @@ type ShareKey = (usize, usize, Vec<(u32, u32, Specificity)>);
 pub struct Stylist {
     sheets: Vec<Stylesheet>,
     index: RuleIndex,
+    generation: u64,
     pub env: MediaEnv,
+}
+
+pub struct KeyframeValues {
+    pub offsets: Vec<f32>,
+    pub values: Vec<(Prop, crate::motion::value::Value)>,
+    pub easing: Option<crate::motion::timing::Easing>,
 }
 
 struct Candidate<'a> {
@@ -133,6 +141,7 @@ impl Stylist {
         let mut stylist = Stylist {
             sheets: Vec::new(),
             index: RuleIndex::default(),
+            generation: 0,
             env,
         };
         stylist.add_stylesheet(Stylesheet::parse(UA_STYLESHEET));
@@ -142,6 +151,95 @@ impl Stylist {
     pub fn add_stylesheet(&mut self, sheet: Stylesheet) {
         self.index.add(self.sheets.len(), &sheet);
         self.sheets.push(sheet);
+        self.generation += 1;
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn keyframes(&self, name: &str) -> Option<&crate::css::sheet::Keyframes> {
+        self.sheets
+            .iter()
+            .rev()
+            .flat_map(|s| s.keyframes.iter().rev())
+            .find(|k| k.name == name)
+    }
+
+    pub fn keyframe_values(
+        &self,
+        name: &str,
+        base: &Styled,
+        root_font: f32,
+    ) -> Vec<KeyframeValues> {
+        let Some(rule) = self.keyframes(name) else {
+            return Vec::new();
+        };
+        let ctx = LenCtx {
+            font_size: base.style.font_size,
+            root_font_size: root_font,
+            viewport_width: self.env.width,
+            viewport_height: self.env.height,
+            parent_font_weight: base.style.font_weight,
+        };
+        let mut out = Vec::new();
+        for frame in &rule.frames {
+            let mut scratch = (*base.style).clone();
+            let mut set: Vec<Prop> = Vec::new();
+            let mut easing = None;
+            for decl in frame.declarations.iter().filter(|d| !d.important) {
+                let value = if has_var(&decl.value) {
+                    substitute_vars(&decl.value, &base.custom)
+                } else {
+                    Some(decl.value.clone())
+                };
+                let Some(value) = value else {
+                    continue;
+                };
+                if decl.name == "animation-timing-function" {
+                    if let Some(e) = crate::motion::timing::Easing::parse(&value) {
+                        easing = Some(e);
+                    }
+                    continue;
+                }
+                let name = logical_alias(&decl.name).unwrap_or(&decl.name);
+                let longs = longhands_of(name);
+                let v = absolutize(&value, &ctx);
+                let pairs: Vec<(&str, Vec<Tok>)> = if longs.is_empty() {
+                    vec![(name, v)]
+                } else {
+                    match expand(name, &v).flatten() {
+                        Some(e) => e,
+                        None => continue,
+                    }
+                };
+                for (long, toks) in pairs {
+                    let Some(prop) = Prop::from_name(long) else {
+                        continue;
+                    };
+                    if css_wide(&toks).is_some() {
+                        continue;
+                    }
+                    if set_longhand(long, &toks, &mut scratch, &ctx) {
+                        set.retain(|p| *p != prop);
+                        set.push(prop);
+                    }
+                }
+            }
+            let values = set
+                .into_iter()
+                .map(|p| {
+                    let v = crate::motion::value::read(&scratch, p);
+                    (p, crate::motion::value::resolve(v, &scratch))
+                })
+                .collect();
+            out.push(KeyframeValues {
+                offsets: frame.offsets.clone(),
+                values,
+                easing,
+            });
+        }
+        out
     }
 
     fn matched_rules(
@@ -490,10 +588,32 @@ impl Stylist {
                     }
                 }
             };
+            let own = |style: &mut ComputedStyle, long: &str, on: bool| {
+                if let Some(p) = Prop::from_name(long).filter(|p| p.inherited()) {
+                    if on {
+                        style.own |= p.bit();
+                    } else {
+                        style.own &= !p.bit();
+                    }
+                }
+            };
             match (keyword.as_deref(), &value) {
-                (Some("initial"), _) => reset(&mut style, initial, warnings),
-                (Some("inherit"), _) => reset(&mut style, parent, warnings),
+                (Some("initial"), _) => {
+                    reset(&mut style, initial, warnings);
+                    for t in &targets {
+                        own(&mut style, t, true);
+                    }
+                }
+                (Some("inherit"), _) => {
+                    reset(&mut style, parent, warnings);
+                    for t in &targets {
+                        own(&mut style, t, false);
+                    }
+                }
                 (Some("unset" | "revert"), _) | (_, None) => {
+                    for t in &targets {
+                        own(&mut style, t, false);
+                    }
                     for t in &targets {
                         if *t == "font-size" {
                             continue;
@@ -537,6 +657,7 @@ impl Stylist {
                         let toks = match words(toks).as_slice() {
                             [Tok::Ident(k)] if k.eq_ignore_ascii_case("initial") => {
                                 transfer_longhand(long, &mut style, initial);
+                                own(&mut style, long, true);
                                 continue;
                             }
                             _ => toks,
@@ -561,6 +682,7 @@ impl Stylist {
                             });
                             break;
                         }
+                        own(&mut style, long, true);
                     }
                 }
             }

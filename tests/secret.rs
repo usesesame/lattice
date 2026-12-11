@@ -116,6 +116,7 @@ fn frame_of(doc: &Document, node: NodeId, caret: usize, anchor: usize) -> String
             focused: true,
             scroll: 0.0,
             preedit: None,
+            caret_dim: 0.0,
         },
     );
     let frame = render_live(

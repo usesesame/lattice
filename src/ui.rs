@@ -646,6 +646,14 @@ impl<P: Program, M: TextMeasure> platform::App for Runtime<P, M> {
         self.view.accessibility(title, full)
     }
 
+    fn tick(&mut self, now: std::time::Instant) {
+        self.view.tick(now);
+    }
+
+    fn wake(&mut self) -> Option<std::time::Instant> {
+        self.view.wake()
+    }
+
     fn text_input(&mut self) -> Option<platform::ime::TextInput> {
         self.view.text_input()
     }

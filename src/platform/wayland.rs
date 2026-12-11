@@ -124,7 +124,9 @@ struct State {
     slots: Vec<Slot>,
     retired: Vec<Slot>,
     frame_pending: bool,
+    starved: bool,
     dirty: bool,
+    settings: Option<super::settings::Watcher>,
     events: Vec<Event>,
     xkb: Option<Keyboard>,
     repeat: Option<Repeat>,
@@ -471,12 +473,18 @@ impl State {
             }
         };
         let Some(index) = self.slot_for(bw, bh)? else {
+            self.starved = true;
             return Ok(());
         };
+        self.starved = false;
         canvas.ensure(bw as usize, bh as usize, scale, Rgba::WHITE);
         let areas = app.draw(canvas);
         if areas.is_empty() {
             self.dirty = false;
+            if due(app.wake(), Instant::now()) {
+                self.request_frame();
+                self.surface.commit();
+            }
             return Ok(());
         }
         let mut stale: Vec<Option<Vec<PixelRect>>> =
@@ -530,15 +538,60 @@ impl State {
             self.surface
                 .damage_buffer(a.x as i32, a.y as i32, a.width as i32, a.height as i32);
         }
-        self.surface.frame(&self.qh, ());
+        self.request_frame();
         self.surface.commit();
-        self.frame_pending = true;
         self.dirty = false;
         Ok(())
     }
 
+    fn request_frame(&mut self) {
+        self.surface.frame(&self.qh, ());
+        self.frame_pending = true;
+    }
+
+    fn should_draw(&self, wake: Option<Instant>, now: Instant) -> bool {
+        Pacing::of(self).should_draw(self.dirty, wake, now)
+    }
+
+    fn motion_deadline(&self, wake: Option<Instant>) -> Option<Instant> {
+        Pacing::of(self).deadline(wake)
+    }
+
     fn stop_repeat(&mut self) {
         self.repeat = None;
+    }
+}
+
+fn due(wake: Option<Instant>, now: Instant) -> bool {
+    wake.is_some_and(|t| t <= now)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pacing {
+    configured: bool,
+    frame_pending: bool,
+    starved: bool,
+}
+
+impl Pacing {
+    fn of(state: &State) -> Pacing {
+        Pacing {
+            configured: state.configured,
+            frame_pending: state.frame_pending,
+            starved: state.starved,
+        }
+    }
+
+    fn free(self) -> bool {
+        self.configured && !self.frame_pending
+    }
+
+    fn should_draw(self, dirty: bool, wake: Option<Instant>, now: Instant) -> bool {
+        self.free() && (dirty || (!self.starved && due(wake, now)))
+    }
+
+    fn deadline(self, wake: Option<Instant>) -> Option<Instant> {
+        wake.filter(|_| self.free() && !self.starved)
     }
 }
 
@@ -626,6 +679,8 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         slots: Vec::new(),
         retired: Vec::new(),
         frame_pending: false,
+        starved: false,
+        settings: super::settings::Watcher::start(),
         dirty: true,
         events: Vec::new(),
         xkb: Keyboard::new(),
@@ -702,6 +757,10 @@ fn event_loop(
         if let Some(a) = state.access.as_mut() {
             a.drain(&mut state.events);
         }
+        if let Some(settings) = state.settings.as_mut().and_then(|w| w.take()) {
+            state.events.push(Event::Settings(settings));
+        }
+        app.tick(Instant::now());
         let mut reply = Reply::default();
         for event in std::mem::take(&mut state.events) {
             if let (Event::Focus(focused), Some(a)) = (&event, state.access.as_mut()) {
@@ -735,7 +794,7 @@ fn event_loop(
             state.apply_cursor();
         }
         state.dirty |= reply.redraw;
-        if state.configured && state.dirty && !state.frame_pending {
+        if state.should_draw(app.wake(), Instant::now()) {
             state.draw(app, canvas, bytes)?;
         }
         if let Some(a) = state.access.as_mut() {
@@ -760,6 +819,7 @@ fn event_loop(
             .map(|r| r.next)
             .into_iter()
             .chain(state.clip.next_deadline())
+            .chain(state.motion_deadline(app.wake()))
             .min();
         let timeout = poll_timeout(next);
         let ready = {
@@ -771,8 +831,10 @@ fn event_loop(
             let reader = state.clip.reader.as_ref().map(Reader::fd);
             let writers: Vec<_> = state.clip.writers.iter().map(Writer::fd).collect();
             let access = state.access.as_ref().map(Access::fd);
+            let settings = state.settings.as_ref().map(super::settings::Watcher::fd);
             let mut fds = vec![PollFd::new(&fd, flags)];
             fds.extend(access.iter().map(|a| PollFd::new(a, PollFlags::IN)));
+            fds.extend(settings.iter().map(|a| PollFd::new(a, PollFlags::IN)));
             fds.extend(reader.iter().map(|r| PollFd::new(r, PollFlags::IN)));
             fds.extend(writers.iter().map(|w| PollFd::new(w, PollFlags::OUT)));
             match rustix::event::poll(&mut fds, timeout.as_ref()) {
@@ -959,6 +1021,7 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         if let wl_buffer::Event::Release = event {
+            state.starved = false;
             if let Some(slot) = state.slots.iter_mut().find(|s| &s.buffer == buffer) {
                 slot.busy = false;
             } else if let Some(i) = state.retired.iter().position(|s| &s.buffer == buffer) {
@@ -1444,5 +1507,71 @@ mod tests {
         }
         assert_eq!(plan_upload(&mut stale, 1, &[]), None);
         assert_eq!(stale[1], Some(Vec::new()));
+    }
+
+    fn pacing(frame_pending: bool, starved: bool) -> Pacing {
+        Pacing {
+            configured: true,
+            frame_pending,
+            starved,
+        }
+    }
+
+    #[test]
+    fn an_idle_window_draws_nothing_and_sets_no_timer() {
+        let now = Instant::now();
+        let p = pacing(false, false);
+        assert!(!p.should_draw(false, None, now));
+        assert_eq!(p.deadline(None), None);
+        assert!(
+            !due(None, now),
+            "an empty draw with no motion commits nothing"
+        );
+    }
+
+    #[test]
+    fn motion_draws_once_per_callback() {
+        let now = Instant::now();
+        assert!(pacing(false, false).should_draw(false, Some(now), now));
+        assert!(
+            due(Some(now), now),
+            "an empty motion frame still asks for a callback"
+        );
+        let waiting = pacing(true, false);
+        assert!(!waiting.should_draw(false, Some(now), now));
+        assert!(!waiting.should_draw(true, Some(now), now));
+        assert_eq!(
+            waiting.deadline(Some(now)),
+            None,
+            "a pending callback sets no timer"
+        );
+        let unconfigured = Pacing {
+            configured: false,
+            ..pacing(false, false)
+        };
+        assert!(!unconfigured.should_draw(true, Some(now), now));
+        assert_eq!(unconfigured.deadline(Some(now)), None);
+    }
+
+    #[test]
+    fn a_delay_sets_a_timer_and_draws_nothing_early() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(250);
+        let p = pacing(false, false);
+        assert!(!p.should_draw(false, Some(later), now));
+        assert_eq!(p.deadline(Some(later)), Some(later));
+        assert!(p.should_draw(false, Some(later), later));
+    }
+
+    #[test]
+    fn a_window_without_free_buffers_does_not_spin() {
+        let now = Instant::now();
+        let p = pacing(false, true);
+        assert!(!p.should_draw(false, Some(now), now));
+        assert_eq!(p.deadline(Some(now)), None);
+        assert!(
+            p.should_draw(true, Some(now), now),
+            "a real change still tries"
+        );
     }
 }

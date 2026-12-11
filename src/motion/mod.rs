@@ -1,0 +1,666 @@
+pub mod blink;
+pub mod spec;
+pub mod timing;
+pub mod value;
+
+use crate::dom::{Document, NodeId, NodeRef};
+use crate::style::cascade::{StyleResult, Styled, Stylist};
+use crate::style::computed::{BoxDisplay, ComputedStyle};
+use spec::{Direction, Fill, Iterations, TransitionProperty};
+use std::collections::HashMap;
+use std::rc::Rc;
+use timing::Easing;
+use value::{ALL, Prop, Value, interpolable, interpolate, read, resolve, write};
+
+pub const MAX_AHEAD: f64 = 86_400.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Need {
+    Frame { node: NodeId, layout: bool },
+    At(f64),
+}
+
+#[derive(Clone, Debug)]
+struct Transition {
+    prop: Prop,
+    from: Value,
+    to: Value,
+    reversing_start: Value,
+    factor: f64,
+    start: f64,
+    duration: f64,
+    easing: Easing,
+}
+
+impl Transition {
+    fn output(&self, now: f64) -> f64 {
+        if now < self.start {
+            return self.easing.eval(0.0, true);
+        }
+        if self.duration <= 0.0 {
+            return 1.0;
+        }
+        self.easing.eval((now - self.start) / self.duration, false)
+    }
+
+    fn done(&self, now: f64) -> bool {
+        now >= self.start && (self.duration <= 0.0 || now - self.start >= self.duration)
+    }
+
+    fn value(&self, now: f64) -> Value {
+        if now < self.start {
+            self.from.clone()
+        } else if self.done(now) {
+            self.to.clone()
+        } else {
+            interpolate(&self.from, &self.to, self.output(now))
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Frame {
+    offset: f64,
+    value: Value,
+    easing: Option<Easing>,
+}
+
+#[derive(Clone, Debug)]
+struct Track {
+    prop: Prop,
+    frames: Vec<Frame>,
+}
+
+#[derive(Clone)]
+struct Resolved {
+    base: Rc<ComputedStyle>,
+    generation: u64,
+    tracks: Rc<Vec<Track>>,
+}
+
+#[derive(Clone)]
+struct Animation {
+    name: String,
+    index: usize,
+    origin: f64,
+    hold: Option<f64>,
+    resolved: Option<Resolved>,
+}
+
+impl std::fmt::Debug for Animation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Animation")
+            .field("name", &self.name)
+            .field("index", &self.index)
+            .field("origin", &self.origin)
+            .field("hold", &self.hold)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Phase {
+    Before,
+    Active,
+    After,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Timing {
+    delay: f64,
+    duration: f64,
+    iterations: f64,
+    direction: Direction,
+    fill: Fill,
+    easing: Easing,
+}
+
+fn pick<T: Copy>(list: &[T], i: usize, fallback: T) -> T {
+    if list.is_empty() {
+        fallback
+    } else {
+        list[i % list.len()]
+    }
+}
+
+impl Timing {
+    fn of(style: &ComputedStyle, i: usize) -> Timing {
+        let m = &style.motion;
+        Timing {
+            delay: pick(&m.animation_delay, i, 0.0),
+            duration: pick(&m.animation_duration, i, 0.0).max(0.0),
+            iterations: match pick(&m.animation_iterations, i, Iterations::Count(1.0)) {
+                Iterations::Infinite => f64::INFINITY,
+                Iterations::Count(n) if n.is_finite() && n >= 0.0 => n,
+                Iterations::Count(_) => 1.0,
+            },
+            direction: pick(&m.animation_direction, i, Direction::Normal),
+            fill: pick(&m.animation_fill, i, Fill::None),
+            easing: pick(&m.animation_timing, i, timing::EASE),
+        }
+    }
+
+    fn active_duration(&self) -> f64 {
+        if self.duration <= 0.0 || self.iterations <= 0.0 {
+            0.0
+        } else {
+            self.duration * self.iterations
+        }
+    }
+
+    fn sample(&self, local: f64) -> (Phase, Option<(f64, bool)>) {
+        let active = self.active_duration();
+        let end = (self.delay + active).max(0.0);
+        let before_edge = self.delay.min(end).max(0.0);
+        let after_edge = (self.delay + active).min(end).max(0.0);
+        let phase = if local < before_edge {
+            Phase::Before
+        } else if local >= after_edge {
+            Phase::After
+        } else {
+            Phase::Active
+        };
+        let backwards = matches!(self.fill, Fill::Backwards | Fill::Both);
+        let forwards = matches!(self.fill, Fill::Forwards | Fill::Both);
+        let active_time = match phase {
+            Phase::Before if backwards => Some((local - self.delay).max(0.0)),
+            Phase::Before => None,
+            Phase::Active => Some(local - self.delay),
+            Phase::After if forwards => Some((local - self.delay).min(active).max(0.0)),
+            Phase::After => None,
+        };
+        let Some(active_time) = active_time else {
+            return (phase, None);
+        };
+        let overall = if self.duration <= 0.0 {
+            if phase == Phase::Before {
+                0.0
+            } else {
+                self.iterations
+            }
+        } else {
+            active_time / self.duration
+        };
+        let mut simple = if overall.is_finite() {
+            overall % 1.0
+        } else {
+            0.0
+        };
+        if simple == 0.0
+            && phase != Phase::Before
+            && active_time >= active
+            && self.iterations != 0.0
+            && overall != 0.0
+        {
+            simple = 1.0;
+        }
+        let iteration = if phase == Phase::After && self.iterations.is_infinite() {
+            f64::INFINITY
+        } else if simple == 1.0 {
+            overall.floor() - 1.0
+        } else {
+            overall.floor()
+        };
+        let mut d = iteration;
+        if self.direction == Direction::AlternateReverse {
+            d += 1.0;
+        }
+        let forwards_now = match self.direction {
+            Direction::Normal => true,
+            Direction::Reverse => false,
+            Direction::Alternate | Direction::AlternateReverse => {
+                !d.is_finite() || d.rem_euclid(2.0) == 0.0
+            }
+        };
+        let directed = if forwards_now { simple } else { 1.0 - simple };
+        let before_flag =
+            (phase == Phase::Before && forwards_now) || (phase == Phase::After && !forwards_now);
+        (phase, Some((directed.clamp(0.0, 1.0), before_flag)))
+    }
+}
+
+fn sample_track(track: &Track, p: f64, before: bool, fallback: Easing) -> Option<Value> {
+    let frames = &track.frames;
+    let last = frames.len().checked_sub(1)?;
+    if last == 0 {
+        return Some(frames[0].value.clone());
+    }
+    let mut i = frames.iter().rposition(|f| f.offset <= p).unwrap_or(0);
+    if i == last {
+        i = last - 1;
+    }
+    let (a, b) = (&frames[i], &frames[i + 1]);
+    let span = b.offset - a.offset;
+    if span <= 0.0 {
+        return Some(b.value.clone());
+    }
+    let local = ((p - a.offset) / span).clamp(0.0, 1.0);
+    let eased = a.easing.unwrap_or(fallback).eval(local, before);
+    Some(interpolate(&a.value, &b.value, eased))
+}
+
+#[derive(Debug, Default)]
+struct NodeMotion {
+    before: Option<Rc<ComputedStyle>>,
+    transitions: Vec<Transition>,
+    animations: Vec<Animation>,
+}
+
+#[derive(Default)]
+pub struct Engine {
+    nodes: HashMap<NodeRef, NodeMotion>,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("nodes", &self.nodes.len())
+            .field("transitions", &self.transition_count())
+            .field("animations", &self.animation_count())
+            .finish()
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Output {
+    pub overrides: HashMap<NodeId, Vec<(Prop, Value)>>,
+    pub needs: Vec<Need>,
+}
+
+fn matching(style: &ComputedStyle, prop: Prop) -> Option<(f64, f64, Easing)> {
+    let m = &style.motion;
+    let mut found = None;
+    for (i, p) in m.transition_property.iter().enumerate() {
+        let covers = match p {
+            TransitionProperty::All => true,
+            TransitionProperty::None => false,
+            TransitionProperty::Name(n) => Prop::expand(n).contains(&prop),
+        };
+        if covers {
+            found = Some((
+                pick(&m.transition_duration, i, 0.0).max(0.0),
+                pick(&m.transition_delay, i, 0.0),
+                pick(&m.transition_timing, i, timing::EASE),
+            ));
+        }
+    }
+    found
+}
+
+fn shown(style: &ComputedStyle, prop: Prop) -> Value {
+    resolve(read(style, prop), style)
+}
+
+impl Engine {
+    pub fn transition_count(&self) -> usize {
+        self.nodes.values().map(|n| n.transitions.len()).sum()
+    }
+
+    pub fn animation_count(&self) -> usize {
+        self.nodes.values().map(|n| n.animations.len()).sum()
+    }
+
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+    }
+
+    pub fn update(
+        &mut self,
+        doc: &Document,
+        base: &StyleResult,
+        stylist: &Stylist,
+        now: f64,
+    ) -> Output {
+        let mut out = Output::default();
+        let mut rendered = vec![false; doc.len()];
+        let mut seen: Vec<NodeRef> = Vec::new();
+        let root_font = base.style(doc.root()).map_or(16.0, |s| s.font_size);
+        for node in doc.descendants(doc.root()) {
+            let parent_ok = doc.parent(node).is_none_or(|p| rendered[p]);
+            let Some(styled) = base.styles.get(node).and_then(|s| s.as_ref()) else {
+                continue;
+            };
+            let on = parent_ok && styled.style.display != BoxDisplay::None;
+            rendered[node] = on;
+            if !on || doc.text(node).is_some() {
+                continue;
+            }
+            let Some(handle) = doc.handle(node) else {
+                continue;
+            };
+            seen.push(handle);
+            let entry = self.nodes.entry(handle).or_default();
+            let changed = !entry
+                .before
+                .as_ref()
+                .is_some_and(|b| Rc::ptr_eq(b, &styled.style));
+            if changed {
+                update_animations(entry, &styled.style, now);
+                let animated = animated_props(entry, styled, stylist, root_font, now);
+                if let Some(before) = entry.before.clone() {
+                    update_transitions(entry, &before, &styled.style, animated, now);
+                }
+                entry.before = Some(styled.style.clone());
+            }
+            let values = evaluate(entry, styled, stylist, root_font, now, node, &mut out.needs);
+            if !values.is_empty() {
+                out.overrides.insert(node, values);
+            }
+        }
+        seen.sort_unstable_by_key(|h| (h.id(), h.generation()));
+        self.nodes.retain(|h, _| {
+            seen.binary_search_by_key(&(h.id(), h.generation()), |s| (s.id(), s.generation()))
+                .is_ok()
+        });
+        out
+    }
+}
+
+fn update_animations(entry: &mut NodeMotion, style: &ComputedStyle, now: f64) {
+    let names = &style.motion.animation_name;
+    let mut old = std::mem::take(&mut entry.animations);
+    for (i, name) in names.iter().enumerate() {
+        let Some(name) = name else {
+            continue;
+        };
+        let anim = match old.iter().position(|a| a.name == *name) {
+            Some(at) => {
+                let mut a = old.remove(at);
+                a.index = i;
+                a
+            }
+            None => Animation {
+                name: name.clone(),
+                index: i,
+                origin: now,
+                hold: None,
+                resolved: None,
+            },
+        };
+        entry.animations.push(anim);
+    }
+    let paused = &style.motion.animation_paused;
+    for a in &mut entry.animations {
+        if pick(paused, a.index, false) {
+            if a.hold.is_none() {
+                a.hold = Some((now - a.origin).max(0.0));
+            }
+        } else if let Some(h) = a.hold.take() {
+            a.origin = now - h;
+        }
+    }
+}
+
+fn tracks(a: &mut Animation, styled: &Styled, stylist: &Stylist, root_font: f32) -> Rc<Vec<Track>> {
+    if let Some(r) = &a.resolved
+        && Rc::ptr_eq(&r.base, &styled.style)
+        && r.generation == stylist.generation()
+    {
+        return r.tracks.clone();
+    }
+    let rules = stylist.keyframe_values(&a.name, styled, root_font);
+    let mut by_prop: Vec<Track> = Vec::new();
+    for rule in &rules {
+        for &offset in &rule.offsets {
+            let offset = f64::from(offset).clamp(0.0, 1.0);
+            for (prop, value) in &rule.values {
+                let t = match by_prop.iter().position(|t| t.prop == *prop) {
+                    Some(i) => &mut by_prop[i],
+                    None => {
+                        by_prop.push(Track {
+                            prop: *prop,
+                            frames: Vec::new(),
+                        });
+                        let last = by_prop.len() - 1;
+                        &mut by_prop[last]
+                    }
+                };
+                t.frames.retain(|f| f.offset != offset);
+                t.frames.push(Frame {
+                    offset,
+                    value: value.clone(),
+                    easing: rule.easing,
+                });
+            }
+        }
+    }
+    for t in &mut by_prop {
+        t.frames.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+        let underlying = shown(&styled.style, t.prop);
+        if t.frames.first().is_none_or(|f| f.offset > 0.0) {
+            t.frames.insert(
+                0,
+                Frame {
+                    offset: 0.0,
+                    value: underlying.clone(),
+                    easing: None,
+                },
+            );
+        }
+        if t.frames.last().is_none_or(|f| f.offset < 1.0) {
+            t.frames.push(Frame {
+                offset: 1.0,
+                value: underlying,
+                easing: None,
+            });
+        }
+    }
+    by_prop.sort_by_key(|t| t.prop);
+    let tracks = Rc::new(by_prop);
+    a.resolved = Some(Resolved {
+        base: styled.style.clone(),
+        generation: stylist.generation(),
+        tracks: tracks.clone(),
+    });
+    tracks
+}
+
+fn animated_props(
+    entry: &mut NodeMotion,
+    styled: &Styled,
+    stylist: &Stylist,
+    root_font: f32,
+    now: f64,
+) -> u16 {
+    let mut bits = 0;
+    for a in &mut entry.animations {
+        let timing = Timing::of(&styled.style, a.index);
+        let local = a.hold.unwrap_or(now - a.origin);
+        if timing.sample(local).1.is_none() {
+            continue;
+        }
+        for t in tracks(a, styled, stylist, root_font).iter() {
+            bits |= t.prop.bit();
+        }
+    }
+    bits
+}
+
+fn update_transitions(
+    entry: &mut NodeMotion,
+    before: &ComputedStyle,
+    after_style: &ComputedStyle,
+    animated: u16,
+    now: f64,
+) {
+    for prop in ALL {
+        if animated & prop.bit() != 0 {
+            continue;
+        }
+        let after = shown(after_style, prop);
+        let matched = matching(after_style, prop);
+        let running = entry.transitions.iter().position(|t| t.prop == prop);
+        let Some(i) = running else {
+            let Some((duration, delay, easing)) = matched else {
+                continue;
+            };
+            let from = shown(before, prop);
+            if duration + delay > 0.0 && from != after && interpolable(&from, &after) {
+                entry.transitions.push(Transition {
+                    prop,
+                    from: from.clone(),
+                    to: after,
+                    reversing_start: from,
+                    factor: 1.0,
+                    start: now + delay,
+                    duration,
+                    easing,
+                });
+            }
+            continue;
+        };
+        let Some((duration, delay, easing)) = matched else {
+            entry.transitions.remove(i);
+            continue;
+        };
+        let old = &entry.transitions[i];
+        if old.to == after {
+            continue;
+        }
+        let current = old.value(now);
+        if current == after || !interpolable(&current, &after) || duration + delay <= 0.0 {
+            entry.transitions.remove(i);
+            continue;
+        }
+        let next = if old.reversing_start == after {
+            let factor = (old.output(now) * old.factor + 1.0 - old.factor)
+                .abs()
+                .clamp(0.0, 1.0);
+            Transition {
+                prop,
+                from: current,
+                to: after,
+                reversing_start: old.to.clone(),
+                factor,
+                start: now + if delay < 0.0 { delay * factor } else { delay },
+                duration: duration * factor,
+                easing,
+            }
+        } else {
+            Transition {
+                prop,
+                from: current.clone(),
+                to: after,
+                reversing_start: current,
+                factor: 1.0,
+                start: now + delay,
+                duration,
+                easing,
+            }
+        };
+        entry.transitions[i] = next;
+    }
+}
+
+fn evaluate(
+    entry: &mut NodeMotion,
+    styled: &Styled,
+    stylist: &Stylist,
+    root_font: f32,
+    now: f64,
+    node: NodeId,
+    needs: &mut Vec<Need>,
+) -> Vec<(Prop, Value)> {
+    let mut values: Vec<(Prop, Value)> = Vec::new();
+    entry.transitions.retain(|t| !t.done(now));
+    for t in &entry.transitions {
+        values.push((t.prop, t.value(now)));
+        needs.push(if now < t.start {
+            Need::At(t.start)
+        } else {
+            Need::Frame {
+                node,
+                layout: t.prop.affects_layout(),
+            }
+        });
+    }
+    for a in &mut entry.animations {
+        let timing = Timing::of(&styled.style, a.index);
+        let local = a.hold.unwrap_or(now - a.origin);
+        let (phase, sampled) = timing.sample(local);
+        let tracks = tracks(a, styled, stylist, root_font);
+        if tracks.is_empty() {
+            continue;
+        }
+        if a.hold.is_none() {
+            match phase {
+                Phase::Before => needs.push(Need::At(a.origin + timing.delay.max(0.0))),
+                Phase::Active => needs.push(Need::Frame {
+                    node,
+                    layout: tracks.iter().any(|t| t.prop.affects_layout()),
+                }),
+                Phase::After => {}
+            }
+        }
+        let Some((p, before)) = sampled else {
+            continue;
+        };
+        for t in tracks.iter() {
+            if let Some(v) = sample_track(t, p, before, timing.easing) {
+                values.retain(|(q, _)| *q != t.prop);
+                values.push((t.prop, v));
+            }
+        }
+    }
+    values
+}
+
+pub fn apply(
+    doc: &Document,
+    base: &StyleResult,
+    overrides: &HashMap<NodeId, Vec<(Prop, Value)>>,
+) -> StyleResult {
+    if overrides.is_empty() {
+        return base.clone();
+    }
+    let mut out = StyleResult {
+        styles: base.styles.clone(),
+        warnings: base.warnings.clone(),
+    };
+    let inherited = [Prop::Color, Prop::CaretColor, Prop::Visibility];
+    for node in doc.descendants(doc.root()) {
+        let Some(own) = base.styles.get(node).and_then(|s| s.clone()) else {
+            continue;
+        };
+        let parent = doc.parent(node).and_then(|p| {
+            let b = base.styles.get(p)?.as_ref()?;
+            let a = out.styles.get(p)?.as_ref()?;
+            (!Rc::ptr_eq(&a.style, &b.style)).then(|| a.style.clone())
+        });
+        let list = overrides.get(&node);
+        if parent.is_none() && list.is_none() {
+            continue;
+        }
+        let mut style = (*own.style).clone();
+        if let Some(parent) = &parent {
+            for p in inherited {
+                if own.style.own & p.bit() == 0 {
+                    write(&mut style, p, &read(parent, p));
+                }
+            }
+        }
+        for (p, v) in list.into_iter().flatten() {
+            write(&mut style, *p, v);
+        }
+        if list.is_none()
+            && inherited
+                .iter()
+                .all(|p| read(&style, *p) == read(&own.style, *p))
+        {
+            continue;
+        }
+        out.styles[node] = Some(Styled {
+            style: Rc::new(style),
+            custom: own.custom,
+        });
+    }
+    out
+}
+
+pub fn wake_after(now: f64, at: f64) -> f64 {
+    if at.is_finite() {
+        at.clamp(now, now + MAX_AHEAD)
+    } else {
+        now + MAX_AHEAD
+    }
+}

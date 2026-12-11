@@ -152,6 +152,8 @@ pub struct ComputedStyle {
     pub scrollbar_gutter: bool,
     pub scrollbar_color: Option<(Option<Rgba>, Option<Rgba>)>,
     pub caret_color: Option<Rgba>,
+    pub motion: crate::motion::spec::MotionStyle,
+    pub own: u16,
     pub unrendered: Vec<(String, Vec<Tok>)>,
     pub calcs: Vec<Rc<CalcExpr>>,
 }
@@ -200,6 +202,8 @@ impl Default for ComputedStyle {
             scrollbar_gutter: false,
             scrollbar_color: None,
             caret_color: None,
+            motion: crate::motion::spec::MotionStyle::default(),
+            own: 0,
             unrendered: Vec::new(),
             calcs: Vec::new(),
         }
@@ -290,20 +294,6 @@ pub const INHERITED: &[&str] = &[
 ];
 
 pub const UNRENDERED: &[&str] = &[
-    "transition",
-    "transition-property",
-    "transition-duration",
-    "transition-timing-function",
-    "transition-delay",
-    "animation",
-    "animation-name",
-    "animation-duration",
-    "animation-timing-function",
-    "animation-delay",
-    "animation-iteration-count",
-    "animation-direction",
-    "animation-fill-mode",
-    "animation-play-state",
     "transform",
     "transform-origin",
     "filter",
@@ -458,6 +448,9 @@ pub fn transfer_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyl
             dst.layout.grid_template_rows = src.layout.grid_template_rows.clone();
             dst.layout.grid_template_row_names = src.layout.grid_template_row_names.clone();
             true
+        }
+        _ if crate::motion::spec::is_longhand(name) => {
+            crate::motion::spec::transfer(&mut dst.motion, &src.motion, name)
         }
         _ if UNRENDERED.contains(&name) => {
             dst.unrendered.retain(|(n, _)| n != name);
@@ -1198,6 +1191,9 @@ pub fn set_longhand(name: &str, toks: &[Tok], s: &mut ComputedStyle, ctx: &LenCt
             _ => color_or_current(toks),
         }
         .map(|v| s.caret_color = v)),
+        _ if crate::motion::spec::is_longhand(name) => {
+            crate::motion::spec::set(&mut s.motion, name, toks)
+        }
         _ if UNRENDERED.contains(&name) => {
             s.unrendered.retain(|(n, _)| n != name);
             s.unrendered.push((name.to_string(), toks.to_vec()));
@@ -1443,6 +1439,8 @@ pub fn longhands_of(name: &str) -> Vec<&'static str> {
         "padding-inline" => vec!["padding-left", "padding-right"],
         "inset-block" => vec!["top", "bottom"],
         "inset-inline" => vec!["left", "right"],
+        "transition" => crate::motion::spec::TRANSITION_LONGHANDS.to_vec(),
+        "animation" => crate::motion::spec::ANIMATION_LONGHANDS.to_vec(),
         _ => Vec::new(),
     }
 }
@@ -1683,6 +1681,8 @@ pub fn expand(name: &str, toks: &[Tok]) -> Option<Option<Expansion>> {
                 toks[family_start..].to_vec(),
             ])
         }
+        "transition" => crate::motion::spec::expand_transition(toks).and_then(zip),
+        "animation" => crate::motion::spec::expand_animation(toks).and_then(zip),
         _ => None,
     })
 }

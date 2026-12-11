@@ -32,6 +32,14 @@ impl App for Timed {
         self.runtime.text_input()
     }
 
+    fn tick(&mut self, now: std::time::Instant) {
+        self.runtime.tick(now)
+    }
+
+    fn wake(&mut self) -> Option<std::time::Instant> {
+        self.runtime.wake()
+    }
+
     fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {
         let start = Instant::now();
         let areas = self.runtime.draw(canvas);

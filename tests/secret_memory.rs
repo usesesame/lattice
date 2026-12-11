@@ -138,10 +138,16 @@ struct Driver {
     canvas: Canvas,
     next: u32,
     tree: Option<Tree>,
+    clock: Option<f64>,
 }
 
 impl Driver {
     fn step(&mut self, event: Event) {
+        if let Some(t) = self.clock.as_mut() {
+            *t += 0.07;
+            let when = self.rt.view().origin() + std::time::Duration::from_secs_f64(*t);
+            self.rt.tick(when);
+        }
         self.rt.event(&event);
         self.rt.view_mut().update().expect("layout");
         self.rt.draw(&mut self.canvas);
@@ -231,15 +237,30 @@ impl Driver {
     }
 }
 
+const PLAIN: &str = "input { display: block; width: 200px; height: 20px; font-size: 16px }";
+
+const MOTION: &str = "@keyframes pulse { from { opacity: 0.3; border-color: rgb(0, 0, 0) } to { opacity: 1; border-color: rgb(200, 0, 0) } }
+input { display: block; width: 200px; height: 20px; font-size: 16px; border: 1px solid rgb(0, 0, 0);
+  color: rgb(0, 0, 0); background-color: rgb(255, 255, 255);
+  transition: all 0.3s linear; animation: pulse 0.5s infinite alternate }
+input:focus { color: rgb(0, 0, 200); background-color: rgb(240, 240, 255); width: 220px;
+  box-shadow: 0 0 0 3px rgba(0, 0, 200, 0.4) }";
+
 fn session() {
+    run_session(PLAIN, false);
+}
+
+fn motion_session() {
+    run_session(MOTION, true);
+}
+
+fn run_session(css: &str, motion: bool) {
     let mut s = Stylist::new(MediaEnv {
         width: 400.0,
         height: 200.0,
         ..MediaEnv::default()
     });
-    s.add_stylesheet(Stylesheet::parse(
-        "input { display: block; width: 200px; height: 20px; font-size: 16px }",
-    ));
+    s.add_stylesheet(Stylesheet::parse(css));
     let program = Login {
         password: Secret::new(),
         mode: Mode::Accept,
@@ -249,9 +270,14 @@ fn session() {
         canvas: Canvas::new(400, 200, 1.0, Rgba::WHITE),
         next: 0,
         tree: None,
+        clock: motion.then_some(0.0),
     };
     d.rt.view_mut().update().expect("layout");
     d.key(Key::Tab, false, false);
+    if motion {
+        let m = d.rt.view().motion();
+        assert!(m.transition_count() > 0 && m.animation_count() > 0);
+    }
     for _ in 0..8 {
         d.typed(1);
     }
@@ -315,6 +341,10 @@ fn session() {
     d.set_value(4);
     let warnings = d.rt.warnings().len();
     assert_eq!(warnings, 0);
+    if motion {
+        assert!(d.rt.view().motion().animation_count() > 0);
+        assert!(d.rt.view().wake_time().is_some());
+    }
     drop(d);
 }
 
@@ -397,6 +427,11 @@ fn freed_memory_never_holds_a_typed_password() {
         hits_during(session),
         0,
         "typing and screen reader edits never leave a password in freed memory"
+    );
+    assert_eq!(
+        hits_during(motion_session),
+        0,
+        "transitions, animations and the caret blink never leave a password in freed memory"
     );
     assert_eq!(
         hits_during(composes),

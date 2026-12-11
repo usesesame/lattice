@@ -1,15 +1,19 @@
+use crate::css::sheet::MediaEnv;
 use crate::damage::{Damage, Summary, diff, summarize};
 use crate::dom::{Document, NodeId, NodeRef, State};
 use crate::field::{self, Edit, Field, Motion, Rules};
-use crate::layout::TextMeasure;
+use crate::layout::{Rect, TextMeasure};
+use crate::motion::blink::{Blink, BlinkSettings, Next};
+use crate::motion::{Engine, Need, wake_after};
 use crate::platform::ime::{self, CursorRect, ImeEvent, MAX_IME_TEXT, Preedit, Purpose, TextInput};
 use crate::platform::{Button, ClipboardRequest, Cursor, Event, Key, KeyEvent, Modifiers, Reply};
 use crate::raster::{Canvas, PixelRect};
 use crate::scroll::{Offsets, Scroller, bar_width};
 use crate::secret::Secret;
-use crate::style::cascade::Stylist;
-use crate::{Frame, render_live};
+use crate::style::cascade::{StyleResult, Stylist};
+use crate::{Frame, render_styled};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 mod access;
 
@@ -86,6 +90,15 @@ pub struct View<M: TextMeasure> {
     ime_target: Option<NodeRef>,
     preedit: Option<(NodeRef, Preedit)>,
     ime_expect: Option<(Secret, usize, usize)>,
+    origin: Instant,
+    now: f64,
+    motion: Engine,
+    base: Option<((u64, MediaEnv, u64), StyleResult)>,
+    wake: Option<f64>,
+    blink: Blink,
+    blink_settings: BlinkSettings,
+    blink_seen: Option<(NodeRef, usize, usize, usize)>,
+    caret_alpha: f32,
 }
 
 impl<M: TextMeasure> View<M> {
@@ -119,7 +132,180 @@ impl<M: TextMeasure> View<M> {
             ime_target: None,
             preedit: None,
             ime_expect: None,
+            origin: Instant::now(),
+            now: 0.0,
+            motion: Engine::default(),
+            base: None,
+            wake: None,
+            blink: Blink::default(),
+            blink_settings: BlinkSettings::default(),
+            blink_seen: None,
+            caret_alpha: 1.0,
         }
+    }
+
+    pub fn origin(&self) -> Instant {
+        self.origin
+    }
+
+    pub fn tick(&mut self, now: Instant) {
+        let t = now.saturating_duration_since(self.origin).as_secs_f64();
+        if t.is_finite() && t > self.now {
+            self.now = t;
+        }
+    }
+
+    pub fn clock(&self) -> f64 {
+        self.now
+    }
+
+    pub fn motion(&self) -> &Engine {
+        &self.motion
+    }
+
+    pub fn wake(&self) -> Option<Instant> {
+        let t = self.wake?;
+        Duration::try_from_secs_f64(t.max(0.0))
+            .ok()
+            .and_then(|d| self.origin.checked_add(d))
+    }
+
+    pub fn caret_alpha(&self) -> f32 {
+        self.caret_alpha
+    }
+
+    pub fn wake_time(&self) -> Option<f64> {
+        self.wake
+    }
+
+    pub fn set_settings(&mut self, settings: crate::platform::Settings) -> bool {
+        let changed = self.stylist.env.reduced_motion != settings.reduced_motion
+            || self.blink_settings != settings.blink;
+        self.stylist.env.reduced_motion = settings.reduced_motion;
+        self.blink_settings = settings.blink;
+        changed
+    }
+
+    fn base_styles(&mut self) -> StyleResult {
+        let key = (
+            self.doc.revision(),
+            self.stylist.env,
+            self.stylist.generation(),
+        );
+        if let Some((k, styles)) = &self.base
+            && *k == key
+        {
+            return styles.clone();
+        }
+        let styles = self.stylist.compute(&self.doc);
+        self.base = Some((key, styles.clone()));
+        styles
+    }
+
+    fn blink_target(&self) -> Option<(NodeRef, usize, usize, usize)> {
+        if !self.window_focused {
+            return None;
+        }
+        let node = self.focused()?;
+        let el = self
+            .doc
+            .element(node)
+            .filter(|el| field::is_text_field(el))?;
+        if el.get_attr("readonly").is_some() || self.doc.is_disabled(node) {
+            return None;
+        }
+        let h = self.doc.handle(node)?;
+        let f = self.fields.get(&h)?;
+        Some((h, f.anchor, f.caret, f.value().len()))
+    }
+
+    fn update_blink(&mut self) -> f32 {
+        let target = self.blink_target();
+        let composing =
+            target.is_some_and(|t| self.preedit.as_ref().is_some_and(|(h, _)| *h == t.0));
+        match (self.blink_seen, target) {
+            (Some(old), Some(new)) if old.0 != new.0 => self.blink.restart(self.now),
+            (Some(old), Some(new)) if old != new => self.blink.pend(self.now, &self.blink_settings),
+            _ => {}
+        }
+        self.blink_seen = target;
+        let eligible = target.is_some_and(|t| t.1 == t.2)
+            && !composing
+            && !self.stylist.env.reduced_motion
+            && self.blink_settings.enabled;
+        self.blink.update(eligible, self.now);
+        self.blink.alpha(self.now, &self.blink_settings).0
+    }
+
+    fn pend_blink(&mut self) {
+        self.blink.pend(self.now, &self.blink_settings);
+    }
+
+    fn on_screen(&self, node: NodeId) -> bool {
+        let Some(frame) = &self.frame else {
+            return true;
+        };
+        let view = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: self.viewport.0,
+            height: self.viewport.1,
+        };
+        for d in self.doc.descendants(node) {
+            let (Some(b), Some(s)) = (frame.layout.get(d), frame.styles.style(d)) else {
+                continue;
+            };
+            let shadow = s
+                .box_shadow
+                .iter()
+                .map(|sh| sh.x.abs().max(sh.y.abs()) + 2.0 * sh.blur.max(0.0) + sh.spread.abs())
+                .fold(0.0f32, f32::max);
+            let grow = 4.0 + s.outline_width.max(0.0) + s.outline_offset.abs() + shadow;
+            let grow = if grow.is_finite() { grow } else { f32::MAX };
+            let r = b.border_box;
+            let r = Rect {
+                x: r.x - grow,
+                y: r.y - grow,
+                width: r.width + 2.0 * grow,
+                height: r.height + 2.0 * grow,
+            };
+            if !overlaps(r, view) {
+                continue;
+            }
+            let hidden = self
+                .containers(Some(d))
+                .into_iter()
+                .skip(1)
+                .any(|n| self.scroller(n).is_some_and(|sc| !overlaps(r, sc.port)));
+            if !hidden {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn plan_wake(&mut self, needs: &[Need]) {
+        let mut at: Option<f64> = None;
+        let mut soon = |t: f64| at = Some(at.map_or(t, |a: f64| a.min(t)));
+        let mut checked: HashMap<NodeId, bool> = HashMap::new();
+        for need in needs {
+            match *need {
+                Need::At(t) => soon(t),
+                Need::Frame { layout: true, .. } => soon(self.now),
+                Need::Frame { node, .. } => {
+                    let visible = *checked.entry(node).or_insert_with(|| self.on_screen(node));
+                    if visible {
+                        soon(self.now);
+                    }
+                }
+            }
+        }
+        match self.blink.alpha(self.now, &self.blink_settings).1 {
+            Next::Frame => soon(self.now),
+            Next::At(t) => soon(t),
+            Next::Never => {}
+        }
+        self.wake = at.map(|t| wake_after(self.now, t));
     }
 
     pub fn focused(&self) -> Option<NodeId> {
@@ -162,6 +348,30 @@ impl<M: TextMeasure> View<M> {
     }
 
     fn render_frame(&mut self) -> Result<(), crate::layout::LayoutError> {
+        let base = self.base_styles();
+        let out = self
+            .motion
+            .update(&self.doc, &base, &self.stylist, self.now);
+        let styles = crate::motion::apply(&self.doc, &base, &out.overrides);
+        self.fields.retain(|h, _| {
+            self.doc
+                .resolve(*h)
+                .and_then(|n| self.doc.element(n))
+                .is_some_and(field::is_text_field)
+        });
+        for node in 0..self.doc.len() {
+            if let Some(el) = self.doc.element(node).filter(|el| field::is_text_field(el))
+                && let Some(h) = self.doc.handle(node)
+            {
+                let value = field::value_of(el);
+                self.fields
+                    .entry(h)
+                    .or_insert_with(|| Field::new(value))
+                    .sync(value);
+            }
+        }
+        let alpha = self.update_blink();
+        self.caret_alpha = alpha;
         let doc = &self.doc;
         let mut offsets = Offsets(
             self.scroll
@@ -176,22 +386,17 @@ impl<M: TextMeasure> View<M> {
             .as_ref()
             .filter(|(h, _)| Some(*h) == composing)
             .cloned();
-        self.fields.retain(|h, _| {
-            doc.resolve(*h)
-                .and_then(|n| doc.element(n))
-                .is_some_and(field::is_text_field)
-        });
         let mut live = HashMap::new();
         for node in 0..doc.len() {
-            let Some(el) = doc.element(node).filter(|el| field::is_text_field(el)) else {
+            if doc.element(node).is_none_or(|el| !field::is_text_field(el)) {
                 continue;
-            };
+            }
             let Some(h) = doc.handle(node) else {
                 continue;
             };
-            let value = field::value_of(el);
-            let f = self.fields.entry(h).or_insert_with(|| Field::new(value));
-            f.sync(value);
+            let Some(f) = self.fields.get(&h) else {
+                continue;
+            };
             live.insert(
                 node,
                 field::Live {
@@ -203,19 +408,21 @@ impl<M: TextMeasure> View<M> {
                         .as_ref()
                         .filter(|(p, _)| *p == h)
                         .map(|(_, p)| p.clone()),
+                    caret_dim: if focused == Some(h) { 1.0 - alpha } else { 0.0 },
                 },
             );
         }
-        let next = render_live(
+        let next = render_styled(
             self.frame.take(),
             &self.doc,
-            &self.stylist,
+            styles,
             self.viewport,
             &mut self.measure,
             &mut offsets,
             &mut live,
         )?;
         self.frame = Some(next);
+        self.plan_wake(&out.needs);
         self.frame_serial += 1;
         let doc = &self.doc;
         for (node, l) in live {
@@ -902,6 +1109,7 @@ impl<M: TextMeasure> View<M> {
                 self.clear_active();
                 reply.redraw = true;
             }
+            Event::Settings(settings) => reply.redraw = self.set_settings(*settings),
             Event::CloseRequested => actions.push(Action::CloseRequested),
             Event::Pasted(text) => reply.redraw = self.paste(text, actions),
             Event::Access(request) => reply.redraw = self.access_action(request, actions),
@@ -970,6 +1178,7 @@ impl<M: TextMeasure> View<M> {
                 value,
             });
         }
+        self.pend_blink();
         true
     }
 
@@ -1033,6 +1242,7 @@ impl<M: TextMeasure> View<M> {
             target: node,
             value,
         });
+        self.pend_blink();
         true
     }
 
@@ -1074,6 +1284,7 @@ impl<M: TextMeasure> View<M> {
             f.place(at, extend);
             self.selecting = self.doc.handle(node);
         }
+        self.blink.reset(self.now);
     }
 
     fn drag_field(&mut self, x: f32) -> bool {
@@ -1154,6 +1365,7 @@ impl<M: TextMeasure> View<M> {
                 .as_ref()
                 .filter(|(h, _)| *h == handle)
                 .map(|(_, p)| p.clone()),
+            caret_dim: 0.0,
         };
         let paint = crate::field_paint(el, &live);
         let insert = paint.underline.map(|u| u.0).or(paint.caret).unwrap_or(0);
@@ -1207,6 +1419,7 @@ impl<M: TextMeasure> View<M> {
                     value,
                 });
             }
+            self.pend_blink();
         }
         if !secret && !rules.read_only {
             self.preedit = preedit
@@ -1321,4 +1534,8 @@ pub fn html_integer(value: &str) -> Option<i32> {
     });
     let v = if negative { -magnitude } else { magnitude };
     Some(v.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+}
+
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
 }

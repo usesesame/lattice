@@ -757,6 +757,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "xkbcommon-dl",
+ "zbus",
  "zeno",
  "zeroize",
 ]

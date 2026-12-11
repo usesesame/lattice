@@ -194,6 +194,7 @@ pub struct Live {
     pub focused: bool,
     pub scroll: f32,
     pub preedit: Option<Preedit>,
+    pub caret_dim: f32,
 }
 
 fn kept(c: char) -> bool {

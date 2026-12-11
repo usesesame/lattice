@@ -2,6 +2,8 @@
 mod access;
 pub mod ime;
 #[cfg(target_os = "linux")]
+mod settings;
+#[cfg(target_os = "linux")]
 pub mod transfer;
 #[cfg(target_os = "linux")]
 mod wayland;
@@ -88,6 +90,13 @@ pub enum Event {
     Pasted(Secret),
     Access(AccessRequest),
     Ime(ime::ImeEvent),
+    Settings(Settings),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Settings {
+    pub reduced_motion: bool,
+    pub blink: crate::motion::blink::BlinkSettings,
 }
 
 pub const MAX_ACCESS_VALUE: usize = 64 * 1024;
@@ -226,6 +235,8 @@ pub trait App {
     fn clipboard(&mut self) -> Vec<ClipboardRequest>;
     fn accessibility(&mut self, title: &str, full: bool) -> accesskit::TreeUpdate;
     fn text_input(&mut self) -> Option<ime::TextInput>;
+    fn tick(&mut self, now: std::time::Instant);
+    fn wake(&mut self) -> Option<std::time::Instant>;
 }
 
 #[derive(Clone, Debug)]

@@ -4,6 +4,7 @@ pub mod dom;
 pub mod field;
 pub mod glyph;
 pub mod layout;
+pub mod motion;
 pub mod paint;
 pub mod platform;
 pub mod png;
@@ -112,11 +113,31 @@ pub fn render_live(
     offsets: &mut scroll::Offsets,
     live: &mut std::collections::HashMap<dom::NodeId, field::Live>,
 ) -> Result<Frame, LayoutError> {
+    render_styled(
+        previous,
+        doc,
+        stylist.compute(doc),
+        viewport,
+        measure,
+        offsets,
+        live,
+    )
+}
+
+pub fn render_styled(
+    previous: Option<Frame>,
+    doc: &Document,
+    styles: StyleResult,
+    viewport: (f32, f32),
+    measure: &mut dyn TextMeasure,
+    offsets: &mut scroll::Offsets,
+    live: &mut std::collections::HashMap<dom::NodeId, field::Live>,
+) -> Result<Frame, LayoutError> {
     let generation = measure.generation();
     let Some(previous) = previous else {
         return finish(
             doc,
-            stylist.compute(doc),
+            styles,
             None,
             viewport,
             (measure, generation),
@@ -124,7 +145,6 @@ pub fn render_live(
             live,
         );
     };
-    let styles = stylist.compute(doc);
     let reusable = previous.viewport == viewport
         && previous.content_version == doc.content_version()
         && previous.measure_generation == generation
@@ -228,6 +248,7 @@ pub(crate) fn field_paint(el: &dom::Element, state: &field::Live) -> paint::Fiel
                 .map(|(a, z)| (shown(a), shown(z))),
             scroll: state.scroll,
             underline: Some((from, from + p.text.len())),
+            caret_dim: 0.0,
         };
     }
     let placeholder = value.is_empty();
@@ -247,6 +268,7 @@ pub(crate) fn field_paint(el: &dom::Element, state: &field::Live) -> paint::Fiel
         selection,
         scroll: state.scroll,
         underline: None,
+        caret_dim: state.caret_dim,
     }
 }
 
@@ -267,6 +289,7 @@ mod tests {
                 text: Secret::from("Mq"),
                 cursor: Some((2, 2)),
             }),
+            caret_dim: 0.0,
         };
         let plain = dom::Element::new("input").attr("value", "ab");
         assert_eq!(field_paint(&plain, &state).text, "abMq");

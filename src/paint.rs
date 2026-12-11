@@ -102,6 +102,7 @@ pub struct FieldPaint {
     pub selection: Option<(usize, usize)>,
     pub scroll: f32,
     pub underline: Option<(usize, usize)>,
+    pub caret_dim: f32,
 }
 
 pub(crate) fn field_scroll(scroll: f32, caret_x: Option<f32>, full: f32, width: f32) -> f32 {
@@ -801,6 +802,12 @@ impl<'a> Painter<'a> {
         }
         if f.caret.is_some() {
             let color = s.caret_color.unwrap_or(s.color);
+            let dim = if f.caret_dim.is_finite() {
+                f.caret_dim.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let color = color.with_alpha(color.a * (1.0 - dim));
             if !color.is_transparent() {
                 self.out.items.push(Item::Fill {
                     rect: Rect {

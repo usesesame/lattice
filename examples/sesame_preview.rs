@@ -36,6 +36,10 @@ impl App for Window {
         self.runtime.accessibility(title, full)
     }
 
+    fn text_input(&mut self) -> Option<platform::ime::TextInput> {
+        self.runtime.text_input()
+    }
+
     fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {
         self.runtime.draw(canvas)
     }

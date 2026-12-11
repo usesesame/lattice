@@ -101,6 +101,26 @@ pub struct FieldPaint {
     pub caret: Option<usize>,
     pub selection: Option<(usize, usize)>,
     pub scroll: f32,
+    pub underline: Option<(usize, usize)>,
+}
+
+pub(crate) fn field_scroll(scroll: f32, caret_x: Option<f32>, full: f32, width: f32) -> f32 {
+    let mut scroll = if scroll.is_finite() { scroll } else { 0.0 };
+    if let Some(cx) = caret_x {
+        if cx - scroll > width - 1.0 {
+            scroll = cx - width + 1.0;
+        }
+        if cx - scroll < 0.0 {
+            scroll = cx;
+        }
+    }
+    let full = if full.is_finite() { full } else { 0.0 };
+    scroll.clamp(0.0, (full + 1.0 - width).max(0.0))
+}
+
+pub(crate) fn field_line(content: Rect, s: &ComputedStyle) -> (f32, f32) {
+    let line = s.line_height_px().min(MAX_PX);
+    (content.y + (content.height - line) / 2.0, line)
 }
 
 #[derive(Debug, Default)]
@@ -700,34 +720,27 @@ impl<'a> Painter<'a> {
         }
         let shown: &str = if f.placeholder { "" } else { &f.text };
         let mut at: Vec<usize> = f.caret.into_iter().collect();
+        let base = at.len();
         if let Some((a, z)) = f.selection {
+            at.extend([a, z]);
+        }
+        let under = at.len();
+        if let Some((a, z)) = f.underline {
             at.extend([a, z]);
         }
         let xs = self.measure.caret_xs(shown, s, &at);
         let x_of = |i: usize| xs.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
         let full = self.measure.measure(shown, s, None).0;
         let full = if full.is_finite() { full } else { 0.0 };
-        let mut scroll = if f.scroll.is_finite() { f.scroll } else { 0.0 };
-        if f.caret.is_some() {
-            let cx = x_of(0);
-            if cx - scroll > content.width - 1.0 {
-                scroll = cx - content.width + 1.0;
-            }
-            if cx - scroll < 0.0 {
-                scroll = cx;
-            }
-        }
-        scroll = scroll.clamp(0.0, (full + 1.0 - content.width).max(0.0));
+        let scroll = field_scroll(f.scroll, f.caret.map(|_| x_of(0)), full, content.width);
         self.field_scrolls.push((b.node, scroll));
-        let line = s.line_height_px().min(MAX_PX);
-        let top = content.y + (content.height - line) / 2.0;
+        let (top, line) = field_line(content, s);
         let left = content.x - scroll;
         self.push_clip(ClipShape {
             rect: content,
             radii: Radii::default(),
         });
         if f.selection.is_some() {
-            let base = usize::from(f.caret.is_some());
             let (x0, x1) = (x_of(base), x_of(base + 1));
             if x0 != x1 {
                 self.out.items.push(Item::Fill {
@@ -771,6 +784,20 @@ impl<'a> Painter<'a> {
                     }),
                 }
             }
+        }
+        if f.underline.is_some() && !s.color.is_transparent() {
+            let (x0, x1) = (x_of(under), x_of(under + 1));
+            let thickness = (s.font_size / 16.0).clamp(1.0, 4.0);
+            self.out.items.push(Item::Fill {
+                rect: Rect {
+                    x: left + x0.min(x1),
+                    y: top + (line + s.font_size.min(line)) / 2.0 - thickness,
+                    width: (x1 - x0).abs(),
+                    height: thickness,
+                },
+                radii: Radii::default(),
+                color: s.color,
+            });
         }
         if f.caret.is_some() {
             let color = s.caret_color.unwrap_or(s.color);

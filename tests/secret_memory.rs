@@ -398,6 +398,117 @@ fn freed_memory_never_holds_a_typed_password() {
         0,
         "typing and screen reader edits never leave a password in freed memory"
     );
+    assert_eq!(
+        hits_during(composes),
+        0,
+        "an input method commit into a password field never leaves it in freed memory"
+    );
+}
+
+struct Switch {
+    password: Secret,
+    masked: bool,
+    plain: usize,
+}
+
+enum SwitchMsg {
+    Plain,
+    Secret(Secret),
+    Mask,
+}
+
+const MASK: Key = Key::Other(78);
+
+impl Program for Switch {
+    type Msg = SwitchMsg;
+
+    fn view(&self) -> El<SwitchMsg> {
+        let field = el("input").id("p");
+        let field = if self.masked {
+            field
+                .attr("type", "password")
+                .attr("maxlength", "16")
+                .secret_value(&self.password)
+                .on_secret_input(SwitchMsg::Secret)
+        } else {
+            field.attr("value", "").on_input(|_| SwitchMsg::Plain)
+        };
+        el("form")
+            .on_key(|e| (e.key == MASK).then_some(SwitchMsg::Mask))
+            .child(field)
+    }
+
+    fn update(&mut self, msg: SwitchMsg, _: &mut Context) {
+        match msg {
+            SwitchMsg::Plain => self.plain += 1,
+            SwitchMsg::Secret(s) => self.password = s,
+            SwitchMsg::Mask => self.masked = true,
+        }
+    }
+}
+
+fn composes() {
+    use latticeui::platform::ime::{MAX_IME_TEXT, Session};
+    let mut s = Stylist::new(MediaEnv {
+        width: 400.0,
+        height: 200.0,
+        ..MediaEnv::default()
+    });
+    s.add_stylesheet(Stylesheet::parse(
+        "input { display: block; width: 200px; height: 20px; font-size: 16px }",
+    ));
+    let program = Switch {
+        password: Secret::new(),
+        masked: false,
+        plain: 0,
+    };
+    let mut rt = Runtime::new(program, s, FixedAdvance);
+    let mut canvas = Canvas::new(400, 200, 1.0, Rgba::WHITE);
+    rt.view_mut().update().expect("layout");
+    let mut ime = Session::new();
+    ime.enter();
+    let key = |rt: &mut Runtime<Switch, FixedAdvance>, key: Key| {
+        rt.event(&Event::Key(KeyEvent {
+            key,
+            pressed: true,
+            repeat: false,
+            text: None,
+            modifiers: Modifiers::default(),
+        }));
+    };
+    key(&mut rt, Key::Tab);
+    assert!(!ime.sync(rt.text_input()).is_empty());
+    key(&mut rt, MASK);
+    let mut next = 40;
+    for (graphemes, preedit) in [(6, false), (3, true), (12, false)] {
+        let text = marked(next, graphemes).into_string();
+        next += graphemes;
+        if preedit {
+            ime.preedit_string(Some(text), 0, 0);
+        } else {
+            ime.commit_string(Some(text));
+        }
+        let done = ime.done(ime.commits()).expect("current serial");
+        rt.event(&Event::Ime(done));
+        rt.view_mut().update().expect("layout");
+        rt.draw(&mut canvas);
+    }
+    assert_eq!(rt.program.password.expose().chars().count(), 8);
+    assert_eq!(rt.program.plain, 0);
+    ime.commit_string(Some(
+        marked(next, MAX_IME_TEXT as u32 / 4 + 1).into_string(),
+    ));
+    ime.preedit_string(
+        Some(marked(next, MAX_IME_TEXT as u32 / 4 + 1).into_string()),
+        0,
+        0,
+    );
+    assert!(ime.done(ime.commits()).is_some());
+    assert!(
+        ime.sync(rt.text_input()).len() == 2,
+        "the field turned secret, so it is disabled"
+    );
+    drop(rt);
 }
 
 #[cfg(target_os = "linux")]

@@ -645,6 +645,10 @@ impl<P: Program, M: TextMeasure> platform::App for Runtime<P, M> {
     fn accessibility(&mut self, title: &str, full: bool) -> accesskit::TreeUpdate {
         self.view.accessibility(title, full)
     }
+
+    fn text_input(&mut self) -> Option<platform::ime::TextInput> {
+        self.view.text_input()
+    }
 }
 
 pub fn run<P: Program, M: TextMeasure>(

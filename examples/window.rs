@@ -28,6 +28,10 @@ impl App for Timed {
         self.runtime.accessibility(title, full)
     }
 
+    fn text_input(&mut self) -> Option<platform::ime::TextInput> {
+        self.runtime.text_input()
+    }
+
     fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {
         let start = Instant::now();
         let areas = self.runtime.draw(canvas);

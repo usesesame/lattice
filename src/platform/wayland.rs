@@ -1,4 +1,5 @@
 use super::access::Access;
+use super::ime::{Purpose, Request, Session};
 use super::transfer::{
     MAX_WRITERS, Owner, PasteFrom, Pump, Reader, Writer, add_mime, copy_target, data_for,
     offered_mimes, paste_from,
@@ -32,6 +33,9 @@ use wayland_protocols::wp::cursor_shape::v1::client::{
 };
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3, zwp_text_input_v3,
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::decoration::zv1::client::{
@@ -129,6 +133,34 @@ struct State {
     sent: Option<(i32, i32, u64)>,
     clip: Clip,
     access: Option<Access>,
+    text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
+    ime: Session,
+}
+
+fn send_ime(input: &zwp_text_input_v3::ZwpTextInputV3, request: Request) {
+    use zwp_text_input_v3::{ChangeCause, ContentHint, ContentPurpose};
+    match request {
+        Request::Enable => input.enable(),
+        Request::Disable => input.disable(),
+        Request::SurroundingText {
+            text,
+            cursor,
+            anchor,
+        } => input.set_surrounding_text(text, cursor, anchor),
+        Request::ChangeCauseOther => input.set_text_change_cause(ChangeCause::Other),
+        Request::ContentType(purpose) => input.set_content_type(
+            ContentHint::empty(),
+            match purpose {
+                Purpose::Normal => ContentPurpose::Normal,
+                Purpose::Email => ContentPurpose::Email,
+                Purpose::Url => ContentPurpose::Url,
+                Purpose::Phone => ContentPurpose::Phone,
+                Purpose::Number => ContentPurpose::Number,
+            },
+        ),
+        Request::CursorRect(r) => input.set_cursor_rectangle(r.x, r.y, r.width, r.height),
+        Request::Commit => input.commit(),
+    }
 }
 
 struct Held {
@@ -546,6 +578,12 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         (Some(m), Some(s)) => Some(m.get_data_device(s, &qh, ())),
         _ => None,
     };
+    let text_inputs: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3> =
+        globals.bind(&qh, 1..=1, ()).ok();
+    let text_input = match (&text_inputs, &seat) {
+        (Some(m), Some(s)) => Some(m.get_text_input(s, &qh, ())),
+        _ => None,
+    };
 
     let surface = compositor.create_surface(&qh, ());
     let xdg = wm_base.get_xdg_surface(&surface, &qh, ());
@@ -601,6 +639,8 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
             ..Clip::default()
         },
         access: Access::new(&options.title),
+        text_input,
+        ime: Session::new(),
     };
     if seat.is_none() {
         eprintln!("lattice: no wl_seat, so the window takes no input");
@@ -609,6 +649,12 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
     let mut bytes = Vec::new();
 
     let result = event_loop(&conn, &mut queue, &mut state, app, &mut canvas, &mut bytes);
+    if let Some(t) = state.text_input.take() {
+        t.destroy();
+    }
+    if let Some(m) = text_inputs {
+        m.destroy();
+    }
     state.clip.release();
     state.clip.reader = None;
     state.clip.selection = None;
@@ -695,6 +741,11 @@ fn event_loop(
         if let Some(a) = state.access.as_mut() {
             a.sync(app);
         }
+        if let Some(input) = state.text_input.as_ref() {
+            for request in state.ime.sync(app.text_input()) {
+                send_ime(input, request);
+            }
+        }
         let want_write = match conn.flush() {
             Ok(()) => false,
             Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => true,
@@ -768,6 +819,45 @@ delegate_noop!(State: ignore wp_fractional_scale_manager_v1::WpFractionalScaleMa
 delegate_noop!(State: ignore wp_viewporter::WpViewporter);
 delegate_noop!(State: ignore wp_viewport::WpViewport);
 delegate_noop!(State: ignore wl_data_device_manager::WlDataDeviceManager);
+delegate_noop!(State: ignore zwp_text_input_manager_v3::ZwpTextInputManagerV3);
+
+impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &zwp_text_input_v3::ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use zwp_text_input_v3::Event as E;
+        match event {
+            E::Enter { surface } if surface == state.surface => state.ime.enter(),
+            E::Leave { surface } if surface == state.surface => {
+                let reset = state.ime.leave();
+                state.events.push(Event::Ime(reset));
+            }
+            E::PreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => state.ime.preedit_string(text, cursor_begin, cursor_end),
+            E::CommitString { text } => state.ime.commit_string(text),
+            E::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => state
+                .ime
+                .delete_surrounding_text(before_length, after_length),
+            E::Done { serial } => {
+                if let Some(done) = state.ime.done(serial) {
+                    state.events.push(Event::Ime(done));
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
     fn event(

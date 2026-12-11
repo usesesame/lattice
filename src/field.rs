@@ -1,4 +1,5 @@
 use crate::dom::Element;
+use crate::platform::ime::Preedit;
 use crate::secret::Secret;
 use icu_segmenter::GraphemeClusterSegmenter;
 
@@ -59,6 +60,13 @@ fn floor(bounds: &[usize], at: usize) -> usize {
     }
 }
 
+fn ceil(bounds: &[usize], at: usize) -> usize {
+    match bounds.binary_search(&at) {
+        Ok(i) => bounds[i],
+        Err(i) => bounds.get(i).or(bounds.last()).copied().unwrap_or(0),
+    }
+}
+
 fn index_of(bounds: &[usize], at: usize) -> usize {
     match bounds.binary_search(&at) {
         Ok(i) => i,
@@ -73,6 +81,23 @@ pub fn display(value: &str, masked: bool) -> String {
     } else {
         shown(value)
     }
+}
+
+pub fn floor_char(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+pub fn composed(value: &str, from: usize, to: usize, preedit: &str) -> String {
+    let to = floor_char(value, to);
+    let from = floor_char(value, from.min(to));
+    let mut out = shown(&value[..from]);
+    out.push_str(&shown(preedit));
+    out.push_str(&shown(&value[to..]));
+    out
 }
 
 pub fn to_display(value: &str, masked: bool, at: usize) -> usize {
@@ -127,11 +152,23 @@ pub enum Motion {
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Edit {
-    Move { to: Motion, extend: bool },
+    Move {
+        to: Motion,
+        extend: bool,
+    },
     SelectAll,
     Insert(Secret),
-    Backspace { word: bool },
-    Delete { word: bool },
+    Backspace {
+        word: bool,
+    },
+    Delete {
+        word: bool,
+    },
+    Compose {
+        before: usize,
+        after: usize,
+        text: Secret,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -150,12 +187,13 @@ pub struct Field {
     pending: Option<(Secret, usize, usize)>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Live {
     pub anchor: usize,
     pub caret: usize,
     pub focused: bool,
     pub scroll: f32,
+    pub preedit: Option<Preedit>,
 }
 
 fn kept(c: char) -> bool {
@@ -178,6 +216,26 @@ fn units(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
+fn fit(mut text: Secret, max: Option<usize>, used: usize) -> Secret {
+    let Some(max) = max else {
+        return text;
+    };
+    let room = max.saturating_sub(used);
+    if units(text.expose()) > room {
+        let mut cut = 0;
+        let mut taken = 0;
+        for pair in boundaries(text.expose()).windows(2) {
+            taken += units(&text.expose()[pair[0]..pair[1]]);
+            if taken > room {
+                break;
+            }
+            cut = pair[1];
+        }
+        text.truncate(cut);
+    }
+    text
+}
+
 fn wordy(text: &str) -> bool {
     text.chars().any(|c| c.is_alphanumeric() || c == '_')
 }
@@ -194,6 +252,11 @@ impl std::fmt::Debug for Edit {
             Edit::Insert(_) => f.write_str("Insert(..)"),
             Edit::Backspace { word } => f.debug_struct("Backspace").field("word", word).finish(),
             Edit::Delete { word } => f.debug_struct("Delete").field("word", word).finish(),
+            Edit::Compose { before, after, .. } => f
+                .debug_struct("Compose")
+                .field("before", before)
+                .field("after", after)
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -223,6 +286,10 @@ impl Field {
 
     pub fn value(&self) -> &str {
         self.value.expose()
+    }
+
+    pub fn pending(&self) -> Option<(&Secret, usize, usize)> {
+        self.pending.as_ref().map(|(v, a, c)| (v, *a, *c))
     }
 
     pub fn selection(&self) -> (usize, usize) {
@@ -315,27 +382,31 @@ impl Field {
             }
             _ if rules.read_only => return None,
             Edit::Insert(text) => {
-                let mut text = clean_secret(text.expose());
-                if let Some(max) = rules.max_units {
-                    let value = self.value.expose();
-                    let room = max.saturating_sub(units(value) - units(&value[start..end]));
-                    if units(text.expose()) > room {
-                        let mut cut = 0;
-                        let mut used = 0;
-                        for pair in boundaries(text.expose()).windows(2) {
-                            used += units(&text.expose()[pair[0]..pair[1]]);
-                            if used > room {
-                                break;
-                            }
-                            cut = pair[1];
-                        }
-                        text.truncate(cut);
-                    }
-                }
+                let value = self.value.expose();
+                let used = units(value) - units(&value[start..end]);
+                let text = fit(clean_secret(text.expose()), rules.max_units, used);
                 if text.is_empty() && start == end {
                     return None;
                 }
                 replace(self, start, end, text.expose())
+            }
+            Edit::Compose {
+                before,
+                after,
+                text,
+            } => {
+                let value = self.value.expose();
+                let from = start.saturating_sub(*before);
+                let to = end.saturating_add(*after).min(value.len());
+                if !value.is_char_boundary(from) || !value.is_char_boundary(to) {
+                    return None;
+                }
+                let used = units(value) - units(&value[from..to]);
+                let text = fit(clean_secret(text.expose()), rules.max_units, used);
+                if text.is_empty() && from == to {
+                    return None;
+                }
+                replace(self, from, to, text.expose())
             }
             Edit::Backspace { word } => {
                 if start != end {
@@ -374,6 +445,7 @@ impl Field {
         if value == self.value {
             return None;
         }
+        let caret = ceil(&boundaries(value.expose()), caret);
         self.pending = Some((value.clone(), caret, caret));
         Some(value)
     }

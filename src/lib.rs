@@ -205,29 +205,79 @@ fn field_paints(
         if !field::is_text_field(el) || layout.get(node).is_none() {
             continue;
         }
-        let value = field::value_of(el);
-        let masked = field::is_masked(el);
-        let placeholder = value.is_empty();
-        let text = if placeholder {
-            field::clean(el.get_attr("placeholder").unwrap_or(""))
-        } else {
-            field::display(value, masked)
-        };
-        let state = live.get(&node).copied().unwrap_or_default();
-        let at = |b: usize| field::to_display(value, masked, b.min(value.len()));
-        let caret = state.focused.then(|| at(state.caret));
-        let selection = (state.focused && state.anchor != state.caret)
-            .then(|| (at(state.anchor), at(state.caret)));
-        out.insert(
-            node,
-            paint::FieldPaint {
-                text,
-                placeholder,
-                caret,
-                selection,
-                scroll: state.scroll,
-            },
-        );
+        let state = live.get(&node).cloned().unwrap_or_default();
+        out.insert(node, field_paint(el, &state));
     }
     out
+}
+
+pub(crate) fn field_paint(el: &dom::Element, state: &field::Live) -> paint::FieldPaint {
+    let value = field::value_of(el);
+    let masked = field::is_masked(el);
+    if let Some(p) = state.preedit.as_ref().filter(|_| state.focused && !masked) {
+        let from = field::floor_char(value, state.anchor.min(state.caret));
+        let to = field::floor_char(value, state.anchor.max(state.caret));
+        let shown = |at: usize| from + at;
+        return paint::FieldPaint {
+            text: field::composed(value, from, to, p.text.expose()),
+            placeholder: false,
+            caret: p.cursor.map(|(_, z)| shown(z)),
+            selection: p
+                .cursor
+                .filter(|(a, z)| a != z)
+                .map(|(a, z)| (shown(a), shown(z))),
+            scroll: state.scroll,
+            underline: Some((from, from + p.text.len())),
+        };
+    }
+    let placeholder = value.is_empty();
+    let text = if placeholder {
+        field::clean(el.get_attr("placeholder").unwrap_or(""))
+    } else {
+        field::display(value, masked)
+    };
+    let at = |b: usize| field::to_display(value, masked, b.min(value.len()));
+    let caret = state.focused.then(|| at(state.caret));
+    let selection =
+        (state.focused && state.anchor != state.caret).then(|| (at(state.anchor), at(state.caret)));
+    paint::FieldPaint {
+        text,
+        placeholder,
+        caret,
+        selection,
+        scroll: state.scroll,
+        underline: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::ime::Preedit;
+    use crate::secret::Secret;
+
+    #[test]
+    fn only_a_focused_plain_field_paints_preedit() {
+        let state = field::Live {
+            anchor: 2,
+            caret: 2,
+            focused: true,
+            scroll: 0.0,
+            preedit: Some(Preedit {
+                text: Secret::from("Mq"),
+                cursor: Some((2, 2)),
+            }),
+        };
+        let plain = dom::Element::new("input").attr("value", "ab");
+        assert_eq!(field_paint(&plain, &state).text, "abMq");
+        let blurred = field::Live {
+            focused: false,
+            ..state.clone()
+        };
+        assert_eq!(field_paint(&plain, &blurred).text, "ab");
+        let masked = plain.attr("type", "password");
+        let paint = field_paint(&masked, &state);
+        assert!(!paint.text.contains("Mq"));
+        assert_eq!(paint.underline, None);
+    }
 }

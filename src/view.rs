@@ -2,6 +2,7 @@ use crate::damage::{Damage, Summary, diff, summarize};
 use crate::dom::{Document, NodeId, NodeRef, State};
 use crate::field::{self, Edit, Field, Motion, Rules};
 use crate::layout::TextMeasure;
+use crate::platform::ime::{self, CursorRect, ImeEvent, MAX_IME_TEXT, Preedit, Purpose, TextInput};
 use crate::platform::{Button, ClipboardRequest, Cursor, Event, Key, KeyEvent, Modifiers, Reply};
 use crate::raster::{Canvas, PixelRect};
 use crate::scroll::{Offsets, Scroller, bar_width};
@@ -82,6 +83,9 @@ pub struct View<M: TextMeasure> {
     frame_serial: u64,
     scale: f32,
     access: access::Sent,
+    ime_target: Option<NodeRef>,
+    preedit: Option<(NodeRef, Preedit)>,
+    ime_expect: Option<(Secret, usize, usize)>,
 }
 
 impl<M: TextMeasure> View<M> {
@@ -112,6 +116,9 @@ impl<M: TextMeasure> View<M> {
             frame_serial: 0,
             scale: 1.0,
             access: access::Sent::default(),
+            ime_target: None,
+            preedit: None,
+            ime_expect: None,
         }
     }
 
@@ -163,6 +170,12 @@ impl<M: TextMeasure> View<M> {
                 .collect(),
         );
         let focused = self.focused.filter(|_| self.window_focused);
+        let composing = self.ime_field().and_then(|n| doc.handle(n));
+        let preedit = self
+            .preedit
+            .as_ref()
+            .filter(|(h, _)| Some(*h) == composing)
+            .cloned();
         self.fields.retain(|h, _| {
             doc.resolve(*h)
                 .and_then(|n| doc.element(n))
@@ -186,6 +199,10 @@ impl<M: TextMeasure> View<M> {
                     caret: f.caret,
                     focused: focused == Some(h),
                     scroll: f.scroll,
+                    preedit: preedit
+                        .as_ref()
+                        .filter(|(p, _)| *p == h)
+                        .map(|(_, p)| p.clone()),
                 },
             );
         }
@@ -660,6 +677,7 @@ impl<M: TextMeasure> View<M> {
             return false;
         }
         self.focused = None;
+        self.preedit = None;
         if let Some(old) = current {
             self.doc.set_state(old, State::FOCUS, false);
             self.doc.set_state(old, State::FOCUS_VISIBLE, false);
@@ -874,6 +892,9 @@ impl<M: TextMeasure> View<M> {
             }
             Event::Focus(focused) => {
                 self.window_focused = *focused;
+                if !focused {
+                    self.preedit = None;
+                }
                 self.modifiers = Modifiers::default();
                 self.drag = None;
                 self.selecting = None;
@@ -884,6 +905,7 @@ impl<M: TextMeasure> View<M> {
             Event::CloseRequested => actions.push(Action::CloseRequested),
             Event::Pasted(text) => reply.redraw = self.paste(text, actions),
             Event::Access(request) => reply.redraw = self.access_action(request, actions),
+            Event::Ime(event) => reply.redraw = self.ime_event(event, actions),
             _ => {}
         }
         reply
@@ -1066,6 +1088,133 @@ impl<M: TextMeasure> View<M> {
             f.place(at, true);
             moved
         })
+    }
+
+    fn ime_field(&self) -> Option<NodeId> {
+        if !self.window_focused {
+            return None;
+        }
+        let node = self.focused()?;
+        let el = self
+            .doc
+            .element(node)
+            .filter(|el| field::is_text_field(el))?;
+        let off = is_secret(el) || el.get_attr("readonly").is_some();
+        (!off).then_some(node)
+    }
+
+    pub fn text_input(&mut self) -> Option<TextInput> {
+        let Some((node, handle)) = self
+            .ime_field()
+            .and_then(|n| Some((n, self.doc.handle(n)?)))
+        else {
+            self.ime_target = None;
+            self.preedit = None;
+            self.ime_expect = None;
+            return None;
+        };
+        self.ime_target = Some(handle);
+        let purpose = Purpose::for_type(self.doc.element(node)?.get_attr("type"));
+        self.field_at(node)?;
+        let f = self.fields.get(&handle)?;
+        let from_input_method = self
+            .ime_expect
+            .take()
+            .is_some_and(|(v, a, c)| v.expose() == f.value() && (a, c) == (f.anchor, f.caret));
+        let (text, cursor, anchor) = ime::surrounding(f.value(), f.anchor, f.caret);
+        Some(TextInput {
+            field: handle.generation(),
+            purpose,
+            text,
+            cursor,
+            anchor,
+            rect: self.caret_rect(node, handle),
+            from_input_method,
+        })
+    }
+
+    fn caret_rect(&mut self, node: NodeId, handle: NodeRef) -> CursorRect {
+        let (Some(frame), Some(el), Some(f)) = (
+            self.frame.as_ref(),
+            self.doc.element(node),
+            self.fields.get(&handle),
+        ) else {
+            return CursorRect::default();
+        };
+        let (Some(b), Some(style)) = (frame.layout.get(node), frame.styles.style(node)) else {
+            return CursorRect::default();
+        };
+        let live = field::Live {
+            anchor: f.anchor,
+            caret: f.caret,
+            focused: true,
+            scroll: f.scroll,
+            preedit: self
+                .preedit
+                .as_ref()
+                .filter(|(h, _)| *h == handle)
+                .map(|(_, p)| p.clone()),
+        };
+        let paint = crate::field_paint(el, &live);
+        let insert = paint.underline.map(|u| u.0).or(paint.caret).unwrap_or(0);
+        let caret = paint.caret.unwrap_or(insert);
+        let xs = self.measure.caret_xs(&paint.text, style, &[caret, insert]);
+        let x_of = |i: usize| xs.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
+        let full = self.measure.measure(&paint.text, style, None).0;
+        let content = b.content_box();
+        let scroll =
+            crate::paint::field_scroll(f.scroll, paint.caret.map(|_| x_of(0)), full, content.width);
+        let (top, line) = crate::paint::field_line(content, style);
+        CursorRect::around(content.x - scroll + x_of(1), top, 1.0, line)
+    }
+
+    fn ime_event(&mut self, event: &ImeEvent, actions: &mut Vec<Action>) -> bool {
+        let had = self.preedit.take().is_some();
+        let ImeEvent::Done {
+            preedit,
+            commit,
+            delete,
+        } = event
+        else {
+            return had;
+        };
+        let Some(target) = self
+            .ime_target
+            .filter(|t| self.window_focused && self.focused == Some(*t))
+        else {
+            return had;
+        };
+        let Some(node) = self.doc.resolve(target) else {
+            return had;
+        };
+        let Some(rules) = self.field_rules(node) else {
+            return had;
+        };
+        let secret = self.doc.element(node).is_some_and(is_secret);
+        let text = commit.as_ref().filter(|c| c.len() <= MAX_IME_TEXT);
+        if text.is_some() || *delete != (0, 0) {
+            let edit = Edit::Compose {
+                before: delete.0,
+                after: delete.1,
+                text: text.cloned().unwrap_or_default(),
+            };
+            if let Some(f) = self.field_at(node)
+                && let Some(value) = f.apply(&edit, rules)
+            {
+                self.ime_expect = f.pending().map(|(v, a, c)| (v.clone(), a, c));
+                actions.push(Action::Input {
+                    target: node,
+                    value,
+                });
+            }
+        }
+        if !secret && !rules.read_only {
+            self.preedit = preedit
+                .as_ref()
+                .filter(|p| !p.text.is_empty() && p.text.len() <= MAX_IME_TEXT)
+                .map(|p| (target, p.clone()));
+        }
+        true
     }
 
     fn accepts_text(&self, node: NodeId) -> bool {

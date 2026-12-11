@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 mod access;
+pub mod ime;
 #[cfg(target_os = "linux")]
 pub mod transfer;
 #[cfg(target_os = "linux")]
@@ -86,6 +87,7 @@ pub enum Event {
     CloseRequested,
     Pasted(Secret),
     Access(AccessRequest),
+    Ime(ime::ImeEvent),
 }
 
 pub const MAX_ACCESS_VALUE: usize = 64 * 1024;
@@ -223,6 +225,7 @@ pub trait App {
     fn draw(&mut self, canvas: &mut Canvas) -> Vec<crate::raster::PixelRect>;
     fn clipboard(&mut self) -> Vec<ClipboardRequest>;
     fn accessibility(&mut self, title: &str, full: bool) -> accesskit::TreeUpdate;
+    fn text_input(&mut self) -> Option<ime::TextInput>;
 }
 
 #[derive(Clone, Debug)]

@@ -22,6 +22,7 @@ ul, section, form, nav, main, fieldset { display: block }
 .ghost { visibility: hidden }
 .seen { visibility: visible }
 .none { display: none }
+.pair { display: flex }
 ";
 
 #[derive(Default)]
@@ -267,6 +268,22 @@ impl Page {
             )
             .child(el("button").id("titled-button").attr("title", "From title"))
             .child(el("input").id("hinted").attr("placeholder", "Search items"))
+            .child(
+                el("button")
+                    .id("row")
+                    .child(el("div").text("NM"))
+                    .child(
+                        el("div")
+                            .child(el("em").text("North"))
+                            .child(el("em").text("wind")),
+                    )
+                    .child(
+                        el("small")
+                            .class("pair")
+                            .child(el("em").text("site.example"))
+                            .child(el("em").text("Work")),
+                    ),
+            )
     }
 }
 
@@ -596,6 +613,10 @@ fn roles_names_and_states_follow_the_markup() {
     );
     assert_eq!(names.info("titled-button").description, None);
     assert_eq!(names.info("hinted").label.as_deref(), Some("Search items"));
+    assert_eq!(
+        names.info("row").label.as_deref(),
+        Some("NM Northwind site.example Work")
+    );
     let nav = names
         .infos()
         .into_iter()

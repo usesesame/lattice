@@ -4,6 +4,7 @@ use crate::field::{self, Edit};
 use crate::layout::{Rect, TextMeasure};
 use crate::paint::Hit;
 use crate::platform::{AccessAction, AccessRequest, MAX_ACCESS_VALUE};
+use crate::style::computed::BoxDisplay;
 use accesskit as ak;
 use accesskit::Role;
 use std::collections::HashMap;
@@ -457,10 +458,31 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
                 out.push(' ');
                 out.push_str(el.get_attr("alt").unwrap_or(""));
                 out.push(' ');
-            } else {
+            } else if self.inline(c) {
                 self.content(c, skip, no_controls, depth + 1, out);
+            } else {
+                out.push(' ');
+                self.content(c, skip, no_controls, depth + 1, out);
+                out.push(' ');
             }
         }
+    }
+
+    fn inline(&self, n: NodeId) -> bool {
+        let Some(frame) = self.view.frame.as_ref() else {
+            return true;
+        };
+        let display = |n: NodeId| frame.styles.style(n).map(|s| s.display);
+        let item = self.view.doc.parent(n).and_then(display).is_some_and(|d| {
+            matches!(
+                d,
+                BoxDisplay::Flex
+                    | BoxDisplay::Grid
+                    | BoxDisplay::InlineFlex
+                    | BoxDisplay::InlineGrid
+            )
+        });
+        !item && display(n).is_none_or(|d| matches!(d, BoxDisplay::Inline | BoxDisplay::Contents))
     }
 
     fn alternative(&self, n: NodeId) -> String {

@@ -122,8 +122,9 @@ impl Shape {
         let [a, b, c, d, ..] = inv.0.map(|v| v as f32);
         if b == 0. && c == 0. && self.r == [0.; 4] {
             let span = |pos: f32, start: f32, len: f32, step: f32| {
-                let half = 0.5 * step.abs();
-                ((pos + half).min(start + len) - (pos - half).max(start)).max(0.) / step.abs()
+                let left = (start - pos) / step.abs();
+                let right = (start + len - pos) / step.abs();
+                (right.min(0.5) - left.max(-0.5)).max(0.)
             };
             return span(x, self.x, self.w, a) * span(y, self.y, self.h, d);
         }

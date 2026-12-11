@@ -242,6 +242,82 @@ impl<M: TextMeasure> View<M> {
         self.blink.pend(self.now, &self.blink_settings);
     }
 
+    fn project_bounds(
+        &self,
+        owner: NodeId,
+        mut rect: Rect,
+        mut radii: crate::paint::Radii,
+        moving: Option<NodeId>,
+    ) -> Rect {
+        let Some(frame) = &self.frame else {
+            return rect;
+        };
+        let layout = &frame.layout;
+        let mut current = Some(owner);
+        let mut matrix = crate::transform::Matrix::ID;
+        while let Some(n) = current {
+            let (Some(b), Some(s)) = (layout.get(n), frame.styles.style(n)) else {
+                break;
+            };
+            let axes = crate::scroll::clips(s);
+            if n != owner && n != layout.root && (axes.0 || axes.1) {
+                rect = matrix.rounded_bounds(rect, radii);
+                matrix = crate::transform::Matrix::ID;
+                radii = Default::default();
+                let port = b.padding_box();
+                if axes.0 {
+                    let left = rect.x.max(port.x);
+                    rect.width = ((rect.x + rect.width).min(port.x + port.width) - left).max(0.);
+                    rect.x = left;
+                }
+                if axes.1 {
+                    let top = rect.y.max(port.y);
+                    rect.height = ((rect.y + rect.height).min(port.y + port.height) - top).max(0.);
+                    rect.y = top;
+                }
+                if rect.width <= 0. || rect.height <= 0. {
+                    let (x, y) = layout.matrix(n).point(rect.x, rect.y);
+                    return Rect {
+                        x,
+                        y,
+                        ..Default::default()
+                    };
+                }
+            }
+            if layout.transformed[n] {
+                let local = s.transform.at(b.border_box, s.transform_origin);
+                if moving == Some(n)
+                    && let Some(h) = self.doc.handle(n)
+                {
+                    let ink = matrix.rounded_bounds(rect, radii);
+                    let mut swept = local.compose(matrix).rounded_bounds(rect, radii);
+                    for target in self.motion.transform_targets(h) {
+                        let t = target.at(b.border_box, s.transform_origin);
+                        swept = crate::damage::union(
+                            swept,
+                            t.compose(matrix).rounded_bounds(rect, radii),
+                        );
+                        if let Some(turn) = s.transform.rotation_extent(
+                            target,
+                            b.border_box,
+                            s.transform_origin,
+                            ink,
+                            radii,
+                        ) {
+                            swept = crate::damage::union(swept, turn);
+                        }
+                    }
+                    matrix = crate::transform::Matrix::ID;
+                    radii = Default::default();
+                    rect = swept;
+                } else {
+                    matrix = local.compose(matrix);
+                }
+            }
+            current = layout.containing_block(n);
+        }
+        matrix.rounded_bounds(rect, radii)
+    }
     fn on_screen(&self, node: NodeId) -> bool {
         let Some(frame) = &self.frame else {
             return true;
@@ -270,50 +346,13 @@ impl<M: TextMeasure> View<M> {
                 width: r.width + 2.0 * grow,
                 height: r.height + 2.0 * grow,
             };
-            let m = frame.layout.matrix(d);
-            let mut r = if grow == 0. {
-                m.rounded_bounds(r, crate::paint::resolve_radii(&s.radii, r))
+            let radii = if grow == 0. {
+                crate::paint::resolve_radii(&s.radii, r)
             } else {
-                m.bounds(r)
+                Default::default()
             };
-            if d == node
-                && frame.layout.transformed[d]
-                && let Some(h) = self.doc.handle(d)
-            {
-                let parent = frame
-                    .layout
-                    .containing_block(d)
-                    .map_or(crate::transform::Matrix::ID, |p| frame.layout.matrix(p));
-                for target in self.motion.transform_targets(h) {
-                    let t = parent.compose(target.at(b.border_box, s.transform_origin));
-                    let end = t.rounded_bounds(
-                        b.border_box,
-                        crate::paint::resolve_radii(&s.radii, b.border_box),
-                    );
-                    r = crate::damage::union(r, end);
-                }
-            }
-            if !overlaps(r, view) {
-                continue;
-            }
-            let hidden = self.containers(Some(d)).into_iter().skip(1).any(|n| {
-                let Some(b) = frame.layout.get(n) else {
-                    return false;
-                };
-                let Some(s) = frame.styles.style(n) else {
-                    return false;
-                };
-                if n == frame.layout.root {
-                    return false;
-                }
-                let port = frame.layout.matrix(n).bounds(b.padding_box());
-                let clipped = |o| o != taffy::Overflow::Visible;
-                (clipped(s.layout.overflow.x)
-                    && (r.x >= port.x + port.width || r.x + r.width <= port.x))
-                    || (clipped(s.layout.overflow.y)
-                        && (r.y >= port.y + port.height || r.y + r.height <= port.y))
-            });
-            if !hidden {
+            let projected = self.project_bounds(d, r, radii, Some(node));
+            if projected.width > 0. && projected.height > 0. && overlaps(projected, view) {
                 return true;
             }
         }

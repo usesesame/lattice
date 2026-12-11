@@ -178,19 +178,6 @@ impl Stylist {
     }
 
     pub fn add_stylesheet(&mut self, sheet: Stylesheet) {
-        let mut sheet = sheet;
-        for frame in sheet.keyframes.iter_mut().flat_map(|k| &mut k.frames) {
-            frame.declarations.retain(|d| {
-                if invalid_transform(&d.name, &d.value) {
-                    sheet
-                        .warnings
-                        .push(format!("unsupported keyframe declaration for {}", d.name));
-                    false
-                } else {
-                    true
-                }
-            });
-        }
         self.index.add(self.sheets.len(), &sheet);
         self.sheets.push(sheet);
         self.generation += 1;
@@ -214,6 +201,16 @@ impl Stylist {
         base: &Styled,
         root_font: f32,
     ) -> Vec<KeyframeValues> {
+        self.resolve_frames(name, base, root_font, |_| {})
+    }
+
+    fn resolve_frames(
+        &self,
+        name: &str,
+        base: &Styled,
+        root_font: f32,
+        mut warn: impl FnMut(&str),
+    ) -> Vec<KeyframeValues> {
         let Some(rule) = self.keyframes(name) else {
             return Vec::new();
         };
@@ -236,9 +233,13 @@ impl Stylist {
                     Some(decl.value.clone())
                 };
                 let Some(value) = value else {
+                    if matches!(decl.name.as_str(), "transform" | "transform-origin") {
+                        warn(&decl.name)
+                    }
                     continue;
                 };
                 if invalid_transform(&decl.name, &value) {
+                    warn(&decl.name);
                     continue;
                 }
                 if decl.name == "animation-timing-function" {
@@ -268,6 +269,8 @@ impl Stylist {
                     if set_longhand(long, &toks, &mut scratch, &ctx) {
                         set.retain(|p| *p != prop);
                         set.push(prop);
+                    } else if prop == Prop::Transform {
+                        warn(long)
                     }
                 }
             }
@@ -416,6 +419,13 @@ impl Stylist {
             }
             if node == doc.root() {
                 root_font = styled.style.font_size;
+            }
+            for name in styled.style.motion.animation_name.iter().flatten() {
+                self.resolve_frames(name, &styled, root_font, |property| {
+                    result
+                        .warnings
+                        .insert(format!("unsupported keyframe declaration for {property}"));
+                });
             }
             result.styles[node] = Some(styled);
         }

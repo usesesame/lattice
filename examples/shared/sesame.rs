@@ -526,6 +526,7 @@ impl Preview {
             .child(
                 el("header")
                     .class("vault-view-header")
+                    .style("flex-wrap:wrap")
                     .child(el("div").child(el("h2").text("Vault")))
                     .child(self.filter())
                     .child(

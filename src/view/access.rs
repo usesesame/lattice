@@ -2,7 +2,6 @@ use super::{Action, View, html_integer};
 use crate::dom::{Element, NodeId, NodeRef};
 use crate::field::{self, Edit};
 use crate::layout::{Rect, TextMeasure};
-use crate::paint::Hit;
 use crate::platform::{AccessAction, AccessRequest, MAX_ACCESS_VALUE};
 use crate::style::computed::BoxDisplay;
 use accesskit as ak;
@@ -183,19 +182,6 @@ fn toggles(role: Role) -> bool {
     )
 }
 
-fn intersect(a: Rect, b: Rect) -> Rect {
-    let x0 = a.x.max(b.x);
-    let y0 = a.y.max(b.y);
-    let x1 = (a.x + a.width).min(b.x + b.width).max(x0);
-    let y1 = (a.y + a.height).min(b.y + b.height).max(y0);
-    Rect {
-        x: x0,
-        y: y0,
-        width: x1 - x0,
-        height: y1 - y0,
-    }
-}
-
 fn ak_rect(r: Rect) -> ak::Rect {
     ak::Rect::new(
         r.x as f64,
@@ -249,7 +235,7 @@ struct Builder<'a, M: TextMeasure> {
     view: &'a View<M>,
     ids: HashMap<&'a str, NodeId>,
     labels: HashMap<&'a str, Vec<NodeId>>,
-    hits: HashMap<NodeId, Vec<&'a Hit>>,
+
     nodes: Vec<(ak::NodeId, ak::Node)>,
     emitted: HashMap<NodeId, usize>,
     warnings: Vec<String>,
@@ -273,17 +259,11 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
                 labels.entry(target).or_default().push(n);
             }
         }
-        let mut hits: HashMap<NodeId, Vec<&Hit>> = HashMap::new();
-        if let Some(frame) = &view.frame {
-            for h in &frame.display_list.hits {
-                hits.entry(h.node).or_default().push(h);
-            }
-        }
         Builder {
             view,
             ids,
             labels,
-            hits,
+
             nodes: Vec::new(),
             emitted: HashMap::new(),
             warnings: Vec::new(),
@@ -585,20 +565,10 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
     }
 
     fn bounds(&self, owner: NodeId, rect: Rect) -> ak::Rect {
-        let local = rect;
-        let rect = self
-            .view
-            .frame
-            .as_ref()
-            .map_or(rect, |f| f.layout.matrix(owner).bounds(rect));
-        let clip = self.hits.get(&owner).and_then(|hs| {
-            hs.iter().find(|h| h.rect == local).map(|h| {
-                h.clip
-                    .iter()
-                    .fold(rect, |acc, c| intersect(acc, c.matrix.bounds(c.rect)))
-            })
-        });
-        ak_rect(clip.unwrap_or(rect))
+        ak_rect(
+            self.view
+                .project_bounds(owner, rect, Default::default(), None),
+        )
     }
 
     fn push(&mut self, parent: Option<usize>, n: Option<NodeId>, id: u64, node: ak::Node) -> usize {

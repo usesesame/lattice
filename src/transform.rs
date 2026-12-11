@@ -35,7 +35,9 @@ impl Matrix {
     pub fn inverse(self) -> Option<Self> {
         let [a, b, c, d, e, f] = self.0;
         let det = a * d - b * c;
-        if det == 0. || !det.is_finite() || self.0.iter().any(|v| !v.is_finite() || v.abs() > 1e15)
+        if det.abs() <= 8. * f64::EPSILON * ((a * d).abs() + (b * c).abs())
+            || !det.is_finite()
+            || self.0.iter().any(|v| !v.is_finite() || v.abs() > 1e15)
         {
             return None;
         }
@@ -303,6 +305,47 @@ impl Transform {
             .compose(self.product(r.width, r.height))
             .compose(Matrix::translate(-x, -y))
     }
+    pub(crate) fn rotation_extent(
+        &self,
+        other: &Self,
+        r: Rect,
+        o: Origin,
+        ink: Rect,
+        radii: crate::paint::Radii,
+    ) -> Option<Rect> {
+        let mut extent = None;
+        for list in [self, other] {
+            let Some(i) = list.0.iter().position(|op| matches!(op, Rotate(_))) else {
+                continue;
+            };
+            let before = Self(list.0[..i].to_vec()).at(r, o);
+            let after = Self(list.0[i + 1..].to_vec()).at(r, o);
+            let ink = after.rounded_bounds(ink, radii);
+            let k = if after == Matrix::ID {
+                radii.0.into_iter().fold(f32::INFINITY, f32::min)
+            } else {
+                0.
+            };
+            let (x, y) = (
+                r.x + o.0.eval(r.width) as f32,
+                r.y + o.1.eval(r.height) as f32,
+            );
+
+            let dx = (ink.x + k - x).abs().max((ink.x + ink.width - k - x).abs());
+            let dy = (ink.y + k - y)
+                .abs()
+                .max((ink.y + ink.height - k - y).abs());
+            let radius = dx.hypot(dy) + k;
+            let orbit = before.bounds(Rect {
+                x: x - radius,
+                y: y - radius,
+                width: radius * 2.,
+                height: radius * 2.,
+            });
+            extent = Some(extent.map_or(orbit, |prev| crate::damage::union(prev, orbit)));
+        }
+        extent
+    }
     pub fn interpolate(&self, b: &Self, p: f64) -> Self {
         let op = |i: usize| {
             let a = self
@@ -323,13 +366,20 @@ impl Transform {
                 _ => return None,
             })
         };
-        if (!self.active() || !b.active() || self.0.len() == b.0.len())
-            && let Some(ops) = (0..self.0.len().max(b.0.len()))
-                .map(op)
-                .collect::<Option<_>>()
-        {
-            return Self(ops);
+        let mut ops = Vec::new();
+        for i in 0..self.0.len().max(b.0.len()) {
+            if let Some(pair) = op(i) {
+                ops.push(pair)
+            } else {
+                let from = Self(self.0.get(i..).unwrap_or_default().to_vec());
+                let to = Self(b.0.get(i..).unwrap_or_default().to_vec());
+                ops.extend(from.matrix_mix(&to, p).0);
+                break;
+            }
         }
+        Self(ops)
+    }
+    fn matrix_mix(&self, b: &Self, p: f64) -> Self {
         let (x, y) = (self.product(0., 0.), b.product(0., 0.));
         let Some(m) = decompose_mix(x, y, p) else {
             return if p < 0.5 { self.clone() } else { b.clone() };

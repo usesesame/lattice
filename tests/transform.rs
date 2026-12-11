@@ -550,3 +550,187 @@ fn entering_from_outside_and_unsupported_keyframes() {
             .any(|w| w.contains("transform"))
     );
 }
+
+#[test]
+fn singular_products_and_large_scales() {
+    for t in ["skew(45deg,45deg)", "rotate(20deg) scaleY(0) rotate(40deg)"] {
+        let (v, n) = view(
+            &format!(".box{{transform-origin:0 0;transform:{t}}}"),
+            "div",
+        );
+        assert_ne!(v.hit_test(0., 0.), Some(n), "{t}");
+    }
+    let (mut v, n) = view(".box{background:red;transform:scale(1000000)}", "div");
+    assert_eq!(v.hit_test(20., 10.), Some(n));
+    let mut c = canvas();
+    v.draw(&mut c);
+    assert_eq!(c.pixel(20, 10), [255, 0, 0, 255]);
+}
+
+#[test]
+fn compatible_prefix_keeps_full_turn() {
+    for suffix in ["", " translateX(0px)"] {
+        let (mut v, n) = view(
+            &format!(
+                "@keyframes t{{from{{transform:rotate(0deg){suffix}}}to{{transform:rotate(1turn) scale(2)}}}}.box{{animation:t 1s linear}}"
+            ),
+            "div",
+        );
+        at(&mut v, 0.25);
+        near(matrix(&v, n).0[1], 1.25);
+    }
+}
+
+#[test]
+fn keyframes_validate_the_substituted_value() {
+    for t in ["rotate(1)", "var(--bad)"] {
+        let (v, _) = view(
+            &format!(
+                "@keyframes t{{to{{transform:{t}}}}}.box{{--bad:rotateX(0);animation:t 1s linear}}"
+            ),
+            "div",
+        );
+        assert!(
+            v.frame()
+                .unwrap()
+                .warnings
+                .iter()
+                .any(|w| w.contains("transform")),
+            "{t}"
+        );
+        assert_eq!(v.wake_time(), None);
+    }
+    let (mut v, n) = view(
+        "@keyframes t{to{transform:var(--t,rotateZ(0))}}.box{--t:translateX(100px);animation:t 1s linear}",
+        "div",
+    );
+    at(&mut v, 0.5);
+    near(matrix(&v, n).0[4], 50.);
+    assert!(v.frame().unwrap().warnings.is_empty());
+}
+
+#[test]
+fn rotation_crosses_the_view_between_keyframes() {
+    let (mut v, n) = view(
+        "@keyframes turn{to{transform:rotate(1turn)}}.box{position:absolute;left:340px;top:100px;transform-origin:-100px 0;animation:turn 1s linear infinite}",
+        "div",
+    );
+    assert!(v.wake_time().is_some());
+    at(&mut v, 0.5);
+    assert_eq!(v.hit_test(120., 90.), Some(n));
+}
+
+#[test]
+fn rotated_scrollport_clips_before_projection() {
+    let (mut v, n) = view(
+        "@keyframes pulse{to{opacity:.5}}.box{margin:100px;transform:rotate(45deg);overflow:auto}input{display:block;animation:pulse 1s linear infinite}.space{height:100px}",
+        "div",
+    );
+    let f = v.doc.append(n, Element::new("input"));
+    v.doc.append(n, Element::new("div").class("space"));
+    v.update().unwrap();
+    assert!(v.wake_time().is_some());
+    assert!(v.scroll_to(n, 0., 25.));
+    v.update().unwrap();
+    assert_eq!(v.wake_time(), None);
+    assert_ne!(v.hit_test(120., 110.), Some(f));
+    let tree = v.accessibility("demo", true);
+    let b = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == latticeui::accesskit::Role::TextInput)
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    assert_eq!(b.width() * b.height(), 0.);
+}
+
+#[test]
+fn extreme_negative_extent_does_not_consume_the_far_edge() {
+    let (mut v, n) = view(
+        ".box{overflow:auto}.large{width:90px;transform-origin:0 0;transform:scaleX(1e6) translateX(-1000px)}",
+        "div",
+    );
+    v.doc.append(n, Element::new("div").class("large"));
+    v.update().unwrap();
+    assert_eq!(
+        v.scrollers().iter().find(|s| s.node == n).unwrap().max.0,
+        50.
+    );
+}
+
+#[test]
+fn transformed_ancestor_can_hide_all_motion() {
+    let (mut v, n) = view(
+        "@keyframes pulse{to{opacity:.5}}.box{transform:translateX(500px)}.kid{animation:pulse 1s infinite}",
+        "div",
+    );
+    v.doc.append(n, Element::new("div").class("kid"));
+    v.update().unwrap();
+    assert_eq!(v.wake_time(), None);
+    change(&mut v, n, "transform:translateX(50px)");
+    assert!(v.wake_time().is_some());
+}
+#[test]
+fn translated_rotation_outside_the_view_stays_asleep() {
+    let (v, _) = view(
+        "@keyframes t{from{transform:translateX(500px) rotate(0)}to{transform:translateX(500px) rotate(1turn)}}.box{animation:t 1s linear infinite}",
+        "div",
+    );
+    assert_eq!(v.wake_time(), None);
+}
+
+#[test]
+fn transformed_scroller_contains_fixed_children() {
+    let (mut v, n) = view(
+        ".box{overflow:auto;transform:translateY(50px);scrollbar-width:none}.fix{position:fixed;top:15px;left:0;background:red}.space{height:100px}",
+        "div",
+    );
+    let f = v.doc.append(n, Element::new("div").class("fix"));
+    v.doc.append(n, Element::new("div").class("space"));
+    v.update().unwrap();
+    assert_eq!(v.hit_test(5., 68.), Some(f));
+    assert_ne!(v.hit_test(5., 72.), Some(f));
+    assert!(v.scroll_to(n, 0., 15.));
+    v.update().unwrap();
+    assert_eq!(v.hit_test(5., 51.), Some(f));
+}
+
+#[test]
+fn transformed_scroll_thumb_tracks_the_pointer() {
+    let (mut v, n) = view(
+        ".box{width:80px;height:80px;overflow:auto;transform:translate(100px,20px) rotate(90deg);transform-origin:0 0}.tall{height:320px}",
+        "div",
+    );
+    v.doc.append(n, Element::new("div").class("tall"));
+    v.update().unwrap();
+    let sc = v.scrollers().iter().find(|s| s.node == n).unwrap();
+    let thumb = sc.thumb(true, 6.).unwrap();
+    let (x, y) = matrix(&v, n).point(thumb.x + 3., thumb.y + 5.);
+    for e in [
+        Event::PointerMoved { x, y },
+        Event::PointerButton {
+            button: Button::Left,
+            pressed: true,
+        },
+        Event::PointerMoved { x: x - 30., y },
+    ] {
+        v.handle(&e, &mut vec![]);
+    }
+    assert!(v.scroll_offset(n).1 > 100.);
+}
+
+#[test]
+fn singular_matrix_after_an_identity_prefix_is_discrete() {
+    let (mut v, n) = view(
+        "@keyframes t{to{transform:rotate(0) matrix(0,0,0,0,0,0)}}.box{animation:t 1s linear alternate infinite}",
+        "div",
+    );
+    at(&mut v, 0.25);
+    assert_eq!(v.hit_test(5., 10.), Some(n));
+    at(&mut v, 0.75);
+    assert_ne!(v.hit_test(5., 10.), Some(n));
+    at(&mut v, 1.8);
+    assert_eq!(v.hit_test(5., 10.), Some(n));
+}

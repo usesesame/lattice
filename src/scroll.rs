@@ -134,7 +134,7 @@ fn user_axes(s: &ComputedStyle, root: bool) -> (bool, bool) {
     (o.x == Overflow::Scroll, o.y == Overflow::Scroll)
 }
 
-fn clips(s: &ComputedStyle) -> (bool, bool) {
+pub(crate) fn clips(s: &ComputedStyle) -> (bool, bool) {
     let o = s.layout.overflow;
     let hides = |v: Overflow| matches!(v, Overflow::Hidden | Overflow::Scroll);
     (
@@ -151,12 +151,53 @@ fn clean(v: f32, max: f32) -> f32 {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Extent {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+impl Extent {
+    fn new(r: Rect) -> Self {
+        Self {
+            left: r.x,
+            top: r.y,
+            right: r.x + r.width,
+            bottom: r.y + r.height,
+        }
+    }
+    fn include(self, b: Self) -> Self {
+        Self {
+            left: self.left.min(b.left),
+            top: self.top.min(b.top),
+            right: self.right.max(b.right),
+            bottom: self.bottom.max(b.bottom),
+        }
+    }
+    fn mapped(self, m: crate::transform::Matrix) -> Self {
+        let mut out = self;
+        for x in [self.left, self.right] {
+            for y in [self.top, self.bottom] {
+                let (x, y) = m.point(x, y);
+                out = out.include(Self {
+                    left: x,
+                    top: y,
+                    right: x,
+                    bottom: y,
+                });
+            }
+        }
+        out
+    }
+}
+
 pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offsets) {
     let n = layout.boxes.len();
     if layout.shift.len() != n {
         layout.shift = vec![(0.0, 0.0); n];
     }
-    let mut inner: Vec<Option<Rect>> = vec![None; n];
+    let mut inner: Vec<Option<Extent>> = vec![None; n];
     for &node in layout.order.iter().rev() {
         let Some(parent) = layout.containing[node] else {
             continue;
@@ -171,17 +212,17 @@ pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offs
             y: b.border_box.y - sy,
             ..b.border_box
         };
-        let mut extent = r;
+        let mut extent = Extent::new(r);
         if let Some(child) = inner[node] {
             let (cx, cy) = styles.style(node).map_or((false, false), clips);
-            extent = crate::damage::union(r, child);
+            extent = extent.include(child);
             if cx {
-                extent.x = r.x;
-                extent.width = r.width
+                extent.left = r.x;
+                extent.right = r.x + r.width;
             }
             if cy {
-                extent.y = r.y;
-                extent.height = r.height
+                extent.top = r.y;
+                extent.bottom = r.y + r.height;
             }
         }
         if layout.transformed[node]
@@ -189,10 +230,10 @@ pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offs
         {
             let m = s.transform.at(r, s.transform_origin);
             if m.inverse().is_some() {
-                extent = crate::damage::union(extent, m.bounds(extent));
+                extent = extent.mapped(m);
             }
         }
-        inner[parent] = Some(inner[parent].map_or(extent, |v| crate::damage::union(v, extent)));
+        inner[parent] = Some(inner[parent].map_or(extent, |v| v.include(extent)));
     }
     let mut scrollers = Vec::new();
     let mut applied: HashMap<NodeId, (f32, f32)> = HashMap::new();
@@ -212,7 +253,7 @@ pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offs
         let port = b.padding_box();
         let base = (port.x - sx, port.y - sy);
         let content = inner[node].map_or((f32::NEG_INFINITY, f32::NEG_INFINITY), |r| {
-            (r.x + r.width, r.y + r.height)
+            (r.right, r.bottom)
         });
         let max = (
             if axes.0 {

@@ -711,3 +711,36 @@ fn every_document_change_moves_the_revision_and_input_sees_it_before_the_next_dr
     }
     assert!(!actions.contains(&Action::Click(hidden)), "{actions:?}");
 }
+
+#[test]
+fn a_click_shows_focus_visible_on_text_entry_but_not_on_buttons() {
+    let mut nodes = Vec::new();
+    let mut v = plain_view(|d| {
+        let r = d.root();
+        nodes.push(d.append(
+            r,
+            Element::new("button").attr("style", "width: 80px; height: 20px"),
+        ));
+        nodes.push(d.append(r, Element::new("input").attr("type", "password")));
+        nodes.push(d.append(
+            r,
+            Element::new("textarea").style("display: block; width: 60px; height: 20px"),
+        ));
+        nodes.push(d.append(r, Element::new("div").attr("contenteditable", "true")));
+        nodes.push(d.append(r, Element::new("input").attr("type", "checkbox")));
+    });
+    let shown: Vec<bool> = nodes
+        .iter()
+        .map(|n| {
+            click(&mut v, *n);
+            assert_eq!(v.focused(), Some(*n));
+            v.doc.state(*n).contains(State::FOCUS_VISIBLE)
+        })
+        .collect();
+    assert_eq!(shown, [false, true, true, true, false]);
+    key(&mut v, Key::Tab, true);
+    let back = v.focused().expect("focus");
+    assert!(v.doc.state(back).contains(State::FOCUS_VISIBLE));
+    click(&mut v, nodes[0]);
+    assert!(!v.doc.state(nodes[0]).contains(State::FOCUS_VISIBLE));
+}

@@ -855,6 +855,14 @@ impl<M: TextMeasure> View<M> {
         }
     }
 
+    fn takes_typing(&self, node: NodeId) -> bool {
+        self.editable(node)
+            || self
+                .doc
+                .element(node)
+                .is_some_and(|el| field::is_text_field(el) || el.tag == "textarea")
+    }
+
     fn editable(&self, node: NodeId) -> bool {
         self.doc
             .element(node)
@@ -1035,7 +1043,8 @@ impl<M: TextMeasure> View<M> {
                 self.set_active(hit);
                 let target =
                     hit.and_then(|h| self.chain(Some(h)).into_iter().find(|n| self.focusable(*n)));
-                if self.focus(target, false) {
+                let typed = target.is_some_and(|t| self.takes_typing(t));
+                if self.focus(target, typed) {
                     actions.push(Action::FocusChanged(self.focused()));
                 }
                 if let Some(t) = target.filter(|t| self.focused() == Some(*t)) {

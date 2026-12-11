@@ -739,3 +739,177 @@ fn a_glyph_wider_than_its_neighbours_is_redrawn_in_full() {
         );
     }
 }
+
+#[test]
+fn a_clip_inside_a_changed_layer_damages_only_what_the_layer_paints() {
+    let screen = rect(0.0, 0.0, 320.0, 220.0);
+    let clip = |r: Rect| Item::PushClip {
+        rect: r,
+        radii: Radii::default(),
+    };
+    let blue = Rgba::new(0.0, 0.0, 1.0, 1.0);
+    let page = |opacity: f32| {
+        list(vec![
+            fill(screen, Rgba::WHITE),
+            Item::PushLayer { opacity },
+            clip(screen),
+            clip(rect(10.0, 10.0, 300.0, 200.0)),
+            fill(rect(40.0, 50.0, 30.0, 20.0), blue),
+            Item::PopClip,
+            Item::PopClip,
+            Item::PopLayer,
+        ])
+    };
+    let (canvas, areas) = partial_after(&page(0.3), &page(0.6), 320, 220);
+    assert!(pixels(&canvas) == whole(&page(0.6), 320, 220), "{areas:?}");
+    assert_eq!(
+        areas,
+        vec![PixelRect {
+            x: 38,
+            y: 48,
+            width: 34,
+            height: 24
+        }]
+    );
+
+    let moved = |clip_rect: Rect| {
+        list(vec![
+            fill(screen, Rgba::WHITE),
+            clip(clip_rect),
+            fill(rect(40.0, 50.0, 30.0, 20.0), blue),
+            Item::PopClip,
+        ])
+    };
+    let old = moved(rect(0.0, 0.0, 55.0, 220.0));
+    let new = moved(rect(0.0, 0.0, 60.0, 220.0));
+    let (canvas, areas) = partial_after(&old, &new, 320, 220);
+    assert!(pixels(&canvas) == whole(&new, 320, 220), "{areas:?}");
+    assert!(small(&areas), "{areas:?}");
+}
+
+#[test]
+fn a_fading_menu_over_a_scroller_redraws_only_the_menu() {
+    let areas = changed(
+        ".app { height: 220px; overflow: hidden } .main { height: 200px; overflow-y: auto }
+         .tools { position: relative; height: 30px }
+         .menu { position: absolute; top: 30px; left: 10px; width: 80px; height: 60px; z-index: 4;
+           overflow-y: auto; opacity: .3; background-color: #fff; box-shadow: 0 4px 10px rgba(0,0,0,.3) }
+         .menu.on { opacity: .6 } .row { height: 20px; background-color: #ddd }",
+        |d| {
+            let app = d.append(d.root(), Element::new("div").class("app"));
+            let main = d.append(app, Element::new("div").class("main"));
+            let tools = d.append(main, Element::new("div").class("tools"));
+            let menu = d.append(tools, Element::new("div").class("menu"));
+            d.append(menu, Element::new("div").class("row"));
+            for _ in 0..12 {
+                d.append(main, Element::new("div").class("row"));
+            }
+            vec![menu]
+        },
+        |v, n| toggle(&mut v.doc, n[0], "on"),
+    );
+    let total: usize = areas.iter().map(|a| a.width * a.height).sum();
+    assert!(total <= 110 * 100, "{areas:?}");
+}
+
+#[test]
+fn an_inserted_item_and_a_distant_change_damage_only_themselves() {
+    let blue = Rgba::new(0.0, 0.0, 1.0, 1.0);
+    let red = Rgba::new(1.0, 0.0, 0.0, 1.0);
+    let rows = |extra: bool, last: Rgba| {
+        let mut items = vec![fill(rect(0.0, 0.0, 320.0, 220.0), Rgba::WHITE)];
+        for i in 0..20 {
+            let c = if i == 19 { last } else { blue };
+            items.push(fill(rect(4.0 + 15.0 * i as f32, 10.0, 10.0, 180.0), c));
+            if extra && i == 2 {
+                items.push(fill(rect(40.0, 195.0, 6.0, 6.0), red));
+            }
+        }
+        list(items)
+    };
+    for (old, new) in [
+        (rows(false, blue), rows(true, red)),
+        (rows(true, red), rows(false, blue)),
+    ] {
+        let (canvas, areas) = partial_after(&old, &new, 320, 220);
+        assert!(pixels(&canvas) == whole(&new, 320, 220), "{areas:?}");
+        let total: usize = areas.iter().map(|a| a.width * a.height).sum();
+        assert!(total < 14 * 184 + 10 * 10 + 10, "{areas:?}");
+    }
+}
+
+#[test]
+fn random_inserts_removals_and_changes_redraw_like_a_full_draw() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let colors = [
+        Rgba::new(1.0, 0.0, 0.0, 1.0),
+        Rgba::new(0.0, 0.5, 0.0, 0.6),
+        Rgba::new(0.0, 0.0, 1.0, 0.3),
+    ];
+    let make = |rng: &mut Rng| {
+        let x = (rng.next() % 300) as f32;
+        let y = (rng.next() % 200) as f32;
+        let w = 4.0 + (rng.next() % 60) as f32;
+        let h = 4.0 + (rng.next() % 60) as f32;
+        fill(rect(x, y, w, h), rng.pick(&colors))
+    };
+    for _ in 0..200 {
+        let mut old: Vec<Item> = vec![fill(rect(0.0, 0.0, 320.0, 220.0), Rgba::WHITE)];
+        for _ in 0..(rng.next() % 40) {
+            old.push(make(&mut rng));
+        }
+        let mut new = old.clone();
+        for _ in 0..(1 + rng.next() % 6) {
+            let at = 1 + (rng.next() as usize) % new.len();
+            match rng.next() % 3 {
+                0 => new.insert(at.min(new.len()), make(&mut rng)),
+                1 if at < new.len() => {
+                    new.remove(at);
+                }
+                _ if at < new.len() => new[at] = make(&mut rng),
+                _ => new.push(make(&mut rng)),
+            }
+        }
+        let (old, new) = (list(old), list(new));
+        let (canvas, areas) = partial_after(&old, &new, 320, 220);
+        assert!(pixels(&canvas) == whole(&new, 320, 220), "{areas:?}");
+    }
+}
+
+#[test]
+fn more_edits_than_the_walk_allows_still_redraw_like_a_full_draw() {
+    let blue = Rgba::new(0.0, 0.0, 1.0, 1.0);
+    let red = Rgba::new(1.0, 0.0, 0.0, 1.0);
+    let dots = |n: usize, c: Rgba, shift: f32| {
+        let mut items = vec![fill(rect(0.0, 0.0, 320.0, 220.0), Rgba::WHITE)];
+        for i in 0..n {
+            let (x, y) = ((i % 20) as f32 * 16.0, (i / 20) as f32 * 14.0);
+            items.push(fill(rect(x + shift, y, 3.0, 3.0), c));
+        }
+        list(items)
+    };
+    let hidden = |c: Rgba, at: Rect| {
+        let mut items = vec![fill(rect(0.0, 0.0, 320.0, 220.0), Rgba::WHITE)];
+        for i in 0..300 {
+            items.push(fill(rect(-50.0, i as f32, 3.0, 3.0), c));
+        }
+        items.push(fill(at, blue));
+        list(items)
+    };
+    let (old, new) = (
+        hidden(blue, rect(10.0, 10.0, 8.0, 8.0)),
+        hidden(red, rect(200.0, 150.0, 8.0, 8.0)),
+    );
+    let (canvas, areas) = partial_after(&old, &new, 320, 220);
+    assert!(pixels(&canvas) == whole(&new, 320, 220), "{areas:?}");
+    assert!(small(&areas), "{areas:?}");
+    for (old, new) in [
+        (dots(300, blue, 0.0), dots(0, blue, 0.0)),
+        (dots(0, blue, 0.0), dots(300, blue, 0.0)),
+        (dots(300, blue, 0.0), dots(300, red, 5.0)),
+        (dots(300, blue, 0.0), dots(150, red, 5.0)),
+    ] {
+        let (canvas, areas) = partial_after(&old, &new, 320, 220);
+        assert!(pixels(&canvas) == whole(&new, 320, 220), "{areas:?}");
+    }
+}

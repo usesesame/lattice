@@ -742,6 +742,16 @@ fn important_declarations_beat_animations_like_chromium() {
         near(style(&v, ids[2]).opacity, 0.5),
         "a transition runs above the important value"
     );
+    let (mut v, _) = one(
+        "@keyframes k { from { opacity: 0 } to { opacity: 1 } } .a { opacity: 1 !important; animation: k 1s linear infinite }",
+        "a",
+    );
+    at(&mut v, 0.5);
+    assert_eq!(
+        v.wake_time(),
+        None,
+        "an animation with every property blocked asks for nothing"
+    );
 }
 
 #[test]
@@ -1290,4 +1300,42 @@ fn motion_debug_output_holds_no_field_text() {
     at(&mut v, 0.5);
     let shown = format!("{:?}", v.motion());
     assert!(!shown.contains("fictional"), "{shown}");
+}
+
+#[test]
+fn every_frame_of_a_menu_animation_over_a_scroller_repaints_only_the_menu() {
+    let css = ".app { height: 280px; overflow: hidden } .main { height: 260px; overflow-y: auto }
+.tools { position: relative; height: 30px }
+.row { height: 24px; background-color: rgb(220, 220, 220); margin: 2px }
+@keyframes menu-in { from { opacity: 0 } to { opacity: 1 } }
+.menu { position: absolute; z-index: 4; top: 30px; left: 10px; width: 100px; height: 60px; overflow-y: auto;
+  background-color: rgb(0, 128, 0); animation: menu-in .14s ease-out both }";
+    let (mut v, ids) = view_with(css, |d| {
+        let app = d.append(d.root(), Element::new("div").class("app"));
+        let main = d.append(app, Element::new("div").class("main"));
+        let tools = d.append(main, Element::new("div").class("tools"));
+        for _ in 0..20 {
+            d.append(main, Element::new("div").class("row"));
+        }
+        vec![tools]
+    });
+    let mut canvas = Canvas::new(400, 300, 1.0, Rgba::WHITE);
+    at(&mut v, 0.0);
+    v.draw(&mut canvas);
+    v.doc.append(ids[0], Element::new("div").class("menu"));
+    let mut painted = 0;
+    for i in 1..14 {
+        v.tick(v.origin() + Duration::from_secs_f64(f64::from(i) * 0.016));
+        let areas = v.draw(&mut canvas);
+        let total: usize = areas.iter().map(|a| a.width * a.height).sum();
+        assert!(total <= 104 * 64, "frame {i} repainted {areas:?}");
+        painted += usize::from(total > 0);
+        let mut whole = Canvas::new(400, 300, 1.0, Rgba::WHITE);
+        whole.draw(&v.frame().expect("frame").display_list);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        canvas.write_argb8888(&mut a);
+        whole.write_argb8888(&mut b);
+        assert!(a == b, "frame {i} differs from a full draw");
+    }
+    assert!(painted >= 8, "{painted}");
 }

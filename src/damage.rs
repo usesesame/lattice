@@ -5,6 +5,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 const MAX_RECTS: usize = 16;
 const FULL_SHARE: f32 = 0.6;
+const MAX_EDITS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Entry {
@@ -265,9 +266,11 @@ pub fn summarize(list: &DisplayList, canvas: &mut Canvas) -> Summary {
         let at = entries.len();
         let own = hash_item(item);
         let around = *context.last().unwrap_or(&0);
+        let paints = !matches!(item, Item::PushClip { .. });
+        let painted = visible.filter(|_| paints);
         entries.push(Entry {
             hash: mix(own, around),
-            bounds: visible,
+            bounds: painted,
         });
         match item {
             Item::PushClip { .. } => {
@@ -289,7 +292,7 @@ pub fn summarize(list: &DisplayList, canvas: &mut Canvas) -> Summary {
             }
             _ => {}
         }
-        if let Some(b) = visible {
+        if let Some(b) = painted {
             for &l in &layers {
                 if l != at {
                     let e = &mut entries[l];
@@ -303,13 +306,30 @@ pub fn summarize(list: &DisplayList, canvas: &mut Canvas) -> Summary {
 
 pub fn diff(old: &Summary, new: &Summary, viewport: (f32, f32)) -> Damage {
     let (a, b) = (&old.entries, &new.entries);
+    let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let tail = a[head..]
+        .iter()
+        .rev()
+        .zip(b[head..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (a, b) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
     let mut rects: Vec<Rect> = Vec::new();
     let mut add = |e: &Entry| {
         if let Some(r) = e.bounds {
             rects.push(r);
         }
     };
-    if a.len() == b.len() {
+    if let Some((gone, came)) = edits(a, b, MAX_EDITS) {
+        a.iter()
+            .zip(gone)
+            .filter(|(_, g)| *g)
+            .for_each(|(e, _)| add(e));
+        b.iter()
+            .zip(came)
+            .filter(|(_, c)| *c)
+            .for_each(|(e, _)| add(e));
+    } else if a.len() == b.len() {
         for (x, y) in a.iter().zip(b) {
             if x != y {
                 add(x);
@@ -317,21 +337,61 @@ pub fn diff(old: &Summary, new: &Summary, viewport: (f32, f32)) -> Damage {
             }
         }
     } else {
-        let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-        let tail = a[head..]
-            .iter()
-            .rev()
-            .zip(b[head..].iter().rev())
-            .take_while(|(x, y)| x == y)
-            .count();
-        for e in &a[head..a.len() - tail] {
-            add(e);
-        }
-        for e in &b[head..b.len() - tail] {
-            add(e);
-        }
+        a.iter().chain(b).for_each(add);
     }
     merge(rects, viewport)
+}
+
+fn edits(a: &[Entry], b: &[Entry], limit: usize) -> Option<(Vec<bool>, Vec<bool>)> {
+    let (n, m) = (a.len() as isize, b.len() as isize);
+    let max = limit.min(a.len() + b.len()) as isize;
+    let at = |k: isize| (k + max + 1) as usize;
+    let mut v = vec![0isize; 2 * max as usize + 3];
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+    for d in 0..=max {
+        trace.push(v.clone());
+        for k in (-d..=d).step_by(2) {
+            let down = k == -d || (k != d && v[at(k - 1)] < v[at(k + 1)]);
+            let mut x = if down { v[at(k + 1)] } else { v[at(k - 1)] + 1 };
+            let mut y = x - k;
+            while x < n && y < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[at(k)] = x;
+            if x >= n && y >= m {
+                return Some(walk_back(&trace, n, m, at));
+            }
+        }
+    }
+    None
+}
+
+fn walk_back(
+    trace: &[Vec<isize>],
+    n: isize,
+    m: isize,
+    at: impl Fn(isize) -> usize,
+) -> (Vec<bool>, Vec<bool>) {
+    let mut gone = vec![false; n as usize];
+    let mut came = vec![false; m as usize];
+    let (mut x, mut y) = (n, m);
+    for d in (1..trace.len() as isize).rev() {
+        let v = &trace[d as usize];
+        let k = x - y;
+        let down = k == -d || (k != d && v[at(k - 1)] < v[at(k + 1)]);
+        let pk = if down { k + 1 } else { k - 1 };
+        let px = v[at(pk)];
+        let py = px - pk;
+        if down {
+            came[py as usize] = true;
+        } else {
+            gone[px as usize] = true;
+        }
+        x = px;
+        y = py;
+    }
+    (gone, came)
 }
 
 fn merge(mut rects: Vec<Rect>, viewport: (f32, f32)) -> Damage {

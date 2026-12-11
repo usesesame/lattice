@@ -958,6 +958,14 @@ fn off_screen_size_motion_still_asks_for_frames() {
         Some(0.2),
         "a size change can move content on screen"
     );
+    let css = ".far { position: fixed; left: 0; top: 1000px; height: 10px; width: 10px; transition: width 1s linear }
+.far.on { width: 110px }";
+    let (mut v, n) = one(css, "far");
+    at(&mut v, 0.0);
+    classes(&mut v, n, "far on");
+    at(&mut v, 0.1);
+    at(&mut v, 0.2);
+    assert_eq!(v.wake_time(), Some(0.2), "a size transition too");
 }
 
 #[test]

@@ -98,6 +98,7 @@ pub struct View<M: TextMeasure> {
     blink: Blink,
     blink_settings: BlinkSettings,
     blink_seen: Option<NodeRef>,
+    drawing: bool,
     caret_alpha: f32,
 }
 
@@ -140,6 +141,7 @@ impl<M: TextMeasure> View<M> {
             blink: Blink::default(),
             blink_settings: BlinkSettings::default(),
             blink_seen: None,
+            drawing: false,
             caret_alpha: 1.0,
         }
     }
@@ -350,7 +352,7 @@ impl<M: TextMeasure> View<M> {
         let base = self.base_styles();
         let out = self
             .motion
-            .update(&self.doc, &base, &self.stylist, self.now);
+            .update(&self.doc, &base, &self.stylist, self.now, self.drawing);
         let styles = crate::motion::apply(&self.doc, &base, &out.overrides);
         self.fields.retain(|h, _| {
             self.doc
@@ -703,7 +705,10 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {
-        if let Err(e) = self.update() {
+        self.drawing = true;
+        let updated = self.update();
+        self.drawing = false;
+        if let Err(e) = updated {
             eprintln!("lattice: layout failed: {}", e.0);
         }
         let Some(frame) = &self.frame else {

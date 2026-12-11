@@ -1339,3 +1339,52 @@ fn every_frame_of_a_menu_animation_over_a_scroller_repaints_only_the_menu() {
     }
     assert!(painted >= 8, "{painted}");
 }
+
+#[test]
+fn motion_started_between_frames_starts_at_the_frame_that_draws_it() {
+    let css = ".a { opacity: 0; transition: opacity 1s linear } .a.on { opacity: 1 }
+@keyframes k { from { opacity: 0 } to { opacity: 1 } }
+.b.on { animation: k 1s linear both }";
+    let (mut v, ids) = view_with(css, |d| {
+        vec![
+            d.append(d.root(), Element::new("div").class("a")),
+            d.append(d.root(), Element::new("div").class("b")),
+            d.append(d.root(), Element::new("div").class("a")),
+        ]
+    });
+    let mut canvas = Canvas::new(400, 300, 1.0, Rgba::WHITE);
+    let draw_at = |v: &mut V, canvas: &mut Canvas, t: f64| {
+        v.tick(v.origin() + Duration::from_secs_f64(t));
+        v.draw(canvas);
+    };
+    draw_at(&mut v, &mut canvas, 0.0);
+    at(&mut v, 0.1);
+    classes(&mut v, ids[0], "a on");
+    classes(&mut v, ids[1], "b on");
+    v.update().expect("layout");
+    draw_at(&mut v, &mut canvas, 0.3);
+    for n in [ids[0], ids[1]] {
+        assert!(near(style(&v, n).opacity, 0.0), "{}", style(&v, n).opacity);
+    }
+    draw_at(&mut v, &mut canvas, 0.8);
+    for n in [ids[0], ids[1]] {
+        assert!(near(style(&v, n).opacity, 0.5), "{}", style(&v, n).opacity);
+    }
+    classes(&mut v, ids[2], "a on");
+    draw_at(&mut v, &mut canvas, 1.0);
+    draw_at(&mut v, &mut canvas, 1.5);
+    assert!(
+        near(style(&v, ids[2]).opacity, 0.5),
+        "{}",
+        style(&v, ids[2]).opacity
+    );
+    at(&mut v, 1.6);
+    classes(&mut v, ids[0], "a");
+    v.update().expect("layout");
+    at(&mut v, 1.7);
+    assert!(
+        near(style(&v, ids[0]).opacity, 0.9),
+        "{}",
+        style(&v, ids[0]).opacity
+    );
+}

@@ -30,6 +30,7 @@ struct Transition {
     start: f64,
     duration: f64,
     easing: Easing,
+    born: Option<f64>,
 }
 
 impl Transition {
@@ -83,6 +84,7 @@ struct Animation {
     index: usize,
     origin: f64,
     hold: Option<f64>,
+    born: Option<f64>,
     resolved: Option<Resolved>,
 }
 
@@ -93,6 +95,7 @@ impl std::fmt::Debug for Animation {
             .field("index", &self.index)
             .field("origin", &self.origin)
             .field("hold", &self.hold)
+            .field("born", &self.born)
             .finish_non_exhaustive()
     }
 }
@@ -303,13 +306,35 @@ impl Engine {
         self.nodes.clear();
     }
 
+    fn settle(&mut self, now: f64) {
+        for node in self.nodes.values_mut() {
+            for t in &mut node.transitions {
+                if let Some(b) = t.born.take() {
+                    t.start += (now - b).max(0.0);
+                }
+            }
+            for a in &mut node.animations {
+                if let Some(b) = a.born.take()
+                    && a.hold.is_none()
+                {
+                    a.origin += (now - b).max(0.0);
+                }
+            }
+        }
+    }
+
     pub fn update(
         &mut self,
         doc: &Document,
         base: &StyleResult,
         stylist: &Stylist,
         now: f64,
+        frame: bool,
     ) -> Output {
+        if frame {
+            self.settle(now);
+        }
+        let born = (!frame).then_some(now);
         let mut out = Output::default();
         let mut rendered = vec![false; doc.len()];
         let mut seen: Vec<NodeRef> = Vec::new();
@@ -334,10 +359,10 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|b| Rc::ptr_eq(b, &styled.style));
             if changed {
-                update_animations(entry, &styled.style, now);
+                update_animations(entry, &styled.style, now, born);
                 let animated = animated_props(entry, styled, stylist, root_font, now);
                 if let Some(before) = entry.before.clone() {
-                    update_transitions(entry, &before, &styled.style, animated, now);
+                    update_transitions(entry, &before, &styled.style, animated, now, born);
                 }
                 entry.before = Some(styled.style.clone());
             }
@@ -355,7 +380,7 @@ impl Engine {
     }
 }
 
-fn update_animations(entry: &mut NodeMotion, style: &ComputedStyle, now: f64) {
+fn update_animations(entry: &mut NodeMotion, style: &ComputedStyle, now: f64, born: Option<f64>) {
     let names = &style.motion.animation_name;
     let mut old = std::mem::take(&mut entry.animations);
     for (i, name) in names.iter().enumerate() {
@@ -373,6 +398,7 @@ fn update_animations(entry: &mut NodeMotion, style: &ComputedStyle, now: f64) {
                 index: i,
                 origin: now,
                 hold: None,
+                born,
                 resolved: None,
             },
         };
@@ -479,6 +505,7 @@ fn update_transitions(
     after_style: &ComputedStyle,
     animated: u16,
     now: f64,
+    born: Option<f64>,
 ) {
     for prop in ALL {
         if animated & prop.bit() != 0 {
@@ -502,6 +529,7 @@ fn update_transitions(
                     start: now + delay,
                     duration,
                     easing,
+                    born,
                 });
             }
             continue;
@@ -532,6 +560,7 @@ fn update_transitions(
                 start: now + if delay < 0.0 { delay * factor } else { delay },
                 duration: duration * factor,
                 easing,
+                born,
             }
         } else {
             Transition {
@@ -543,6 +572,7 @@ fn update_transitions(
                 start: now + delay,
                 duration,
                 easing,
+                born,
             }
         };
         entry.transitions[i] = next;

@@ -234,6 +234,7 @@ impl Page {
                 el("input")
                     .attr("type", "hidden")
                     .attr("role", "button")
+                    .attr("aria-label", "Hidden token")
                     .attr("value", "token"),
             )
             .child(
@@ -704,12 +705,11 @@ fn disabled_read_only_stale_and_unknown_requests_change_nothing() {
     for target in [0, 1 << 40, u64::MAX, run] {
         at.act(target, AccessAction::Click);
     }
-    let focused = at.rt.view().focused();
-    at.act(run, AccessAction::Focus);
-    assert_eq!(at.rt.view().focused(), focused);
     assert!(at.rt.program.clicks.is_empty());
     at.act(go, AccessAction::Focus);
     let go_node = node_of(&at.rt.view().doc, go);
+    assert_eq!(at.rt.view().focused(), go_node);
+    at.act(run, AccessAction::Focus);
     assert_eq!(at.rt.view().focused(), go_node);
     let heading = at
         .infos()

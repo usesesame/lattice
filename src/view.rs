@@ -10,6 +10,10 @@ use crate::style::cascade::Stylist;
 use crate::{Frame, render_live};
 use std::collections::HashMap;
 
+mod access;
+
+pub use access::is_secret;
+
 const LINE_PX: f32 = 40.0;
 const THUMB_GRAB_PX: f32 = 4.0;
 
@@ -75,6 +79,9 @@ pub struct View<M: TextMeasure> {
     window_focused: bool,
     pending_paste: Option<NodeRef>,
     clipboard: Vec<ClipboardRequest>,
+    frame_serial: u64,
+    scale: f32,
+    access: access::Sent,
 }
 
 impl<M: TextMeasure> View<M> {
@@ -102,6 +109,9 @@ impl<M: TextMeasure> View<M> {
             window_focused: true,
             pending_paste: None,
             clipboard: Vec::new(),
+            frame_serial: 0,
+            scale: 1.0,
+            access: access::Sent::default(),
         }
     }
 
@@ -189,6 +199,7 @@ impl<M: TextMeasure> View<M> {
             &mut live,
         )?;
         self.frame = Some(next);
+        self.frame_serial += 1;
         let doc = &self.doc;
         for (node, l) in live {
             if let Some(f) = doc.handle(node).and_then(|h| self.fields.get_mut(&h)) {
@@ -733,7 +744,14 @@ impl<M: TextMeasure> View<M> {
         actions.append(&mut self.queued);
         let mut reply = Reply::default();
         match event {
-            Event::Resized { width, height, .. } => {
+            Event::Resized {
+                width,
+                height,
+                scale,
+            } => {
+                if scale.is_finite() && *scale > 0.0 {
+                    self.scale = *scale;
+                }
                 self.viewport = (*width, *height);
                 self.stylist.env.width = *width;
                 self.stylist.env.height = *height;
@@ -865,6 +883,7 @@ impl<M: TextMeasure> View<M> {
             }
             Event::CloseRequested => actions.push(Action::CloseRequested),
             Event::Pasted(text) => reply.redraw = self.paste(text, actions),
+            Event::Access(request) => reply.redraw = self.access_action(request, actions),
             _ => {}
         }
         reply

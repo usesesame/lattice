@@ -11,9 +11,14 @@ skrifa = "=0.50.0"
 zeno = "=0.3.3"
 icu_segmenter = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+accesskit = "=0.25.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "=0.31.15"
 wayland-protocols = { version = "=0.32.13", default-features = false, features = ["client", "staging", "unstable"] }
 xkbcommon-dl = "=0.4.2"
 rustix = { version = "1", default-features = false, features = ["std", "fs", "event", "time", "pipe"] }
+accesskit_unix = "=0.24.2"
+
+[dev-dependencies]
+accesskit_consumer = "=0.39.3"

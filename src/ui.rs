@@ -641,6 +641,10 @@ impl<P: Program, M: TextMeasure> platform::App for Runtime<P, M> {
     fn clipboard(&mut self) -> Vec<ClipboardRequest> {
         self.take_clipboard()
     }
+
+    fn accessibility(&mut self, title: &str, full: bool) -> accesskit::TreeUpdate {
+        self.view.accessibility(title, full)
+    }
 }
 
 pub fn run<P: Program, M: TextMeasure>(

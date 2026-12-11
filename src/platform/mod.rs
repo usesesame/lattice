@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+mod access;
+#[cfg(target_os = "linux")]
 pub mod transfer;
 #[cfg(target_os = "linux")]
 mod wayland;
@@ -83,6 +85,96 @@ pub enum Event {
     Focus(bool),
     CloseRequested,
     Pasted(Secret),
+    Access(AccessRequest),
+}
+
+pub const MAX_ACCESS_VALUE: usize = 64 * 1024;
+
+#[derive(Clone, PartialEq)]
+pub enum AccessAction {
+    Click,
+    Focus,
+    ScrollIntoView,
+    SetValue(Secret),
+    SetSelection {
+        anchor: (u64, usize),
+        focus: (u64, usize),
+    },
+}
+
+#[derive(Clone, PartialEq)]
+pub struct AccessRequest {
+    pub target: u64,
+    pub action: AccessAction,
+}
+
+impl std::fmt::Debug for AccessRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let action: &dyn std::fmt::Debug = match &self.action {
+            AccessAction::Click => &"Click",
+            AccessAction::Focus => &"Focus",
+            AccessAction::ScrollIntoView => &"ScrollIntoView",
+            AccessAction::SetValue(_) => &"SetValue(..)",
+            AccessAction::SetSelection { .. } => &"SetSelection",
+        };
+        f.debug_struct("AccessRequest")
+            .field("target", &self.target)
+            .field("action", action)
+            .finish()
+    }
+}
+
+fn wipe(text: Box<str>) {
+    use zeroize::Zeroize;
+    let mut bytes = text.into_boxed_bytes();
+    bytes.zeroize();
+}
+
+pub fn access_request(request: accesskit::ActionRequest) -> Option<AccessRequest> {
+    use accesskit::{Action as A, ActionData};
+    let accesskit::ActionRequest {
+        action,
+        target_tree,
+        target_node,
+        data,
+    } = request;
+    let value = match data {
+        Some(ActionData::Value(text)) => {
+            let fits = text.len() <= MAX_ACCESS_VALUE;
+            let secret = fits.then(|| Secret::from(&*text));
+            wipe(text);
+            Some(secret)
+        }
+        Some(ActionData::SetTextSelection(s)) => {
+            if target_tree != accesskit::TreeId::ROOT || action != A::SetTextSelection {
+                return None;
+            }
+            return Some(AccessRequest {
+                target: target_node.0,
+                action: AccessAction::SetSelection {
+                    anchor: (s.anchor.node.0, s.anchor.character_index),
+                    focus: (s.focus.node.0, s.focus.character_index),
+                },
+            });
+        }
+        Some(ActionData::ScrollHint(_)) if action == A::ScrollIntoView => None,
+        Some(_) => return None,
+        None => None,
+    };
+    if target_tree != accesskit::TreeId::ROOT {
+        return None;
+    }
+    let action = match (action, value) {
+        (A::Click, None) => AccessAction::Click,
+        (A::Focus, None) => AccessAction::Focus,
+        (A::ScrollIntoView, None) => AccessAction::ScrollIntoView,
+        (A::SetValue, Some(Some(v))) => AccessAction::SetValue(v),
+        _ => return None,
+    };
+    Some(AccessRequest {
+        target: target_node.0,
+        action,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -130,6 +222,7 @@ pub trait App {
     fn event(&mut self, event: &Event) -> Reply;
     fn draw(&mut self, canvas: &mut Canvas) -> Vec<crate::raster::PixelRect>;
     fn clipboard(&mut self) -> Vec<ClipboardRequest>;
+    fn accessibility(&mut self, title: &str, full: bool) -> accesskit::TreeUpdate;
 }
 
 #[derive(Clone, Debug)]

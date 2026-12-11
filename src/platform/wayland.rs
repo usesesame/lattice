@@ -1,3 +1,4 @@
+use super::access::Access;
 use super::transfer::{
     MAX_WRITERS, Owner, PasteFrom, Pump, Reader, Writer, add_mime, copy_target, data_for,
     offered_mimes, paste_from,
@@ -127,6 +128,7 @@ struct State {
     repeat_delay: i32,
     sent: Option<(i32, i32, u64)>,
     clip: Clip,
+    access: Option<Access>,
 }
 
 struct Held {
@@ -598,6 +600,7 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
             device: data_device,
             ..Clip::default()
         },
+        access: Access::new(&options.title),
     };
     if seat.is_none() {
         eprintln!("lattice: no wl_seat, so the window takes no input");
@@ -650,8 +653,14 @@ fn event_loop(
             state.events.push(Event::Key(r.event.clone()));
         }
         state.clip.pump(&mut state.events);
+        if let Some(a) = state.access.as_mut() {
+            a.drain(&mut state.events);
+        }
         let mut reply = Reply::default();
         for event in std::mem::take(&mut state.events) {
+            if let (Event::Focus(focused), Some(a)) = (&event, state.access.as_mut()) {
+                a.window_focus(*focused);
+            }
             let r = app.event(&event);
             reply.redraw |= r.redraw;
             reply.close |= r.close;
@@ -683,6 +692,9 @@ fn event_loop(
         if state.configured && state.dirty && !state.frame_pending {
             state.draw(app, canvas, bytes)?;
         }
+        if let Some(a) = state.access.as_mut() {
+            a.sync(app);
+        }
         let want_write = match conn.flush() {
             Ok(()) => false,
             Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => true,
@@ -707,7 +719,9 @@ fn event_loop(
             }
             let reader = state.clip.reader.as_ref().map(Reader::fd);
             let writers: Vec<_> = state.clip.writers.iter().map(Writer::fd).collect();
+            let access = state.access.as_ref().map(Access::fd);
             let mut fds = vec![PollFd::new(&fd, flags)];
+            fds.extend(access.iter().map(|a| PollFd::new(a, PollFlags::IN)));
             fds.extend(reader.iter().map(|r| PollFd::new(r, PollFlags::IN)));
             fds.extend(writers.iter().map(|w| PollFd::new(w, PollFlags::OUT)));
             match rustix::event::poll(&mut fds, timeout.as_ref()) {

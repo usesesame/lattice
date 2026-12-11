@@ -15,6 +15,8 @@ pub mod text;
 pub mod ui;
 pub mod view;
 
+pub use accesskit;
+
 use dom::Document;
 use layout::{LayoutError, LayoutResult, TextMeasure};
 use paint::DisplayList;

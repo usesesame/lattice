@@ -24,6 +24,10 @@ impl App for Timed {
         self.runtime.clipboard()
     }
 
+    fn accessibility(&mut self, title: &str, full: bool) -> latticeui::accesskit::TreeUpdate {
+        self.runtime.accessibility(title, full)
+    }
+
     fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {
         let start = Instant::now();
         let areas = self.runtime.draw(canvas);
@@ -60,6 +64,11 @@ fn main() {
         frames: 0,
         slowest_ms: 0.0,
     };
+    let view = app.runtime.view_mut();
+    view.accessibility("Lattice vault", true);
+    for w in view.accessibility_warnings() {
+        eprintln!("warning: {w}");
+    }
     let options = WindowOptions {
         title: "Lattice vault".into(),
         app_id: "dev.lattice.vault".into(),

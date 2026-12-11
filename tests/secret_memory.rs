@@ -1,6 +1,8 @@
+use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
+use latticeui::accesskit as ak;
 use latticeui::css::sheet::{MediaEnv, Stylesheet};
 use latticeui::layout::FixedAdvance;
-use latticeui::platform::{App, Event, Key, KeyEvent, Modifiers};
+use latticeui::platform::{App, Event, Key, KeyEvent, Modifiers, access_request};
 use latticeui::raster::Canvas;
 use latticeui::secret::Secret;
 use latticeui::style::cascade::Stylist;
@@ -41,6 +43,14 @@ static GLOBAL: Watch = Watch;
 
 fn marker(i: u32) -> char {
     char::from_u32(0x1D400 + i % 26).expect("letter")
+}
+
+fn marked(from: u32, n: u32) -> Box<str> {
+    let mut text = String::with_capacity(n as usize * 4);
+    for i in from..from + n {
+        text.push(marker(i));
+    }
+    text.into_boxed_str()
 }
 
 fn hits_during(f: impl FnOnce()) -> usize {
@@ -114,10 +124,20 @@ fn mods(ctrl: bool, shift: bool) -> Modifiers {
     }
 }
 
+struct Quiet;
+
+impl TreeChangeHandler for Quiet {
+    fn node_added(&mut self, _: &NodeRef) {}
+    fn node_updated(&mut self, _: &NodeRef, _: &NodeRef) {}
+    fn focus_moved(&mut self, _: Option<&NodeRef>, _: Option<&NodeRef>) {}
+    fn node_removed(&mut self, _: &NodeRef) {}
+}
+
 struct Driver {
     rt: Runtime<Login, FixedAdvance>,
     canvas: Canvas,
     next: u32,
+    tree: Option<Tree>,
 }
 
 impl Driver {
@@ -125,6 +145,64 @@ impl Driver {
         self.rt.event(&event);
         self.rt.view_mut().update().expect("layout");
         self.rt.draw(&mut self.canvas);
+        let update = self.rt.accessibility("Login", self.tree.is_none());
+        match &mut self.tree {
+            None => self.tree = Some(Tree::new(update, true)),
+            Some(t) => t.update_and_process_changes(update, &mut Quiet),
+        }
+        let state = self.tree.as_ref().expect("tree").state();
+        let mut stack = vec![state.root()];
+        while let Some(n) = stack.pop() {
+            drop((n.label(), n.value(), n.description()));
+            if n.supports_text_ranges() {
+                drop(n.document_range().text());
+            }
+            stack.extend(n.children());
+        }
+    }
+
+    fn field_id(&self) -> u64 {
+        let doc = &self.rt.view().doc;
+        let n = doc
+            .descendants(doc.root())
+            .into_iter()
+            .find(|n| doc.element(*n).and_then(|e| e.id.as_deref()) == Some("p"))
+            .expect("field");
+        doc.handle(n).expect("live").generation()
+    }
+
+    fn set_value(&mut self, graphemes: usize) {
+        let text = marked(self.next, graphemes as u32);
+        self.next += graphemes as u32;
+        let request = ak::ActionRequest {
+            action: ak::Action::SetValue,
+            target_tree: ak::TreeId::ROOT,
+            target_node: ak::NodeId(self.field_id()),
+            data: Some(ak::ActionData::Value(text)),
+        };
+        let request = access_request(request).expect("converts");
+        self.step(Event::Access(request));
+    }
+
+    fn select(&mut self, anchor: usize, focus: usize) {
+        let run = self.field_id() | (1 << 63);
+        let request = ak::ActionRequest {
+            action: ak::Action::SetTextSelection,
+            target_tree: ak::TreeId::ROOT,
+            target_node: ak::NodeId(self.field_id()),
+            data: Some(ak::ActionData::SetTextSelection(ak::TextSelection {
+                anchor: ak::TextPosition {
+                    node: ak::NodeId(run),
+                    character_index: anchor,
+                },
+                focus: ak::TextPosition {
+                    node: ak::NodeId(run),
+                    character_index: focus,
+                },
+            })),
+        };
+        let request = access_request(request).expect("converts");
+        self.step(Event::Access(request));
     }
 
     fn key(&mut self, key: Key, ctrl: bool, shift: bool) {
@@ -170,6 +248,7 @@ fn session() {
         rt: Runtime::new(program, s, FixedAdvance),
         canvas: Canvas::new(400, 200, 1.0, Rgba::WHITE),
         next: 0,
+        tree: None,
     };
     d.rt.view_mut().update().expect("layout");
     d.key(Key::Tab, false, false);
@@ -219,8 +298,24 @@ fn session() {
     d.typed(1);
     d.key(GENERATE, false, false);
     assert_eq!(d.rt.program.password.expose().chars().count(), 5);
+    d.set_value(7);
+    assert_eq!(d.rt.program.password.expose().chars().count(), 7);
+    d.select(2, 5);
+    d.typed(1);
+    assert_eq!(d.rt.program.password.expose().chars().count(), 5);
+    d.set_value(20);
+    assert_eq!(d.rt.program.password.expose().chars().count(), 8);
+    d.rt.program.mode = Mode::Refuse;
+    d.set_value(3);
+    d.rt.program.mode = Mode::Replace;
+    d.set_value(2);
+    d.rt.program.mode = Mode::Accept;
+    d.set_value(0);
+    assert!(d.rt.program.password.is_empty());
+    d.set_value(4);
     let warnings = d.rt.warnings().len();
     assert_eq!(warnings, 0);
+    drop(d);
 }
 
 #[test]
@@ -279,9 +374,29 @@ fn freed_memory_never_holds_a_typed_password() {
         "pasted bytes are wiped on every path"
     );
     assert_eq!(
+        hits_during(|| {
+            let request = ak::ActionRequest {
+                action: ak::Action::SetValue,
+                target_tree: ak::TreeId::ROOT,
+                target_node: ak::NodeId(1),
+                data: Some(ak::ActionData::Value(marked(0, 8))),
+            };
+            drop(access_request(request));
+            let request = ak::ActionRequest {
+                action: ak::Action::SetValue,
+                target_tree: ak::TreeId::ROOT,
+                target_node: ak::NodeId(1),
+                data: Some(ak::ActionData::Value(marked(0, 20_000))),
+            };
+            assert!(access_request(request).is_none());
+        }),
+        0,
+        "a set value from a screen reader is wiped when it is converted or refused"
+    );
+    assert_eq!(
         hits_during(session),
         0,
-        "typing never leaves a password in freed memory"
+        "typing and screen reader edits never leave a password in freed memory"
     );
 }
 

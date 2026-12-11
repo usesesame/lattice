@@ -32,6 +32,10 @@ impl App for Window {
         self.runtime.clipboard()
     }
 
+    fn accessibility(&mut self, title: &str, full: bool) -> latticeui::accesskit::TreeUpdate {
+        self.runtime.accessibility(title, full)
+    }
+
     fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {
         self.runtime.draw(canvas)
     }
@@ -58,6 +62,11 @@ fn main() {
     };
     sesame::start(&mut window.runtime);
     for w in window.runtime.warnings() {
+        eprintln!("warning: {w}");
+    }
+    let view = window.runtime.view_mut();
+    view.accessibility("Sesame preview", true);
+    for w in view.accessibility_warnings() {
         eprintln!("warning: {w}");
     }
     let options = WindowOptions {

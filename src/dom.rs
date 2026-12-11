@@ -113,6 +113,10 @@ impl NodeRef {
     pub fn id(self) -> NodeId {
         self.id
     }
+
+    pub fn generation(self) -> u64 {
+        self.generation
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

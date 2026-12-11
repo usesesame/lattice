@@ -600,6 +600,18 @@ fn keyframes_validate_the_substituted_value() {
         );
         assert_eq!(v.wake_time(), None);
     }
+    let (v, _) = view(
+        "@keyframes t{to{transform-origin:var(--origin)}}.box{--origin:rotateX(0);animation:t 1s linear}",
+        "div",
+    );
+    assert!(
+        v.frame()
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|w| w.contains("transform-origin"))
+    );
+    assert_eq!(v.wake_time(), None);
     let (mut v, n) = view(
         "@keyframes t{to{transform:var(--t,rotateZ(0))}}.box{--t:translateX(100px);animation:t 1s linear}",
         "div",

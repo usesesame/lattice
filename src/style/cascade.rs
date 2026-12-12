@@ -6,7 +6,7 @@ use super::computed::{
 use super::value::{
     CustomProps, LenCtx, absolutize, has_var, resolve_custom_props, substitute_vars,
 };
-use crate::css::selector::{Combinator, Pseudo, PseudoElement, Selector, Specificity};
+use crate::css::selector::{Combinator, Compound, Pseudo, PseudoElement, Selector, Specificity};
 use crate::css::sheet::{Declaration, MediaEnv, Stylesheet, parse_declarations};
 use crate::css::token::{Tok, words};
 use crate::dom::{Document, NodeId, State};
@@ -92,6 +92,7 @@ pub struct StyleResult {
     pub pseudos: Vec<PseudoBox>,
     pseudo_index: HashMap<NodeId, [Option<NodeId>; 2]>,
     states: Vec<State>,
+    restyled: usize,
 }
 
 impl StyleResult {
@@ -121,7 +122,12 @@ impl StyleResult {
             pseudos: self.pseudos.clone(),
             pseudo_index: self.pseudo_index.clone(),
             states: self.states.clone(),
+            restyled: self.restyled,
         }
+    }
+
+    pub fn restyled(&self) -> usize {
+        self.restyled
     }
 
     pub fn style(&self, node: NodeId) -> Option<&ComputedStyle> {
@@ -203,22 +209,49 @@ struct Scratch<'a> {
 
 type ShareKey = (usize, usize, Vec<(u32, u32, Specificity)>);
 
-#[derive(Clone, Copy, Debug, Default)]
+struct Caches<'a> {
+    shared: &'a mut HashMap<ShareKey, Styled>,
+    text_styles: &'a mut HashMap<usize, Rc<ComputedStyle>>,
+    root: (&'a Rc<ComputedStyle>, &'a Rc<CustomProps>),
+    initial: &'a ComputedStyle,
+    backup: &'a mut ComputedStyle,
+}
+
+fn same_styled(a: &Styled, b: &Styled) -> bool {
+    (Rc::ptr_eq(&a.style, &b.style) || a.style == b.style)
+        && (Rc::ptr_eq(&a.custom, &b.custom) || a.custom == b.custom)
+}
+
+#[derive(Clone, Debug, Default)]
 struct StateReach {
     siblings: State,
     focus_within: bool,
+    within_ancestors: Vec<Compound>,
+    within_anywhere: bool,
 }
 
 impl StateReach {
     fn add(&mut self, sel: &Selector) {
-        fn walk(sel: &Selector, states: &mut State, siblings: &mut bool, within: &mut bool) {
-            for (compound, combinator) in &sel.parts {
+        struct Walk<'a> {
+            states: State,
+            siblings: bool,
+            within: bool,
+            ancestors: &'a mut Vec<Compound>,
+            anywhere: bool,
+        }
+        fn walk(sel: &Selector, outer: Option<&Compound>, nested: bool, w: &mut Walk<'_>) {
+            for (i, (compound, combinator)) in sel.parts.iter().enumerate() {
                 if matches!(
                     combinator,
                     Some(Combinator::NextSibling | Combinator::SubsequentSibling)
                 ) {
-                    *siblings = true;
+                    w.siblings = true;
                 }
+                let reach = match (i, outer) {
+                    (0, None) => None,
+                    (0, Some(o)) => Some(o),
+                    _ => Some(compound),
+                };
                 for p in &compound.pseudos {
                     let bit = match p {
                         Pseudo::Hover => State::HOVER,
@@ -226,29 +259,42 @@ impl StateReach {
                         Pseudo::Focus => State::FOCUS,
                         Pseudo::FocusVisible => State::FOCUS_VISIBLE,
                         Pseudo::FocusWithin => {
-                            *within = true;
+                            w.within = true;
+                            if nested && i > 0 {
+                                w.anywhere = true;
+                            } else if let Some(c) = reach {
+                                w.ancestors.push(c.clone());
+                            }
                             State::FOCUS
                         }
                         Pseudo::Disabled | Pseudo::Enabled => State::DISABLED,
                         Pseudo::Checked => State::CHECKED,
                         Pseudo::Not(list) | Pseudo::Is(list) | Pseudo::Where(list) => {
                             for inner in list {
-                                walk(inner, states, siblings, within);
+                                walk(inner, reach, true, w);
                             }
                             continue;
                         }
                         _ => continue,
                     };
-                    *states = states.union(bit);
+                    w.states = w.states.union(bit);
                 }
             }
         }
-        let (mut states, mut siblings, mut within) = (State::default(), false, false);
-        walk(sel, &mut states, &mut siblings, &mut within);
+        let mut w = Walk {
+            states: State::default(),
+            siblings: false,
+            within: false,
+            ancestors: &mut self.within_ancestors,
+            anywhere: false,
+        };
+        walk(sel, None, false, &mut w);
+        let (states, siblings, within, anywhere) = (w.states, w.siblings, w.within, w.anywhere);
         if siblings {
             self.siblings = self.siblings.union(states);
         }
         self.focus_within |= within;
+        self.within_anywhere |= anywhere;
     }
 }
 
@@ -503,7 +549,17 @@ impl Stylist {
             return self.compute(doc);
         }
         let mut dirty = vec![false; doc.len()];
+        let mut covered = vec![false; doc.len()];
         let mut changed = false;
+        let mark_tree = |dirty: &mut Vec<bool>, covered: &mut Vec<bool>, top: NodeId| {
+            if !covered[top] {
+                for n in doc.descendants(top) {
+                    dirty[n] = true;
+                    covered[n] = true;
+                }
+            }
+        };
+        let mut focus_moved = false;
         for (node, was) in prev.states.iter().enumerate() {
             let now = doc.state(node);
             if *was == now {
@@ -511,27 +567,60 @@ impl Stylist {
             }
             changed = true;
             let flipped = was.difference(now);
-            if self.reach.focus_within && flipped.contains(State::FOCUS) {
-                return self.compute(doc);
-            }
+            focus_moved |= flipped.contains(State::FOCUS);
             let top = match flipped.intersects(self.reach.siblings) {
                 true => doc.parent(node).unwrap_or(node),
                 false => node,
             };
-            if dirty[top] {
-                continue;
-            }
-            for n in doc.descendants(top) {
-                dirty[n] = true;
-            }
+            mark_tree(&mut dirty, &mut covered, top);
         }
         if !changed {
             return prev.clone();
         }
-        self.cascade(doc, Some((prev, &dirty)))
+        if focus_moved && self.reach.focus_within {
+            for node in self.within_flips(doc, prev) {
+                let top = match self.reach.siblings.contains(State::FOCUS) {
+                    true => doc.parent(node).unwrap_or(node),
+                    false => node,
+                };
+                let deep = top != node
+                    || self.reach.within_anywhere
+                    || self
+                        .reach
+                        .within_ancestors
+                        .iter()
+                        .any(|c| c.may_match(doc, node));
+                match deep {
+                    true => mark_tree(&mut dirty, &mut covered, top),
+                    false => dirty[node] = true,
+                }
+            }
+        }
+        self.cascade(doc, Some((prev, dirty)))
     }
 
-    fn cascade(&self, doc: &Document, reuse: Option<(&StyleResult, &[bool])>) -> StyleResult {
+    fn within_flips(&self, doc: &Document, prev: &StyleResult) -> Vec<NodeId> {
+        let chain = |focused: &mut dyn Iterator<Item = NodeId>| {
+            let mut out = std::collections::BTreeSet::new();
+            for f in focused {
+                let mut at = Some(f);
+                while let Some(n) = at {
+                    if !out.insert(n) {
+                        break;
+                    }
+                    at = doc.parent(n);
+                }
+            }
+            out
+        };
+        let before = chain(
+            &mut (0..prev.states.len()).filter(|n| prev.states[*n].contains(State::FOCUS)),
+        );
+        let after = chain(&mut (0..doc.len()).filter(|n| doc.state(*n).contains(State::FOCUS)));
+        before.symmetric_difference(&after).copied().collect()
+    }
+
+    fn cascade(&self, doc: &Document, reuse: Option<(&StyleResult, Vec<bool>)>) -> StyleResult {
         let mut result = StyleResult {
             styles: vec![None; doc.len()],
             warnings: match reuse {
@@ -571,8 +660,12 @@ impl Stylist {
         let initial = ComputedStyle::default();
         let mut backup = ComputedStyle::default();
         let mut text_styles: HashMap<usize, Rc<ComputedStyle>> = HashMap::new();
+        let (prev, mut dirty) = match reuse {
+            Some((prev, dirty)) => (Some(prev), dirty),
+            None => (None, Vec::new()),
+        };
         for node in doc.descendants(doc.root()) {
-            if let Some((prev, dirty)) = reuse
+            if let Some(prev) = prev
                 && !dirty[node]
             {
                 result.styles[node] = prev.styles[node].clone();
@@ -583,76 +676,123 @@ impl Stylist {
                 }
                 continue;
             }
-            let parent = doc.parent(node).and_then(|p| result.styles[p].clone());
-            let (parent_style, parent_custom) = match &parent {
-                Some(p) => (p.style.clone(), p.custom.clone()),
-                None => (root_style.clone(), root_custom.clone()),
-            };
-            if doc.text(node).is_some() {
-                let style = text_styles
-                    .entry(Rc::as_ptr(&parent_style) as usize)
-                    .or_insert_with(|| {
-                        let mut text_style = inherit_from(&parent_style);
-                        text_style.display = super::computed::BoxDisplay::Inline;
-                        text_style.finish();
-                        Rc::new(text_style)
-                    })
-                    .clone();
-                result.styles[node] = Some(Styled {
-                    style,
-                    custom: parent_custom,
-                });
-                continue;
-            }
-            let matched = self.matched_rules(doc, node, &active);
-            let has_inline = doc
-                .element(node)
-                .is_some_and(|e| e.inline_style.is_some() || e.tag == "svg");
-            let key = (!has_inline && node != doc.root()).then(|| {
-                (
-                    Rc::as_ptr(&parent_style) as usize,
-                    Rc::as_ptr(&parent_custom) as usize,
-                    matched.clone(),
-                )
-            });
-            if let Some(hit) = key.as_ref().and_then(|k| shared.get(k)) {
-                result.styles[node] = Some(hit.clone());
-                continue;
-            }
-            let styled = self.compute_element(
+            result.restyled += 1;
+            let styled = self.style_node(
                 doc,
                 node,
-                &matched,
-                Parent {
-                    style: &parent_style,
-                    custom: &parent_custom,
-                    root_font,
-                    generated: false,
-                },
-                Scratch {
+                &active,
+                &mut result,
+                Caches {
+                    shared: &mut shared,
+                    text_styles: &mut text_styles,
+                    root: (&root_style, &root_custom),
                     initial: &initial,
                     backup: &mut backup,
-                    warnings: &mut result.warnings,
                 },
+                root_font,
             );
-            if let Some(k) = key {
-                shared.insert(k, styled.clone());
-            }
             if node == doc.root() {
                 root_font = styled.style.font_size;
             }
-            for name in styled.style.motion.animation_name.iter().flatten() {
-                self.resolve_frames(name, &styled, root_font, |property| {
-                    result
-                        .warnings
-                        .insert(format!("unsupported keyframe declaration for {property}"));
-                });
+            if let Some(prev) = prev {
+                let before = prev.styles[node].as_ref();
+                if node == doc.root() && before.is_none_or(|b| b.style.font_size != root_font) {
+                    return self.cascade(doc, None);
+                }
+                if !before.is_some_and(|b| same_styled(b, &styled)) {
+                    for &c in doc.children(node) {
+                        dirty[c] = true;
+                    }
+                }
             }
             result.styles[node] = Some(styled);
         }
-        self.generate(doc, &active, &mut result, root_font, reuse);
+        self.generate(
+            doc,
+            &active,
+            &mut result,
+            root_font,
+            prev.map(|p| (p, dirty.as_slice())),
+        );
         result.states = (0..doc.len()).map(|n| doc.state(n)).collect();
         result
+    }
+
+    fn style_node(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        active: &[Vec<bool>],
+        result: &mut StyleResult,
+        caches: Caches<'_>,
+        root_font: f32,
+    ) -> Styled {
+        let parent = doc.parent(node).and_then(|p| result.styles[p].clone());
+        let (parent_style, parent_custom) = match &parent {
+            Some(p) => (p.style.clone(), p.custom.clone()),
+            None => (caches.root.0.clone(), caches.root.1.clone()),
+        };
+        if doc.text(node).is_some() {
+            let style = caches
+                .text_styles
+                .entry(Rc::as_ptr(&parent_style) as usize)
+                .or_insert_with(|| {
+                    let mut text_style = inherit_from(&parent_style);
+                    text_style.display = super::computed::BoxDisplay::Inline;
+                    text_style.finish();
+                    Rc::new(text_style)
+                })
+                .clone();
+            return Styled {
+                style,
+                custom: parent_custom,
+            };
+        }
+        let matched = self.matched_rules(doc, node, active);
+        let has_inline = doc
+            .element(node)
+            .is_some_and(|e| e.inline_style.is_some() || e.tag == "svg");
+        let key = (!has_inline && node != doc.root()).then(|| {
+            (
+                Rc::as_ptr(&parent_style) as usize,
+                Rc::as_ptr(&parent_custom) as usize,
+                matched.clone(),
+            )
+        });
+        if let Some(hit) = key.as_ref().and_then(|k| caches.shared.get(k)) {
+            return hit.clone();
+        }
+        let styled = self.compute_element(
+            doc,
+            node,
+            &matched,
+            Parent {
+                style: &parent_style,
+                custom: &parent_custom,
+                root_font,
+                generated: false,
+            },
+            Scratch {
+                initial: caches.initial,
+                backup: caches.backup,
+                warnings: &mut result.warnings,
+            },
+        );
+        if let Some(k) = key {
+            caches.shared.insert(k, styled.clone());
+        }
+        let font = match node == doc.root() {
+            true => styled.style.font_size,
+            false => root_font,
+        };
+        for name in styled.style.motion.animation_name.iter().flatten() {
+            self.resolve_frames(name, &styled, font, |property| {
+                result
+                    .warnings
+                    .insert(format!("unsupported keyframe declaration for {property}"));
+            });
+        }
+        styled
     }
 
     fn generate(

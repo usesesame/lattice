@@ -182,3 +182,133 @@ fn a_replaced_document_is_styled_from_scratch() {
     v.update().expect("layout");
     assert_eq!(v.frame().expect("frame").styles.style(node).cloned(), want);
 }
+
+const FOCUS_CSS: &str = "
+.search:focus-within { background-color: rgb(1, 1, 1) }
+.search:hover:not(:focus-within) { background-color: rgb(2, 2, 2) }
+.toast:focus-within .timer { opacity: 0.5 }
+.entry button:focus { color: rgb(3, 3, 3) }
+.entry:focus-within { border-left-width: 2px }
+.list { color: rgb(4, 4, 4) }
+.entry .label::before { content: \"x\" }
+.entry:focus-within .label::before { content: \"y\" }
+";
+
+struct FocusPage {
+    doc: Document,
+    search: NodeId,
+    entries: Vec<NodeId>,
+    buttons: Vec<NodeId>,
+    toast_button: NodeId,
+    timer: NodeId,
+}
+
+fn focus_page(count: usize) -> FocusPage {
+    let mut doc = Document::new();
+    let body = doc.append(doc.root(), Element::new("body"));
+    let search = doc.append(body, Element::new("div").class("search"));
+    let input = doc.append(search, Element::new("input"));
+    let list = doc.append(body, Element::new("div").class("list"));
+    let mut entries = Vec::new();
+    let mut buttons = Vec::new();
+    for i in 0..count {
+        let e = doc.append(list, Element::new("div").class("entry"));
+        let b = doc.append(e, Element::new("button"));
+        let label = doc.append(b, Element::new("span").class("label"));
+        doc.append_text(label, &format!("Entry {i}"));
+        entries.push(e);
+        buttons.push(b);
+    }
+    let toast = doc.append(body, Element::new("div").class("toast"));
+    let toast_button = doc.append(toast, Element::new("button"));
+    let timer = doc.append(toast, Element::new("div").class("timer"));
+    buttons.insert(0, input);
+    FocusPage {
+        doc,
+        search,
+        entries,
+        buttons,
+        toast_button,
+        timer,
+    }
+}
+
+fn move_focus(doc: &mut Document, from: Option<NodeId>, to: Option<NodeId>) {
+    if let Some(f) = from {
+        doc.set_state(f, State::FOCUS, false);
+    }
+    if let Some(t) = to {
+        doc.set_state(t, State::FOCUS, true);
+    }
+}
+
+#[test]
+fn focus_changes_restyle_like_a_full_cascade() {
+    for extra in [
+        "",
+        ".entry:focus-within + .entry { margin-top: 3px }",
+        ":is(.toast:focus-within .timer) { width: 9px }",
+        ":root:focus-within { font-size: 20px }",
+        ".list:focus-within .label { font-weight: 700 }",
+    ] {
+        let s = stylist(&format!("{FOCUS_CSS}{extra}"));
+        let mut p = focus_page(8);
+        let mut prev = s.compute(&p.doc);
+        let path = [
+            Some(p.buttons[0]),
+            Some(p.buttons[3]),
+            Some(p.buttons[4]),
+            Some(p.toast_button),
+            Some(p.buttons[8]),
+            None,
+            Some(p.buttons[2]),
+        ];
+        let mut at = None;
+        for to in path {
+            move_focus(&mut p.doc, at, to);
+            at = to;
+            let next = s.restyle(&p.doc, &prev);
+            same(&next, &s.compute(&p.doc));
+            prev = next;
+        }
+        assert_eq!(
+            prev.style(p.timer).map(|t| t.opacity),
+            s.compute(&p.doc).style(p.timer).map(|t| t.opacity)
+        );
+        let _ = (p.search, &p.entries);
+    }
+}
+
+#[test]
+fn a_tab_press_restyles_only_the_rows_it_leaves_and_enters() {
+    let s = stylist(FOCUS_CSS);
+    let mut p = focus_page(2000);
+    move_focus(&mut p.doc, None, Some(p.buttons[1]));
+    let mut prev = s.compute(&p.doc);
+    for (from, to) in [(1, 2), (2, 3), (3, 1000)] {
+        move_focus(&mut p.doc, Some(p.buttons[from]), Some(p.buttons[to]));
+        let next = s.restyle(&p.doc, &prev);
+        same(&next, &s.compute(&p.doc));
+        let touched = [p.entries[from - 1], p.entries[to - 1]];
+        let inside = |n: NodeId| touched.iter().any(|e| p.doc.descendants(*e).contains(&n));
+        for n in 0..p.doc.len() {
+            let (Some(a), Some(b)) = (&prev.styles[n], &next.styles[n]) else {
+                continue;
+            };
+            if !inside(n) {
+                assert!(Rc::ptr_eq(&a.style, &b.style), "node {n} was restyled");
+            }
+        }
+        assert!(next.restyled() <= 12, "{} nodes restyled", next.restyled());
+        assert!(next.restyled() >= 2);
+        prev = next;
+    }
+    move_focus(&mut p.doc, Some(p.buttons[1000]), Some(p.buttons[0]));
+    let next = s.restyle(&p.doc, &prev);
+    same(&next, &s.compute(&p.doc));
+    assert!(next.restyled() <= 16, "{} nodes restyled", next.restyled());
+    assert!(Rc::ptr_eq(
+        &prev.styles[p.entries[5]].as_ref().expect("style").style,
+        &next.styles[p.entries[5]].as_ref().expect("style").style
+    ));
+}

@@ -392,6 +392,19 @@ impl Compound {
         s
     }
 
+    pub fn may_match(&self, doc: &Document, node: NodeId) -> bool {
+        let Some(el) = doc.element(node) else {
+            return false;
+        };
+        self.tag.as_ref().is_none_or(|t| *t == el.tag)
+            && self.id.as_ref().is_none_or(|id| el.id.as_ref() == Some(id))
+            && self.classes.iter().all(|c| el.has_class(c))
+            && self
+                .attrs
+                .iter()
+                .all(|a| attr_matches(a, attr_value(el, &a.name).as_deref()))
+    }
+
     fn matches(&self, doc: &Document, node: NodeId) -> bool {
         let Some(el) = doc.element(node) else {
             return false;

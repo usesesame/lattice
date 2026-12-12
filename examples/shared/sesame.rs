@@ -1,81 +1,208 @@
 #![allow(dead_code)]
 
-use latticeui::css::sheet::{FontFace, FontSource, MediaEnv, Stylesheet};
+use latticeui::css::sheet::{MediaEnv, Stylesheet};
 use latticeui::layout::TextMeasure;
 use latticeui::platform::{Key, KeyEvent};
 use latticeui::secret::Secret;
 use latticeui::style::cascade::Stylist;
+use latticeui::svg::{Graphic, Paint, Shape, ViewBox};
 use latticeui::text::SystemText;
 use latticeui::ui::{Context, El, Program, Runtime, el};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
-struct Login {
-    title: &'static str,
-    site: &'static str,
-    username: &'static str,
-    initials: &'static str,
+pub struct Login {
+    title: String,
+    site: String,
+    username: String,
+    initials: String,
     folder: Option<&'static str>,
     needs_work: bool,
+    favourite: bool,
+    used: u32,
+    changed: u32,
+    score: u8,
 }
 
-const LOGINS: [Login; 7] = [
-    Login {
-        title: "Northwind Mail",
-        site: "mail.northwind.example",
-        username: "alex@northwind.example",
-        initials: "NM",
-        folder: None,
-        needs_work: false,
-    },
-    Login {
-        title: "Contoso Bank",
-        site: "contoso.example",
-        username: "a.rivera",
-        initials: "CB",
-        folder: Some("Money"),
-        needs_work: false,
-    },
-    Login {
-        title: "Fabrikam Cloud",
-        site: "fabrikam.example",
-        username: "alex@fabrikam.example",
-        initials: "FC",
-        folder: Some("Work"),
-        needs_work: false,
-    },
-    Login {
-        title: "Tailspin Air",
-        site: "tailspin.example",
-        username: "ARIVERA42",
-        initials: "TA",
-        folder: None,
-        needs_work: true,
-    },
-    Login {
-        title: "Woodgrove Library",
-        site: "woodgrove.example",
-        username: "alex.rivera",
-        initials: "WL",
-        folder: None,
-        needs_work: false,
-    },
-    Login {
-        title: "Litware Forum",
-        site: "forum.litware.example",
-        username: "riverside",
-        initials: "LF",
-        folder: None,
-        needs_work: true,
-    },
-    Login {
-        title: "Adatum Energy",
-        site: "adatum.example",
-        username: "",
-        initials: "AE",
-        folder: Some("Home"),
-        needs_work: false,
-    },
+type Seed = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    bool,
+    bool,
+);
+
+const SEEDS: [Seed; 7] = [
+    (
+        "Northwind Mail",
+        "mail.northwind.example",
+        "alex@northwind.example",
+        "NM",
+        None,
+        false,
+        true,
+    ),
+    (
+        "Contoso Bank",
+        "contoso.example",
+        "a.rivera",
+        "CB",
+        Some("Money"),
+        false,
+        false,
+    ),
+    (
+        "Fabrikam Cloud",
+        "fabrikam.example",
+        "alex@fabrikam.example",
+        "FC",
+        Some("Work"),
+        false,
+        false,
+    ),
+    (
+        "Tailspin Air",
+        "tailspin.example",
+        "ARIVERA42",
+        "TA",
+        None,
+        true,
+        false,
+    ),
+    (
+        "Woodgrove Library",
+        "woodgrove.example",
+        "alex.rivera",
+        "WL",
+        None,
+        false,
+        false,
+    ),
+    (
+        "Litware Forum",
+        "forum.litware.example",
+        "riverside",
+        "LF",
+        None,
+        true,
+        false,
+    ),
+    (
+        "Adatum Energy",
+        "adatum.example",
+        "",
+        "AE",
+        Some("Home"),
+        false,
+        true,
+    ),
 ];
+
+const LONG_FIRST: [&str; 20] = [
+    "Northwind",
+    "Contoso",
+    "Fabrikam",
+    "Tailspin",
+    "Woodgrove",
+    "Litware",
+    "Adatum",
+    "Proseware",
+    "Lucerne",
+    "Wingtip",
+    "Alpine",
+    "Coho",
+    "Fourth",
+    "Humongous",
+    "Margie",
+    "Relecloud",
+    "Trey",
+    "Wide World",
+    "Blue Yonder",
+    "Graphic",
+];
+const LONG_SECOND: [&str; 20] = [
+    "Mail",
+    "Bank",
+    "Cloud",
+    "Air",
+    "Library",
+    "Forum",
+    "Energy",
+    "Travel",
+    "Games",
+    "Studio",
+    "Health",
+    "Market",
+    "Press",
+    "Hosting",
+    "Insurance",
+    "School",
+    "Music",
+    "Photos",
+    "Shop",
+    "Notes",
+];
+const FOLDERS: [&str; 3] = ["Money", "Work", "Home"];
+pub const LONG_LIST: usize = 2000;
+
+fn seeded() -> Vec<Login> {
+    SEEDS
+        .iter()
+        .enumerate()
+        .map(
+            |(i, (title, site, username, initials, folder, needs_work, favourite))| Login {
+                title: title.to_string(),
+                site: site.to_string(),
+                username: username.to_string(),
+                initials: initials.to_string(),
+                folder: *folder,
+                needs_work: *needs_work,
+                favourite: *favourite,
+                used: ((i * 5 + 3) % 7) as u32,
+                changed: ((i * 3 + 1) % 7) as u32,
+                score: if *needs_work {
+                    20 + i as u8
+                } else {
+                    70 + i as u8
+                },
+            },
+        )
+        .collect()
+}
+
+fn long_list() -> Vec<Login> {
+    (0..LONG_LIST)
+        .map(|i| {
+            let first = LONG_FIRST[i % 20];
+            let second = LONG_SECOND[(i / 20) % 20];
+            let round = i / 400 + 1;
+            let slug: String = first
+                .chars()
+                .chain(second.chars())
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+                .to_lowercase();
+            let initials: String = [first, second]
+                .iter()
+                .filter_map(|w| w.chars().next())
+                .collect();
+            Login {
+                title: format!("{first} {second} {round}"),
+                site: format!("{slug}{round}.example"),
+                username: format!("user{i:04}"),
+                initials,
+                folder: (i % 3 == 0).then_some(FOLDERS[i % 9 / 3]),
+                needs_work: i % 11 == 0,
+                favourite: i % 17 == 0,
+                used: ((i * 7919) % 2003) as u32,
+                changed: ((i * 104729) % 2011) as u32,
+                score: ((i * 37) % 100) as u8,
+            }
+        })
+        .collect()
+}
 
 const NAVIGATION: [(&str, &[(&str, &str)]); 3] = [
     (
@@ -91,6 +218,7 @@ const NAVIGATION: [(&str, &[(&str, &str)]); 3] = [
         &[
             ("tools", "Tools"),
             ("backups", "Backups"),
+            ("activity", "Activity"),
             ("history", "History"),
             ("trash", "Trash"),
         ],
@@ -98,12 +226,13 @@ const NAVIGATION: [(&str, &[(&str, &str)]); 3] = [
     ("", &[("settings", "Settings")]),
 ];
 
-const NAV_ICONS: [(&str, &str); 8] = [
+const NAV_ICONS: [(&str, &str); 9] = [
     ("vault", "vault"),
     ("authenticator", "shield"),
-    ("security", "shield"),
+    ("security", "shield-alert"),
     ("tools", "key"),
     ("backups", "archive"),
+    ("activity", "eye"),
     ("history", "refresh"),
     ("trash", "trash"),
     ("settings", "settings"),
@@ -150,6 +279,76 @@ fn chevron_down() -> El<Msg> {
     svg
 }
 
+fn window_glyph(kind: &str) -> El<Msg> {
+    let view = ViewBox::new(0.0, 0.0, 10.0, 10.0).ok();
+    let graphic = view.and_then(|v| {
+        let g = Graphic::new(v);
+        match kind {
+            "minimize" => g.path("M2 5h6").ok(),
+            "maximize" => g
+                .with(Shape::rect(2.2, 2.2, 5.6, 5.6, Some(0.4), None).ok()?)
+                .ok(),
+            _ => g.path("M2.2 2.2 7.8 7.8M7.8 2.2 2.2 7.8").ok(),
+        }
+    });
+    let mut svg = el("svg")
+        .attr("viewBox", "0 0 10 10")
+        .attr("aria-hidden", "true")
+        .attr("focusable", "false");
+    if let Some(graphic) = graphic {
+        svg = svg.graphic(Arc::new(graphic));
+    }
+    svg
+}
+
+fn brand_mark(class: &str) -> El<Msg> {
+    let gold = Paint::Color(latticeui::style::value::Rgba::from_u8(
+        0xf1, 0xc7, 0x58, 255,
+    ));
+    let ink = Paint::Color(latticeui::style::value::Rgba::from_u8(
+        0x29, 0x40, 0x33, 255,
+    ));
+    let shine = Paint::Color(latticeui::style::value::Rgba::from_u8(
+        0xf8, 0xdc, 0x91, 230,
+    ));
+    let graphic = ViewBox::new(0.0, 0.0, 512.0, 512.0).ok().and_then(|v| {
+        Graphic::new(v)
+            .with(
+                Shape::rect(42.0, 42.0, 428.0, 428.0, Some(126.0), None)
+                    .ok()?
+                    .fill(gold),
+            )
+            .ok()?
+            .with(Shape::circle(256.0, 207.0, 58.0).ok()?.fill(ink))
+            .ok()?
+            .with(
+                Shape::path("M226 247h60l27 126a22 22 0 0 1-22 27h-70a22 22 0 0 1-22-27l27-126Z")
+                    .ok()?
+                    .fill(ink),
+            )
+            .ok()?
+            .with(
+                Shape::path("M118 138c-18 32-27 67-28 105")
+                    .ok()?
+                    .fill(Paint::None)
+                    .stroke(shine),
+            )
+            .ok()
+    });
+    let mut svg = el("svg")
+        .class(class)
+        .attr("viewBox", "0 0 512 512")
+        .attr("width", "512")
+        .attr("height", "512")
+        .attr("stroke-width", "16")
+        .attr("stroke-linecap", "round")
+        .attr("aria-hidden", "true");
+    if let Some(graphic) = graphic {
+        svg = svg.graphic(Arc::new(graphic));
+    }
+    svg
+}
+
 const SEARCH_ID: &str = "vault-search";
 const PASSWORD_ID: &str = "master-password";
 
@@ -162,12 +361,12 @@ pub enum Msg {
     Search(String),
     ClearSearch,
     Select(usize),
+    Back,
     CopyUsername(usize),
     CopyPassword(usize),
     ToggleSort,
-    Filter(bool),
-    ToggleRefresh,
     Sort(usize),
+    ToggleFavourite(usize),
     ShowFlagged,
     OpenLogin(usize),
     ToggleClear,
@@ -181,7 +380,7 @@ const CLEAR_COPIED_PASSWORD: std::time::Duration = std::time::Duration::from_sec
 fn demo_password(login: &Login) -> Secret {
     let mut s = Secret::with_capacity(32);
     s.push_str("demo-");
-    s.push_str(login.initials);
+    s.push_str(&login.initials);
     s.push_str("-correct-horse-42");
     s
 }
@@ -193,13 +392,15 @@ pub struct Preview {
     view: &'static str,
     query: String,
     selected: Option<usize>,
+    detail: bool,
     sort: usize,
     sort_open: bool,
     flagged: bool,
-    refreshing: bool,
     clear_open: bool,
     diagnostics_open: bool,
+    logins: Vec<Login>,
     pub dark: bool,
+    pub wide: bool,
 }
 
 fn on_enter(msg: Msg) -> impl Fn(&KeyEvent) -> Option<Msg> + 'static {
@@ -212,6 +413,10 @@ fn on_escape(msg: Msg) -> impl Fn(&KeyEvent) -> Option<Msg> + 'static {
 
 impl Preview {
     pub fn new(dark: bool) -> Preview {
+        Preview::with_logins(dark, false)
+    }
+
+    pub fn with_logins(dark: bool, long: bool) -> Preview {
         Preview {
             unlocked: false,
             password: Secret::new(),
@@ -219,28 +424,80 @@ impl Preview {
             view: "vault",
             query: String::new(),
             selected: None,
+            detail: false,
             sort: 0,
             sort_open: false,
             flagged: false,
-            refreshing: false,
             clear_open: false,
             diagnostics_open: false,
+            logins: if long { long_list() } else { seeded() },
             dark,
+            wide: true,
         }
+    }
+
+    pub fn scene(dark: bool, wide: bool, name: &str) -> Preview {
+        let mut p = Preview::with_logins(dark, name.starts_with("long"));
+        p.unlocked = true;
+        p.wide = wide;
+        match name {
+            "detail" | "long-detail" => {
+                p.selected = Some(1);
+                p.detail = true;
+            }
+            "search" => p.query = "co".into(),
+            "empty" => p.query = "zzz".into(),
+            "sort" => p.sort = 2,
+            "sort-open" => p.sort_open = true,
+            _ => {}
+        }
+        p
     }
 
     fn shown(&self) -> Vec<usize> {
         let q = self.query.trim().to_lowercase();
-        (0..LOGINS.len())
-            .filter(|i| !self.flagged || LOGINS[*i].needs_work)
+        let mut shown: Vec<usize> = (0..self.logins.len())
+            .filter(|i| !self.flagged || self.logins[*i].needs_work)
             .filter(|i| {
-                let l = &LOGINS[*i];
+                let l = &self.logins[*i];
                 q.is_empty()
                     || l.title.to_lowercase().contains(&q)
                     || l.site.contains(&q)
                     || l.username.to_lowercase().contains(&q)
             })
-            .collect()
+            .collect();
+        let by_title = |a: &usize, b: &usize| {
+            self.logins[*a]
+                .title
+                .to_lowercase()
+                .cmp(&self.logins[*b].title.to_lowercase())
+        };
+        match self.sort {
+            1 => shown.sort_by(|a, b| {
+                self.logins[*b]
+                    .used
+                    .cmp(&self.logins[*a].used)
+                    .then_with(|| by_title(a, b))
+            }),
+            2 => shown.sort_by(|a, b| {
+                self.logins[*b]
+                    .changed
+                    .cmp(&self.logins[*a].changed)
+                    .then_with(|| by_title(a, b))
+            }),
+            3 => shown.sort_by(|a, b| {
+                self.logins[*a]
+                    .score
+                    .cmp(&self.logins[*b].score)
+                    .then_with(|| by_title(a, b))
+            }),
+            _ => shown.sort_by(by_title),
+        }
+        shown
+    }
+
+    fn findings(&self) -> usize {
+        self.logins.iter().filter(|l| l.needs_work).count()
     }
 
     fn chrome(&self) -> El<Msg> {
@@ -249,11 +506,40 @@ impl Preview {
             .child(
                 el("div")
                     .class("chrome-brand")
+                    .child(brand_mark("chrome-mark"))
                     .child(el("span").text("Sesame"))
                     .child(el("span").class("chrome-separator").text("/"))
                     .child(el("span").class("chrome-context").text("Preview mode")),
             )
             .child(el("div").class("chrome-drag-space"))
+            .child(
+                el("div")
+                    .class("window-controls")
+                    .attr("role", "group")
+                    .attr("aria-label", "Window controls")
+                    .child(
+                        el("button")
+                            .attr("type", "button")
+                            .class("window-control")
+                            .attr("aria-label", "Minimize")
+                            .child(window_glyph("minimize")),
+                    )
+                    .child(
+                        el("button")
+                            .attr("type", "button")
+                            .class("window-control")
+                            .attr("aria-label", "Maximize or restore")
+                            .child(window_glyph("maximize")),
+                    )
+                    .child(
+                        el("button")
+                            .attr("type", "button")
+                            .class("window-control close")
+                            .attr("aria-label", "Close Sesame")
+                            .attr("title", "Close Sesame")
+                            .child(window_glyph("close")),
+                    ),
+            )
     }
 
     fn unlock_screen(&self) -> El<Msg> {
@@ -332,6 +618,7 @@ impl Preview {
                             .class_if("active", self.view == *id)
                             .attr_if("aria-current", "page", self.view == *id)
                             .attr("aria-label", label)
+                            .attr("title", label)
                             .on_click(Msg::Navigate(id))
                             .child(
                                 el("span")
@@ -351,7 +638,12 @@ impl Preview {
                 }));
         el("aside")
             .class("sidebar")
-            .child(el("div").class("brand").child(el("span").text("Sesame")))
+            .child(
+                el("div")
+                    .class("brand")
+                    .child(brand_mark("sesame-mark"))
+                    .child(el("span").text("Sesame")),
+            )
             .child(nav)
             .child(
                 el("div")
@@ -361,6 +653,7 @@ impl Preview {
                             .attr("type", "button")
                             .class("lock-button")
                             .attr("aria-label", "Lock vault")
+                            .attr("title", "Lock vault")
                             .on_click(Msg::Lock)
                             .child(
                                 el("span")
@@ -371,30 +664,47 @@ impl Preview {
                             .child(el("span").class("nav-text").text("Lock vault")),
                     )
                     .child(
-                        el("div").class("sidebar-footer").child(
-                            el("div")
-                                .class("sidebar-status")
-                                .child(
-                                    el("p")
-                                        .child(
-                                            el("span")
-                                                .class("status-dot")
-                                                .attr("aria-hidden", "true"),
-                                        )
-                                        .text("Preview mode"),
-                                )
-                                .child(el("p").text("Auto-lock after 5 min")),
-                        ),
+                        el("div")
+                            .class("sidebar-footer")
+                            .child(
+                                el("div")
+                                    .class("sidebar-status")
+                                    .child(
+                                        el("p")
+                                            .child(
+                                                el("span")
+                                                    .class("status-dot")
+                                                    .attr("aria-hidden", "true"),
+                                            )
+                                            .text("Preview mode"),
+                                    )
+                                    .child(el("p").text("Auto-lock after 5 min")),
+                            )
+                            .child(
+                                el("p")
+                                    .class("sidebar-build")
+                                    .attr("aria-label", "Sesame desktop version 0.7.1")
+                                    .child(el("span").text("Sesame desktop"))
+                                    .child(el("span").text("v0.7.1")),
+                            ),
                     ),
             )
     }
 
     fn entry_row(&self, i: usize) -> El<Msg> {
-        let login = &LOGINS[i];
+        let login = &self.logins[i];
         let selected = self.selected == Some(i);
-        let mut small = el("small").child(el("span").class("entry-subtitle").text(login.site));
+        let mut small = el("small").child(
+            el("span")
+                .class("entry-subtitle")
+                .child(el("bdi").text(login.site.as_str())),
+        );
         if let Some(folder) = login.folder {
-            small = small.child(el("span").class("entry-folder").text(folder));
+            small = small.child(
+                el("span")
+                    .class("entry-folder")
+                    .child(el("bdi").text(folder)),
+            );
         }
         let mut main = el("button")
             .attr("type", "button")
@@ -405,13 +715,13 @@ impl Preview {
                 el("span").class("entry-avatar").child(
                     el("span")
                         .class("website-icon-content")
-                        .text(login.initials),
+                        .text(login.initials.as_str()),
                 ),
             )
             .child(
                 el("span")
                     .class("entry-title")
-                    .child(el("strong").text(login.title))
+                    .child(el("strong").child(el("bdi").text(login.title.as_str())))
                     .child(small),
             );
         if login.needs_work {
@@ -423,32 +733,77 @@ impl Preview {
                     .child(
                         el("span")
                             .class("entry-warning-label")
+                            .attr("aria-hidden", "true")
                             .text("Needs attention"),
                     ),
             );
         }
+        let favourite = if login.favourite {
+            format!("Remove {} from favourites", login.title)
+        } else {
+            format!("Add {} to favourites", login.title)
+        };
         el("div")
-            .key(login.title)
+            .key(&login.title)
             .class("entry-row")
             .class_if("selected", selected)
             .attr("role", "listitem")
+            .child(
+                el("input")
+                    .class("entry-select-box")
+                    .attr("type", "checkbox")
+                    .attr("disabled", "")
+                    .attr("aria-label", &format!("Select {}", login.title)),
+            )
             .child(main)
+            .child(
+                el("button")
+                    .attr("type", "button")
+                    .class("entry-favourite")
+                    .class_if("active", login.favourite)
+                    .attr("aria-label", &favourite)
+                    .attr(
+                        "title",
+                        if login.favourite {
+                            "Remove from favourites"
+                        } else {
+                            "Add to favourites"
+                        },
+                    )
+                    .attr(
+                        "aria-pressed",
+                        if login.favourite { "true" } else { "false" },
+                    )
+                    .on_click(Msg::ToggleFavourite(i))
+                    .child(icon(
+                        if login.favourite {
+                            "star-filled"
+                        } else {
+                            "star"
+                        },
+                        16,
+                        1.8,
+                    )),
+            )
     }
 
-    fn login_card(&self) -> El<Msg> {
-        let area = el("section").class("login-card-area");
-        let Some(login) = self.selected.map(|i| &LOGINS[i]) else {
-            return area.child(
+    fn login_card(&self) -> Vec<El<Msg>> {
+        let Some(i) = self.selected else {
+            return vec![
                 el("div")
                     .class("select-entry state-panel")
+                    .child(brand_mark("empty-brand size-lg"))
                     .child(el("h2").text("Select an item"))
                     .child(el("p").text("Its details will appear here.")),
-            );
+            ];
         };
+        let login = &self.logins[i];
         let mut meta = el("div").class("login-meta").child(
             el("a")
                 .attr("href", &format!("https://{}", login.site))
-                .text(login.site),
+                .attr("target", "_blank")
+                .attr("rel", "noreferrer noopener")
+                .child(el("bdi").text(login.site.as_str())),
         );
         if let Some(folder) = login.folder {
             meta = meta
@@ -462,96 +817,230 @@ impl Preview {
                     el("button")
                         .attr("type", "button")
                         .class("login-folder")
-                        .text(folder),
+                        .child(icon("folder", 12, 1.8))
+                        .child(el("bdi").text(folder)),
                 );
         }
+        if login.needs_work {
+            meta = meta.child(
+                el("span")
+                    .class("issue-chip")
+                    .child(icon("alert", 11, 1.8))
+                    .text("weak password"),
+            );
+        }
+        let favourite = login.favourite;
+        let title_row = el("div")
+            .class("login-title-row")
+            .child(
+                el("div").class("entry-avatar large-entry").child(
+                    el("span")
+                        .class("website-icon-content")
+                        .text(login.initials.as_str()),
+                ),
+            )
+            .child(
+                el("div")
+                    .child(el("h2").child(el("bdi").text(login.title.as_str())))
+                    .child(meta),
+            )
+            .child(
+                el("div")
+                    .class("login-title-actions")
+                    .child(
+                        el("button")
+                            .attr("type", "button")
+                            .class("card-favourite")
+                            .class_if("active", favourite)
+                            .attr(
+                                "aria-label",
+                                if favourite {
+                                    "Remove from favourites"
+                                } else {
+                                    "Add to favourites"
+                                },
+                            )
+                            .attr(
+                                "title",
+                                if favourite {
+                                    "Remove from favourites"
+                                } else {
+                                    "Add to favourites"
+                                },
+                            )
+                            .attr("aria-pressed", if favourite { "true" } else { "false" })
+                            .on_click(Msg::ToggleFavourite(i))
+                            .child(icon(
+                                if favourite { "star-filled" } else { "star" },
+                                17,
+                                1.8,
+                            )),
+                    )
+                    .child(
+                        el("button")
+                            .class("more-button")
+                            .attr("aria-label", "Edit login")
+                            .attr("title", "Edit login")
+                            .child(icon("pencil", 17, 1.8)),
+                    ),
+            );
         let username = if login.username.is_empty() {
             "No username saved"
         } else {
-            login.username
+            login.username.as_str()
         };
-        area.child(
-            el("div")
-                .class("login-title-row")
-                .child(
-                    el("div").class("entry-avatar large-entry").child(
-                        el("span")
-                            .class("website-icon-content")
-                            .text(login.initials),
-                    ),
-                )
-                .child(el("div").child(el("h2").text(login.title)).child(meta)),
-        )
-        .child(
-            el("section")
-                .class("credentials-panel")
-                .attr("aria-label", "Login details")
-                .child(credential(
-                    "Username",
-                    username,
-                    false,
-                    Msg::CopyUsername(self.selected.unwrap_or(0)),
-                ))
-                .child(credential(
-                    "Password",
-                    "••••••••••••••••",
-                    true,
-                    Msg::CopyPassword(self.selected.unwrap_or(0)),
-                )),
-        )
-    }
-
-    fn filter(&self) -> El<Msg> {
-        let x = if self.flagged { 85 } else { 3 };
-        el("div")
-            .class("auto-lock-options")
+        let has_username = !login.username.is_empty();
+        let credentials = el("section")
+            .class("credentials-panel")
+            .attr("aria-label", "Login details")
             .child(
-                el("span")
-                    .class("segment-marker")
-                    .attr("data-placed", "")
-                    .style(&format!(
-                        "width:80px;height:30px;transform:translate({x}px,3px)"
-                    )),
-            )
-            .children(
-                [(false, "All"), (true, "Flagged")]
-                    .into_iter()
-                    .map(|(flag, label)| {
+                el("div")
+                    .key("username")
+                    .class("credential-row")
+                    .child(
+                        el("div")
+                            .class("credential-label")
+                            .child(icon("user", 16, 1.8))
+                            .child(el("span").text("Username")),
+                    )
+                    .child(el("code").child(el("bdi").text(username)))
+                    .child(
                         el("button")
-                            .class(if flag == self.flagged { "active" } else { "" })
-                            .attr(
-                                "aria-pressed",
-                                if flag == self.flagged {
-                                    "true"
-                                } else {
-                                    "false"
-                                },
-                            )
-                            .style(
-                                "width:80px;display:flex;align-items:center;justify-content:center",
-                            )
-                            .text(label)
-                            .on_click(Msg::Filter(flag))
-                    }),
+                            .attr("type", "button")
+                            .class("credential-button")
+                            .attr("aria-label", "Copy username")
+                            .attr("title", "Copy username")
+                            .attr_if("disabled", "", !has_username)
+                            .on_click(Msg::CopyUsername(i))
+                            .child(icon("copy", 15, 1.8)),
+                    ),
             )
-    }
-
-    fn refresh_notice(&self) -> El<Msg> {
-        el("div")
-            .class("toast")
             .child(
-                el("span")
-                    .class("inline-spinner")
-                    .attr("aria-hidden", "true"),
-            )
-            .child(el("div").child(el("strong").text("Refreshing preview items")))
+                el("div")
+                    .key("password")
+                    .class("credential-row")
+                    .child(
+                        el("div")
+                            .class("credential-label")
+                            .child(icon("key", 16, 1.8))
+                            .child(el("span").text("Password")),
+                    )
+                    .child(el("code").class("concealed").text("••••••••••••••••"))
+                    .child(
+                        el("button")
+                            .attr("type", "button")
+                            .class("credential-button")
+                            .attr("aria-label", "Show password")
+                            .attr("title", "Show password")
+                            .attr("aria-pressed", "false")
+                            .child(icon("eye", 16, 1.8)),
+                    )
+                    .child(
+                        el("button")
+                            .attr("type", "button")
+                            .class("credential-button")
+                            .attr("aria-label", "Copy password")
+                            .attr("title", "Copy password")
+                            .on_click(Msg::CopyPassword(i))
+                            .child(icon("copy", 15, 1.8)),
+                    )
+                    .child(
+                        el("button")
+                            .attr("type", "button")
+                            .class("credential-button")
+                            .attr("aria-label", "Check this password for known breaches")
+                            .attr("title", "Check for breaches")
+                            .attr("aria-expanded", "false")
+                            .child(icon("shield-alert", 15, 1.8)),
+                    ),
+            );
+        let actions = el("div")
+            .class("login-actions")
             .child(
                 el("button")
-                    .attr("aria-label", "Dismiss")
-                    .text("×")
-                    .on_click(Msg::ToggleRefresh),
+                    .class("site-action")
+                    .child(icon("globe", 17, 1.8))
+                    .child(el("span").text("Open site")),
             )
-            .child(el("div").class("toast-timer"))
+            .child(
+                el("button")
+                    .class("site-action")
+                    .child(icon("keyboard", 17, 1.8))
+                    .child(el("span").text("Auto-type")),
+            )
+            .child(
+                el("button")
+                    .class("no-totp")
+                    .child(icon("key", 15, 1.8))
+                    .text(" Add 2FA"),
+            );
+        let recovery = el("section")
+            .class("details-section")
+            .child(
+                el("div")
+                    .class("section-heading")
+                    .child(el("h3").text("Recovery details"))
+                    .child(el("button").class("text-button").text("Edit")),
+            )
+            .child(
+                el("div")
+                    .class("recovery-empty")
+                    .child(
+                        el("span")
+                            .class("recovery-icon")
+                            .child(icon("file-key", 16, 1.8)),
+                    )
+                    .child(
+                        el("div")
+                            .child(el("strong").text("Recovery not reviewed"))
+                            .child(el("p").text(
+                            "Save an option if this site provides one, or mark that it does not.",
+                        )),
+                    )
+                    .child(
+                        el("div")
+                            .class("recovery-empty-actions")
+                            .child(el("button").class("text-button").text("Add recovery info"))
+                            .child(
+                                el("button")
+                                    .class("text-button muted")
+                                    .text("No recovery options"),
+                            ),
+                    ),
+            );
+        let notes = el("section")
+            .class("details-section")
+            .child(
+                el("div")
+                    .class("section-heading")
+                    .child(el("h3").text("Notes")),
+            )
+            .child(
+                el("p")
+                    .class("item-notes")
+                    .attr("dir", "auto")
+                    .text("No notes saved for this account."),
+            );
+        let activity = el("section")
+            .class("details-section item-activity")
+            .child(
+                el("div")
+                    .class("section-heading")
+                    .child(el("h3").text("Recent activity")),
+            )
+            .child(
+                el("p")
+                    .class("item-notes")
+                    .text("Sesame has not released this login since the activity record began."),
+            );
+        vec![
+            title_row.key(format!("title-{i}")),
+            credentials.key("credentials"),
+            actions.key("actions"),
+            recovery.key("recovery"),
+            notes.key("notes"),
+            activity.key("activity"),
+        ]
     }
 
     fn vault(&self) -> El<Msg> {
@@ -560,7 +1049,7 @@ impl Preview {
             1 => "1 item".to_string(),
             n => format!("{n} items"),
         };
-        let findings = LOGINS.iter().filter(|l| l.needs_work).count();
+        let findings = self.findings();
         let mut search = el("label")
             .class("search-box")
             .child(icon("search", 15, 1.8))
@@ -570,7 +1059,7 @@ impl Preview {
                     .attr("value", &self.query)
                     .attr("placeholder", "Search every item…")
                     .attr("aria-label", "Search every saved item")
-                    .attr("maxlength", "200")
+                    .attr("aria-keyshortcuts", "Control+K Meta+K /")
                     .on_key(on_escape(Msg::ClearSearch))
                     .on_input(Msg::Search),
             );
@@ -587,7 +1076,9 @@ impl Preview {
         };
         let list = if shown.is_empty() {
             el("div")
+                .key("empty")
                 .class("empty-vault state-panel")
+                .child(icon("search", 24, 1.8))
                 .child(el("h3").text("No matching items"))
                 .child(el("p").text("Try another search, category, or collection."))
                 .child(
@@ -598,96 +1089,182 @@ impl Preview {
                 )
         } else {
             el("div")
+                .key("list")
                 .class("entry-list")
                 .attr("role", "list")
                 .attr("aria-label", "Saved items")
                 .children(shown.into_iter().map(|i| self.entry_row(i)))
         };
+        let pane = if self.detail { "detail" } else { "list" };
+        let mut layout = el("div").class(&format!("vault-layout pane-{pane}"));
+        if self.wide {
+            layout = layout.style("grid-template-columns: 340px auto minmax(0, 1fr)");
+        }
         el("section")
             .class("workspace vault-workspace")
+            .attr("aria-labelledby", "workspace-heading")
+            .child(
+                el("h1")
+                    .id("workspace-heading")
+                    .class("sr-only")
+                    .text("Vault"),
+            )
+            .child(
+                el("p")
+                    .class("sr-only")
+                    .attr("role", "status")
+                    .attr("aria-live", "polite")
+                    .attr("aria-atomic", "true")
+                    .text("Current section: Vault"),
+            )
             .child(
                 el("header")
                     .class("vault-view-header")
-                    .style("flex-wrap:wrap")
                     .child(el("div").child(el("h2").text("Vault")))
-                    .child(self.filter())
-                    .child(
-                        el("button")
-                            .class("secondary-button")
-                            .text(if self.refreshing {
-                                "Stop refresh"
-                            } else {
-                                "Refresh"
-                            })
-                            .on_click(Msg::ToggleRefresh),
-                    )
                     .child(
                         el("button")
                             .attr("type", "button")
                             .class("security-summary-button")
-                            .text(format!("{findings} findings")),
+                            .on_click(Msg::ShowFlagged)
+                            .child(icon("shield-alert", 15, 1.8))
+                            .text(if findings == 1 {
+                                "1 finding".to_string()
+                            } else {
+                                format!("{findings} findings")
+                            }),
                     ),
             )
             .child(
-                el("div")
-                    .class("vault-layout pane-list")
-                    .style("grid-template-columns: 340px auto minmax(0, 1fr)")
+                layout
                     .child(
                         el("section")
                             .class("entry-list-panel")
                             .attr("aria-label", "Saved items")
                             .child(
-                                el("div").class("panel-heading").child(
-                                    el("div")
-                                        .child(el("h2").text("All items"))
-                                        .child(el("p").text(count)),
-                                ),
+                                el("div")
+                                    .class("panel-heading")
+                                    .child(
+                                        el("div")
+                                            .child(el("h2").child(el("bdi").text("All items")))
+                                            .child(el("p").text(count)),
+                                    )
+                                    .child(
+                                        el("div")
+                                            .class("panel-heading-actions")
+                                            .child(
+                                                el("button")
+                                                    .attr("type", "button")
+                                                    .class("select-logins-button")
+                                                    .text("Select"),
+                                            )
+                                            .child(
+                                                el("div").class("add-item-menu").child(
+                                                    el("button")
+                                                        .attr("type", "button")
+                                                        .class("add-login-button")
+                                                        .attr("aria-haspopup", "menu")
+                                                        .attr("aria-expanded", "false")
+                                                        .attr("aria-controls", "add-item-options")
+                                                        .child(icon("plus", 15, 2.2))
+                                                        .child(el("span").text("Add")),
+                                                ),
+                                            ),
+                                    ),
                             )
                             .child(search)
-                            .child(self.sort_control())
+                            .child(self.list_tools())
                             .child(list),
                     )
                     .child(
                         el("div")
                             .class("panel-resizer")
                             .attr("role", "separator")
-                            .attr("aria-orientation", "vertical"),
+                            .attr("aria-orientation", "vertical")
+                            .attr("aria-label", "Resize the item list")
+                            .attr("aria-valuenow", "340")
+                            .attr("aria-valuemin", "300")
+                            .attr("aria-valuemax", "460")
+                            .attr("tabindex", "0"),
                     )
-                    .child(self.login_card()),
+                    .child(
+                        el("section")
+                            .class("login-card-area")
+                            .child(
+                                el("button")
+                                    .key("back")
+                                    .attr("type", "button")
+                                    .class("vault-back-button")
+                                    .on_click(Msg::Back)
+                                    .child(icon("chevron-left", 15, 1.8))
+                                    .text(" Back to items"),
+                            )
+                            .children(self.login_card()),
+                    ),
             )
     }
 
-    fn sort_control(&self) -> El<Msg> {
-        let mut control = el("div").class("sort-control").child(
+    fn list_tools(&self) -> El<Msg> {
+        let filter = el("div").class("filter-menu").child(
             el("button")
                 .attr("type", "button")
-                .class("sort-select-trigger")
-                .attr("aria-haspopup", "listbox")
-                .attr(
-                    "aria-expanded",
-                    if self.sort_open { "true" } else { "false" },
-                )
-                .on_click(Msg::ToggleSort)
-                .child(el("span").text(SORT_MODES[self.sort]))
+                .class("sort-select-trigger filter-trigger")
+                .attr("aria-haspopup", "menu")
+                .attr("aria-expanded", "false")
+                .attr("aria-controls", "item-filter-options")
+                .attr("aria-label", "Filter items, currently All items")
+                .child(icon("folder", 14, 1.8))
+                .child(el("span").text("Filter"))
                 .child(chevron_down()),
         );
+        let mut control = el("div")
+            .class("sort-control")
+            .child(
+                el("span")
+                    .id("sort-control-label")
+                    .class("sr-only")
+                    .text("Sort items"),
+            )
+            .child(
+                el("button")
+                    .attr("type", "button")
+                    .class("sort-select-trigger")
+                    .attr("aria-haspopup", "listbox")
+                    .attr("aria-labelledby", "sort-control-label")
+                    .attr("aria-controls", "sort-control-options")
+                    .attr(
+                        "aria-expanded",
+                        if self.sort_open { "true" } else { "false" },
+                    )
+                    .on_click(Msg::ToggleSort)
+                    .child(el("span").text(SORT_MODES[self.sort]))
+                    .child(chevron_down()),
+            );
         if self.sort_open {
             control = control.child(
                 el("div")
+                    .id("sort-control-options")
                     .class("sort-menu")
                     .attr("role", "listbox")
-                    .attr("aria-label", "Sort items")
+                    .attr("aria-labelledby", "sort-control-label")
                     .children(SORT_MODES.iter().enumerate().map(|(i, label)| {
                         el("button")
                             .attr("type", "button")
-                            .attr("role", "option")
                             .class_if("selected", i == self.sort)
+                            .attr("role", "option")
+                            .attr(
+                                "aria-selected",
+                                if i == self.sort { "true" } else { "false" },
+                            )
+                            .attr("tabindex", "-1")
                             .on_click(Msg::Sort(i))
                             .text(*label)
                     })),
             );
         }
-        el("div").class("vault-list-tools").child(control)
+        el("div")
+            .class("vault-list-tools")
+            .child(filter)
+            .child(control)
     }
 
     fn other_view(&self) -> El<Msg> {
@@ -707,7 +1284,7 @@ impl Preview {
     }
 
     fn checkup_login(&self, entry: &CheckupLogin) -> El<Msg> {
-        let login = entry.login.map(|i| &LOGINS[i]);
+        let login = entry.login.map(|i| &self.logins[i]);
         let mut button = el("button")
             .attr("type", "button")
             .class("checkup-login")
@@ -715,30 +1292,35 @@ impl Preview {
         if let Some(i) = entry.login {
             button = button.on_click(Msg::OpenLogin(i));
         }
-        el("li").key(login.map_or("deleted", |l| l.title)).child(
-            button
-                .child(
-                    el("span").class("entry-avatar checkup-login-avatar").child(
-                        el("span")
-                            .class("website-icon-content")
-                            .text(login.map_or("?", |l| l.initials)),
-                    ),
-                )
-                .child(
-                    el("span")
-                        .class("checkup-login-text")
-                        .child(el("strong").text(login.map_or("Deleted login", |l| l.title)))
-                        .child(
-                            el("small").text(
-                                login
-                                    .map(|l| l.site)
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or("No website saved"),
-                            ),
+        el("li")
+            .key(login.map_or("deleted", |l| l.title.as_str()))
+            .child(
+                button
+                    .child(
+                        el("span").class("entry-avatar checkup-login-avatar").child(
+                            el("span")
+                                .class("website-icon-content")
+                                .text(login.map_or("?", |l| l.initials.as_str())),
                         ),
-                )
-                .child(icon("chevron-right", 15, 1.8)),
-        )
+                    )
+                    .child(
+                        el("span")
+                            .class("checkup-login-text")
+                            .child(
+                                el("strong")
+                                    .text(login.map_or("Deleted login", |l| l.title.as_str())),
+                            )
+                            .child(
+                                el("small").text(
+                                    login
+                                        .map(|l| l.site.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("No website saved"),
+                                ),
+                            ),
+                    )
+                    .child(icon("chevron-right", 15, 1.8)),
+            )
     }
 
     fn clear_row(icon_name: &str, title: &str, text: &str) -> El<Msg> {
@@ -758,8 +1340,8 @@ impl Preview {
     }
 
     fn checkup(&self) -> El<Msg> {
-        let weak = LOGINS.iter().filter(|l| l.needs_work).count();
-        let good = LOGINS.len() - weak;
+        let weak = self.logins.iter().filter(|l| l.needs_work).count();
+        let good = self.logins.len() - weak;
         let mut clear = el("details")
             .class("clear-findings")
             .attr_if("open", "", self.clear_open)
@@ -886,7 +1468,9 @@ impl Preview {
                         .child(
                             el("div")
                                 .class("view-header-aside")
-                                .child(el("strong").text(format!("{good} of {}", LOGINS.len())))
+                                .child(
+                                    el("strong").text(format!("{good} of {}", self.logins.len())),
+                                )
                                 .child(el("span").text("logins in good shape")),
                         ),
                 )
@@ -985,26 +1569,6 @@ impl Preview {
     }
 }
 
-fn credential(label: &str, value: &str, concealed: bool, copy: Msg) -> El<Msg> {
-    el("div")
-        .key(label)
-        .class("credential-row")
-        .child(
-            el("div")
-                .class("credential-label")
-                .child(el("span").text(label)),
-        )
-        .child(el("code").class_if("concealed", concealed).text(value))
-        .child(
-            el("button")
-                .attr("type", "button")
-                .class("credential-button")
-                .attr("aria-label", &format!("Copy {label}"))
-                .text("Copy")
-                .on_click(copy),
-        )
-}
-
 impl Program for Preview {
     type Msg = Msg;
 
@@ -1027,12 +1591,12 @@ impl Program for Preview {
             el("div")
                 .id("app")
                 .child(self.chrome())
-                .child(screen.key(if self.unlocked { "shell" } else { "unlock" }))
-                .children((self.unlocked && self.refreshing).then(|| self.refresh_notice())),
+                .child(screen.key(if self.unlocked { "shell" } else { "unlock" })),
         )
     }
 
     fn update(&mut self, msg: Msg, cx: &mut Context) {
+        let last = self.logins.len().saturating_sub(1);
         match msg {
             Msg::Password(value) => {
                 self.password = value;
@@ -1052,9 +1616,9 @@ impl Program for Preview {
             Msg::Lock => {
                 self.unlocked = false;
                 self.flagged = false;
-                self.refreshing = false;
                 self.query.clear();
                 self.selected = None;
+                self.detail = false;
                 cx.focus(PASSWORD_ID);
             }
             Msg::Navigate(view) => self.view = view,
@@ -1063,66 +1627,59 @@ impl Program for Preview {
                 self.query.clear();
                 cx.focus(SEARCH_ID);
             }
-            Msg::Select(i) => self.selected = Some(i.min(LOGINS.len() - 1)),
-            Msg::Filter(flag) => self.flagged = flag,
-            Msg::ToggleRefresh => self.refreshing = !self.refreshing,
+            Msg::Select(i) => {
+                self.selected = Some(i.min(last));
+                self.detail = true;
+            }
+            Msg::Back => self.detail = false,
             Msg::ToggleSort => self.sort_open = !self.sort_open,
             Msg::Sort(i) => {
                 self.sort = i.min(SORT_MODES.len() - 1);
                 self.sort_open = false;
+            }
+            Msg::ToggleFavourite(i) => {
+                if let Some(login) = self.logins.get_mut(i) {
+                    login.favourite = !login.favourite;
+                }
             }
             Msg::ShowFlagged => {
                 self.flagged = true;
                 self.view = "vault";
             }
             Msg::OpenLogin(i) => {
-                self.selected = Some(i.min(LOGINS.len() - 1));
+                self.selected = Some(i.min(last));
+                self.detail = true;
                 self.view = "vault";
             }
             Msg::ToggleClear => self.clear_open = !self.clear_open,
             Msg::ToggleDiagnostics => self.diagnostics_open = !self.diagnostics_open,
-            Msg::CopyUsername(i) => cx.copy_text(LOGINS[i.min(LOGINS.len() - 1)].username),
+            Msg::CopyUsername(i) => cx.copy_text(&self.logins[i.min(last)].username),
             Msg::CopyPassword(i) => cx.copy_secret(
-                &demo_password(&LOGINS[i.min(LOGINS.len() - 1)]),
+                &demo_password(&self.logins[i.min(last)]),
                 Some(CLEAR_COPIED_PASSWORD),
             ),
         }
     }
 }
 
-fn readable_copy(face: &FontFace, dir: &Path) -> FontFace {
-    let sources = face
-        .sources
-        .iter()
-        .filter_map(|source| {
-            let name = source.url.rsplit('/').next()?;
-            let stem = name
-                .strip_suffix(".woff2")
-                .or_else(|| name.strip_suffix(".woff"))?;
-            Some(FontSource {
-                url: dir
-                    .join(format!("{stem}.ttf"))
-                    .to_string_lossy()
-                    .into_owned(),
-                format: Some("truetype".into()),
-            })
-        })
-        .collect();
-    FontFace {
-        family: face.family.clone(),
-        sources,
+fn fetch_font(design: &Path, url: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let relative = url.strip_prefix("./").unwrap_or(url);
+    let safe = !relative.is_empty()
+        && !relative.contains(':')
+        && !relative.starts_with('/')
+        && relative
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..");
+    if !safe {
+        return None;
     }
-}
-
-pub fn font_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("SESAME_FONTS") {
-        return dir.into();
-    }
-    let cache = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".cache")))
-        .unwrap_or_default();
-    cache.join("lattice").join("fonts")
+    let file = std::fs::File::open(design.join(relative)).ok()?;
+    let mut data = Vec::new();
+    file.take(latticeui::text::MAX_FONT_BYTES as u64 + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    Some(data)
 }
 
 pub struct Loaded {
@@ -1131,7 +1688,7 @@ pub struct Loaded {
     pub warnings: Vec<String>,
 }
 
-pub fn load(checkout: &Path, fonts: &Path) -> Result<Loaded, String> {
+pub fn load(checkout: &Path) -> Result<Loaded, String> {
     let mut css = String::new();
     for file in ["design/tokens.css", "src/app.css"] {
         let text = std::fs::read_to_string(checkout.join(file))
@@ -1142,13 +1699,10 @@ pub fn load(checkout: &Path, fonts: &Path) -> Result<Loaded, String> {
     css.push_str(crate::icons::SCOPED_RULE);
     css.push('\n');
     let sheet = Stylesheet::parse(&css);
-    let faces: Vec<FontFace> = sheet
-        .font_faces
-        .iter()
-        .map(|f| readable_copy(f, fonts))
-        .collect();
+    let design = checkout.join("design");
     let mut text = SystemText::new();
-    let mut warnings = text.load_font_faces(&faces, |source| std::fs::read(&source.url).ok());
+    let mut warnings =
+        text.load_font_faces(&sheet.font_faces, |source| fetch_font(&design, &source.url));
     warnings.extend(sheet.warnings.iter().cloned());
     Ok(Loaded {
         sheet,

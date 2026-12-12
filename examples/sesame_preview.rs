@@ -80,7 +80,7 @@ fn main() {
     let Some(checkout) = std::env::var_os("SESAME_UI").map(PathBuf::from) else {
         fail("set SESAME_UI to a Sesame desktop checkout".into());
     };
-    let loaded = sesame::load(&checkout, &sesame::font_dir()).unwrap_or_else(|e| fail(e));
+    let loaded = sesame::load(&checkout).unwrap_or_else(|e| fail(e));
     for w in &loaded.warnings {
         eprintln!("warning: {w}");
     }

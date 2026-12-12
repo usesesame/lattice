@@ -1857,8 +1857,8 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                     (TextAlign::LegacyRight, Direction::Rtl) => {
                         // Do nothing. Right aligned by default.
                     }
-                    (TextAlign::LegacyCenter, Direction::Ltr) => location.x += divide_space(free_x_space, 2),
-                    (TextAlign::LegacyCenter, Direction::Rtl) => location.x -= divide_space(free_x_space, 2),
+                    (TextAlign::LegacyCenter, Direction::Ltr) => location.x += free_x_space / 2.0,
+                    (TextAlign::LegacyCenter, Direction::Rtl) => location.x -= free_x_space / 2.0,
                 }
             }
 

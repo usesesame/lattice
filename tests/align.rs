@@ -34,7 +34,8 @@ const CSS: &str = "
 #go { display: grid; grid-template-columns: 100px; justify-items: center }
 #gm { display: grid; grid-template-columns: 100px }
 #gm > div { margin: 0 auto }
-#lc { text-align: -webkit-center }
+#fsb4 { display: flex; justify-content: space-between }
+.q { width: 23.4375px; height: 10px }
 #bj > div { justify-self: center }
 ";
 
@@ -62,31 +63,36 @@ fn alignment_divides_space_in_64ths_like_webkitgtk() {
         ("gab", "w", 1, &[(2, 0)]),
         ("go", "big", 1, &[(-2, 0)]),
         ("gm", "w", 1, &[(2, 0)]),
-        ("lc", "w", 1, &[(2, 0)]),
+        ("fsb4", "q", 4, &[(0, 0), (1633, 0), (3266, 0), (4899, 0)]),
         ("bj", "w", 1, &[(2, 0)]),
     ];
     let mut css = CSS.to_string();
     let mut doc = Document::new();
     let mut built = Vec::new();
-    for (k, (id, class, n, want)) in cases.into_iter().enumerate() {
-        let first = want
+    for (id, class, n, want) in cases {
+        let offsets: Vec<i64> = want
             .iter()
             .flat_map(|(x, y)| [*x, *y])
-            .find(|o| *o != 0)
-            .expect("an offset");
-        let pad = (32.0 - first as f64 - 0.25 * (first as f64).signum()).rem_euclid(64.0);
-        css.push_str(&format!(
-            "#w-{id} {{ position: absolute; left: 0; top: {}px; padding: {}px 0 0 {}px }}\n",
-            k * 120,
-            pad / 64.0,
-            pad / 64.0
-        ));
-        let w = doc.append(doc.root(), Element::new("div").id(&format!("w-{id}")));
-        let c = doc.append(w, Element::new("div").class("c").id(id));
-        let kids: Vec<_> = (0..n)
-            .map(|_| doc.append(c, Element::new("div").class(class)))
+            .filter(|o| *o != 0)
             .collect();
-        built.push((id, c, kids, want, pad));
+        for (j, off) in offsets.into_iter().enumerate() {
+            for (side, nudge) in [(0, -0.25), (1, 0.25)] {
+                let pad = (32.0 - off as f64 + nudge).rem_euclid(64.0);
+                let wrap = format!("w-{id}-{j}-{side}");
+                css.push_str(&format!(
+                    "#{wrap} {{ position: absolute; left: 0; top: {}px; padding: {}px 0 0 {}px }}\n",
+                    built.len() * 120,
+                    pad / 64.0,
+                    pad / 64.0
+                ));
+                let w = doc.append(doc.root(), Element::new("div").id(&wrap));
+                let c = doc.append(w, Element::new("div").class("c").id(id));
+                let kids: Vec<_> = (0..n)
+                    .map(|_| doc.append(c, Element::new("div").class(class)))
+                    .collect();
+                built.push((wrap, c, kids, want, pad));
+            }
+        }
     }
     let mut stylist = Stylist::new(MediaEnv {
         width: 400.0,
@@ -101,7 +107,7 @@ fn alignment_divides_space_in_64ths_like_webkitgtk() {
     let f = v.frame().expect("frame");
     let at = |n| f.layout.get(n).expect("box").border_box;
     let snap = |pad: f64, off: i64| ((pad + off as f64) / 64.0).round() - (pad / 64.0).round();
-    for (id, c, kids, want, pad) in built {
+    for (wrap, c, kids, want, pad) in built {
         let c = at(c);
         let got: Vec<(f64, f64)> = kids
             .iter()
@@ -114,6 +120,6 @@ fn alignment_divides_space_in_64ths_like_webkitgtk() {
             .iter()
             .map(|(x, y)| (snap(pad, *x), snap(pad, *y)))
             .collect();
-        assert_eq!(got, expected, "{id}");
+        assert_eq!(got, expected, "{wrap}");
     }
 }

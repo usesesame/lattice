@@ -32,6 +32,8 @@ textarea { padding: 2px }
 code, pre, kbd, samp { font-family: monospace }
 pre { white-space: pre }
 svg { overflow: hidden }
+bdi { unicode-bidi: plaintext }
+bdi[dir=ltr], bdi[dir=rtl] { unicode-bidi: isolate }
 ";
 
 const PRESENTATION: &[&str] = &[
@@ -739,6 +741,7 @@ impl Stylist {
                 .or_insert_with(|| {
                     let mut text_style = inherit_from(&parent_style);
                     text_style.display = super::computed::BoxDisplay::Inline;
+                    text_style.unicode_bidi = parent_style.unicode_bidi;
                     text_style.finish();
                     Rc::new(text_style)
                 })

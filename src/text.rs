@@ -1,7 +1,9 @@
 use crate::css::sheet::{FontFace, FontSource};
 use crate::layout::inline::{InlineInput, InlineItem, InlineOutput, InlinePiece};
 use crate::layout::{Rect, TextMeasure};
-use crate::style::computed::{ComputedStyle, LineHeight, TextAlign, TextTransform, WhiteSpace};
+use crate::style::computed::{
+    ComputedStyle, LineHeight, TextAlign, TextTransform, UnicodeBidi, WhiteSpace,
+};
 use parley::fontique::FontInfoOverride;
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontData, FontFamily, FontFamilyName, FontStyle,
@@ -53,6 +55,7 @@ struct Key {
     line_height: (u8, u32),
     letter_spacing: u32,
     white_space: u8,
+    bidi: u8,
 }
 
 impl Key {
@@ -71,6 +74,7 @@ impl Key {
             line_height,
             letter_spacing: style.letter_spacing.to_bits(),
             white_space: style.white_space as u8,
+            bidi: style.unicode_bidi as u8,
         }
     }
 }
@@ -287,6 +291,7 @@ fn build(
 ) -> Layout<()> {
     let text = clamp_text(&key.text);
     let mut builder = layouts.ranged_builder(fonts, text, 1.0, true);
+    builder.set_base_direction(base_direction(style));
     builder.push_default(StyleProperty::FontFamily(FontFamily::List(Cow::Owned(
         family_names(&key.families),
     ))));
@@ -340,8 +345,29 @@ fn span_style(style: &ComputedStyle, brush: u32) -> TextStyle<'static, 'static, 
     }
 }
 
-fn content_end(m: &parley::LineMetrics) -> f32 {
-    m.offset + m.advance - m.hanging_advance
+fn base_direction(style: &ComputedStyle) -> parley::BaseDirection {
+    match style.unicode_bidi {
+        UnicodeBidi::Plaintext => parley::BaseDirection::Auto,
+        UnicodeBidi::Normal | UnicodeBidi::Isolate => parley::BaseDirection::Ltr,
+    }
+}
+
+fn isolate(style: &ComputedStyle) -> Option<&'static str> {
+    match style.unicode_bidi {
+        UnicodeBidi::Normal => None,
+        UnicodeBidi::Isolate => Some("\u{2066}"),
+        UnicodeBidi::Plaintext => Some("\u{2068}"),
+    }
+}
+
+const POP_ISOLATE: &str = "\u{2069}";
+const CONTROL_BRUSH: u32 = u32::MAX - 1;
+
+fn content_end(m: &parley::LineMetrics, white_space: WhiteSpace) -> f32 {
+    match white_space {
+        WhiteSpace::PreWrap => m.offset + m.advance,
+        _ => m.offset + m.advance - m.hanging_advance,
+    }
 }
 
 fn line_shift<B: parley::Brush>(line: &parley::Line<'_, B>, exact_top: f32) -> f32 {
@@ -434,13 +460,29 @@ impl SystemText {
             }
             let root = span_style(input.root, u32::MAX);
             let mut b = self.flows.tree_builder(&mut self.fonts, 1.0, true, &root);
+            b.set_base_direction(base_direction(input.root));
             let mut budget = MAX_TEXT_BYTES;
+            let mut open = Vec::new();
             for (i, item) in input.items.iter().enumerate() {
                 match item {
                     InlineItem::Open { style, .. } => {
-                        b.push_style_span(span_style(style, i as u32))
+                        b.push_style_span(span_style(style, i as u32));
+                        let control = isolate(style);
+                        if let Some(c) = control {
+                            b.push_style_span(span_style(style, CONTROL_BRUSH));
+                            b.push_text(c);
+                            b.pop_style_span();
+                        }
+                        open.push(control.map(|_| *style));
                     }
-                    InlineItem::Close => b.pop_style_span(),
+                    InlineItem::Close => {
+                        if let Some(Some(style)) = open.pop() {
+                            b.push_style_span(span_style(style, CONTROL_BRUSH));
+                            b.push_text(POP_ISOLATE);
+                            b.pop_style_span();
+                        }
+                        b.pop_style_span()
+                    }
                     InlineItem::Text { text, style, .. } => {
                         let shown = transform_text(text, style.text_transform);
                         let shown = clamp_text(&shown[..]);
@@ -538,7 +580,7 @@ impl TextMeasure for SystemText {
         let mut lines = Vec::new();
         let mut exact_top = 0.0;
         for line in layout.lines() {
-            let end = content_end(line.metrics());
+            let end = content_end(line.metrics(), style.white_space);
             let shift = line_shift(&line, exact_top);
             exact_top += line.metrics().line_height;
             let mut extent: Option<Rect> = None;
@@ -611,7 +653,7 @@ impl TextMeasure for SystemText {
             if out.first_baseline.is_none() {
                 out.first_baseline = Some(line.metrics().baseline);
             }
-            let end = content_end(line.metrics());
+            let end = content_end(line.metrics(), input.root.white_space);
             let shift = line_shift(&line, exact_top);
             exact_top += line.metrics().line_height;
             for item in line.items() {

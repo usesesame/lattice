@@ -151,6 +151,7 @@ pub struct ComputedStyle {
     pub text_transform: TextTransform,
     pub text_overflow_ellipsis: bool,
     pub content_visibility: ContentVisibility,
+    pub unicode_bidi: UnicodeBidi,
     pub contain_intrinsic: [Option<IntrinsicSize>; 2],
     pub content: Option<String>,
     pub cursor: String,
@@ -216,6 +217,7 @@ impl Default for ComputedStyle {
             text_transform: TextTransform::None,
             text_overflow_ellipsis: false,
             content_visibility: ContentVisibility::Visible,
+            unicode_bidi: UnicodeBidi::Normal,
             contain_intrinsic: [None, None],
             content: None,
             cursor: "auto".into(),
@@ -256,6 +258,7 @@ impl ComputedStyle {
             && self.white_space == other.white_space
             && self.text_transform == other.text_transform
             && self.content_visibility == other.content_visibility
+            && self.unicode_bidi == other.unicode_bidi
             && self.contain_intrinsic == other.contain_intrinsic
             && self.content == other.content
     }
@@ -306,6 +309,14 @@ pub enum ContentVisibility {
     Visible,
     Auto,
     Hidden,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum UnicodeBidi {
+    #[default]
+    Normal,
+    Isolate,
+    Plaintext,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -370,7 +381,6 @@ pub const UNRENDERED: &[&str] = &[
     "container-type",
     "will-change",
     "list-style",
-    "unicode-bidi",
     "text-rendering",
     "-webkit-font-smoothing",
     "-moz-osx-font-smoothing",
@@ -489,6 +499,7 @@ pub fn transfer_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyl
         "text-transform" => (text_transform),
         "text-overflow" => (text_overflow_ellipsis),
         "content-visibility" => (content_visibility),
+        "unicode-bidi" => (unicode_bidi),
         "contain-intrinsic-width" => (contain_intrinsic[0]),
         "contain-intrinsic-height" => (contain_intrinsic[1]),
         "content" => (content),
@@ -1300,6 +1311,14 @@ pub fn set_longhand(name: &str, toks: &[Tok], s: &mut ComputedStyle, ctx: &LenCt
                 _ => None,
             })
             .map(|v| s.content_visibility = v)),
+        "unicode-bidi" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "normal" => Some(UnicodeBidi::Normal),
+                "isolate" => Some(UnicodeBidi::Isolate),
+                "plaintext" => Some(UnicodeBidi::Plaintext),
+                _ => None,
+            })
+            .map(|v| s.unicode_bidi = v)),
         "overflow-anchor" => set(ident(toks)
             .and_then(|v| match v.as_str() {
                 "auto" => Some(true),

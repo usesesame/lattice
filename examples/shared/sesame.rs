@@ -1681,7 +1681,12 @@ fn fetch_font(design: &Path, url: &str) -> Option<Vec<u8>> {
     if !safe {
         return None;
     }
-    let file = std::fs::File::open(design.join(relative)).ok()?;
+    let root = design.canonicalize().ok()?;
+    let path = root.join(relative).canonicalize().ok()?;
+    if !path.starts_with(&root) {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
     let mut data = Vec::new();
     file.take(latticeui::text::MAX_FONT_BYTES as u64 + 1)
         .read_to_end(&mut data)
@@ -1747,4 +1752,28 @@ pub fn apply_theme<M: TextMeasure>(runtime: &mut Runtime<Preview, M>) {
         "data-theme",
         Some(if dark { "dark" } else { "light" }),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fetch_font;
+
+    #[test]
+    fn fonts_load_only_from_inside_the_design_folder() {
+        let base = std::env::temp_dir().join(format!("lattice-fetch-{}", std::process::id()));
+        let design = base.join("design");
+        std::fs::create_dir_all(design.join("fonts")).unwrap();
+        std::fs::write(design.join("fonts/inside.woff2"), b"inside").unwrap();
+        std::fs::write(base.join("outside.woff2"), b"outside").unwrap();
+        std::os::unix::fs::symlink(base.join("outside.woff2"), design.join("fonts/link.woff2"))
+            .unwrap();
+        assert_eq!(
+            fetch_font(&design, "./fonts/inside.woff2").as_deref(),
+            Some(&b"inside"[..])
+        );
+        assert_eq!(fetch_font(&design, "./fonts/link.woff2"), None);
+        assert_eq!(fetch_font(&design, "../outside.woff2"), None);
+        assert_eq!(fetch_font(&design, "/etc/hostname"), None);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }

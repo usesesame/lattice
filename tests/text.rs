@@ -1,5 +1,6 @@
 use latticeui::css::sheet::{MediaEnv, Stylesheet};
 use latticeui::dom::{Document, Element, NodeId};
+use latticeui::layout::{Rect, TextMeasure};
 use latticeui::paint::Item;
 use latticeui::raster::Canvas;
 use latticeui::style::cascade::Stylist;
@@ -362,5 +363,59 @@ fn text_that_fits_its_unrounded_box_ends_without_an_ellipsis() {
     let dot = runs.last().expect("dots")[0];
     for run in &runs[..runs.len() - 1] {
         assert!(!run.contains(&dot), "{run:?}");
+    }
+}
+
+#[test]
+fn wrapped_lines_drop_trailing_spaces_and_align_to_the_box_width() {
+    let css = "body { margin: 0 } .fit { display: inline-block; white-space: nowrap } p { margin: 0; width: 160px; font-size: 16px; line-height: 20px } .c { text-align: center } .n { white-space: nowrap }";
+    let (f, ids) = frame(css, |d| {
+        let body = d.append(d.root(), Element::new("body"));
+        let fit = d.append(body, Element::new("span").class("fit"));
+        let first = d.append_text(fit, "Fictional notes");
+        let plain = d.append(body, Element::new("p"));
+        let a = d.append_text(plain, "Fictional notes wrapping here");
+        let nested = d.append(body, Element::new("p"));
+        let b = d.append(nested, Element::new("span"));
+        let c = d.append_text(b, "Fictional notes wrapping here");
+        let centred = d.append(body, Element::new("p").class("c"));
+        let e = d.append_text(centred, "Fictional notes wrapping here");
+        let single = d.append(body, Element::new("p").class("c"));
+        let g = d.append_text(single, "Fictional notes");
+        let kept = d.append(body, Element::new("p").class("c n"));
+        let h = d.append_text(kept, "Fictional notes");
+        vec![first, a, c, e, g, h]
+    });
+    let lines = |t: NodeId| {
+        f.layout.line_fragments(t).unwrap_or_else(|| {
+            let b = f.layout.get(t).expect("text");
+            let style = f.styles.style(t).expect("style");
+            let shown = b.text.clone().expect("shown text");
+            SystemText::new()
+                .shape(&shown, style, b.border_box.width)
+                .expect("shaped")
+                .lines
+                .iter()
+                .map(|l| Rect {
+                    x: l.x + b.border_box.x,
+                    ..*l
+                })
+                .collect()
+        })
+    };
+    let want = lines(ids[0])[0].width;
+    assert!(want > 80.0 && want < 150.0, "{want}");
+    for &t in &ids[1..4] {
+        let lines = lines(t);
+        assert!(lines.len() >= 2, "{lines:?}");
+        assert!((lines[0].width - want).abs() < 0.05, "{want} {lines:?}");
+    }
+    for t in [ids[3], ids[4], ids[5]] {
+        let centred = lines(t);
+        let p = f.layout.get(t).expect("centred text").border_box;
+        let left = centred[0].x - p.x;
+        let right = p.x + 160.0 - centred[0].x - centred[0].width;
+        assert!(p.width > 159.0, "{p:?}");
+        assert!((left - right).abs() < 0.05, "{left} {right}");
     }
 }

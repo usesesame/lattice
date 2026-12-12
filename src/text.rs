@@ -342,7 +342,7 @@ fn span_style(style: &ComputedStyle, brush: u32) -> TextStyle<'static, 'static, 
 }
 
 fn content_end(m: &parley::LineMetrics) -> f32 {
-    m.inline_max_coord - m.hanging_advance
+    m.offset + m.advance - m.hanging_advance
 }
 
 fn line_shift<B: parley::Brush>(line: &parley::Line<'_, B>, exact_top: f32) -> f32 {
@@ -521,9 +521,24 @@ impl TextMeasure for SystemText {
         let wrap = wraps(style);
         let align = alignment(style.text_align);
         let layout = self.layout(text, style);
-        let width = finite_width(Some(width)).map(|w| w + ROUNDING_SLACK);
         layout.set_alignment(align, AlignmentOptions::default());
-        layout.break_all_lines(width.filter(|_| wrap));
+        match finite_width(Some(width)) {
+            Some(width) => {
+                let room = if wrap {
+                    width + ROUNDING_SLACK
+                } else {
+                    f32::MAX
+                };
+                let mut breaker = layout.break_lines();
+                breaker.state_mut().set_layout_max_advance(room);
+                breaker.state_mut().set_line_max_advance(room);
+                while breaker.break_next().is_some() {
+                    breaker.set_prior_line_width(width);
+                }
+                breaker.finish();
+            }
+            None => layout.break_all_lines(None),
+        }
         let mut runs = Vec::new();
         let mut lines = Vec::new();
         let mut exact_top = 0.0;

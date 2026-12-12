@@ -616,9 +616,8 @@ impl Stylist {
             }
             out
         };
-        let before = chain(
-            &mut (0..prev.states.len()).filter(|n| prev.states[*n].contains(State::FOCUS)),
-        );
+        let before =
+            chain(&mut (0..prev.states.len()).filter(|n| prev.states[*n].contains(State::FOCUS)));
         let after = chain(&mut (0..doc.len()).filter(|n| doc.state(*n).contains(State::FOCUS)));
         before.symmetric_difference(&after).copied().collect()
     }

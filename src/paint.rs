@@ -795,9 +795,9 @@ impl<'a> Painter<'a> {
                         .layout
                         .exact_content_width(b.node)
                         .unwrap_or(b.border_box.width);
-                    self.measure.shape(text, s, width).map(|shaped| {
-                        (shaped.runs, b.border_box.x + shaped.width, shaped.lines)
-                    })
+                    self.measure
+                        .shape(text, s, width)
+                        .map(|shaped| (shaped.runs, b.border_box.x + shaped.width, shaped.lines))
                 }
             };
             if let Some((mut runs, end, lines)) = shaped {

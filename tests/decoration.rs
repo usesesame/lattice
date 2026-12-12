@@ -73,7 +73,13 @@ fn ascent(size: f32) -> f32 {
 
 #[test]
 fn an_underline_sits_one_pixel_below_the_baseline_in_whole_pixels() {
-    for (size, thick) in [(12.0, 1.0), (13.0, 1.0), (15.0, 1.0), (18.0, 2.0), (24.0, 2.0)] {
+    for (size, thick) in [
+        (12.0, 1.0),
+        (13.0, 1.0),
+        (15.0, 1.0),
+        (18.0, 2.0),
+        (24.0, 2.0),
+    ] {
         let f = paragraph(
             &format!("p {{ font-size: {size}px; text-decoration: underline }}"),
             "Contoso",
@@ -113,7 +119,11 @@ fn thickness_and_offset_round_to_whole_pixels() {
             },
         )
         .0;
-        assert_eq!(decorations(&f)[0].0.y, baseline(&f).round() + shift, "{offset}");
+        assert_eq!(
+            decorations(&f)[0].0.y,
+            baseline(&f).round() + shift,
+            "{offset}"
+        );
     }
 }
 
@@ -302,15 +312,23 @@ fn an_underline_on_hover_damages_only_the_text_it_decorates() {
     let damage = v.draw(&mut canvas);
     let line = decorations(v.frame().expect("frame"))[0].0;
     assert!(!damage.is_empty());
-    let text = v.frame().expect("frame").layout.get(p).expect("p").border_box;
+    let text = v
+        .frame()
+        .expect("frame")
+        .layout
+        .get(p)
+        .expect("p")
+        .border_box;
     for d in &damage {
         assert!(
             (d.y as f32) >= text.y - 2.0 && ((d.y + d.height) as f32) <= text.y + text.height + 4.0,
             "{d:?} {text:?}"
         );
     }
-    assert!(damage.iter().any(|d| {
-        (d.y as f32) <= line.y && ((d.y + d.height) as f32) >= line.y + line.height
-    }));
+    assert!(
+        damage.iter().any(|d| {
+            (d.y as f32) <= line.y && ((d.y + d.height) as f32) >= line.y + line.height
+        })
+    );
     assert!(v.draw(&mut canvas).is_empty());
 }

@@ -190,10 +190,12 @@ fn pre_wrap_lines_reach_over_their_hanging_spaces_and_align_by_their_content() {
             ..ComputedStyle::default()
         };
         let mut t = SystemText::new();
-        let room = t.shape("Fictional", &style, f32::INFINITY).expect("shaped").width + 1.0;
-        let shaped = t
-            .shape("Fictional   notes", &style, room)
-            .expect("shaped");
+        let room = t
+            .shape("Fictional", &style, f32::INFINITY)
+            .expect("shaped")
+            .width
+            + 1.0;
+        let shaped = t.shape("Fictional   notes", &style, room).expect("shaped");
         shaped.lines[0].x + shaped.lines[0].width - room
     };
     assert!(wide > space, "{wide}");

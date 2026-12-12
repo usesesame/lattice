@@ -763,7 +763,11 @@ impl Canvas {
         Some((base_x + mask.left as f32, base_y + mask.top as f32, mask))
     }
 
-    fn ink_gaps(&mut self, rect: Rect, (ox, oy, runs): &(f32, f32, Vec<GlyphRun>)) -> Vec<(f32, f32)> {
+    fn ink_gaps(
+        &mut self,
+        rect: Rect,
+        (ox, oy, runs): &(f32, f32, Vec<GlyphRun>),
+    ) -> Vec<(f32, f32)> {
         let s = self.scale;
         if !(s.is_finite() && s > 0.0) {
             return Vec::new();

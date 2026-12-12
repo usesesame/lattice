@@ -145,10 +145,8 @@ fn removing_the_anchor_anchors_the_next_row() {
 #[test]
 fn a_change_to_the_anchors_own_box_suppresses_the_adjustment() {
     let mut p = scrolled("s");
-    p.v.doc.set_inline_style(
-        p.rows[20],
-        Some("height: 50px; margin-top: 30px"),
-    );
+    p.v.doc
+        .set_inline_style(p.rows[20], Some("height: 50px; margin-top: 30px"));
     resize(&mut p, 10, 150.0);
     assert_eq!(p.v.scroll_offset(p.list), (0.0, 1000.0));
 }
@@ -186,11 +184,25 @@ fn the_document_scroller_anchors_too() {
     let scroller = v.scrollers().first().expect("scroller").node;
     assert!(v.scroll_to(scroller, 0.0, 1600.0));
     v.update().expect("layout");
-    let before = v.frame().expect("frame").layout.get(rows[37]).expect("box").border_box.y;
+    let before = v
+        .frame()
+        .expect("frame")
+        .layout
+        .get(rows[37])
+        .expect("box")
+        .border_box
+        .y;
     v.doc.set_inline_style(rows[3], Some("height: 150px"));
     v.update().expect("layout");
     assert_eq!(v.scroll_offset(scroller), (0.0, 1700.0));
-    let after = v.frame().expect("frame").layout.get(rows[37]).expect("box").border_box.y;
+    let after = v
+        .frame()
+        .expect("frame")
+        .layout
+        .get(rows[37])
+        .expect("box")
+        .border_box
+        .y;
     assert_eq!(after, before);
 }
 
@@ -217,10 +229,8 @@ fn a_skipped_row_above_that_turns_visible_keeps_the_view_still() {
     assert_eq!(start, 4020.0);
     assert_eq!(v.scroll_offset(list).1, 3960.0);
     assert_eq!(top_in_port(&v, list, rows[45]), 0.0);
-    v.doc.set_inline_style(
-        rows[44],
-        Some("content-visibility: visible; height: 200px"),
-    );
+    v.doc
+        .set_inline_style(rows[44], Some("content-visibility: visible; height: 200px"));
     v.update().expect("layout");
     assert_eq!(top_in_port(&v, list, rows[45]), 0.0);
     assert_eq!(v.scroll_offset(list).1, 4120.0);
@@ -237,10 +247,7 @@ fn revealing_a_skipped_row_moves_like_webkitgtk_with_or_without_anchoring() {
         for _ in 0..4 {
             v.update().expect("layout");
         }
-        seen.push((
-            v.scroll_offset(list),
-            top_in_port(&v, list, buttons[60]),
-        ));
+        seen.push((v.scroll_offset(list), top_in_port(&v, list, buttons[60])));
     }
     assert_eq!(seen[0], seen[1]);
 }

@@ -91,8 +91,10 @@ pub(crate) fn items(s: &ComputedStyle, text: &Lines<'_>) -> (Vec<Item>, Vec<Item
             continue;
         };
         let x0 = ox + line.x;
-        let x1 = text.right.map_or(x0 + line.width, |r| r.min(x0 + line.width));
-        if !(x1 > x0) {
+        let x1 = text
+            .right
+            .map_or(x0 + line.width, |r| r.min(x0 + line.width));
+        if !x0.is_finite() || !x1.is_finite() || x1 <= x0 {
             continue;
         }
         let metrics = crate::glyph::line_metrics(run);
@@ -168,10 +170,24 @@ mod tests {
 
     #[test]
     fn thickness_rounds_up_to_whole_pixels_like_webkitgtk() {
-        for (size, want) in [(12.0, 1.0), (13.0, 1.0), (15.0, 1.0), (16.0, 1.0), (18.0, 2.0), (24.0, 2.0)] {
+        for (size, want) in [
+            (12.0, 1.0),
+            (13.0, 1.0),
+            (15.0, 1.0),
+            (16.0, 1.0),
+            (18.0, 2.0),
+            (24.0, 2.0),
+        ] {
             assert_eq!(auto_thickness(size), want, "{size}");
         }
-        for (px, want) in [(0.5, 1.0), (1.0, 1.0), (1.3, 2.0), (1.5, 2.0), (2.0, 2.0), (3.0, 3.0)] {
+        for (px, want) in [
+            (0.5, 1.0),
+            (1.0, 1.0),
+            (1.3, 2.0),
+            (1.5, 2.0),
+            (2.0, 2.0),
+            (3.0, 3.0),
+        ] {
             assert_eq!(thickness(Thickness::Px(px), 13.0, None), want, "{px}");
         }
         let post = 156.0 / 2048.0;

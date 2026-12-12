@@ -120,3 +120,65 @@ fn a_hover_change_reuses_every_style_outside_the_hovered_rows() {
         assert_eq!(Rc::ptr_eq(&a.style, &b.style), !inside(n), "node {n}");
     }
 }
+
+fn view(doc: Document) -> latticeui::view::View<latticeui::layout::FixedAdvance> {
+    let mut v = latticeui::view::View::new(doc, stylist(""), latticeui::layout::FixedAdvance);
+    v.update().expect("layout");
+    v
+}
+
+fn point_at(v: &mut latticeui::view::View<latticeui::layout::FixedAdvance>, node: NodeId) {
+    let b = v
+        .frame()
+        .expect("frame")
+        .layout
+        .get(node)
+        .expect("box")
+        .border_box;
+    let mut actions = Vec::new();
+    v.handle(
+        &latticeui::platform::Event::PointerMoved {
+            x: b.x + 1.0,
+            y: b.y + 1.0,
+        },
+        &mut actions,
+    );
+    v.update().expect("layout");
+}
+
+#[test]
+fn a_view_keeps_styles_outside_the_rows_the_pointer_left_and_entered() {
+    let p = page();
+    let (rows, list) = (p.rows.clone(), p.doc.parent(p.rows[0]).expect("list"));
+    let mut v = view(p.doc);
+    point_at(&mut v, rows[1]);
+    let before = v.frame().expect("frame").styles.styles.clone();
+    point_at(&mut v, rows[4]);
+    let after = &v.frame().expect("frame").styles.styles;
+    let kept = |n: NodeId| match (&before[n], &after[n]) {
+        (Some(a), Some(b)) => Rc::ptr_eq(&a.style, &b.style),
+        _ => false,
+    };
+    assert!(kept(list));
+    assert!(kept(rows[2]));
+    assert!(!kept(rows[1]));
+    assert!(!kept(rows[4]));
+}
+
+#[test]
+fn a_replaced_document_is_styled_from_scratch() {
+    let build = |class: &str| {
+        let mut doc = Document::new();
+        let d = doc.append(doc.root(), Element::new("div").class(class));
+        (doc, d)
+    };
+    let (a, _) = build("row");
+    let (b, node) = build("other");
+    assert_eq!(a.revision(), b.revision());
+    let want = stylist("").compute(&b).style(node).cloned();
+    assert_ne!(stylist("").compute(&a).style(node).cloned(), want);
+    let mut v = view(a);
+    v.doc = b;
+    v.update().expect("layout");
+    assert_eq!(v.frame().expect("frame").styles.style(node).cloned(), want);
+}

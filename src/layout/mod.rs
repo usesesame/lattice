@@ -263,6 +263,8 @@ impl Builder<'_> {
             }
             match style.display {
                 BoxDisplay::None => {}
+                BoxDisplay::Contents if self.doc.element(child).is_some_and(|e| e.tag == "svg") => {
+                }
                 BoxDisplay::Contents => {
                     for grandchild in self.box_children(child) {
                         items.push((

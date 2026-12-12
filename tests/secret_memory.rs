@@ -7,6 +7,7 @@ use latticeui::raster::Canvas;
 use latticeui::secret::Secret;
 use latticeui::style::cascade::Stylist;
 use latticeui::style::value::Rgba;
+use latticeui::svg::{Graphic, ViewBox};
 use latticeui::ui::{Context, El, Program, Runtime, el};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -93,6 +94,19 @@ impl Program for Login {
                     .attr("maxlength", "16")
                     .secret_value(&self.password)
                     .on_secret_input(Msg::Password),
+            )
+            .child(
+                el("svg")
+                    .attr("width", "16")
+                    .attr("height", "16")
+                    .attr("fill", "none")
+                    .attr("stroke", "currentColor")
+                    .attr("aria-hidden", "true")
+                    .graphic(std::sync::Arc::new(
+                        Graphic::new(ViewBox::new(0., 0., 24., 24.).expect("view box"))
+                            .path("m9 5 7 7-7 7")
+                            .expect("path"),
+                    )),
             )
     }
 
@@ -244,7 +258,9 @@ input { display: block; width: 200px; height: 20px; font-size: 16px; border: 1px
   color: rgb(0, 0, 0); background-color: rgb(255, 255, 255);
   transition: all 0.3s linear; animation: pulse 0.5s infinite alternate }
 input:focus { color: rgb(0, 0, 200); background-color: rgb(240, 240, 255); width: 220px;
-  box-shadow: 0 0 0 3px rgba(0, 0, 200, 0.4) }";
+  box-shadow: 0 0 0 3px rgba(0, 0, 200, 0.4) }
+@keyframes tint { from { color: rgb(0, 0, 0) } to { color: rgb(200, 0, 0) } }
+svg { display: block; overflow: visible; stroke-width: 2; animation: pulse 0.5s infinite alternate, tint 0.4s infinite alternate }";
 
 fn session() {
     run_session(PLAIN, false);

@@ -439,7 +439,6 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
                 out.push(' ');
                 out.push_str(el.get_attr("alt").unwrap_or(""));
                 out.push(' ');
-            } else if el.tag == "svg" {
             } else if self.inline(c) {
                 self.content(c, skip, no_controls, depth + 1, out);
             } else {
@@ -479,9 +478,6 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
         }
         if el.tag == "img" {
             return collapse(el.get_attr("alt").unwrap_or(""));
-        }
-        if el.tag == "svg" {
-            return String::new();
         }
         let mut out = String::new();
         self.content(n, None, false, 0, &mut out);
@@ -864,9 +860,6 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
                 (None, false) => None,
             };
             let Some(role) = role else {
-                if el.tag == "svg" {
-                    continue;
-                }
                 for c in doc.children(n).iter().rev() {
                     stack.push((*c, parent, fold));
                 }

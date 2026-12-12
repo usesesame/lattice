@@ -238,6 +238,42 @@ fn invalid_geometry_is_rejected_before_paint() {
         assert!(started.elapsed() < Duration::from_secs(2), "{t}");
         assert_eq!(ink(&c, 0, 0, 320, 240), 0, "{t}");
     }
+    for width in ["100000px", "1e30px", "3e38px"] {
+        let (mut v, _) = one(
+            &format!("root{{overflow:hidden}}svg{{stroke:red;stroke-width:{width}}}"),
+            svg("search", 24),
+        );
+        let mut c = canvas(2.);
+        let started = std::time::Instant::now();
+        v.draw(&mut c);
+        assert!(started.elapsed() < Duration::from_secs(2), "{width}");
+        assert_eq!(ink(&c, 0, 0, 640, 480), 0, "{width}");
+    }
+}
+
+#[test]
+fn zero_radius_and_zero_size_shapes_draw_nothing() {
+    let vb = ViewBox::new(0., 0., 24., 24.).unwrap();
+    let shapes = [
+        Graphic::new(vb).circle(12., 12., 0.).unwrap(),
+        Graphic::new(vb).rect(4., 4., 0., 10., 2.).unwrap(),
+        Graphic::new(vb).rect(4., 4., 10., 0., 2.).unwrap(),
+    ];
+    for g in shapes {
+        for cap in ["round", "square", "butt"] {
+            let (mut v, _) = one(
+                &format!("svg{{stroke:red;fill:red;stroke-width:4px;stroke-linecap:{cap}}}"),
+                Element::new("svg")
+                    .attr("width", "48")
+                    .attr("height", "48")
+                    .style("overflow:visible")
+                    .graphic(g.clone()),
+            );
+            let mut c = canvas(1.);
+            v.draw(&mut c);
+            assert_eq!(ink(&c, 0, 0, 320, 240), 0, "{cap}");
+        }
+    }
 }
 
 #[test]
@@ -1004,13 +1040,19 @@ fn icons_stay_out_of_the_accessibility_tree_unless_labelled() {
                 .class("turned")
                 .attr("width", "40")
                 .attr("height", "10")
-                .attr("role", "img")
                 .attr("aria-label", "Warning")
                 .graphic(graphic("alert")),
         );
         d.append_text(labelled, "inner words");
         let quiet = d.append(d.root(), Element::new("svg").graphic(graphic("alert")));
         d.append_text(quiet, "more inner words");
+        let contents = d.append(
+            d.root(),
+            Element::new("svg")
+                .style("display:contents")
+                .graphic(graphic("alert")),
+        );
+        d.append_text(contents, "contents inner words");
         let named = d.append(d.root(), Element::new("button"));
         d.append(
             named,
@@ -1018,7 +1060,7 @@ fn icons_stay_out_of_the_accessibility_tree_unless_labelled() {
                 .attr("aria-label", "Remove")
                 .graphic(graphic("trash")),
         );
-        vec![button, hidden, labelled, named]
+        vec![button, hidden, labelled, named, contents]
     });
     let update = v.accessibility("Icons", true);
     let all = nodes(&update);
@@ -1046,7 +1088,10 @@ fn icons_stay_out_of_the_accessibility_tree_unless_labelled() {
         "{:?}",
         v.accessibility_warnings()
     );
-    let _ = ids;
+    let contents = ids[4];
+    let text = v.doc.children(contents)[0];
+    assert!(v.frame().unwrap().layout.get(text).is_none());
+    assert!(v.frame().unwrap().layout.get(contents).is_none());
     let (mut v, ids) = scene("", |d| {
         let details = d.append(d.root(), Element::new("details"));
         let summary = d.append(details, Element::new("summary"));

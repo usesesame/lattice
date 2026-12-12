@@ -123,3 +123,38 @@ fn alignment_divides_space_in_64ths_like_webkitgtk() {
         assert_eq!(got, expected, "{wrap}");
     }
 }
+
+#[test]
+fn text_widths_round_up_to_64ths_before_alignment_like_webkitgtk() {
+    let css = "
+.panel { display: grid; place-content: center; justify-items: center; width: 389px; height: 300px }
+.icon { display: block; margin-inline: auto; width: 74px; height: 74px }
+p { margin: 0; font-size: 12px; letter-spacing: 0.0252323px; line-height: 20px }
+";
+    let mut doc = Document::new();
+    let mut icons = Vec::new();
+    for inline in [false, true] {
+        let panel = doc.append(doc.root(), Element::new("div").class("panel"));
+        icons.push(doc.append(panel, Element::new("div").class("icon")));
+        let p = doc.append(panel, Element::new("p"));
+        let text = "abcdefghijklmnopqrstuvwxyzabcde";
+        if inline {
+            let span = doc.append(p, Element::new("span"));
+            doc.append_text(span, text);
+        } else {
+            doc.append_text(p, text);
+        }
+    }
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 800.0,
+        height: 800.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(css));
+    let mut v = View::new(doc, stylist, FixedAdvance);
+    v.update().expect("layout");
+    let f = v.frame().expect("frame");
+    for icon in icons {
+        assert_eq!(f.layout.get(icon).expect("icon").border_box.x, 157.0);
+    }
+}

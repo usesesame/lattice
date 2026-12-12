@@ -247,6 +247,14 @@ impl LayoutResult {
 #[derive(Debug)]
 pub struct LayoutError(pub String);
 
+pub(crate) fn intrinsic_width(width: f32, room: Option<f32>) -> f32 {
+    let up = (width * 64.0 - 1e-3).ceil() / 64.0;
+    match room {
+        Some(r) if width <= r => up.min(r),
+        _ => up,
+    }
+}
+
 fn collapse_whitespace(text: &str, mode: WhiteSpace) -> Option<String> {
     match mode {
         WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces => {
@@ -879,11 +887,14 @@ impl tree::Measure for Host<'_> {
             AvailableSpace::MinContent => Some(0.0),
             AvailableSpace::MaxContent => None,
         };
-        let (mut w, h) = self.measure.measure(text, style, max);
+        let (w, h) = self.measure.measure(text, style, max);
+        let mut w = intrinsic_width(w, max);
         if let (None, Some(room)) = (known.width, max)
             && w < room
         {
-            w = self.measure.measure(text, style, None).0.min(room).max(w);
+            w = intrinsic_width(self.measure.measure(text, style, None).0, None)
+                .min(room)
+                .max(w);
         }
         Size {
             width: known.width.unwrap_or(w),

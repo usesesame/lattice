@@ -48,11 +48,7 @@ fn presentation(doc: &Document, node: NodeId) -> Vec<Declaration> {
         .filter(|(name, _)| PRESENTATION.contains(&name.as_str()))
         .filter_map(|(name, value)| {
             let toks = crate::css::token::parse_str(value);
-            let plain = toks.iter().all(|t| match t {
-                Tok::Func(f, _) => matches!(f.as_str(), "rgb" | "rgba" | "hsl" | "hsla"),
-                Tok::Delim(c) => !matches!(c, ';' | '!'),
-                _ => true,
-            });
+            let plain = toks.iter().all(|t| !matches!(t, Tok::Delim(';' | '!')));
             let value = match words(&toks).as_slice() {
                 [Tok::Number(v)] if matches!(name.as_str(), "width" | "height") => {
                     vec![Tok::Dim(*v as f32, "px".into())]

@@ -13,7 +13,7 @@ use latticeui::{
     secret::Secret,
     style::{cascade::Stylist, value::Rgba},
     svg::{Fit, Graphic, Paint, Shape, SvgError, ViewBox},
-    ui::{Context, El, Program, Runtime, el},
+    ui::{Context, El, Program, Runtime, Tree, el},
     view::{Action, View},
 };
 use std::sync::Arc;
@@ -400,6 +400,78 @@ fn paint_cascade_follows_presentation_attributes_and_author_rules() {
 }
 
 #[test]
+fn invisible_paint_adds_no_item_and_no_ink() {
+    for css in [
+        "svg{stroke:red;stroke-width:0}",
+        "svg{stroke:transparent;stroke-width:2px}",
+        "svg{stroke:rgba(255,0,0,0);stroke-width:2px}",
+        "svg{stroke:currentColor;color:transparent;stroke-width:2px}",
+    ] {
+        let (v, _) = one(css, svg("search", 24));
+        assert!(graphics(&v).is_empty(), "{css}");
+    }
+    let (v, _) = one("svg{stroke:red;stroke-width:2px}", svg("search", 24));
+    assert_eq!(graphics(&v).len(), 1);
+}
+
+#[test]
+fn presentation_attributes_parse_like_chromium() {
+    let red = Paint::Color(Rgba::new(1., 0., 0., 1.));
+    let blue = Paint::Color(Rgba::new(0., 0., 1., 1.));
+    let (v, ids) = scene(
+        "div{--x:rgb(255,0,0)}.z{stroke:rgb(0,0,255)}:where(.w){stroke:rgb(0,0,255)}*{stroke-linecap:square}.parent{stroke:rgb(0,0,255);fill:rgb(255,0,0)}",
+        |d| {
+            let p = d.append(d.root(), Element::new("div"));
+            let parent = d.append(d.root(), Element::new("div").class("parent"));
+            let plain = |attrs: &[(&str, &str)]| {
+                attrs
+                    .iter()
+                    .fold(Element::new("svg").graphic(graphic("plus")), |e, (k, v)| {
+                        e.attr(k, v)
+                    })
+            };
+            vec![
+                d.append(p, plain(&[("stroke", "var(--x)")])),
+                d.append(p, plain(&[("stroke-width", "calc(2px + 1px)")])),
+                d.append(p, plain(&[("width", "calc(10px + 5px)"), ("height", "20")])),
+                d.append(p, plain(&[("stroke", "rgb(255,0,0);stroke:rgb(0,0,255)")])),
+                d.append(
+                    p,
+                    plain(&[("stroke", "rgb(255,0,0) !important")]).class("z"),
+                ),
+                d.append(p, plain(&[("width", "20;"), ("height", "30")])),
+                d.append(p, plain(&[("stroke-width", "-2")])),
+                d.append(p, plain(&[("stroke", "rgb(255,0,0)")]).class("w")),
+                d.append(p, plain(&[("stroke-linecap", "round")])),
+                d.append(parent, plain(&[])),
+                d.append(
+                    p,
+                    plain(&[("stroke", "rgb(255,0,0)")])
+                        .style("stroke-width:3px;stroke-width:-2px"),
+                ),
+            ]
+        },
+    );
+    let style = |n: NodeId| v.frame().unwrap().styles.style(n).unwrap().clone();
+    assert_eq!(style(ids[0]).stroke, red);
+    assert_eq!(style(ids[1]).stroke_width, 3.);
+    let b = border_box(&v, ids[2]);
+    assert_eq!((b.width, b.height), (15., 20.));
+    assert_eq!(style(ids[3]).stroke, Paint::None);
+    assert_eq!(style(ids[4]).stroke, blue);
+    assert_eq!(border_box(&v, ids[5]).width, 30.);
+    assert_eq!(style(ids[6]).stroke_width, 1.);
+    assert_eq!(style(ids[7]).stroke, blue);
+    assert_eq!(
+        style(ids[8]).stroke_linecap,
+        latticeui::svg::LineCap::Square
+    );
+    assert_eq!(style(ids[9]).stroke, blue);
+    assert_eq!(style(ids[9]).fill, red);
+    assert_eq!(style(ids[10]).stroke_width, 3.);
+}
+
+#[test]
 fn overflow_clips_to_the_content_box_unless_visible() {
     let line = || {
         Graphic::new(ViewBox::new(0., 0., 20., 20.).unwrap())
@@ -434,6 +506,86 @@ fn overflow_clips_to_the_content_box_unless_visible() {
     let mut c = canvas(1.);
     v.draw(&mut c);
     assert_eq!(c.pixel(14, 15)[3], 0);
+    let (mut v, _) = make("svg{padding:4px}");
+    let mut c = canvas(1.);
+    v.draw(&mut c);
+    assert_eq!(c.pixel(12, 20)[3], 0);
+    assert_eq!(c.pixel(15, 20)[3], 255);
+}
+
+#[test]
+fn geometry_follows_the_device_scale_and_the_mask_cap() {
+    let square = || {
+        Graphic::new(ViewBox::new(0., 0., 24., 24.).unwrap())
+            .with(
+                Shape::rect(0., 0., 24., 24., None, None)
+                    .unwrap()
+                    .fill(Paint::Color(Rgba::BLACK)),
+            )
+            .unwrap()
+    };
+    let (mut v, _) = one(
+        "svg{position:absolute;left:10px;top:10px}",
+        Element::new("svg")
+            .attr("width", "24")
+            .attr("height", "24")
+            .graphic(square()),
+    );
+    let mut c = canvas(2.);
+    v.draw(&mut c);
+    assert_eq!(c.pixel(20, 20)[3], 255);
+    assert_eq!(c.pixel(67, 67)[3], 255);
+    assert_eq!(c.pixel(68, 68)[3], 0);
+    assert_eq!(c.pixel(19, 19)[3], 0);
+    for (size, drawn) in [(2000, true), (2100, false)] {
+        let (mut v, _) = one(
+            "",
+            Element::new("svg")
+                .attr("width", &size.to_string())
+                .attr("height", "10")
+                .attr("preserveAspectRatio", "none")
+                .graphic(square().fit(Fit::Stretch)),
+        );
+        let mut c = canvas(1.);
+        let areas = v.draw(&mut c);
+        assert_eq!(c.pixel(5, 5)[3] == 255, drawn, "{size}");
+        assert!(!areas.is_empty() || !drawn);
+    }
+    let rounded = |rx: f32, ry: f32| {
+        let g = Graphic::new(ViewBox::new(0., 0., 24., 24.).unwrap())
+            .with(
+                Shape::rect(2., 2., 20., 10., Some(rx), Some(ry))
+                    .unwrap()
+                    .fill(Paint::Color(Rgba::BLACK)),
+            )
+            .unwrap();
+        let (mut v, _) = one(
+            "",
+            Element::new("svg")
+                .attr("width", "48")
+                .attr("height", "48")
+                .graphic(g),
+        );
+        let mut c = canvas(1.);
+        v.draw(&mut c);
+        c.to_png()
+    };
+    assert!(rounded(50., 50.) == rounded(10., 5.));
+    assert!(rounded(4., 4.) != rounded(10., 5.));
+    let arc = Graphic::new(ViewBox::new(0., 0., 24., 24.).unwrap())
+        .path("M4 12A8 8 0 0 1 20 12")
+        .unwrap();
+    let (mut v, _) = one(
+        "svg{stroke:red;stroke-width:2px}",
+        Element::new("svg")
+            .attr("width", "48")
+            .attr("height", "48")
+            .graphic(arc),
+    );
+    let mut c = canvas(1.);
+    v.draw(&mut c);
+    assert!(c.pixel(24, 8)[3] > 200);
+    assert_eq!(c.pixel(24, 40)[3], 0);
 }
 
 #[test]
@@ -460,6 +612,21 @@ fn short_and_zero_length_strokes_follow_the_cap() {
     assert!(dots("M8 14h.01", "butt") < 200);
     assert_eq!(dots("M8 14h0", "butt"), 0);
     assert_eq!(dots("M8 14", "round"), 0);
+    let g = Graphic::new(ViewBox::new(0., 0., 24., 24.).unwrap())
+        .path("M8 14l.01 .01")
+        .unwrap();
+    let (mut v, _) = one(
+        "svg{stroke:red;stroke-width:20px;stroke-linecap:square}",
+        Element::new("svg")
+            .attr("width", "24")
+            .attr("height", "24")
+            .graphic(g),
+    );
+    let mut c = canvas(1.);
+    v.draw(&mut c);
+    assert_eq!(c.pixel(16, 22)[3], 0);
+    assert!(c.pixel(20, 14)[3] > 200);
+    assert!(c.pixel(8, 2)[3] > 200);
     for scale in [0.75, 1.0, 1.25, 2.0] {
         let (mut v, _) = one(
             &format!("svg{{zoom:1}}root{{transform:scale({scale});transform-origin:0 0}}"),
@@ -494,11 +661,12 @@ fn partial_redraws_match_full_redraws_at_fractional_scales() {
         let mut c = canvas(scale);
         v.draw(&mut c);
         assert!(v.draw(&mut c).is_empty());
-        let steps: [(NodeId, Option<&str>); 7] = [
+        let steps: [(NodeId, Option<&str>); 8] = [
             (row, Some("color:rgb(200,40,40)")),
             (chevron, Some("transform:translateX(2px)")),
             (chevron, Some("transform:rotate(90deg)")),
             (chevron, Some("transform:rotate(33deg) scale(1.3)")),
+            (chevron, Some("height:19px")),
             (vault, Some("visibility:hidden")),
             (vault, None),
             (vault, Some("display:none")),
@@ -1019,6 +1187,34 @@ fn clicks_on_icons_reach_the_control_that_owns_them() {
         .find(|n| doc.element(*n).is_some_and(|e| e.tag == "details"))
         .unwrap();
     assert!(doc.element(details).unwrap().get_attr("open").is_some());
+}
+
+#[test]
+fn rerendered_elements_take_new_geometry() {
+    let mut doc = Document::new();
+    let root = doc.root();
+    let mut tree: Tree<()> = Tree::new(&doc, root);
+    let icon = |name: &str| {
+        el("svg")
+            .attr("width", "24")
+            .attr("height", "24")
+            .attr("stroke", "red")
+            .graphic(Arc::new(graphic(name)))
+    };
+    tree.patch(&mut doc, icon("chevron-right"));
+    let mut v = View::new(doc, stylist(""), FixedAdvance);
+    at(&mut v, 0.);
+    let mut c = canvas(1.);
+    v.draw(&mut c);
+    let before = c.to_png();
+    tree.patch(&mut v.doc, icon("chevron-left"));
+    v.update().unwrap();
+    let areas = same_as_full(&mut v, &mut c, 1., "new geometry");
+    assert!(!areas.is_empty());
+    assert!(c.to_png() != before);
+    tree.patch(&mut v.doc, icon("chevron-left"));
+    v.update().unwrap();
+    assert!(v.draw(&mut c).is_empty());
 }
 
 #[test]

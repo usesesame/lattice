@@ -105,7 +105,10 @@ impl Visibility {
         };
         let mut focused: HashSet<NodeId> = HashSet::new();
         for node in 0..doc.len() {
-            if doc.element(node).is_some() && doc.state(node).contains(State::FOCUS) {
+            if doc.element(node).is_some()
+                && (doc.state(node).contains(State::FOCUS)
+                    || doc.state(node).contains(State::REVEAL))
+            {
                 let mut at = Some(node);
                 while let Some(n) = at {
                     if !focused.insert(n) {
@@ -156,5 +159,21 @@ impl Visibility {
         let changed = relevant != self.relevant;
         self.relevant = relevant;
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_frame_cap_counts_only_unsettled_frames_in_a_row() {
+        let mut v = Visibility::default();
+        for _ in 1..MAX_PENDING_FRAMES {
+            assert!(v.settle(true));
+        }
+        assert!(!v.settle(true));
+        assert!(!v.settle(false));
+        assert!(v.settle(true));
     }
 }

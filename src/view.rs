@@ -671,25 +671,18 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub(crate) fn bring_into_view(&mut self, node: NodeId) -> bool {
-        if !self.rendered(node) {
-            self.relayout();
+        if !self.rendered(node) && self.reachable(node) {
+            let owner = match self.doc.text(node) {
+                Some(_) => self.doc.parent(node).unwrap_or(node),
+                None => node,
+            };
+            self.doc.set_state(owner, State::REVEAL, true);
+            if let Err(e) = self.update() {
+                eprintln!("lattice: layout failed: {}", e.0);
+            }
+            self.doc.set_state(owner, State::REVEAL, false);
         }
-        if self.rendered(node) {
-            return self.scroll_into_view(node);
-        }
-        let Some((owner, _)) = self.placed_box(node) else {
-            return false;
-        };
-        let moved = self.scroll_into_view(owner);
-        self.relayout();
-        let again = self.rendered(node) && self.scroll_into_view(node);
-        moved || again
-    }
-
-    fn relayout(&mut self) {
-        if let Err(e) = self.update() {
-            eprintln!("lattice: layout failed: {}", e.0);
-        }
+        self.scroll_into_view(node)
     }
 
     pub fn scroll_into_view(&mut self, node: NodeId) -> bool {

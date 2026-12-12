@@ -12,6 +12,7 @@ impl State {
     pub const FOCUS_VISIBLE: State = State(1 << 3);
     pub const DISABLED: State = State(1 << 4);
     pub const CHECKED: State = State(1 << 5);
+    pub(crate) const REVEAL: State = State(1 << 6);
 
     pub fn contains(self, other: State) -> bool {
         self.0 & other.0 == other.0

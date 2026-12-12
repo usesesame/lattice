@@ -376,3 +376,49 @@ fn relevance_that_never_settles_stops_asking_for_frames() {
     }
     assert!(frames > 0, "the case never oscillated");
 }
+
+fn centred_in_list(v: &View<FixedAdvance>, list: NodeId, node: NodeId) -> bool {
+    let f = v.frame().expect("frame");
+    let (Some(b), Some(l)) = (f.layout.get(node), f.layout.get(list)) else {
+        return false;
+    };
+    let (b, l) = (b.border_box, l.border_box);
+    ((b.y + b.height / 2.0) - (l.y + l.height / 2.0)).abs() <= 1.0
+}
+
+#[test]
+fn a_skipped_button_is_laid_out_before_it_is_revealed() {
+    let tall = format!(
+        "{CSS} * {{ scrollbar-width: none }} .row {{ contain-intrinsic-size: 36px }} .big {{ contain-intrinsic-size: 200px }} .in {{ height: 36px; display: block }}"
+    );
+    let build = || {
+        let mut doc = Document::new();
+        let list = doc.append(doc.root(), Element::new("div").class("list"));
+        let mut buttons = Vec::new();
+        for i in 0..20 {
+            let row = Element::new("div").class("row");
+            let row = if i == 15 { row.class("big") } else { row };
+            let r = doc.append(list, row);
+            let b = doc.append(r, Element::new("button").class("in"));
+            doc.append_text(b, &format!("Entry {i}"));
+            buttons.push(b);
+        }
+        let mut stylist = Stylist::new(MediaEnv {
+            width: 1000.0,
+            height: 600.0,
+            ..MediaEnv::default()
+        });
+        stylist.add_stylesheet(Stylesheet::parse(&tall));
+        let mut v = View::new(doc, stylist, FixedAdvance);
+        v.update().expect("layout");
+        assert!(v.frame().expect("frame").layout.get(buttons[15]).is_none());
+        (v, list, buttons)
+    };
+    for action in [AccessAction::Focus, AccessAction::ScrollIntoView] {
+        let (mut v, list, buttons) = build();
+        let focus = action == AccessAction::Focus;
+        access(&mut v, "Entry 15", action);
+        assert_eq!(v.focused(), focus.then_some(buttons[15]));
+        assert!(centred_in_list(&v, list, buttons[15]), "{focus}");
+    }
+}

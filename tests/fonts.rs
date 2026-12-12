@@ -270,3 +270,47 @@ fn a_woff2_that_declares_tables_over_the_cap_allocates_nothing_for_them() {
         assert!(largest < 1 << 20, "{largest}");
     }
 }
+
+#[test]
+fn baselines_land_on_the_pixel_webkitgtk_picks() {
+    let decoded = latticeui::text::decode_font(MONO_WOFF2.to_vec()).expect("decoded");
+    let font = skrifa::FontRef::new(&decoded).expect("font");
+    use skrifa::MetadataProvider;
+    for size in [13.0f32, 14.5, 15.0] {
+        let m = font.metrics(
+            skrifa::instance::Size::new(size),
+            skrifa::instance::LocationRef::default(),
+        );
+        let (ascent, descent) = (m.ascent.round(), (-m.descent).round());
+        let line = size * 1.35;
+        for pad in [10.0f32, 10.25, 10.45, 10.55, 10.8] {
+            let mut text = SystemText::new();
+            text.register_font_as(MONO_WOFF2.to_vec(), "Lattice Baseline Probe");
+            let mut doc = Document::new();
+            let body = doc.append(doc.root(), Element::new("body"));
+            doc.append(body, Element::new("div"));
+            let p = doc.append(body, Element::new("p"));
+            doc.append_text(p, "Ab");
+            let mut stylist = Stylist::new(MediaEnv::default());
+            stylist.add_stylesheet(Stylesheet::parse(&format!(
+                "body {{ margin: 0 }} div {{ height: {pad}px }} p {{ margin: 0; font-family: \"Lattice Baseline Probe\"; font-size: {size}px; line-height: 1.35 }}"
+            )));
+            let f = render(&doc, &stylist, (400.0, 200.0), &mut text).expect("render");
+            let drawn = f
+                .display_list
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Item::Glyphs { y, runs, .. } => Some(y + runs[0].glyphs[0].y),
+                    _ => None,
+                })
+                .expect("glyphs");
+            let expected = (pad + (line - ascent - descent) / 2.0 + ascent).round();
+            assert_eq!(
+                drawn.round(),
+                expected,
+                "size {size} pad {pad} drawn {drawn}"
+            );
+        }
+    }
+}

@@ -136,6 +136,7 @@ pub struct LayoutResult {
     pub(crate) flow_runs: std::collections::HashMap<NodeId, Vec<crate::text::GlyphRun>>,
     pub(crate) fragments: std::collections::HashMap<NodeId, Vec<Rect>>,
     pub(crate) exact_widths: Vec<f32>,
+    pub(crate) exact_dy: Vec<f32>,
 }
 
 #[derive(Clone)]
@@ -236,6 +237,10 @@ impl LayoutResult {
 
     pub(crate) fn exact_content_width(&self, node: NodeId) -> Option<f32> {
         self.exact_widths.get(node).copied()
+    }
+
+    pub(crate) fn exact_offset_y(&self, node: NodeId) -> f32 {
+        self.exact_dy.get(node).copied().unwrap_or(0.0)
     }
 }
 
@@ -995,6 +1000,7 @@ impl Placing<'_> {
         spec: &FlowSpec,
         out: &inline::InlineOutput,
         origin: (f32, f32),
+        dy: f32,
     ) {
         let mut open: Vec<(NodeId, Option<Rect>)> = Vec::new();
         let mut pending: Vec<(NodeId, Rect, Vec<crate::text::GlyphRun>)> = Vec::new();
@@ -1052,6 +1058,7 @@ impl Placing<'_> {
                 Flow::Text(n) => {
                     let Some(r) = rect else { continue };
                     let runs = piece.map(|p| p.runs.as_slice()).unwrap_or(&[]);
+                    result.exact_dy[n] = dy;
                     if self.styles.pseudo(n).is_some() {
                         pending.push((n, r, runs.to_vec()));
                     } else {
@@ -1230,6 +1237,7 @@ pub fn layout_skipping(
         flow_runs: std::collections::HashMap::new(),
         fragments: std::collections::HashMap::new(),
         exact_widths: vec![0.0; total],
+        exact_dy: vec![0.0; total],
     };
     if too_deep > 0 {
         result.warnings.push(format!(
@@ -1241,16 +1249,18 @@ pub fn layout_skipping(
         texts: &texts,
         children: &children,
     };
-    let mut stack = vec![(root, 0.0f32, 0.0f32, None)];
-    while let Some((tid, ox, oy, cb)) = stack.pop() {
+    let mut stack = vec![(root, 0.0f32, 0.0f32, None, 0.0f32)];
+    while let Some((tid, ox, oy, cb, exact_oy)) = stack.pop() {
         let i = usize::from(tid);
         let n = tree.node(tid);
         let node = dom_of[i];
         let l = n.final_layout;
         let x = ox + l.location.x;
         let y = oy + l.location.y;
+        let u = n.unrounded;
+        let exact_y = exact_oy + u.location.y;
         if !anon[i] {
-            let u = n.unrounded;
+            result.exact_dy[node] = exact_y - y;
             result.exact_widths[node] =
                 (u.size.width - u.border.left - u.border.right - u.padding.left - u.padding.right)
                     .max(0.0);
@@ -1282,16 +1292,17 @@ pub fn layout_skipping(
                 x + l.border.left + l.padding.left,
                 y + l.border.top + l.padding.top,
             );
-            placing.place(&mut result, spec, out, origin);
+            let dy = exact_y + u.border.top + u.padding.top - origin.1;
+            placing.place(&mut result, spec, out, origin, dy);
         }
         let parent = if anon[i] { cb } else { Some(node) };
         for &c in n.children.iter().rev() {
             if !tree.node(c).style.position.is_out_of_flow() {
-                stack.push((c, x, y, parent));
+                stack.push((c, x, y, parent, exact_y));
             }
         }
         for &c in n.hoisted.iter().rev() {
-            stack.push((c, x, y, Some(node)));
+            stack.push((c, x, y, Some(node), exact_y));
         }
     }
     result.update_matrices(styles);

@@ -770,7 +770,7 @@ impl<'a> Painter<'a> {
                 }
                 self.out.items.push(Item::Glyphs {
                     x: b.border_box.x,
-                    y: b.border_box.y,
+                    y: b.border_box.y + self.layout.exact_offset_y(b.node),
                     color: s.color,
                     runs,
                 });

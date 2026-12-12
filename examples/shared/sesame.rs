@@ -98,6 +98,58 @@ const NAVIGATION: [(&str, &[(&str, &str)]); 3] = [
     ("", &[("settings", "Settings")]),
 ];
 
+const NAV_ICONS: [(&str, &str); 8] = [
+    ("vault", "vault"),
+    ("authenticator", "shield"),
+    ("security", "shield"),
+    ("tools", "key"),
+    ("backups", "archive"),
+    ("history", "refresh"),
+    ("trash", "trash"),
+    ("settings", "settings"),
+];
+
+struct CheckupLogin {
+    login: Option<usize>,
+}
+
+const TWO_FACTOR_LOGINS: [usize; 2] = [1, 2];
+const BREACHED: [CheckupLogin; 2] = [
+    CheckupLogin { login: Some(3) },
+    CheckupLogin { login: None },
+];
+
+fn icon(name: &str, size: u32, stroke_width: f32) -> El<Msg> {
+    let size = size.to_string();
+    let mut svg = el("svg")
+        .class("svelte-icon")
+        .attr("width", &size)
+        .attr("height", &size)
+        .attr("viewBox", "0 0 24 24")
+        .attr("preserveAspectRatio", "xMidYMid meet")
+        .attr("fill", "none")
+        .attr("stroke", "currentColor")
+        .attr("stroke-width", &stroke_width.to_string())
+        .attr("stroke-linecap", "round")
+        .attr("stroke-linejoin", "round")
+        .attr("aria-hidden", "true")
+        .attr("focusable", "false");
+    if let Some(graphic) = crate::icons::graphic(name) {
+        svg = svg.graphic(graphic);
+    }
+    svg
+}
+
+fn chevron_down() -> El<Msg> {
+    let mut svg = el("svg")
+        .attr("viewBox", "0 0 12 12")
+        .attr("aria-hidden", "true");
+    if let Some(graphic) = crate::icons::graphic("chevron-down") {
+        svg = svg.graphic(graphic);
+    }
+    svg
+}
+
 const SEARCH_ID: &str = "vault-search";
 const PASSWORD_ID: &str = "master-password";
 
@@ -116,6 +168,10 @@ pub enum Msg {
     Filter(bool),
     ToggleRefresh,
     Sort(usize),
+    ShowFlagged,
+    OpenLogin(usize),
+    ToggleClear,
+    ToggleDiagnostics,
 }
 
 const SORT_MODES: [&str; 4] = ["Name", "Recently used", "Recently changed", "Weakest first"];
@@ -141,6 +197,8 @@ pub struct Preview {
     sort_open: bool,
     flagged: bool,
     refreshing: bool,
+    clear_open: bool,
+    diagnostics_open: bool,
     pub dark: bool,
 }
 
@@ -165,6 +223,8 @@ impl Preview {
             sort_open: false,
             flagged: false,
             refreshing: false,
+            clear_open: false,
+            diagnostics_open: false,
             dark,
         }
     }
@@ -273,6 +333,19 @@ impl Preview {
                             .attr_if("aria-current", "page", self.view == *id)
                             .attr("aria-label", label)
                             .on_click(Msg::Navigate(id))
+                            .child(
+                                el("span")
+                                    .class("nav-icon")
+                                    .attr("aria-hidden", "true")
+                                    .child(icon(
+                                        NAV_ICONS
+                                            .iter()
+                                            .find(|(view, _)| view == id)
+                                            .map_or("fallback", |(_, name)| *name),
+                                        16,
+                                        1.9,
+                                    )),
+                            )
                             .child(el("span").class("nav-text").text(*label))
                     }))
                 }));
@@ -289,6 +362,12 @@ impl Preview {
                             .class("lock-button")
                             .attr("aria-label", "Lock vault")
                             .on_click(Msg::Lock)
+                            .child(
+                                el("span")
+                                    .class("nav-icon")
+                                    .attr("aria-hidden", "true")
+                                    .child(icon("lock", 15, 1.8)),
+                            )
                             .child(el("span").class("nav-text").text("Lock vault")),
                     )
                     .child(
@@ -482,16 +561,19 @@ impl Preview {
             n => format!("{n} items"),
         };
         let findings = LOGINS.iter().filter(|l| l.needs_work).count();
-        let mut search = el("label").class("search-box").child(
-            el("input")
-                .id(SEARCH_ID)
-                .attr("value", &self.query)
-                .attr("placeholder", "Search every item…")
-                .attr("aria-label", "Search every saved item")
-                .attr("maxlength", "200")
-                .on_key(on_escape(Msg::ClearSearch))
-                .on_input(Msg::Search),
-        );
+        let mut search = el("label")
+            .class("search-box")
+            .child(icon("search", 15, 1.8))
+            .child(
+                el("input")
+                    .id(SEARCH_ID)
+                    .attr("value", &self.query)
+                    .attr("placeholder", "Search every item…")
+                    .attr("aria-label", "Search every saved item")
+                    .attr("maxlength", "200")
+                    .on_key(on_escape(Msg::ClearSearch))
+                    .on_input(Msg::Search),
+            );
         search = if self.query.is_empty() {
             search.child(el("kbd").attr("aria-hidden", "true").text("/"))
         } else {
@@ -586,7 +668,8 @@ impl Preview {
                     if self.sort_open { "true" } else { "false" },
                 )
                 .on_click(Msg::ToggleSort)
-                .child(el("span").text(SORT_MODES[self.sort])),
+                .child(el("span").text(SORT_MODES[self.sort]))
+                .child(chevron_down()),
         );
         if self.sort_open {
             control = control.child(
@@ -617,7 +700,287 @@ impl Preview {
             el("div")
                 .class("select-entry state-panel")
                 .child(el("h2").text(label))
-                .child(el("p").text("This preview only builds the Vault screen.")),
+                .child(
+                    el("p").text("This preview builds the Vault, Security and Settings screens."),
+                ),
+        )
+    }
+
+    fn checkup_login(&self, entry: &CheckupLogin) -> El<Msg> {
+        let login = entry.login.map(|i| &LOGINS[i]);
+        let mut button = el("button")
+            .attr("type", "button")
+            .class("checkup-login")
+            .attr_if("disabled", "", login.is_none());
+        if let Some(i) = entry.login {
+            button = button.on_click(Msg::OpenLogin(i));
+        }
+        el("li").key(login.map_or("deleted", |l| l.title)).child(
+            button
+                .child(
+                    el("span").class("entry-avatar checkup-login-avatar").child(
+                        el("span")
+                            .class("website-icon-content")
+                            .text(login.map_or("?", |l| l.initials)),
+                    ),
+                )
+                .child(
+                    el("span")
+                        .class("checkup-login-text")
+                        .child(el("strong").text(login.map_or("Deleted login", |l| l.title)))
+                        .child(
+                            el("small").text(
+                                login
+                                    .map(|l| l.site)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("No website saved"),
+                            ),
+                        ),
+                )
+                .child(icon("chevron-right", 15, 1.8)),
+        )
+    }
+
+    fn clear_row(icon_name: &str, title: &str, text: &str) -> El<Msg> {
+        el("li")
+            .key(title)
+            .class("finding-row clear")
+            .child(
+                el("span")
+                    .class("finding-icon")
+                    .child(icon(icon_name, 15, 1.8)),
+            )
+            .child(
+                el("div")
+                    .child(el("h3").text(title))
+                    .child(el("p").text(text)),
+            )
+    }
+
+    fn checkup(&self) -> El<Msg> {
+        let weak = LOGINS.iter().filter(|l| l.needs_work).count();
+        let good = LOGINS.len() - weak;
+        let mut clear = el("details")
+            .class("clear-findings")
+            .attr_if("open", "", self.clear_open)
+            .child(
+                el("summary")
+                    .on_click(Msg::ToggleClear)
+                    .child(icon("chevron-right", 15, 1.8))
+                    .child(el("span").text("No issues"))
+                    .child(
+                        el("span")
+                            .class("clear-findings-count")
+                            .text("3 categories clear"),
+                    ),
+            );
+        if self.clear_open {
+            clear = clear.child(
+                el("ul")
+                    .class("clear-list")
+                    .child(Self::clear_row(
+                        "copy",
+                        "Reused passwords",
+                        "No reused passwords found",
+                    ))
+                    .child(Self::clear_row(
+                        "alert",
+                        "Common passwords",
+                        "No common passwords found",
+                    ))
+                    .child(Self::clear_row(
+                        "globe",
+                        "Missing websites",
+                        "Every login has a website",
+                    )),
+            );
+        }
+        let findings = el("section")
+            .class("findings-list")
+            .attr("aria-label", "Security findings")
+            .child(
+                el("button")
+                    .key("weak")
+                    .class("finding-row")
+                    .on_click(Msg::ShowFlagged)
+                    .child(el("span").class("finding-icon").child(icon("key", 15, 1.8)))
+                    .child(
+                        el("div")
+                            .child(el("h3").text("Weak passwords"))
+                            .child(el("p").text("Short or low-variety passwords to replace")),
+                    )
+                    .child(el("strong").text(weak.to_string()))
+                    .child(icon("chevron-right", 18, 1.8)),
+            )
+            .child(
+                el("div")
+                    .key("two-factor")
+                    .class("finding-row")
+                    .child(
+                        el("span")
+                            .class("finding-icon")
+                            .child(icon("shield", 15, 1.8)),
+                    )
+                    .child(
+                        el("div")
+                            .child(el("h3").text("Sites that offer 2FA"))
+                            .child(el("p").text("These sites support 2FA or passkeys.")),
+                    )
+                    .child(el("strong").text(TWO_FACTOR_LOGINS.len().to_string()))
+                    .child(
+                        el("span")
+                            .class("finding-chevron-space")
+                            .attr("aria-hidden", "true"),
+                    ),
+            )
+            .child(
+                el("ul")
+                    .key("two-factor-logins")
+                    .class("checkup-logins finding-logins")
+                    .attr("aria-label", "Sites that offer 2FA")
+                    .children(
+                        TWO_FACTOR_LOGINS
+                            .iter()
+                            .map(|i| self.checkup_login(&CheckupLogin { login: Some(*i) })),
+                    ),
+            )
+            .child(clear.key("clear"));
+        let breach = el("section")
+            .class("breach-check")
+            .attr("aria-label", "Breach check")
+            .child(
+                el("div")
+                    .class("breach-check-head")
+                    .child(el("span").class("breach-check-icon found").child(icon(
+                        "shield-alert",
+                        17,
+                        1.8,
+                    )))
+                    .child(
+                        el("div").child(el("h3").text("Breach check")).child(
+                            el("p")
+                                .class("breach-check-found")
+                                .text("2 passwords appear in known breaches. Replace these first:"),
+                        ),
+                    ),
+            )
+            .child(
+                el("ul")
+                    .class("checkup-logins breach-check-list")
+                    .attr("aria-label", "Logins with breached passwords")
+                    .children(BREACHED.iter().map(|b| self.checkup_login(b))),
+            )
+            .child(
+                el("button")
+                    .attr("type", "button")
+                    .class("secondary-button")
+                    .text("Check again"),
+            );
+        el("section").class("workspace").child(
+            el("section")
+                .class("checkup-view")
+                .child(
+                    el("header")
+                        .class("view-header")
+                        .child(el("div").child(el("h2").text("Review your vault")))
+                        .child(
+                            el("div")
+                                .class("view-header-aside")
+                                .child(el("strong").text(format!("{good} of {}", LOGINS.len())))
+                                .child(el("span").text("logins in good shape")),
+                        ),
+                )
+                .child(findings)
+                .child(breach),
+        )
+    }
+
+    fn settings(&self) -> El<Msg> {
+        let mut detail = el("details")
+            .class("diagnostics-detail")
+            .attr_if("open", "", self.diagnostics_open)
+            .child(
+                el("summary")
+                    .on_click(Msg::ToggleDiagnostics)
+                    .child(icon("chevron-right", 14, 1.8))
+                    .text("Recent activity"),
+            );
+        if self.diagnostics_open {
+            let breakdown = |title: &str, rows: &[(&str, &str)]| {
+                el("div")
+                    .class("diagnostics-breakdown")
+                    .child(el("strong").text(title))
+                    .child(el("ul").children(rows.iter().map(|(name, count)| {
+                        el("li")
+                            .key(*name)
+                            .child(el("span").text(*name))
+                            .child(el("small").text(*count))
+                    })))
+            };
+            detail = detail.child(
+                el("div")
+                    .class("diagnostics-columns")
+                    .child(breakdown(
+                        "By area",
+                        &[("unlock", "4 events"), ("sync", "3 events · 1 flagged")],
+                    ))
+                    .child(breakdown(
+                        "Codes",
+                        &[("vault.opened", "4 times"), ("sync.retry", "1 time")],
+                    )),
+            );
+        }
+        el("section").class("workspace").child(
+            el("section")
+                .class("settings-view")
+                .child(
+                    el("header")
+                        .class("view-header")
+                        .child(el("div").child(el("h2").text("Settings"))),
+                )
+                .child(
+                    el("div").class("settings-groups").child(
+                        el("section")
+                            .class("settings-group")
+                            .attr("aria-labelledby", "settings-group-data-diagnostics")
+                            .child(
+                                el("h3")
+                                    .id("settings-group-data-diagnostics")
+                                    .text("Diagnostics"),
+                            )
+                            .child(
+                                el("div").class("settings-list").child(
+                                    el("article")
+                                        .class("settings-row-expandable")
+                                        .child(
+                                            el("div")
+                                                .class("setting-copy")
+                                                .child(el("strong").text("Local diagnostics"))
+                                                .child(el("p").text(
+                                                    "7 events stored, 1 flagged. Events record categories and timing only.",
+                                                )),
+                                        )
+                                        .child(
+                                            el("div")
+                                                .class("diagnostic-actions")
+                                                .child(
+                                                    el("button")
+                                                        .attr("type", "button")
+                                                        .class("secondary-button settings-manage")
+                                                        .text("Export"),
+                                                )
+                                                .child(
+                                                    el("button")
+                                                        .attr("type", "button")
+                                                        .class("text-button")
+                                                        .text("Clear"),
+                                                ),
+                                        )
+                                        .child(detail),
+                                ),
+                            ),
+                    ),
+                ),
         )
     }
 }
@@ -649,10 +1012,11 @@ impl Program for Preview {
         let screen = if !self.unlocked {
             self.unlock_screen()
         } else {
-            let body = if self.view == "vault" {
-                self.vault()
-            } else {
-                self.other_view()
+            let body = match self.view {
+                "vault" => self.vault(),
+                "security" => self.checkup(),
+                "settings" => self.settings(),
+                _ => self.other_view(),
             };
             el("main")
                 .class("app-shell")
@@ -707,6 +1071,16 @@ impl Program for Preview {
                 self.sort = i.min(SORT_MODES.len() - 1);
                 self.sort_open = false;
             }
+            Msg::ShowFlagged => {
+                self.flagged = true;
+                self.view = "vault";
+            }
+            Msg::OpenLogin(i) => {
+                self.selected = Some(i.min(LOGINS.len() - 1));
+                self.view = "vault";
+            }
+            Msg::ToggleClear => self.clear_open = !self.clear_open,
+            Msg::ToggleDiagnostics => self.diagnostics_open = !self.diagnostics_open,
             Msg::CopyUsername(i) => cx.copy_text(LOGINS[i.min(LOGINS.len() - 1)].username),
             Msg::CopyPassword(i) => cx.copy_secret(
                 &demo_password(&LOGINS[i.min(LOGINS.len() - 1)]),
@@ -765,6 +1139,8 @@ pub fn load(checkout: &Path, fonts: &Path) -> Result<Loaded, String> {
         css.push_str(&text);
         css.push('\n');
     }
+    css.push_str(crate::icons::SCOPED_RULE);
+    css.push('\n');
     let sheet = Stylesheet::parse(&css);
     let faces: Vec<FontFace> = sheet
         .font_faces

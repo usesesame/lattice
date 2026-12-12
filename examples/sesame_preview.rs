@@ -1,3 +1,5 @@
+#[path = "shared/icons.rs"]
+mod icons;
 #[path = "shared/sesame.rs"]
 mod sesame;
 

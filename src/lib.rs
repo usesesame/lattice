@@ -225,6 +225,7 @@ fn finish(
         scroll::apply(&mut layout, &styles, offsets);
         relevance_pending = pass == visibility::MAX_PASSES;
     }
+    let relevance_pending = visibility.settle(relevance_pending);
     let fields = field_paints(doc, &layout, live);
     let (display_list, scrolls) = paint::paint_with_fields(&styles, &layout, measure, &fields);
     for (node, scroll) in scrolls {

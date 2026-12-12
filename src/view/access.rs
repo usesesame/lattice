@@ -982,7 +982,7 @@ impl<M: TextMeasure> View<M> {
             .as_ref()
             .and_then(|f| f.styles.style(styled))
             .is_some_and(|s| s.visible);
-        (self.rendered(node) && visible).then_some(node)
+        (self.reachable(node) && visible).then_some(node)
     }
 
     pub(super) fn access_action(&mut self, req: &AccessRequest, actions: &mut Vec<Action>) -> bool {
@@ -1011,10 +1011,10 @@ impl<M: TextMeasure> View<M> {
                 if self.focus(Some(node), true) {
                     actions.push(Action::FocusChanged(self.focused()));
                 }
-                self.scroll_into_view(node);
+                self.bring_into_view(node);
                 true
             }
-            AccessAction::ScrollIntoView => self.scroll_into_view(node),
+            AccessAction::ScrollIntoView => self.bring_into_view(node),
             AccessAction::SetValue(value) => {
                 if value.len() > MAX_ACCESS_VALUE {
                     return false;

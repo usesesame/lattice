@@ -1760,7 +1760,15 @@ mod tests {
 
     #[test]
     fn fonts_load_only_from_inside_the_design_folder() {
-        let base = std::env::temp_dir().join(format!("lattice-fetch-{}", std::process::id()));
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch =
+            Scratch(std::env::temp_dir().join(format!("lattice-fetch-{}", std::process::id())));
+        let base = &scratch.0;
         let design = base.join("design");
         std::fs::create_dir_all(design.join("fonts")).unwrap();
         std::fs::write(design.join("fonts/inside.woff2"), b"inside").unwrap();
@@ -1774,6 +1782,5 @@ mod tests {
         assert_eq!(fetch_font(&design, "./fonts/link.woff2"), None);
         assert_eq!(fetch_font(&design, "../outside.woff2"), None);
         assert_eq!(fetch_font(&design, "/etc/hostname"), None);
-        std::fs::remove_dir_all(&base).unwrap();
     }
 }

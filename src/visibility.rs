@@ -6,11 +6,13 @@ use std::collections::{HashMap, HashSet};
 use taffy::Size;
 
 pub const MAX_PASSES: usize = 4;
+pub const MAX_PENDING_FRAMES: usize = 16;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Visibility {
     relevant: HashSet<NodeRef>,
     remembered: HashMap<NodeRef, (f32, f32)>,
+    pending_frames: usize,
 }
 
 fn intrinsic(style: &ComputedStyle, remembered: Option<(f32, f32)>) -> Size<f32> {
@@ -47,6 +49,15 @@ fn clipped(a: Rect, clip: Rect, axes: (bool, bool)) -> Rect {
 }
 
 impl Visibility {
+    pub fn settle(&mut self, unsettled: bool) -> bool {
+        self.pending_frames = if unsettled {
+            self.pending_frames.saturating_add(1)
+        } else {
+            0
+        };
+        unsettled && self.pending_frames < MAX_PENDING_FRAMES
+    }
+
     pub fn is_empty(&self) -> bool {
         self.relevant.is_empty() && self.remembered.is_empty()
     }

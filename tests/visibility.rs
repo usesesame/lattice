@@ -1,8 +1,9 @@
 use latticeui::css::sheet::{MediaEnv, Stylesheet};
 use latticeui::dom::{Document, Element, NodeId};
 use latticeui::layout::FixedAdvance;
-use latticeui::platform::{Event, Key, KeyEvent, Modifiers};
+use latticeui::platform::{AccessAction, AccessRequest, Event, Key, KeyEvent, Modifiers};
 use latticeui::style::cascade::Stylist;
+use latticeui::view::Action;
 use latticeui::view::View;
 
 const CSS: &str = "
@@ -297,4 +298,81 @@ fn rows_keep_turning_relevant_until_the_screen_is_filled() {
     let list = f.layout.get(p.list).expect("list").border_box;
     let last = f.layout.get(p.rows[6]).expect("row").border_box;
     assert!(last.y < list.y + list.height && last.y + last.height > list.y + list.height);
+}
+
+fn access(v: &mut View<FixedAdvance>, label: &str, action: AccessAction) -> Vec<Action> {
+    let update = v.accessibility("List", true);
+    let target = update
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some(label))
+        .map(|(id, _)| id.0)
+        .expect("button in the tree");
+    let mut actions = Vec::new();
+    v.handle(
+        &Event::Access(AccessRequest { target, action }),
+        &mut actions,
+    );
+    v.update().expect("layout");
+    actions
+}
+
+fn shown_in_list(v: &View<FixedAdvance>, list: NodeId, node: NodeId) -> bool {
+    let f = v.frame().expect("frame");
+    let (Some(b), Some(l)) = (f.layout.get(node), f.layout.get(list)) else {
+        return false;
+    };
+    let (b, l) = (b.border_box, l.border_box);
+    b.y >= l.y - 0.01 && b.y + b.height <= l.y + l.height + 0.01
+}
+
+#[test]
+fn screen_reader_actions_reach_buttons_in_skipped_rows() {
+    let (mut v, list, buttons) = skipped_buttons();
+    let actions = access(&mut v, "Entry 19", AccessAction::Focus);
+    assert_eq!(v.focused(), Some(buttons[19]));
+    assert!(actions.contains(&Action::FocusChanged(Some(buttons[19]))));
+    assert!(shown_in_list(&v, list, buttons[19]));
+
+    let (mut v, _, buttons) = skipped_buttons();
+    let actions = access(&mut v, "Entry 18", AccessAction::Click);
+    assert!(actions.contains(&Action::Click(buttons[18])));
+    assert_eq!(v.focused(), Some(buttons[18]));
+
+    let (mut v, list, buttons) = skipped_buttons();
+    assert!(access(&mut v, "Entry 17", AccessAction::ScrollIntoView).is_empty());
+    assert_eq!(v.focused(), None);
+    assert!(shown_in_list(&v, list, buttons[17]));
+    let offset = v.scroll_offset(list).1;
+    assert_eq!(offset, offset.round());
+}
+
+#[test]
+fn relevance_that_never_settles_stops_asking_for_frames() {
+    let css = "
+* { scrollbar-width: none }
+.box { position: relative; height: 1000px }
+.x { position: absolute; bottom: 0; left: 0; width: 100px; content-visibility: auto; contain-intrinsic-size: 100px 900px }
+.in { height: 10px }
+";
+    let mut doc = Document::new();
+    let b = doc.append(doc.root(), Element::new("div").class("box"));
+    let x = doc.append(b, Element::new("div").class("x"));
+    doc.append(x, Element::new("div").class("in"));
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 400.0,
+        height: 600.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(css));
+    let mut v = View::new(doc, stylist, FixedAdvance);
+    v.update().expect("layout");
+    let mut frames = 0;
+    while let Some(at) = v.wake() {
+        frames += 1;
+        assert!(frames < 40, "relevance keeps asking for frames");
+        v.tick(at);
+        v.update().expect("layout");
+    }
+    assert!(frames > 0, "the case never oscillated");
 }

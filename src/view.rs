@@ -670,6 +670,28 @@ impl<M: TextMeasure> View<M> {
         false
     }
 
+    pub(crate) fn bring_into_view(&mut self, node: NodeId) -> bool {
+        if !self.rendered(node) {
+            self.relayout();
+        }
+        if self.rendered(node) {
+            return self.scroll_into_view(node);
+        }
+        let Some((owner, _)) = self.placed_box(node) else {
+            return false;
+        };
+        let moved = self.scroll_into_view(owner);
+        self.relayout();
+        let again = self.rendered(node) && self.scroll_into_view(node);
+        moved || again
+    }
+
+    fn relayout(&mut self) {
+        if let Err(e) = self.update() {
+            eprintln!("lattice: layout failed: {}", e.0);
+        }
+    }
+
     pub fn scroll_into_view(&mut self, node: NodeId) -> bool {
         let Some((mut rect, margin)) = self.frame.as_ref().and_then(|f| {
             let b = f.layout.get(node)?.border_box;
@@ -728,8 +750,8 @@ impl<M: TextMeasure> View<M> {
                 (sc.port.y + top, (sc.port.height - top - bottom).max(0.0)),
                 f32::INFINITY,
             );
-            let dx = (now.0 + dx).round() - now.0;
-            let dy = (now.1 + dy).round() - now.1;
+            let snap = |at: f32, d: f32| if d == 0.0 { 0.0 } else { (at + d).round() - at };
+            let (dx, dy) = (snap(now.0, dx), snap(now.1, dy));
             let before = self.scroll_offset(n);
             if self.scroll_by(n, dx, dy) {
                 moved = true;
@@ -1332,12 +1354,7 @@ impl<M: TextMeasure> View<M> {
                     && self.move_focus(key.modifiers.shift);
                 if moved {
                     if let Some(f) = self.focused() {
-                        if !self.rendered(f)
-                            && let Err(e) = self.update()
-                        {
-                            eprintln!("lattice: layout failed: {}", e.0);
-                        }
-                        self.scroll_into_view(f);
+                        self.bring_into_view(f);
                         if let Some(field) = self.field_at(f) {
                             let end = field.value().len();
                             field.select(0, end);

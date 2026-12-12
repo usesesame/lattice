@@ -25,3 +25,7 @@ zbus = { version = "=5.19.0", default-features = false, features = ["async-io", 
 
 [dev-dependencies]
 accesskit_consumer = "=0.39.3"
+
+[[example]]
+name = "sesame_preview"
+test = true

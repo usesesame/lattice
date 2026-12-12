@@ -687,9 +687,6 @@ impl<'a> Painter<'a> {
             return;
         };
         let alpha = sc.bar_alpha;
-        if alpha <= 0.0 {
-            return;
-        }
         let fade = |c: Rgba| c.with_alpha(c.a * alpha);
         let (thumb, track) = match s.scrollbar_color {
             Some((thumb, track)) => (thumb.unwrap_or(s.color), track.unwrap_or(s.color)),

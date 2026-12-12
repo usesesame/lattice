@@ -178,23 +178,20 @@ fn tab(v: &mut View<FixedAdvance>, shift: bool) {
     v.update().expect("layout");
 }
 
-#[test]
-fn tab_reaches_buttons_in_skipped_rows_and_scrolls_them_into_view() {
+fn skipped_buttons() -> (View<FixedAdvance>, NodeId, Vec<NodeId>) {
     let css = format!(
         "{CSS} .in {{ height: 36px; display: block }} .none {{ display: none }} .ghost {{ content-visibility: hidden }}"
     );
     let mut doc = Document::new();
     let list = doc.append(doc.root(), Element::new("div").class("list"));
-    let mut rows = Vec::new();
     let mut buttons = Vec::new();
     for i in 0..20 {
         let r = doc.append(list, Element::new("div").class("row"));
         buttons.push(doc.append(r, Element::new("button").class("in")));
-        if i == 12 {
+        if i == 19 {
             let gone = doc.append(r, Element::new("div").class("none"));
             doc.append(gone, Element::new("button").class("in"));
         }
-        rows.push(r);
     }
     let ghost = doc.append(doc.root(), Element::new("div").class("ghost"));
     doc.append(ghost, Element::new("button").class("in"));
@@ -207,6 +204,16 @@ fn tab_reaches_buttons_in_skipped_rows_and_scrolls_them_into_view() {
     let mut v = View::new(doc, stylist, FixedAdvance);
     v.update().expect("layout");
     assert!(v.frame().expect("frame").layout.get(buttons[19]).is_none());
+    (v, list, buttons)
+}
+
+#[test]
+fn tab_reaches_buttons_in_skipped_rows_and_scrolls_them_into_view() {
+    let (mut v, _, buttons) = skipped_buttons();
+    tab(&mut v, true);
+    assert_eq!(v.focused(), Some(buttons[19]));
+
+    let (mut v, list, buttons) = skipped_buttons();
     let mut seen = Vec::new();
     for _ in 0..21 {
         tab(&mut v, false);

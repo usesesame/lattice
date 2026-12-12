@@ -154,6 +154,12 @@ pub struct ComputedStyle {
     pub scrollbar_gutter: bool,
     pub scrollbar_color: Option<(Option<Rgba>, Option<Rgba>)>,
     pub caret_color: Option<Rgba>,
+    pub fill: crate::svg::Paint,
+    pub stroke: crate::svg::Paint,
+    pub stroke_width: f32,
+    pub stroke_linecap: crate::svg::LineCap,
+    pub stroke_linejoin: crate::svg::LineJoin,
+    pub shape_rendering: crate::svg::ShapeRendering,
     pub motion: crate::motion::spec::MotionStyle,
     pub own: u16,
     pub important: u16,
@@ -207,6 +213,12 @@ impl Default for ComputedStyle {
             scrollbar_gutter: false,
             scrollbar_color: None,
             caret_color: None,
+            fill: crate::svg::Paint::Color(Rgba::BLACK),
+            stroke: crate::svg::Paint::None,
+            stroke_width: 1.0,
+            stroke_linecap: crate::svg::LineCap::Butt,
+            stroke_linejoin: crate::svg::LineJoin::Miter,
+            shape_rendering: crate::svg::ShapeRendering::Auto,
             motion: crate::motion::spec::MotionStyle::default(),
             own: 0,
             important: 0,
@@ -285,6 +297,12 @@ pub enum ScrollbarWidth {
 pub const INHERITED: &[&str] = &[
     "scrollbar-color",
     "caret-color",
+    "fill",
+    "stroke",
+    "stroke-width",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "shape-rendering",
     "color",
     "font-family",
     "font-size",
@@ -442,6 +460,12 @@ pub fn transfer_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyl
         "scrollbar-gutter" => (scrollbar_gutter),
         "scrollbar-color" => (scrollbar_color),
         "caret-color" => (caret_color),
+        "fill" => (fill),
+        "stroke" => (stroke),
+        "stroke-width" => (stroke_width),
+        "stroke-linecap" => (stroke_linecap),
+        "stroke-linejoin" => (stroke_linejoin),
+        "shape-rendering" => (shape_rendering),
     }) {
         return true;
     }
@@ -827,6 +851,16 @@ fn color_or_current(toks: &[Tok]) -> Option<Option<Rgba>> {
     color_token(t, Rgba::BLACK).map(Some)
 }
 
+fn svg_paint(toks: &[Tok]) -> Option<crate::svg::Paint> {
+    if ident(toks).as_deref() == Some("none") {
+        return Some(crate::svg::Paint::None);
+    }
+    Some(match color_or_current(toks)? {
+        None => crate::svg::Paint::CurrentColor,
+        Some(c) => crate::svg::Paint::Color(c),
+    })
+}
+
 fn corner(toks: &[Tok]) -> Option<Corner> {
     match words(toks).as_slice() {
         [Tok::Percent(p)] if *p >= 0.0 => Some(Corner {
@@ -1202,6 +1236,39 @@ pub fn set_longhand(name: &str, toks: &[Tok], s: &mut ComputedStyle, ctx: &LenCt
             _ => color_or_current(toks),
         }
         .map(|v| s.caret_color = v)),
+        "fill" => set(svg_paint(toks).map(|v| s.fill = v)),
+        "stroke" => set(svg_paint(toks).map(|v| s.stroke = v)),
+        "stroke-width" => set(single(toks)
+            .and_then(|t| match t {
+                Tok::Number(v) => Some(*v as f32),
+                t => length_px(t),
+            })
+            .filter(|v| v.is_finite())
+            .and_then(nonneg)
+            .map(|v| s.stroke_width = v)),
+        "stroke-linecap" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "butt" => Some(crate::svg::LineCap::Butt),
+                "round" => Some(crate::svg::LineCap::Round),
+                "square" => Some(crate::svg::LineCap::Square),
+                _ => None,
+            })
+            .map(|v| s.stroke_linecap = v)),
+        "stroke-linejoin" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "miter" => Some(crate::svg::LineJoin::Miter),
+                "round" => Some(crate::svg::LineJoin::Round),
+                "bevel" => Some(crate::svg::LineJoin::Bevel),
+                _ => None,
+            })
+            .map(|v| s.stroke_linejoin = v)),
+        "shape-rendering" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "auto" => Some(crate::svg::ShapeRendering::Auto),
+                "geometricprecision" => Some(crate::svg::ShapeRendering::GeometricPrecision),
+                _ => None,
+            })
+            .map(|v| s.shape_rendering = v)),
         _ if crate::motion::spec::is_longhand(name) => {
             crate::motion::spec::set(&mut s.motion, name, toks)
         }

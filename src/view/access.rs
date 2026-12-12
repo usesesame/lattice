@@ -119,6 +119,7 @@ fn presents_children(role: Role) -> bool {
             | Role::RadioButton
             | Role::Switch
             | Role::Image
+            | Role::DisclosureTriangle
             | Role::Slider
             | Role::ProgressIndicator
             | Role::Splitter
@@ -141,6 +142,7 @@ fn named_by_content(role: Role) -> bool {
     matches!(
         role,
         Role::Button
+            | Role::DisclosureTriangle
             | Role::Link
             | Role::Heading
             | Role::Label
@@ -356,6 +358,12 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
             "blockquote" => Role::Blockquote,
             "figure" => Role::Figure,
             "hr" => Role::Splitter,
+            "svg"
+                if attr(el, "aria-label").is_some() || el.get_attr("aria-labelledby").is_some() =>
+            {
+                Role::Image
+            }
+            "summary" if self.view.disclosure(n) => Role::DisclosureTriangle,
             "img" => match el.get_attr("alt") {
                 Some(alt) if alt.trim().is_empty() => return None,
                 _ => Role::Image,
@@ -431,6 +439,7 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
                 out.push(' ');
                 out.push_str(el.get_attr("alt").unwrap_or(""));
                 out.push(' ');
+            } else if el.tag == "svg" {
             } else if self.inline(c) {
                 self.content(c, skip, no_controls, depth + 1, out);
             } else {
@@ -470,6 +479,9 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
         }
         if el.tag == "img" {
             return collapse(el.get_attr("alt").unwrap_or(""));
+        }
+        if el.tag == "svg" {
+            return String::new();
         }
         let mut out = String::new();
         self.content(n, None, false, 0, &mut out);
@@ -665,6 +677,13 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
         }
         if let Some(e) = flag(el, "aria-expanded") {
             node.set_expanded(e);
+        } else if role == Role::DisclosureTriangle {
+            let open = view
+                .doc
+                .parent(n)
+                .and_then(|p| view.doc.element(p))
+                .is_some_and(|d| d.get_attr("open").is_some());
+            node.set_expanded(open);
         }
         if let Some(s) = flag(el, "aria-selected") {
             node.set_selected(s);
@@ -845,6 +864,9 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
                 (None, false) => None,
             };
             let Some(role) = role else {
+                if el.tag == "svg" {
+                    continue;
+                }
                 for c in doc.children(n).iter().rev() {
                     stack.push((*c, parent, fold));
                 }

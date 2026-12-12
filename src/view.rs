@@ -339,7 +339,20 @@ impl<M: TextMeasure> View<M> {
                 .fold(0.0f32, f32::max);
             let grow = s.outline_width.max(0.0) + s.outline_offset.abs() + shadow;
             let grow = if grow.is_finite() { grow } else { f32::MAX };
-            let r = b.border_box;
+            let visible = s.layout.overflow.x == taffy::Overflow::Visible
+                && s.layout.overflow.y == taffy::Overflow::Visible;
+            let ink = frame
+                .layout
+                .graphics
+                .get(d)
+                .and_then(|g| g.as_ref())
+                .filter(|_| visible)
+                .and_then(|g| crate::svg::resolve(g, s, b.content_box()))
+                .and_then(|drawing| crate::svg::local_ink(&drawing));
+            let r = match ink {
+                Some(ink) => crate::damage::union(b.border_box, ink),
+                None => b.border_box,
+            };
             let r = Rect {
                 x: r.x - grow,
                 y: r.y - grow,
@@ -951,8 +964,22 @@ impl<M: TextMeasure> View<M> {
         match el.tag.as_str() {
             "button" | "input" | "select" | "textarea" => true,
             "a" => el.get_attr("href").is_some(),
+            "summary" => self.disclosure(node),
             _ => false,
         }
+    }
+
+    pub(crate) fn disclosure(&self, node: NodeId) -> bool {
+        let Some(parent) = self.doc.parent(node) else {
+            return false;
+        };
+        self.doc.element(parent).is_some_and(|e| e.tag == "details")
+            && self
+                .doc
+                .children(parent)
+                .iter()
+                .find(|c| self.doc.element(**c).is_some_and(|e| e.tag == "summary"))
+                == Some(&node)
     }
 
     fn takes_typing(&self, node: NodeId) -> bool {

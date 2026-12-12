@@ -530,6 +530,7 @@ impl Canvas {
                 });
             }
             Item::Text { .. } => self.skipped_text += 1,
+            Item::Graphic(d) => self.draw_graphic(d),
             Item::Glyphs { x, y, color, runs } => {
                 for run in runs {
                     self.draw_run(*x, *y, *color, run);
@@ -623,6 +624,68 @@ impl Canvas {
                     }
                 }
             }
+        }
+    }
+
+    fn graphic_device(&self, d: &crate::svg::Drawing) -> Matrix {
+        let s = self.scale as f64;
+        self.matrix
+            .device(self.scale)
+            .compose(Matrix([s, 0., 0., s, 0., 0.]))
+            .compose(d.map)
+    }
+
+    pub fn graphic_ink(&self, d: &crate::svg::Drawing) -> Option<Rect> {
+        let s = self.scale;
+        if !(s.is_finite() && s > 0.0) {
+            return None;
+        }
+        let device = self.graphic_device(d);
+        let mut ink: Option<(f32, f32, f32, f32)> = None;
+        for (shape, kind, _) in crate::svg::inks(d) {
+            let Some(r) = crate::svg::prepare(shape, kind, device).and_then(|p| p.bounds()) else {
+                continue;
+            };
+            ink = Some(ink.map_or(r, |i| {
+                (i.0.min(r.0), i.1.min(r.1), i.2.max(r.2), i.3.max(r.3))
+            }));
+        }
+        ink.map(|(x0, y0, x1, y1)| Rect {
+            x: x0 / s,
+            y: y0 / s,
+            width: (x1 - x0) / s,
+            height: (y1 - y0) / s,
+        })
+    }
+
+    fn draw_graphic(&mut self, d: &crate::svg::Drawing) {
+        let device = self.graphic_device(d);
+        for (shape, kind, color) in crate::svg::inks(d) {
+            let Some(prepared) = crate::svg::prepare(shape, kind, device) else {
+                continue;
+            };
+            let Some(bounds) = prepared.bounds() else {
+                continue;
+            };
+            let (x0, y0, x1, y1) = self.pixel_range(bounds);
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            let mask = prepared.mask(bounds);
+            let (left, top) = (mask.left as f32, mask.top as f32);
+            self.pixels(bounds, None, |px, py| {
+                let ix = (px - left).floor();
+                let iy = (py - top).floor();
+                if ix < 0.0 || iy < 0.0 {
+                    return None;
+                }
+                let (ix, iy) = (ix as usize, iy as usize);
+                if ix >= mask.width || iy >= mask.height {
+                    return None;
+                }
+                let c = mask.coverage[iy * mask.width + ix];
+                (c > 0).then(|| premul(color, f32::from(c) / 255.0))
+            });
         }
     }
 

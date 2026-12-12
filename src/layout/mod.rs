@@ -122,6 +122,47 @@ pub struct LayoutResult {
     pub(crate) transformed: Vec<bool>,
     pub(crate) world: Vec<crate::transform::Matrix>,
     pub scrollers: Vec<crate::scroll::Scroller>,
+    pub(crate) graphics: Vec<Option<std::sync::Arc<crate::svg::Graphic>>>,
+}
+
+#[derive(Clone)]
+struct IconLeaf {
+    graphic: Option<std::sync::Arc<crate::svg::Graphic>>,
+}
+
+impl IconLeaf {
+    const DEFAULT: Size<f32> = Size {
+        width: 300.0,
+        height: 150.0,
+    };
+
+    fn size(&self, known: Size<Option<f32>>) -> Size<f32> {
+        let ratio = self.graphic.as_ref().map(|g| g.view_box().ratio());
+        match (known.width, known.height, ratio) {
+            (Some(width), Some(height), _) => Size { width, height },
+            (Some(width), None, Some(r)) => Size {
+                width,
+                height: width / r,
+            },
+            (None, Some(height), Some(r)) => Size {
+                width: height * r,
+                height,
+            },
+            (Some(width), None, None) => Size {
+                width,
+                height: Self::DEFAULT.height,
+            },
+            (None, Some(height), None) => Size {
+                width: Self::DEFAULT.width,
+                height,
+            },
+            (None, None, Some(r)) => Size {
+                width: Self::DEFAULT.width,
+                height: Self::DEFAULT.width / r,
+            },
+            (None, None, None) => Self::DEFAULT,
+        }
+    }
 }
 
 pub const MAX_BOX_DEPTH: usize = 128;
@@ -196,6 +237,7 @@ struct Builder<'a> {
     map: Vec<Option<taffy::NodeId>>,
     texts: Vec<Option<String>>,
     fields: Vec<bool>,
+    icons: Vec<Option<IconLeaf>>,
     children: Vec<Vec<NodeId>>,
     dom_of: Vec<NodeId>,
     too_deep: usize,
@@ -295,6 +337,21 @@ impl Builder<'_> {
                         self.add(own, Vec::new(), node, true);
                         continue;
                     }
+                    if let Some(e) = self.doc.element(node).filter(|e| e.tag == "svg") {
+                        let mut own = style
+                            .map(|s| s.layout.clone())
+                            .unwrap_or_else(|| ComputedStyle::default().layout);
+                        own.item_is_replaced = true;
+                        own.overflow = taffy::Point {
+                            x: taffy::Overflow::Visible,
+                            y: taffy::Overflow::Visible,
+                        };
+                        self.icons[node] = Some(IconLeaf {
+                            graphic: e.graphic.clone(),
+                        });
+                        self.add(own, Vec::new(), node, true);
+                        continue;
+                    }
                     let kids = self.box_children(node);
                     stack.push(Step::Leave(node, kids.clone()));
                     stack.extend(kids.into_iter().rev().map(|k| Step::Enter(k, depth + 1)));
@@ -340,6 +397,7 @@ pub fn layout(
         map: vec![None; doc.len()],
         texts: vec![None; doc.len()],
         fields: vec![false; doc.len()],
+        icons: vec![None; doc.len()],
         children: vec![Vec::new(); doc.len()],
         dom_of: Vec::new(),
         too_deep: 0,
@@ -353,13 +411,29 @@ pub fn layout(
         nodes,
         texts,
         fields,
+        icons,
         children,
         dom_of,
         too_deep,
         ..
     } = b;
+    let graphics: Vec<Option<std::sync::Arc<crate::svg::Graphic>>> = icons
+        .iter()
+        .map(|i| i.as_ref().and_then(|i| i.graphic.clone()))
+        .collect();
     let mut tree = nodes.into_tree(
         |node: usize, known: Size<Option<f32>>, available: Size<AvailableSpace>| {
+            if let Some(icon) = icons.get(node).and_then(|i| i.as_ref()) {
+                let own = styles.style(node).map(|s| s.layout.size);
+                return icon.size(Size {
+                    width: known
+                        .width
+                        .or_else(|| own.and_then(|s| s.width.into_option())),
+                    height: known
+                        .height
+                        .or_else(|| own.and_then(|s| s.height.into_option())),
+                });
+            }
             if fields.get(node).copied().unwrap_or(false) {
                 let Some(style) = styles.style(node) else {
                     return Size::ZERO;
@@ -404,6 +478,7 @@ pub fn layout(
                 && (n == doc.root()
                     || item[n]
                     || fields[n]
+                    || icons[n].is_some()
                     || s.layout.position.is_out_of_flow()
                     || s.display != crate::style::computed::BoxDisplay::Inline);
             tree.nodes[i].transformed = transformed[n];
@@ -427,6 +502,7 @@ pub fn layout(
         scrollers: Vec::new(),
         transformed,
         world: vec![crate::transform::Matrix::ID; doc.len()],
+        graphics,
     };
     if too_deep > 0 {
         result.warnings.push(format!(

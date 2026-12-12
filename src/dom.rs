@@ -34,6 +34,7 @@ pub struct Element {
     pub attrs: Vec<(String, String)>,
     pub inline_style: Option<String>,
     pub secret: Option<Secret>,
+    pub graphic: Option<std::sync::Arc<crate::svg::Graphic>>,
 }
 
 impl Element {
@@ -72,6 +73,11 @@ impl Element {
 
     pub fn secret_value(mut self, value: &Secret) -> Self {
         self.secret = Some(value.clone());
+        self
+    }
+
+    pub fn graphic(mut self, graphic: crate::svg::Graphic) -> Self {
+        self.graphic = Some(std::sync::Arc::new(graphic));
         self
     }
 
@@ -442,6 +448,27 @@ impl Document {
             el.secret = value;
             self.revision += 1;
         }
+    }
+
+    pub fn set_graphic(
+        &mut self,
+        id: NodeId,
+        graphic: Option<std::sync::Arc<crate::svg::Graphic>>,
+    ) {
+        let Some(el) = self.live_element_mut(id) else {
+            return;
+        };
+        let same = match (&el.graphic, &graphic) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) || a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        el.graphic = graphic;
+        self.content_version = next_content_version();
+        self.revision += 1;
     }
 
     pub fn set_classes(&mut self, id: NodeId, classes: &[String]) {

@@ -91,6 +91,7 @@ pub enum Item {
         opacity: f32,
     },
     PopLayer,
+    Graphic(Box<crate::svg::Drawing>),
 }
 
 const SELECTION: Rgba = Rgba::new(0.21, 0.52, 0.89, 0.4);
@@ -756,6 +757,39 @@ impl<'a> Painter<'a> {
         }
     }
 
+    fn paint_icon(&mut self, b: &LayoutBox, s: &ComputedStyle) {
+        let Some(graphic) = self.layout.graphics.get(b.node).and_then(|g| g.as_ref()) else {
+            return;
+        };
+        if !s.visible {
+            return;
+        }
+        let content = b.content_box();
+        let Some(drawing) = crate::svg::resolve(graphic, s, content) else {
+            return;
+        };
+        if drawing
+            .paints
+            .iter()
+            .all(|p| p.fill.is_none() && p.stroke.is_none())
+        {
+            return;
+        }
+        let clip =
+            s.layout.overflow.x != Overflow::Visible || s.layout.overflow.y != Overflow::Visible;
+        if clip {
+            self.push_clip(ClipShape {
+                matrix: self.matrix,
+                rect: content,
+                radii: Radii::default(),
+            });
+        }
+        self.out.items.push(Item::Graphic(Box::new(drawing)));
+        if clip {
+            self.pop_clip();
+        }
+    }
+
     fn paint_field(&mut self, b: &LayoutBox, s: &ComputedStyle) {
         let Some(f) = self.fields.get(&b.node) else {
             return;
@@ -958,6 +992,7 @@ impl<'a> Painter<'a> {
 
     fn paint_items(&mut self, b: &LayoutBox, s: &ComputedStyle) {
         self.paint_field(b, s);
+        self.paint_icon(b, s);
         let own = overflow_clip(b, s, self.layout);
         if let Some(c) = own {
             self.push_clip(c);
@@ -1013,6 +1048,7 @@ impl<'a> Painter<'a> {
 
     fn flow_content(&mut self, b: &LayoutBox, s: &ComputedStyle) {
         self.paint_field(b, s);
+        self.paint_icon(b, s);
         let own = overflow_clip(b, s, self.layout);
         if let Some(c) = own {
             self.push_clip(c);

@@ -26,7 +26,47 @@ em, i { font-style: italic }
 button, input, select, textarea { display: inline-block; font: inherit }
 code, pre, kbd, samp { font-family: monospace }
 pre { white-space: pre }
+svg { overflow: hidden }
 ";
+
+const PRESENTATION: &[&str] = &[
+    "fill",
+    "stroke",
+    "stroke-width",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "width",
+    "height",
+];
+
+fn presentation(doc: &Document, node: NodeId) -> Vec<Declaration> {
+    let Some(e) = doc.element(node).filter(|e| e.tag == "svg") else {
+        return Vec::new();
+    };
+    e.attrs
+        .iter()
+        .filter(|(name, _)| PRESENTATION.contains(&name.as_str()))
+        .filter_map(|(name, value)| {
+            let toks = crate::css::token::parse_str(value);
+            let plain = toks.iter().all(|t| match t {
+                Tok::Func(f, _) => matches!(f.as_str(), "rgb" | "rgba" | "hsl" | "hsla"),
+                Tok::Delim(c) => !matches!(c, ';' | '!'),
+                _ => true,
+            });
+            let value = match words(&toks).as_slice() {
+                [Tok::Number(v)] if matches!(name.as_str(), "width" | "height") => {
+                    vec![Tok::Dim(*v as f32, "px".into())]
+                }
+                _ => toks.clone(),
+            };
+            (plain && !value.is_empty()).then(|| Declaration {
+                name: name.clone(),
+                value,
+                important: false,
+            })
+        })
+        .collect()
+}
 
 #[derive(Clone, Debug)]
 pub struct Styled {
@@ -399,7 +439,9 @@ impl Stylist {
                 continue;
             }
             let matched = self.matched_rules(doc, node, &active);
-            let has_inline = doc.element(node).is_some_and(|e| e.inline_style.is_some());
+            let has_inline = doc
+                .element(node)
+                .is_some_and(|e| e.inline_style.is_some() || e.tag == "svg");
             let key = (!has_inline && node != doc.root()).then(|| {
                 (
                     Rc::as_ptr(&parent_style) as usize,
@@ -474,6 +516,16 @@ impl Stylist {
                     decl,
                 });
             }
+        }
+        let presented = presentation(doc, node);
+        for (di, decl) in presented.iter().enumerate() {
+            candidates.push(Candidate {
+                important: false,
+                inline: false,
+                specificity: Specificity::default(),
+                order: (0, usize::MAX, di),
+                decl,
+            });
         }
         let mut inline_warnings = Vec::new();
         let inline_decls = doc

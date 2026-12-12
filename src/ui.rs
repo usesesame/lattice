@@ -101,6 +101,11 @@ impl<Msg: 'static> El<Msg> {
         self
     }
 
+    pub fn graphic(mut self, graphic: std::sync::Arc<crate::svg::Graphic>) -> Self {
+        self.element.graphic = Some(graphic);
+        self
+    }
+
     pub fn child(mut self, child: impl Into<Child<Msg>>) -> Self {
         self.children.push(child.into());
         self
@@ -385,6 +390,7 @@ impl<Msg: 'static> Tree<Msg> {
         doc.set_classes(node, &element.classes);
         doc.set_attrs(node, &element.attrs);
         doc.set_secret(node, element.secret);
+        doc.set_graphic(node, element.graphic);
         doc.set_inline_style(node, element.inline_style.as_deref());
         if on_click.is_some() || on_key.is_some() || on_input.is_some() || on_secret_input.is_some()
         {

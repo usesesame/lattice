@@ -155,6 +155,23 @@ fn hash_item(item: &Item) -> u64 {
         }
         Item::PushLayer { opacity } => f(&mut h, *opacity),
         Item::SetTransform(m) => m.0.map(f64::to_bits).hash(&mut h),
+        Item::Graphic(d) => {
+            d.graphic.fingerprint().hash(&mut h);
+            d.map.0.map(f64::to_bits).hash(&mut h);
+            for p in &d.paints {
+                p.fill.is_some().hash(&mut h);
+                if let Some(c) = &p.fill {
+                    color(&mut h, c);
+                }
+                p.stroke.is_some().hash(&mut h);
+                if let Some(s) = &p.stroke {
+                    color(&mut h, &s.color);
+                    f(&mut h, s.width);
+                    s.cap.hash(&mut h);
+                    s.join.hash(&mut h);
+                }
+            }
+        }
         Item::PopClip | Item::PopLayer => {}
     }
     h.finish()
@@ -195,6 +212,7 @@ fn reach(item: &Item, canvas: &mut Canvas) -> Option<Rect> {
             .iter()
             .filter_map(|run| canvas.glyph_ink(*x, *y, run))
             .reduce(union),
+        Item::Graphic(d) => canvas.graphic_ink(d),
 
         Item::PopClip | Item::PushLayer { .. } | Item::PopLayer => None,
     }

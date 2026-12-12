@@ -1008,6 +1008,40 @@ impl<M: TextMeasure> View<M> {
             .is_some_and(|f| f.layout.get(node).is_some())
     }
 
+    fn reachable(&self, node: NodeId) -> bool {
+        self.rendered(node) || self.skipped_until_relevant(node)
+    }
+
+    fn skipped_until_relevant(&self, node: NodeId) -> bool {
+        use crate::style::computed::{BoxDisplay, ContentVisibility};
+        let Some(f) = &self.frame else {
+            return false;
+        };
+        let shown = |n: NodeId| {
+            f.styles
+                .style(n)
+                .is_some_and(|s| s.display != BoxDisplay::None)
+        };
+        if !shown(node) {
+            return false;
+        }
+        let mut at = self.doc.parent(node);
+        while let Some(a) = at {
+            if f.layout.skipped.contains_key(&a) {
+                return f
+                    .styles
+                    .style(a)
+                    .is_some_and(|s| s.content_visibility == ContentVisibility::Auto)
+                    && self.reachable(a);
+            }
+            if !shown(a) {
+                return false;
+            }
+            at = self.doc.parent(a);
+        }
+        false
+    }
+
     pub fn focus(&mut self, node: Option<NodeId>, visible: bool) -> bool {
         let node = node.filter(|n| self.doc.is_live(*n) && self.focusable(*n));
         let current = self.focused();
@@ -1038,7 +1072,7 @@ impl<M: TextMeasure> View<M> {
         let mut out = Vec::new();
         let mut stack = vec![self.doc.root()];
         while let Some(n) = stack.pop() {
-            if self.focusable(n) && self.rendered(n) && self.tab_index(n).unwrap_or(0) >= 0 {
+            if self.focusable(n) && self.reachable(n) && self.tab_index(n).unwrap_or(0) >= 0 {
                 out.push(n);
             }
             stack.extend(self.doc.children(n).iter().rev().copied());
@@ -1207,6 +1241,11 @@ impl<M: TextMeasure> View<M> {
                     && self.move_focus(key.modifiers.shift);
                 if moved {
                     if let Some(f) = self.focused() {
+                        if !self.rendered(f)
+                            && let Err(e) = self.update()
+                        {
+                            eprintln!("lattice: layout failed: {}", e.0);
+                        }
                         self.scroll_into_view(f);
                         if let Some(field) = self.field_at(f) {
                             let end = field.value().len();

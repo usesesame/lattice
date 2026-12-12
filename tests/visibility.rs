@@ -1,7 +1,7 @@
 use latticeui::css::sheet::{MediaEnv, Stylesheet};
 use latticeui::dom::{Document, Element, NodeId};
 use latticeui::layout::FixedAdvance;
-use latticeui::platform::Event;
+use latticeui::platform::{Event, Key, KeyEvent, Modifiers};
 use latticeui::style::cascade::Stylist;
 use latticeui::view::View;
 
@@ -158,4 +158,80 @@ fn an_unchanged_frame_reuses_the_layout_with_skipped_rows() {
     let mut p = page(CSS);
     p.v.update().expect("layout");
     assert!(p.v.frame().expect("frame").layout_reused);
+}
+
+fn tab(v: &mut View<FixedAdvance>, shift: bool) {
+    let mut actions = Vec::new();
+    v.handle(
+        &Event::Key(KeyEvent {
+            key: Key::Tab,
+            pressed: true,
+            repeat: false,
+            text: None,
+            modifiers: Modifiers {
+                shift,
+                ..Modifiers::default()
+            },
+        }),
+        &mut actions,
+    );
+    v.update().expect("layout");
+}
+
+#[test]
+fn tab_reaches_buttons_in_skipped_rows_and_scrolls_them_into_view() {
+    let css = format!(
+        "{CSS} .in {{ height: 36px; display: block }} .none {{ display: none }} .ghost {{ content-visibility: hidden }}"
+    );
+    let mut doc = Document::new();
+    let list = doc.append(doc.root(), Element::new("div").class("list"));
+    let mut rows = Vec::new();
+    let mut buttons = Vec::new();
+    for i in 0..20 {
+        let r = doc.append(list, Element::new("div").class("row"));
+        buttons.push(doc.append(r, Element::new("button").class("in")));
+        if i == 12 {
+            let gone = doc.append(r, Element::new("div").class("none"));
+            doc.append(gone, Element::new("button").class("in"));
+        }
+        rows.push(r);
+    }
+    let ghost = doc.append(doc.root(), Element::new("div").class("ghost"));
+    doc.append(ghost, Element::new("button").class("in"));
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 1000.0,
+        height: 600.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(&css));
+    let mut v = View::new(doc, stylist, FixedAdvance);
+    v.update().expect("layout");
+    assert!(v.frame().expect("frame").layout.get(buttons[19]).is_none());
+    let mut seen = Vec::new();
+    for _ in 0..21 {
+        tab(&mut v, false);
+        seen.push(v.focused().expect("focus"));
+    }
+    let mut want = buttons.clone();
+    want.push(buttons[0]);
+    assert_eq!(seen, want);
+    tab(&mut v, true);
+    assert_eq!(v.focused(), Some(buttons[19]));
+    let f = v.frame().expect("frame");
+    let b = f.layout.get(buttons[19]).expect("focused box").border_box;
+    let l = f.layout.get(list).expect("list").border_box;
+    let offset = f
+        .layout
+        .scrollers
+        .iter()
+        .find(|s| s.node == list)
+        .expect("scroller")
+        .offset
+        .1;
+    assert!(offset > 0.0, "{offset}");
+    let top = b.y;
+    assert!(
+        top >= l.y - 0.01 && top + b.height <= l.y + l.height + 0.01,
+        "{top} {offset} {b:?} {l:?}"
+    );
 }

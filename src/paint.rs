@@ -762,10 +762,15 @@ impl<'a> Painter<'a> {
         {
             let shaped = match self.layout.flow_runs.get(&b.node) {
                 Some(runs) => Some((runs.clone(), b.border_box.x + b.border_box.width)),
-                None => self
-                    .measure
-                    .shape(text, s, b.border_box.width)
-                    .map(|shaped| (shaped.runs, b.border_box.x + shaped.width)),
+                None => {
+                    let width = self
+                        .layout
+                        .exact_content_width(b.node)
+                        .unwrap_or(b.border_box.width);
+                    self.measure
+                        .shape(text, s, width)
+                        .map(|shaped| (shaped.runs, b.border_box.x + shaped.width))
+                }
             };
             if let Some((mut runs, end)) = shaped {
                 if let Some(limit) = self.ellipsis_limit(b.node, end) {

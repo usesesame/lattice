@@ -419,3 +419,38 @@ fn wrapped_lines_drop_trailing_spaces_and_align_to_the_box_width() {
         assert!((left - right).abs() < 0.05, "{left} {right}");
     }
 }
+
+#[test]
+fn text_breaks_where_its_unrounded_box_ends() {
+    let words = "Fictional notes";
+    let (size, natural) = (13..=24)
+        .find_map(|size| {
+            let css =
+                format!("body {{ margin: 0 }} span {{ font-size: {size}px; white-space: nowrap }}");
+            let (f, ids) = frame(&css, |d| {
+                let body = d.append(d.root(), Element::new("body"));
+                let s = d.append(body, Element::new("span"));
+                vec![d.append_text(s, words)]
+            });
+            let style = f.styles.style(ids[0]).expect("style");
+            let w = SystemText::new()
+                .shape(words, style, f32::INFINITY)
+                .expect("shaped")
+                .width;
+            (w.fract() > 0.1 && w.fract() < 0.5).then_some((size, w))
+        })
+        .expect("a size whose width ends early in a pixel");
+    let css = format!(
+        "body {{ margin: 0 }} p, span {{ margin: 0; font-size: {size}px; line-height: 20px }} .under {{ width: {}px }} .over {{ width: {}px }} span {{ display: inline-block }}",
+        natural.floor(),
+        natural.ceil()
+    );
+    for (class, tag, want) in [("under", "p", 2), ("over", "p", 1), ("shrink", "span", 1)] {
+        let (f, _) = frame(&css, |d| {
+            let body = d.append(d.root(), Element::new("body"));
+            let p = d.append(body, Element::new(tag).class(class));
+            vec![d.append_text(p, words)]
+        });
+        assert_eq!(glyph_lines(&f), vec![want], "{class} at {natural}");
+    }
+}

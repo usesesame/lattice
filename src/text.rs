@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const MAX_TEXT_BYTES: usize = 1 << 20;
 pub const MAX_FONT_BYTES: usize = 32 << 20;
 const MAX_CACHED_LAYOUTS: usize = 4096;
-const ROUNDING_SLACK: f32 = 1.0;
 
 static GENERATIONS: AtomicU64 = AtomicU64::new(1);
 
@@ -524,11 +523,7 @@ impl TextMeasure for SystemText {
         layout.set_alignment(align, AlignmentOptions::default());
         match finite_width(Some(width)) {
             Some(width) => {
-                let room = if wrap {
-                    width + ROUNDING_SLACK
-                } else {
-                    f32::MAX
-                };
+                let room = if wrap { width } else { f32::MAX };
                 let mut breaker = layout.break_lines();
                 breaker.state_mut().set_layout_max_advance(room);
                 breaker.state_mut().set_line_max_advance(room);

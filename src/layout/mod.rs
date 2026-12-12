@@ -235,7 +235,7 @@ impl LayoutResult {
         self.containing.get(node).copied().flatten()
     }
 
-    pub(crate) fn exact_content_width(&self, node: NodeId) -> Option<f32> {
+    pub fn exact_content_width(&self, node: NodeId) -> Option<f32> {
         self.exact_widths.get(node).copied()
     }
 

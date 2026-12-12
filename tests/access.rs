@@ -21,7 +21,7 @@ ul, section, form, nav, main, fieldset { display: block }
 .tall { display: block; height: 30px }
 .ghost { visibility: hidden }
 .seen { visibility: visible }
-.none { display: none }
+.none, [hidden] { display: none }
 .pair { display: flex }
 #wrap, #key-heading, #bare-heading { height: auto }
 ";

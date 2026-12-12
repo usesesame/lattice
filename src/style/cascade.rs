@@ -15,15 +15,16 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 pub const UA_STYLESHEET: &str = "
-root, div, section, main, header, footer, nav, aside, article, form, fieldset, ul, ol, li, p,
-h1, h2, h3, h4, h5, h6, dialog, figure, hr, pre, details, summary, dl, dt, dd { display: block }
-[hidden], head, script, style, template { display: none }
+root, address, article, aside, blockquote, body, dd, details, dialog, div, dl, dt,
+fieldset, figcaption, figure, footer, form, h1, h2, h3, h4, h5, h6, header, hgroup, hr,
+html, legend, li, main, menu, nav, ol, p, pre, search, section, summary, ul { display: block }
+[hidden], head, link, meta, script, style, template, title { display: none }
 h1 { font-size: 2em; font-weight: bold }
 h2 { font-size: 1.5em; font-weight: bold }
 h3 { font-size: 1.17em; font-weight: bold }
 strong, b { font-weight: bold }
 em, i { font-style: italic }
-button, input, select, textarea { display: inline-block; font: inherit }
+button, input, meter, progress, select, textarea { display: inline-block; font: inherit }
 code, pre, kbd, samp { font-family: monospace }
 pre { white-space: pre }
 svg { overflow: hidden }
@@ -39,78 +40,12 @@ const PRESENTATION: &[&str] = &[
     "height",
 ];
 
-const BLOCK_TAGS: &[&str] = &[
-    "address",
-    "article",
-    "aside",
-    "blockquote",
-    "body",
-    "dd",
-    "details",
-    "dialog",
-    "div",
-    "dl",
-    "dt",
-    "fieldset",
-    "figcaption",
-    "figure",
-    "footer",
-    "form",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "header",
-    "hgroup",
-    "hr",
-    "html",
-    "legend",
-    "li",
-    "main",
-    "menu",
-    "nav",
-    "ol",
-    "p",
-    "pre",
-    "search",
-    "section",
-    "summary",
-    "ul",
-];
-
-const INLINE_BLOCK_TAGS: &[&str] = &["button", "input", "meter", "progress", "select", "textarea"];
-
-const HIDDEN_TAGS: &[&str] = &[
-    "head", "link", "meta", "script", "style", "template", "title",
-];
-
-fn default_display(tag: &str) -> Option<&'static str> {
-    if BLOCK_TAGS.contains(&tag) {
-        Some("block")
-    } else if INLINE_BLOCK_TAGS.contains(&tag) {
-        Some("inline-block")
-    } else if HIDDEN_TAGS.contains(&tag) {
-        Some("none")
-    } else {
-        None
-    }
-}
-
 fn presentation(doc: &Document, node: NodeId) -> Vec<Declaration> {
     let Some(e) = doc.element(node) else {
         return Vec::new();
     };
     if e.tag != "svg" {
-        return default_display(&e.tag)
-            .map(|value| Declaration {
-                name: "display".into(),
-                value: crate::css::token::parse_str(value),
-                important: false,
-            })
-            .into_iter()
-            .collect();
+        return Vec::new();
     }
     e.attrs
         .iter()
@@ -275,9 +210,17 @@ pub struct KeyframeValues {
     pub easing: Option<crate::motion::timing::Easing>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Origin {
+    Agent,
+    Presentation,
+    Author,
+}
+
 struct Candidate<'a> {
     important: bool,
     inline: bool,
+    origin: Origin,
     specificity: Specificity,
     order: (usize, usize, usize),
     decl: &'a Declaration,
@@ -711,6 +654,11 @@ impl Stylist {
                 candidates.push(Candidate {
                     important: decl.important,
                     inline: false,
+                    origin: if si == 0 {
+                        Origin::Agent
+                    } else {
+                        Origin::Author
+                    },
                     specificity,
                     order: (si as usize, ri as usize, di),
                     decl,
@@ -726,8 +674,9 @@ impl Stylist {
             candidates.push(Candidate {
                 important: false,
                 inline: false,
+                origin: Origin::Presentation,
                 specificity: Specificity::default(),
-                order: (0, usize::MAX, di),
+                order: (0, 0, di),
                 decl,
             });
         }
@@ -743,15 +692,17 @@ impl Stylist {
             candidates.push(Candidate {
                 important: decl.important,
                 inline: true,
+                origin: Origin::Author,
                 specificity: Specificity::default(),
                 order: (usize::MAX, 0, di),
                 decl,
             });
         }
         candidates.sort_by(|a, b| {
-            (a.important, a.inline, a.specificity, a.order).cmp(&(
+            (a.important, a.inline, a.origin, a.specificity, a.order).cmp(&(
                 b.important,
                 b.inline,
+                b.origin,
                 b.specificity,
                 b.order,
             ))
@@ -1442,6 +1393,20 @@ mod tests {
         assert_eq!(d(ids[3]), Some(BoxDisplay::None));
         assert_eq!(d(ids[4]), Some(BoxDisplay::Inline));
         assert_eq!(d(ids[5]), Some(BoxDisplay::Block));
+    }
+
+    #[test]
+    fn a_universal_author_rule_beats_html_defaults_and_presentation_attributes() {
+        let (r, ids) = run("* { display: inline; width: 7px }", |d| {
+            let html = d.append(d.root(), Element::new("html"));
+            vec![
+                d.append(html, Element::new("div")),
+                d.append(html, Element::new("svg").attr("width", "20")),
+            ]
+        });
+        let s = |n: NodeId| r.style(n).expect("styled");
+        assert_eq!(s(ids[0]).display, BoxDisplay::Inline);
+        assert_eq!(s(ids[1]).layout.size.width, Dimension::length(7.0));
     }
 
     #[test]

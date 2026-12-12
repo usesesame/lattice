@@ -582,7 +582,7 @@ fn geometry_follows_the_device_scale_and_the_mask_cap() {
     assert_eq!(c.pixel(19, 19)[3], 0);
     for (size, drawn) in [(2000, true), (2100, false)] {
         let (mut v, _) = one(
-            "",
+            "svg{display:block}",
             Element::new("svg")
                 .attr("width", &size.to_string())
                 .attr("height", "10")
@@ -603,7 +603,7 @@ fn geometry_follows_the_device_scale_and_the_mask_cap() {
             )
             .unwrap();
         let (mut v, _) = one(
-            "",
+            "svg{display:block}",
             Element::new("svg")
                 .attr("width", "48")
                 .attr("height", "48")
@@ -619,7 +619,7 @@ fn geometry_follows_the_device_scale_and_the_mask_cap() {
         .path("M4 12A8 8 0 0 1 20 12")
         .unwrap();
     let (mut v, _) = one(
-        "svg{stroke:red;stroke-width:2px}",
+        "svg{display:block;stroke:red;stroke-width:2px}",
         Element::new("svg")
             .attr("width", "48")
             .attr("height", "48")

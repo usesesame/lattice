@@ -6,7 +6,7 @@ use super::computed::{
 use super::value::{
     CustomProps, LenCtx, absolutize, has_var, resolve_custom_props, substitute_vars,
 };
-use crate::css::selector::Specificity;
+use crate::css::selector::{PseudoElement, Specificity};
 use crate::css::sheet::{Declaration, MediaEnv, Stylesheet, parse_declarations};
 use crate::css::token::{Tok, words};
 use crate::dom::{Document, NodeId};
@@ -39,10 +39,79 @@ const PRESENTATION: &[&str] = &[
     "height",
 ];
 
+const BLOCK_TAGS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "body",
+    "dd",
+    "details",
+    "dialog",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hgroup",
+    "hr",
+    "html",
+    "legend",
+    "li",
+    "main",
+    "menu",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "search",
+    "section",
+    "summary",
+    "ul",
+];
+
+const INLINE_BLOCK_TAGS: &[&str] = &["button", "input", "meter", "progress", "select", "textarea"];
+
+const HIDDEN_TAGS: &[&str] = &[
+    "head", "link", "meta", "script", "style", "template", "title",
+];
+
+fn default_display(tag: &str) -> Option<&'static str> {
+    if BLOCK_TAGS.contains(&tag) {
+        Some("block")
+    } else if INLINE_BLOCK_TAGS.contains(&tag) {
+        Some("inline-block")
+    } else if HIDDEN_TAGS.contains(&tag) {
+        Some("none")
+    } else {
+        None
+    }
+}
+
 fn presentation(doc: &Document, node: NodeId) -> Vec<Declaration> {
-    let Some(e) = doc.element(node).filter(|e| e.tag == "svg") else {
+    let Some(e) = doc.element(node) else {
         return Vec::new();
     };
+    if e.tag != "svg" {
+        return default_display(&e.tag)
+            .map(|value| Declaration {
+                name: "display".into(),
+                value: crate::css::token::parse_str(value),
+                important: false,
+            })
+            .into_iter()
+            .collect();
+    }
     e.attrs
         .iter()
         .filter(|(name, _)| PRESENTATION.contains(&name.as_str()))
@@ -69,14 +138,51 @@ pub struct Styled {
     pub custom: Rc<CustomProps>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PseudoBox {
+    pub owner: NodeId,
+    pub after: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StyleResult {
     pub styles: Vec<Option<Styled>>,
     pub warnings: BTreeSet<String>,
     pub dark: bool,
+    pub first_pseudo: NodeId,
+    pub pseudos: Vec<PseudoBox>,
+    pseudo_index: HashMap<NodeId, [Option<NodeId>; 2]>,
 }
 
 impl StyleResult {
+    pub fn pseudo_of(&self, owner: NodeId) -> [Option<NodeId>; 2] {
+        self.pseudo_index
+            .get(&owner)
+            .copied()
+            .unwrap_or([None, None])
+    }
+
+    pub fn pseudo(&self, node: NodeId) -> Option<PseudoBox> {
+        node.checked_sub(self.first_pseudo)
+            .and_then(|i| self.pseudos.get(i))
+            .copied()
+    }
+
+    pub fn real(&self, node: NodeId) -> NodeId {
+        self.pseudo(node).map_or(node, |p| p.owner)
+    }
+
+    pub(crate) fn derived(&self, styles: Vec<Option<Styled>>) -> StyleResult {
+        StyleResult {
+            styles,
+            warnings: self.warnings.clone(),
+            dark: self.dark,
+            first_pseudo: self.first_pseudo,
+            pseudos: self.pseudos.clone(),
+            pseudo_index: self.pseudo_index.clone(),
+        }
+    }
+
     pub fn style(&self, node: NodeId) -> Option<&ComputedStyle> {
         self.styles
             .get(node)
@@ -105,20 +211,24 @@ struct RuleIndex {
     by_class: HashMap<String, Vec<Entry>>,
     by_tag: HashMap<String, Vec<Entry>>,
     rest: Vec<Entry>,
+    generated: Vec<Entry>,
 }
 
 impl RuleIndex {
     fn add(&mut self, si: usize, sheet: &Stylesheet) {
         for (ri, rule) in sheet.rules.iter().enumerate() {
             for (xi, sel) in rule.selectors.iter().enumerate() {
-                if sel.pseudo_element.is_some() {
-                    continue;
-                }
                 let entry = Entry {
                     sheet: si as u32,
                     rule: ri as u32,
                     selector: xi as u32,
                 };
+                if let Some(p) = sel.pseudo_element {
+                    if matches!(p, PseudoElement::Before | PseudoElement::After) {
+                        self.generated.push(entry);
+                    }
+                    continue;
+                }
                 let Some((key, _)) = sel.parts.first() else {
                     continue;
                 };
@@ -141,6 +251,7 @@ struct Parent<'a> {
     style: &'a ComputedStyle,
     custom: &'a Rc<CustomProps>,
     root_font: f32,
+    generated: bool,
 }
 
 struct Scratch<'a> {
@@ -385,10 +496,14 @@ impl Stylist {
             styles: vec![None; doc.len()],
             warnings: self.sheet_warnings().cloned().collect(),
             dark: self.env.dark,
+            ..StyleResult::default()
         };
         for (si, sheet) in self.sheets.iter().enumerate() {
             for rule in &sheet.rules {
-                if rule.selectors.iter().any(|s| s.pseudo_element.is_some()) {
+                if rule.selectors.iter().any(|s| {
+                    s.pseudo_element
+                        .is_some_and(|p| !matches!(p, PseudoElement::Before | PseudoElement::After))
+                }) {
                     result
                         .warnings
                         .insert(format!("pseudo-elements are not rendered yet (sheet {si})"));
@@ -458,6 +573,7 @@ impl Stylist {
                     style: &parent_style,
                     custom: &parent_custom,
                     root_font,
+                    generated: false,
                 },
                 Scratch {
                     initial: &initial,
@@ -480,7 +596,93 @@ impl Stylist {
             }
             result.styles[node] = Some(styled);
         }
+        self.generate(doc, &active, &mut result, root_font);
         result
+    }
+
+    fn generate(
+        &self,
+        doc: &Document,
+        active: &[Vec<bool>],
+        result: &mut StyleResult,
+        root_font: f32,
+    ) {
+        result.first_pseudo = result.styles.len();
+        if self.index.generated.is_empty() {
+            return;
+        }
+        let initial = ComputedStyle::default();
+        let mut backup = ComputedStyle::default();
+        let mut made: Vec<(PseudoBox, Styled)> = Vec::new();
+        for node in doc.descendants(doc.root()) {
+            if doc
+                .element(node)
+                .is_none_or(|e| e.tag == "svg" || crate::field::is_text_field(e))
+            {
+                continue;
+            }
+            let Some(owner) = result.styles[node].clone() else {
+                continue;
+            };
+            if owner.style.display == super::computed::BoxDisplay::None {
+                continue;
+            }
+            for after in [false, true] {
+                let want = if after {
+                    PseudoElement::After
+                } else {
+                    PseudoElement::Before
+                };
+                let mut matched: Vec<(u32, u32, Specificity)> = self
+                    .index
+                    .generated
+                    .iter()
+                    .filter(|e| active[e.sheet as usize][e.rule as usize])
+                    .filter_map(|e| {
+                        let sel = &self.sheets[e.sheet as usize].rules[e.rule as usize].selectors
+                            [e.selector as usize];
+                        (sel.pseudo_element == Some(want) && sel.matches(doc, node))
+                            .then(|| (e.sheet, e.rule, sel.specificity()))
+                    })
+                    .collect();
+                if matched.is_empty() {
+                    continue;
+                }
+                matched.sort_by(|a, b| (a.0, a.1, b.2).cmp(&(b.0, b.1, a.2)));
+                matched.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+                let styled = self.compute_element(
+                    doc,
+                    node,
+                    &matched,
+                    Parent {
+                        style: &owner.style,
+                        custom: &owner.custom,
+                        root_font,
+                        generated: true,
+                    },
+                    Scratch {
+                        initial: &initial,
+                        backup: &mut backup,
+                        warnings: &mut result.warnings,
+                    },
+                );
+                if styled.style.content.is_none()
+                    || styled.style.display == super::computed::BoxDisplay::None
+                {
+                    continue;
+                }
+                made.push((PseudoBox { owner: node, after }, styled));
+            }
+        }
+        for (pseudo, styled) in made {
+            let id = result.styles.len();
+            result.styles.push(Some(styled));
+            result.pseudos.push(pseudo);
+            result
+                .pseudo_index
+                .entry(pseudo.owner)
+                .or_insert([None, None])[usize::from(pseudo.after)] = Some(id);
+        }
     }
 
     fn compute_element(
@@ -495,6 +697,7 @@ impl Stylist {
             style: parent,
             custom: parent_custom,
             root_font,
+            generated,
         } = parent;
         let Scratch {
             initial,
@@ -514,7 +717,11 @@ impl Stylist {
                 });
             }
         }
-        let presented = presentation(doc, node);
+        let presented = if generated {
+            Vec::new()
+        } else {
+            presentation(doc, node)
+        };
         for (di, decl) in presented.iter().enumerate() {
             candidates.push(Candidate {
                 important: false,
@@ -527,6 +734,7 @@ impl Stylist {
         let mut inline_warnings = Vec::new();
         let inline_decls = doc
             .element(node)
+            .filter(|_| !generated)
             .and_then(|e| e.inline_style.as_deref())
             .map(|css| parse_declarations(css, &mut inline_warnings))
             .unwrap_or_default();
@@ -613,7 +821,7 @@ impl Stylist {
             viewport_height: self.env.height,
             parent_font_weight: parent.font_weight,
         };
-        let is_root = node == doc.root();
+        let is_root = node == doc.root() && !generated;
         let mut font_plans: Vec<Option<FontPlan>> = vec![None; resolved.len()];
         let mut font_size = parent.font_size;
         for (i, (name, value)) in resolved.iter().enumerate() {
@@ -962,6 +1170,7 @@ fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
 mod tests {
     use super::*;
     use crate::dom::{Element, State};
+    use crate::style::computed::BoxDisplay;
     use crate::style::value::Rgba;
     use taffy::{Dimension, LengthPercentage, LengthPercentageAuto};
 
@@ -1212,6 +1421,73 @@ mod tests {
         };
         assert!(same(ids[0], ids[2]));
         assert!(!same(ids[0], ids[1]));
+    }
+
+    #[test]
+    fn elements_start_from_the_html_display_and_authors_override_it() {
+        let (r, ids) = run(".flat { display: inline } .gone { display: block }", |d| {
+            vec![
+                d.append(d.root(), Element::new("div")),
+                d.append(d.root(), Element::new("span")),
+                d.append(d.root(), Element::new("button")),
+                d.append(d.root(), Element::new("style")),
+                d.append(d.root(), Element::new("p").class("flat")),
+                d.append(d.root(), Element::new("script").class("gone")),
+            ]
+        });
+        let d = |n: NodeId| r.style(n).map(|s| s.display);
+        assert_eq!(d(ids[0]), Some(BoxDisplay::Block));
+        assert_eq!(d(ids[1]), Some(BoxDisplay::Inline));
+        assert_eq!(d(ids[2]), Some(BoxDisplay::InlineBlock));
+        assert_eq!(d(ids[3]), Some(BoxDisplay::None));
+        assert_eq!(d(ids[4]), Some(BoxDisplay::Inline));
+        assert_eq!(d(ids[5]), Some(BoxDisplay::Block));
+    }
+
+    #[test]
+    fn before_and_after_make_styled_boxes_only_with_content() {
+        let long = "x".repeat(super::super::computed::MAX_CONTENT_CHARS + 50);
+        let css = format!(
+            ".a::before {{ content: \"\u{b7}\"; color: red; margin-right: 6px }} .a::after {{ content: none }} .b::after {{ content: \"{long}\" }} .gone::before {{ content: \"x\" }} .gone {{ display: none }} input::before {{ content: \"x\" }} .c::before {{ content: \"x\"; display: none }} .d::before {{ content: attr(title) }}"
+        );
+        let (r, ids) = run(&css, |d| {
+            vec![
+                d.append(d.root(), Element::new("p").class("a")),
+                d.append(d.root(), Element::new("p").class("b")),
+                d.append(d.root(), Element::new("p").class("gone")),
+                d.append(d.root(), Element::new("input").class("a")),
+                d.append(d.root(), Element::new("p").class("c")),
+                d.append(
+                    d.root(),
+                    Element::new("p").class("d").attr("title", "fictional"),
+                ),
+            ]
+        });
+        let [before, after] = r.pseudo_of(ids[0]);
+        let before = before.expect("before");
+        assert!(after.is_none());
+        assert_eq!(r.real(before), ids[0]);
+        assert_eq!(
+            r.pseudo(before),
+            Some(PseudoBox {
+                owner: ids[0],
+                after: false
+            })
+        );
+        let s = r.style(before).expect("style");
+        assert_eq!(s.content.as_deref(), Some("\u{b7}"));
+        assert_eq!(s.display, BoxDisplay::Inline);
+        let after = r.pseudo_of(ids[1])[1].expect("after");
+        assert_eq!(
+            r.style(after)
+                .and_then(|s| s.content.as_ref())
+                .map(|c| c.chars().count()),
+            Some(super::super::computed::MAX_CONTENT_CHARS)
+        );
+        for n in &ids[2..] {
+            assert_eq!(r.pseudo_of(*n), [None, None], "{n}");
+        }
+        assert!(before >= r.first_pseudo && r.real(ids[0]) == ids[0]);
     }
 
     #[test]

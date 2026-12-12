@@ -1,7 +1,9 @@
+use super::inline::InlineOutput;
 use crate::style::calc::CalcExpr;
 use crate::style::value::MAX_PX;
 use std::collections::HashMap;
 use std::rc::Rc;
+use taffy::util::ResolveOrZero;
 use taffy::{
     AvailableSpace, BlockContext, Cache, CacheTree, CalcHandle, DetailedGridInfo,
     DetailedLayoutInfo, Display, Layout, LayoutBlockContainer, LayoutContainingBlock,
@@ -11,10 +13,29 @@ use taffy::{
     compute_hidden_layout, compute_leaf_layout, compute_oof_layout, compute_root_layout,
     round_layout,
 };
+use taffy::{Line, OofCandidates, OofPositioningArea, RequestedAxis, SizingMode};
 
-pub trait Measure: FnMut(usize, Size<Option<f32>>, Size<AvailableSpace>) -> Size<f32> {}
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AtomSize {
+    pub width: f32,
+    pub height: f32,
+    pub baseline: Option<f32>,
+}
 
-impl<F: FnMut(usize, Size<Option<f32>>, Size<AvailableSpace>) -> Size<f32>> Measure for F {}
+pub trait Measure {
+    fn measure(
+        &mut self,
+        node: usize,
+        known: Size<Option<f32>>,
+        available: Size<AvailableSpace>,
+    ) -> Size<f32>;
+
+    fn baseline(&mut self, _node: usize) -> Option<f32> {
+        None
+    }
+
+    fn flow(&mut self, flow: usize, atoms: &[AtomSize], max_width: Option<f32>) -> InlineOutput;
+}
 
 pub struct Node {
     pub style: Style,
@@ -22,6 +43,7 @@ pub struct Node {
     pub children: Vec<NodeId>,
     pub leaf: Option<usize>,
     pub hoisted: Vec<NodeId>,
+    pub flow: Option<(usize, Rc<[NodeId]>)>,
     pub final_layout: Layout,
     unrounded: Layout,
     cache: Cache,
@@ -34,10 +56,17 @@ pub struct Nodes {
     calcs: HashMap<u64, Rc<CalcExpr>>,
 }
 
+type Calcs = Rc<HashMap<u64, Rc<CalcExpr>>>;
+
 pub struct Tree<M> {
     pub nodes: Vec<Node>,
-    calcs: HashMap<u64, Rc<CalcExpr>>,
+    calcs: Calcs,
     measure: M,
+    pub done: HashMap<usize, InlineOutput>,
+}
+
+fn eval(calcs: &Calcs, handle: CalcHandle, basis: f32) -> f32 {
+    calcs.get(&handle.to_bits()).map_or(0.0, |c| c.eval(basis))
 }
 
 fn calc_key(expr: &Rc<CalcExpr>) -> u64 {
@@ -62,6 +91,7 @@ impl Nodes {
             children,
             leaf,
             hoisted: Vec::new(),
+            flow: None,
             final_layout: Layout::new(),
             unrounded: Layout::new(),
             cache: Cache::new(),
@@ -74,11 +104,16 @@ impl Nodes {
         &mut self.nodes[usize::from(id)].style
     }
 
+    pub fn set_flow(&mut self, id: NodeId, flow: usize, atoms: Vec<NodeId>) {
+        self.nodes[usize::from(id)].flow = Some((flow, atoms.into()));
+    }
+
     pub fn into_tree<M: Measure>(self, measure: M) -> Tree<M> {
         Tree {
             nodes: self.nodes,
-            calcs: self.calcs,
+            calcs: Rc::new(self.calcs),
             measure,
+            done: HashMap::new(),
         }
     }
 }
@@ -98,9 +133,196 @@ impl<M: Measure> Tree<M> {
     }
 
     fn resolve(&self, handle: CalcHandle, basis: f32) -> f32 {
-        self.calcs
-            .get(&handle.to_bits())
-            .map_or(0.0, |c| c.eval(basis))
+        eval(&self.calcs, handle, basis)
+    }
+
+    fn size_atom(&mut self, atom: NodeId, max: Option<f32>) -> (AtomSize, taffy::Rect<f32>) {
+        let calcs = self.calcs.clone();
+        let resolve = |h: CalcHandle, basis: f32| eval(&calcs, h, basis);
+        let style = &self.node(atom).style;
+        let margin = style.margin.resolve_or_zero(max, resolve);
+        let replaced = style.item_is_replaced;
+        let clipped = style.overflow.x != taffy::Overflow::Visible
+            || style.overflow.y != taffy::Overflow::Visible;
+        let flex = matches!(style.display, Display::Flex | Display::Grid);
+        let parent = Size {
+            width: max,
+            height: None,
+        };
+        let probe = |tree: &mut Self, width: AvailableSpace| {
+            tree.compute_child_layout(
+                atom,
+                LayoutInput {
+                    run_mode: RunMode::ComputeSize,
+                    sizing_mode: SizingMode::InherentSize,
+                    axis: RequestedAxis::Horizontal,
+                    known_dimensions: Size::NONE,
+                    known_dimensions_are_definite: Size {
+                        width: true,
+                        height: true,
+                    },
+                    parent_size: parent,
+                    available_space: Size {
+                        width,
+                        height: AvailableSpace::MaxContent,
+                    },
+                    vertical_margins_are_collapsible: Line::FALSE,
+                },
+            )
+            .size
+            .width
+        };
+        let least = probe(self, AvailableSpace::MinContent);
+        let most = probe(self, AvailableSpace::MaxContent);
+        let outer = margin.left + margin.right;
+        let width = match max {
+            Some(m) => most.min((m - outer).max(0.0)).max(least),
+            None => most,
+        };
+        let out = self.compute_child_layout(
+            atom,
+            LayoutInput {
+                run_mode: RunMode::PerformLayout,
+                sizing_mode: SizingMode::InherentSize,
+                axis: RequestedAxis::Both,
+                known_dimensions: Size {
+                    width: Some(width),
+                    height: None,
+                },
+                known_dimensions_are_definite: Size {
+                    width: true,
+                    height: true,
+                },
+                parent_size: parent,
+                available_space: Size {
+                    width: AvailableSpace::Definite(width),
+                    height: AvailableSpace::MaxContent,
+                },
+                vertical_margins_are_collapsible: Line::FALSE,
+            },
+        );
+        let baseline = if replaced || clipped {
+            None
+        } else if flex {
+            out.baselines.first
+        } else {
+            out.baselines.last.or(out.baselines.first)
+        };
+        (
+            AtomSize {
+                width: out.size.width + outer,
+                height: out.size.height + margin.top + margin.bottom,
+                baseline: baseline.map(|b| b + margin.top),
+            },
+            margin,
+        )
+    }
+
+    fn compute_flow(
+        &mut self,
+        id: NodeId,
+        inputs: LayoutInput,
+        flow: usize,
+        atoms: &[NodeId],
+    ) -> LayoutOutput {
+        let style = self.node(id).style.clone();
+        let calcs = self.calcs.clone();
+        let resolve = |h: CalcHandle, basis: f32| eval(&calcs, h, basis);
+        let parent_width = inputs.parent_size.width;
+        let padding = style.padding.resolve_or_zero(parent_width, resolve);
+        let border = style.border.resolve_or_zero(parent_width, resolve);
+        let origin = taffy::Point {
+            x: padding.left + border.left,
+            y: padding.top + border.top,
+        };
+        let mut kept = None;
+        let mut output = compute_leaf_layout(inputs, &style, resolve, |_, available| {
+            let max = match available.width {
+                AvailableSpace::Definite(w) => Some(w.max(0.0)),
+                AvailableSpace::MinContent => Some(0.0),
+                AvailableSpace::MaxContent => None,
+            };
+            let sized: Vec<(AtomSize, taffy::Rect<f32>)> =
+                atoms.iter().map(|&a| self.size_atom(a, max)).collect();
+            let sizes: Vec<AtomSize> = sized.iter().map(|s| s.0).collect();
+            let out = self.measure.flow(flow, &sizes, max);
+            let size = Size {
+                width: out.width,
+                height: out.height,
+            };
+            kept = Some((out, sized, max));
+            size
+        });
+        let Some((out, sized, max)) = kept else {
+            return output;
+        };
+        output.baselines.first = out.first_baseline.map(|b| b + origin.y);
+        if inputs.run_mode == RunMode::PerformLayout {
+            let mut candidates = OofCandidates::new();
+            for (k, (&atom, (size, margin))) in atoms.iter().zip(&sized).enumerate() {
+                let at = out.atoms.get(k).copied().flatten().unwrap_or_default();
+                let known = Size {
+                    width: (size.width - margin.left - margin.right).max(0.0),
+                    height: (size.height - margin.top - margin.bottom).max(0.0),
+                };
+                let mut laid = self.compute_child_layout(
+                    atom,
+                    LayoutInput {
+                        run_mode: RunMode::PerformLayout,
+                        sizing_mode: SizingMode::InherentSize,
+                        axis: RequestedAxis::Both,
+                        known_dimensions: known.map(Some),
+                        known_dimensions_are_definite: Size {
+                            width: true,
+                            height: true,
+                        },
+                        parent_size: Size {
+                            width: max,
+                            height: None,
+                        },
+                        available_space: known.map(AvailableSpace::Definite),
+                        vertical_margins_are_collapsible: Line::FALSE,
+                    },
+                );
+                let location = taffy::Point {
+                    x: origin.x + at.x + margin.left,
+                    y: origin.y + at.y + margin.top,
+                };
+                let child = &self.node(atom).style;
+                let child_padding = child.padding.resolve_or_zero(max, resolve);
+                let child_border = child.border.resolve_or_zero(max, resolve);
+                self.set_unrounded_layout(
+                    atom,
+                    &Layout {
+                        order: k as u32,
+                        location,
+                        size: laid.size,
+                        scrollable_overflow_rect: laid.scrollable_overflow_rect,
+                        scrollbar_size: Size::ZERO,
+                        border: child_border,
+                        padding: child_padding,
+                        margin: *margin,
+                    },
+                );
+                if !laid.oof_candidates.is_empty() {
+                    laid.oof_candidates.translate(location);
+                    candidates.append(&mut laid.oof_candidates);
+                }
+            }
+            output.oof_candidates = candidates;
+            output.oof_positioning_area = Some(OofPositioningArea {
+                size: Size {
+                    width: (output.size.width - border.left - border.right).max(0.0),
+                    height: (output.size.height - border.top - border.bottom).max(0.0),
+                },
+                offset: taffy::Point {
+                    x: border.left,
+                    y: border.top,
+                },
+            });
+            self.done.insert(usize::from(id), out);
+        }
+        output
     }
 
     fn layout_node(
@@ -125,31 +347,44 @@ impl<M: Measure> Tree<M> {
         compute_cached_layout(self, id, inputs, |tree, id, inputs| {
             let display = tree.node(id).style.display;
             let has_children = !tree.node(id).children.is_empty();
-            let mut output = match (display, has_children) {
-                (Display::None, _) => compute_hidden_layout(tree, id),
-                (Display::Block, true) => compute_block_layout(tree, id, inputs, block_ctx),
-                (Display::FlowRoot, true) => compute_block_layout(tree, id, inputs, None),
-                (Display::Flex, true) => compute_flexbox_layout(tree, id, inputs),
-                (Display::Grid, true) => compute_grid_layout(tree, id, inputs),
-                (_, false) => {
-                    let leaf = tree.node(id).leaf;
-                    let Tree {
-                        nodes,
-                        calcs,
-                        measure,
-                    } = tree;
-                    let style = &nodes[usize::from(id)].style;
-                    compute_leaf_layout(
-                        inputs,
-                        style,
-                        |h, basis| calcs.get(&h.to_bits()).map_or(0.0, |c| c.eval(basis)),
-                        |known, available| match leaf {
-                            Some(n) => measure(n, known, available),
-                            None => Size::ZERO,
-                        },
-                    )
-                }
-            };
+            let flow = tree.node(id).flow.clone();
+            let mut output =
+                match (display, has_children) {
+                    (Display::None, _) => compute_hidden_layout(tree, id),
+                    (_, _) if let Some((flow, atoms)) = flow => {
+                        tree.compute_flow(id, inputs, flow, &atoms)
+                    }
+                    (Display::Block, true) => compute_block_layout(tree, id, inputs, block_ctx),
+                    (Display::FlowRoot, true) => compute_block_layout(tree, id, inputs, None),
+                    (Display::Flex, true) => compute_flexbox_layout(tree, id, inputs),
+                    (Display::Grid, true) => compute_grid_layout(tree, id, inputs),
+                    (_, false) => {
+                        let leaf = tree.node(id).leaf;
+                        let Tree {
+                            nodes,
+                            calcs,
+                            measure,
+                            ..
+                        } = tree;
+                        let style = &nodes[usize::from(id)].style;
+                        let resolve = |h: CalcHandle, basis: f32| eval(calcs, h, basis);
+                        let mut out =
+                            compute_leaf_layout(inputs, style, resolve, |known, available| {
+                                match leaf {
+                                    Some(n) => measure.measure(n, known, available),
+                                    None => Size::ZERO,
+                                }
+                            });
+                        if let Some(b) = leaf.and_then(|n| measure.baseline(n)) {
+                            let width = inputs.parent_size.width;
+                            out.baselines.first = Some(
+                                b + style.padding.top.resolve_or_zero(width, resolve)
+                                    + style.border.top.resolve_or_zero(width, resolve),
+                            );
+                        }
+                        out
+                    }
+                };
             if inputs.run_mode == RunMode::PerformLayout {
                 compute_oof_layout(tree, id, &mut output);
             }

@@ -159,3 +159,70 @@ fn caret_positions_follow_the_shaped_text_in_both_directions() {
     assert!(xs.windows(2).all(|w| w[1] < w[0]), "{xs:?}");
     assert_eq!(t.caret_xs("", &style, &[0, 5]), vec![0.0, 0.0]);
 }
+
+type Placed = (f32, f32, Vec<(f32, f32)>);
+
+fn glyph_items(f: &Frame) -> Vec<Placed> {
+    f.display_list
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Glyphs { x, y, runs, .. } => Some((
+                *x,
+                *y,
+                runs.iter()
+                    .flat_map(|r| r.glyphs.iter().map(|g| (g.x, g.y)))
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_inline_flex_box_sits_on_the_baseline_of_its_first_item() {
+    let css = "div { font-size: 16px } .b { display: inline-flex; height: 38px; align-items: center } .b i { display: block; width: 15px; height: 15px }";
+    let (f, ids) = frame(css, |d| {
+        let div = d.append(d.root(), Element::new("div"));
+        let b = d.append(div, Element::new("span").class("b"));
+        d.append(b, Element::new("i"));
+        vec![div, b]
+    });
+    let div = f.layout.get(ids[0]).expect("div").border_box;
+    let b = f.layout.get(ids[1]).expect("b").border_box;
+    assert_eq!(div.height, 38.0);
+    assert_eq!(b.y, div.y);
+}
+
+#[test]
+fn inline_text_and_generated_content_paint_inside_their_boxes() {
+    let css = "p { font-size: 16px } p::before { content: \"\u{b7}\"; margin-right: 6px; background: red }";
+    let (f, ids) = frame(css, |d| {
+        let p = d.append(d.root(), Element::new("p"));
+        let bdi = d.append(p, Element::new("bdi"));
+        let t = d.append_text(bdi, "Name");
+        vec![p, bdi, t]
+    });
+    let text = f.layout.get(ids[2]).expect("text").border_box;
+    let bdi = f.layout.get(ids[1]).expect("bdi").border_box;
+    assert_eq!((text.x, text.width), (bdi.x, bdi.width));
+    let items = glyph_items(&f);
+    assert_eq!(items.len(), 2, "{items:?}");
+    let (bx, by, before) = &items[0];
+    let (nx, ny, name) = &items[1];
+    let dot = bx + before[0].0;
+    let n = nx + name[0].0;
+    assert!(dot < text.x - 6.0, "{dot} {}", text.x);
+    assert!((n - text.x).abs() < 1.0, "{n} {}", text.x);
+    assert!((by + before[0].1 - (ny + name[0].1)).abs() < 0.01);
+    let baseline = ny + name[0].1;
+    assert!(baseline > text.y && baseline < text.y + text.height);
+    let hit = f.display_list.hit_test(dot + 1.0, baseline - 2.0);
+    assert_eq!(hit, Some(ids[0]));
+    assert!(
+        f.display_list
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Fill { .. }))
+    );
+}

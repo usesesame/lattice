@@ -1,6 +1,7 @@
 use crate::dom::{Document, NodeId};
 use crate::style::cascade::StyleResult;
 use crate::style::computed::{BoxDisplay, ComputedStyle, WhiteSpace};
+pub mod inline;
 pub(crate) mod tree;
 
 use taffy::{AvailableSpace, Dimension, Size};
@@ -20,6 +21,14 @@ pub trait TextMeasure {
 
     fn generation(&self) -> u64 {
         0
+    }
+
+    fn inline(
+        &mut self,
+        input: &inline::InlineInput<'_>,
+        max_width: Option<f32>,
+    ) -> inline::InlineOutput {
+        input.fallback(self, max_width)
     }
 
     fn caret_xs(&mut self, text: &str, style: &ComputedStyle, at: &[usize]) -> Vec<f32> {
@@ -124,6 +133,7 @@ pub struct LayoutResult {
     pub scrollers: Vec<crate::scroll::Scroller>,
     pub(crate) graphics: Vec<Option<std::sync::Arc<crate::svg::Graphic>>>,
     pub(crate) skipped: std::collections::HashMap<NodeId, Size<f32>>,
+    pub(crate) flow_runs: std::collections::HashMap<NodeId, Vec<crate::text::GlyphRun>>,
 }
 
 #[derive(Clone)]
@@ -231,6 +241,82 @@ fn collapse_whitespace(text: &str, mode: WhiteSpace) -> Option<String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Level {
+    Inline,
+    Atom,
+    Block,
+    Out,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Flow {
+    Open(NodeId),
+    Close(NodeId),
+    Text(NodeId),
+    Atom(NodeId),
+    Space(Option<NodeId>, f32),
+}
+
+struct FlowSpec {
+    container: NodeId,
+    items: Vec<Flow>,
+    atom_items: Vec<usize>,
+}
+
+enum Piece {
+    Child(NodeId),
+    Run(usize, Vec<NodeId>),
+}
+
+fn no_calc(_: taffy::CalcHandle, _: f32) -> f32 {
+    0.0
+}
+
+fn edges(s: &ComputedStyle) -> (taffy::Rect<f32>, taffy::Rect<f32>, taffy::Rect<f32>) {
+    use taffy::util::ResolveOrZero;
+    (
+        s.layout.margin.resolve_or_zero(None, no_calc),
+        s.layout.padding.resolve_or_zero(None, no_calc),
+        s.layout.border.resolve_or_zero(None, no_calc),
+    )
+}
+
+fn collapsible(mode: WhiteSpace) -> bool {
+    matches!(
+        mode,
+        WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine
+    )
+}
+
+fn collapse_in_flow(raw: &str, mode: WhiteSpace, space: &mut bool) -> String {
+    if !collapsible(mode) {
+        if !raw.is_empty() {
+            *space = false;
+        }
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch == '\n' && mode == WhiteSpace::PreLine {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            out.push('\n');
+            *space = true;
+        } else if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c') {
+            if !*space {
+                out.push(' ');
+                *space = true;
+            }
+        } else {
+            out.push(ch);
+            *space = false;
+        }
+    }
+    out
+}
+
 struct Builder<'a> {
     doc: &'a Document,
     styles: &'a StyleResult,
@@ -243,13 +329,26 @@ struct Builder<'a> {
     icons: Vec<Option<IconLeaf>>,
     children: Vec<Vec<NodeId>>,
     dom_of: Vec<NodeId>,
+    anon: Vec<bool>,
+    levels: Vec<Option<Level>>,
+    flows: Vec<FlowSpec>,
     too_deep: usize,
 }
 
 impl Builder<'_> {
+    fn own_children(&self, node: NodeId) -> Vec<NodeId> {
+        let [before, after] = self.styles.pseudo_of(node);
+        let mut out: Vec<NodeId> = before.into_iter().collect();
+        if self.styles.pseudo(node).is_none() {
+            out.extend_from_slice(self.doc.children(node));
+        }
+        out.extend(after);
+        out
+    }
+
     fn box_children(&mut self, node: NodeId) -> Vec<NodeId> {
         let mut items: Vec<(i32, NodeId)> = Vec::new();
-        for &child in self.doc.children(node) {
+        for child in self.own_children(node) {
             let Some(style) = self.styles.style(child) else {
                 continue;
             };
@@ -262,6 +361,10 @@ impl Builder<'_> {
                     self.texts[child] = Some(text);
                     items.push((0, child));
                 }
+                continue;
+            }
+            if self.styles.pseudo(child).is_some() {
+                items.push((style.order, child));
                 continue;
             }
             match style.display {
@@ -294,6 +397,227 @@ impl Builder<'_> {
         items.into_iter().map(|(_, n)| n).collect()
     }
 
+    fn flow_children(&self, node: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        for child in self.own_children(node) {
+            let Some(style) = self.styles.style(child) else {
+                continue;
+            };
+            if self.doc.text(child).is_some() || self.styles.pseudo(child).is_some() {
+                out.push(child);
+                continue;
+            }
+            match style.display {
+                BoxDisplay::None => {}
+                BoxDisplay::Contents if self.doc.element(child).is_some_and(|e| e.tag == "svg") => {
+                }
+                BoxDisplay::Contents => out.extend(self.flow_children(child)),
+                _ => out.push(child),
+            }
+        }
+        out
+    }
+
+    fn level(&mut self, node: NodeId, depth: usize) -> Level {
+        if let Some(l) = self.levels[node] {
+            return l;
+        }
+        let l = self.find_level(node, depth);
+        self.levels[node] = Some(l);
+        l
+    }
+
+    fn find_level(&mut self, node: NodeId, depth: usize) -> Level {
+        if self.doc.text(node).is_some() {
+            return Level::Inline;
+        }
+        let Some(s) = self.styles.style(node) else {
+            return Level::Block;
+        };
+        if s.layout.position.is_out_of_flow() {
+            return Level::Out;
+        }
+        match s.display {
+            BoxDisplay::InlineBlock | BoxDisplay::InlineFlex | BoxDisplay::InlineGrid => {
+                return Level::Atom;
+            }
+            BoxDisplay::Inline => {}
+            _ => return Level::Block,
+        }
+        if self.styles.pseudo(node).is_some() {
+            return Level::Inline;
+        }
+        let atomic = self
+            .doc
+            .element(node)
+            .is_some_and(|e| e.tag == "svg" || e.tag == "button" || crate::field::is_text_field(e));
+        if atomic || self.skipped.contains_key(&node) {
+            return Level::Atom;
+        }
+        if depth > MAX_BOX_DEPTH {
+            return Level::Block;
+        }
+        for child in self.flow_children(node) {
+            if !matches!(self.level(child, depth + 1), Level::Inline | Level::Atom) {
+                return Level::Block;
+            }
+        }
+        Level::Inline
+    }
+
+    fn plan(&mut self, container: NodeId, kids: &[NodeId], depth: usize) -> Vec<Piece> {
+        let mut pieces = Vec::new();
+        let mut run = Vec::new();
+        for &kid in kids {
+            match self.level(kid, depth + 1) {
+                Level::Inline | Level::Atom => run.push(kid),
+                Level::Out => pieces.push(Piece::Child(kid)),
+                Level::Block => {
+                    self.flush(container, &mut run, &mut pieces);
+                    pieces.push(Piece::Child(kid));
+                }
+            }
+        }
+        self.flush(container, &mut run, &mut pieces);
+        pieces
+    }
+
+    fn flush(&mut self, container: NodeId, run: &mut Vec<NodeId>, pieces: &mut Vec<Piece>) {
+        if run.is_empty() {
+            return;
+        }
+        let nodes = std::mem::take(run);
+        let mut items = Vec::new();
+        let mut atoms = Vec::new();
+        let mut space = true;
+        self.collect_items(&nodes, &mut items, &mut atoms, &mut space);
+        self.trim_end(&mut items);
+        let content = items.iter().any(|i| match i {
+            Flow::Text(_) | Flow::Atom(_) => true,
+            Flow::Space(_, w) => *w > 0.0,
+            _ => false,
+        });
+        if !content {
+            return;
+        }
+        if let [Flow::Text(t)] = items[..]
+            && self.doc.text(t).is_some()
+        {
+            pieces.push(Piece::Child(t));
+            return;
+        }
+        let atom_items = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| matches!(item, Flow::Atom(_)).then_some(i))
+            .collect();
+        self.flows.push(FlowSpec {
+            container,
+            items,
+            atom_items,
+        });
+        pieces.push(Piece::Run(self.flows.len() - 1, atoms));
+    }
+
+    fn collect_items(
+        &mut self,
+        nodes: &[NodeId],
+        items: &mut Vec<Flow>,
+        atoms: &mut Vec<NodeId>,
+        space: &mut bool,
+    ) {
+        for &n in nodes {
+            let Some(style) = self.styles.style(n) else {
+                continue;
+            };
+            if let Some(raw) = self.doc.text(n) {
+                let text = collapse_in_flow(raw, style.white_space, space);
+                if text.is_empty() {
+                    self.texts[n] = None;
+                } else {
+                    self.texts[n] = Some(text);
+                    items.push(Flow::Text(n));
+                }
+                continue;
+            }
+            match self.levels[n] {
+                Some(Level::Atom) => {
+                    items.push(Flow::Atom(n));
+                    atoms.push(n);
+                    *space = false;
+                }
+                Some(Level::Inline) => {
+                    let (margin, padding, border) = edges(style);
+                    let pseudo = self.styles.pseudo(n).is_some();
+                    if margin.left != 0.0 {
+                        items.push(Flow::Space(None, margin.left));
+                    }
+                    items.push(Flow::Open(n));
+                    if padding.left + border.left != 0.0 {
+                        items.push(Flow::Space(Some(n), padding.left + border.left));
+                    }
+                    if pseudo {
+                        let raw = style.content.clone().unwrap_or_default();
+                        let text = collapse_in_flow(&raw, style.white_space, space);
+                        if text.is_empty() {
+                            self.texts[n] = None;
+                        } else {
+                            self.texts[n] = Some(text);
+                            items.push(Flow::Text(n));
+                        }
+                    } else {
+                        let kids = self.flow_children(n);
+                        self.collect_items(&kids, items, atoms, space);
+                        self.children[n] = kids;
+                    }
+                    if padding.right + border.right != 0.0 {
+                        items.push(Flow::Space(Some(n), padding.right + border.right));
+                    }
+                    items.push(Flow::Close(n));
+                    if margin.right != 0.0 {
+                        items.push(Flow::Space(None, margin.right));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn trim_end(&mut self, items: &mut Vec<Flow>) {
+        let mut i = items.len();
+        while i > 0 {
+            i -= 1;
+            match items[i] {
+                Flow::Text(n) => {
+                    let mode = self.styles.style(n).map(|s| s.white_space);
+                    if !mode.is_some_and(collapsible) {
+                        return;
+                    }
+                    let Some(text) = self.texts[n].as_mut() else {
+                        continue;
+                    };
+                    while text.ends_with(' ') {
+                        text.pop();
+                    }
+                    if !text.is_empty() {
+                        return;
+                    }
+                    self.texts[n] = None;
+                    items.remove(i);
+                }
+                Flow::Atom(_) => return,
+                _ => {}
+            }
+        }
+    }
+
+    fn own_layout(&self, node: NodeId) -> taffy::Style {
+        self.styles
+            .style(node)
+            .map(|s| s.layout.clone())
+            .unwrap_or_else(|| ComputedStyle::default().layout)
+    }
+
     fn add(
         &mut self,
         style: taffy::Style,
@@ -303,14 +627,37 @@ impl Builder<'_> {
     ) -> taffy::NodeId {
         let id = self.nodes.push(style, children, leaf.then_some(node));
         self.dom_of.push(node);
+        self.anon.push(false);
         self.map[node] = Some(id);
         id
+    }
+
+    fn container_layout(&self, node: NodeId, root: NodeId, viewport: Size<f32>) -> taffy::Style {
+        let mut layout = self.own_layout(node);
+        if layout.display == taffy::Display::Block
+            && self.doc.element(node).is_some_and(|e| e.tag == "button")
+        {
+            layout.display = taffy::Display::Flex;
+            layout.flex_direction = taffy::FlexDirection::Column;
+            layout.justify_content = taffy::JustifyContent::CENTER;
+            layout.align_items = taffy::AlignItems::STRETCH;
+        }
+        if node == root {
+            if layout.size.width == Dimension::auto() {
+                layout.size.width = Dimension::length(viewport.width);
+            }
+            if layout.size.height == Dimension::auto() {
+                layout.size.height = Dimension::length(viewport.height);
+            }
+        }
+        layout
     }
 
     fn build(&mut self, root: NodeId, viewport: Size<f32>) -> taffy::NodeId {
         enum Step {
             Enter(NodeId, usize),
             Leave(NodeId, Vec<NodeId>),
+            Flow(NodeId, Vec<Piece>),
         }
         let mut stack = vec![Step::Enter(root, 0)];
         while let Some(step) = stack.pop() {
@@ -325,8 +672,13 @@ impl Builder<'_> {
                         self.nodes.add_calcs(&s.calcs);
                     }
                     if self.texts[node].is_some() {
-                        let mut leaf = taffy::Style::DEFAULT;
-                        leaf.display = taffy::Display::Block;
+                        let leaf = if self.styles.pseudo(node).is_some() {
+                            self.own_layout(node)
+                        } else {
+                            let mut leaf = taffy::Style::DEFAULT;
+                            leaf.display = taffy::Display::Block;
+                            leaf
+                        };
                         self.add(leaf, Vec::new(), node, true);
                         continue;
                     }
@@ -335,9 +687,7 @@ impl Builder<'_> {
                         .element(node)
                         .is_some_and(crate::field::is_text_field)
                     {
-                        let own = style
-                            .map(|s| s.layout.clone())
-                            .unwrap_or_else(|| ComputedStyle::default().layout);
+                        let own = self.own_layout(node);
                         self.fields[node] = true;
                         self.add(own, Vec::new(), node, true);
                         continue;
@@ -346,17 +696,13 @@ impl Builder<'_> {
                         && node != root
                         && self.doc.element(node).is_some()
                     {
-                        let own = style
-                            .map(|s| s.layout.clone())
-                            .unwrap_or_else(|| ComputedStyle::default().layout);
+                        let own = self.own_layout(node);
                         self.intrinsic[node] = Some(size);
                         self.add(own, Vec::new(), node, true);
                         continue;
                     }
                     if let Some(e) = self.doc.element(node).filter(|e| e.tag == "svg") {
-                        let mut own = style
-                            .map(|s| s.layout.clone())
-                            .unwrap_or_else(|| ComputedStyle::default().layout);
+                        let mut own = self.own_layout(node);
                         own.item_is_replaced = true;
                         own.overflow = taffy::Point {
                             x: taffy::Overflow::Visible,
@@ -368,32 +714,67 @@ impl Builder<'_> {
                         self.add(own, Vec::new(), node, true);
                         continue;
                     }
+                    let flowing = style.is_some_and(|s| {
+                        matches!(
+                            s.layout.display,
+                            taffy::Display::Block | taffy::Display::FlowRoot
+                        )
+                    });
+                    if flowing {
+                        let kids = self.flow_children(node);
+                        let pieces = self.plan(node, &kids, depth);
+                        let mut build = Vec::new();
+                        for piece in &pieces {
+                            match piece {
+                                Piece::Child(c) => build.push(*c),
+                                Piece::Run(_, atoms) => build.extend(atoms.iter().copied()),
+                            }
+                        }
+                        self.children[node] = kids;
+                        stack.push(Step::Flow(node, pieces));
+                        stack.extend(build.into_iter().rev().map(|k| Step::Enter(k, depth + 1)));
+                        continue;
+                    }
                     let kids = self.box_children(node);
                     stack.push(Step::Leave(node, kids.clone()));
                     stack.extend(kids.into_iter().rev().map(|k| Step::Enter(k, depth + 1)));
                 }
+                Step::Flow(node, pieces) => {
+                    let layout = self.container_layout(node, root, viewport);
+                    let single = node != root
+                        && layout.display != taffy::Display::Flex
+                        && matches!(pieces[..], [Piece::Run(..)]);
+                    if single {
+                        let Some(Piece::Run(flow, atoms)) = pieces.into_iter().next() else {
+                            continue;
+                        };
+                        let ids: Vec<taffy::NodeId> =
+                            atoms.iter().filter_map(|a| self.map[*a]).collect();
+                        let id = self.add(layout, ids.clone(), node, false);
+                        self.nodes.set_flow(id, flow, ids);
+                        continue;
+                    }
+                    let mut ids = Vec::new();
+                    for piece in pieces {
+                        match piece {
+                            Piece::Child(c) => ids.extend(self.map[c]),
+                            Piece::Run(flow, atoms) => {
+                                let inner: Vec<taffy::NodeId> =
+                                    atoms.iter().filter_map(|a| self.map[*a]).collect();
+                                let mut anon = taffy::Style::DEFAULT;
+                                anon.display = taffy::Display::Block;
+                                let id = self.nodes.push(anon, inner.clone(), None);
+                                self.dom_of.push(node);
+                                self.anon.push(true);
+                                self.nodes.set_flow(id, flow, inner);
+                                ids.push(id);
+                            }
+                        }
+                    }
+                    self.add(layout, ids, node, false);
+                }
                 Step::Leave(node, kids) => {
-                    let mut layout = self
-                        .styles
-                        .style(node)
-                        .map(|s| s.layout.clone())
-                        .unwrap_or_else(|| ComputedStyle::default().layout);
-                    if layout.display == taffy::Display::Block
-                        && self.doc.element(node).is_some_and(|e| e.tag == "button")
-                    {
-                        layout.display = taffy::Display::Flex;
-                        layout.flex_direction = taffy::FlexDirection::Column;
-                        layout.justify_content = taffy::JustifyContent::CENTER;
-                        layout.align_items = taffy::AlignItems::STRETCH;
-                    }
-                    if node == root {
-                        if layout.size.width == Dimension::auto() {
-                            layout.size.width = Dimension::length(viewport.width);
-                        }
-                        if layout.size.height == Dimension::auto() {
-                            layout.size.height = Dimension::length(viewport.height);
-                        }
-                    }
+                    let layout = self.container_layout(node, root, viewport);
                     let kids: Vec<NodeId> = kids
                         .into_iter()
                         .filter(|k| self.map[*k].is_some())
@@ -415,6 +796,267 @@ impl Builder<'_> {
             }
         }
         self.map[root].unwrap_or(taffy::NodeId::from(0usize))
+    }
+}
+
+struct Host<'a> {
+    styles: &'a StyleResult,
+    measure: &'a mut dyn TextMeasure,
+    intrinsic: Vec<Option<Size<f32>>>,
+    icons: Vec<Option<IconLeaf>>,
+    fields: Vec<bool>,
+    texts: &'a [Option<String>],
+    flows: &'a [FlowSpec],
+}
+
+impl tree::Measure for Host<'_> {
+    fn measure(
+        &mut self,
+        node: usize,
+        known: Size<Option<f32>>,
+        available: Size<AvailableSpace>,
+    ) -> Size<f32> {
+        if let Some(size) = self.intrinsic.get(node).copied().flatten() {
+            return Size {
+                width: known.width.unwrap_or(size.width),
+                height: known.height.unwrap_or(size.height),
+            };
+        }
+        if let Some(icon) = self.icons.get(node).and_then(|i| i.as_ref()) {
+            let own = self.styles.style(node).map(|s| s.layout.size);
+            return icon.size(Size {
+                width: known
+                    .width
+                    .or_else(|| own.and_then(|s| s.width.into_option())),
+                height: known
+                    .height
+                    .or_else(|| own.and_then(|s| s.height.into_option())),
+            });
+        }
+        if self.fields.get(node).copied().unwrap_or(false) {
+            let Some(style) = self.styles.style(node) else {
+                return Size::ZERO;
+            };
+            return Size {
+                width: known.width.unwrap_or(style.font_size * 10.0),
+                height: known.height.unwrap_or(style.line_height_px()),
+            };
+        }
+        let (Some(text), Some(style)) = (
+            self.texts.get(node).and_then(|t| t.as_deref()),
+            self.styles.style(node),
+        ) else {
+            return Size::ZERO;
+        };
+        let max = match available.width {
+            AvailableSpace::Definite(w) => Some(w),
+            AvailableSpace::MinContent => Some(0.0),
+            AvailableSpace::MaxContent => None,
+        };
+        let (w, h) = self.measure.measure(text, style, max);
+        Size {
+            width: known.width.unwrap_or(w),
+            height: known.height.unwrap_or(h),
+        }
+    }
+
+    fn baseline(&mut self, node: usize) -> Option<f32> {
+        let text = self.texts.get(node)?.as_deref()?;
+        let style = self.styles.style(node)?;
+        let input = inline::InlineInput {
+            root: style,
+            items: vec![inline::InlineItem::Text { node, text, style }],
+        };
+        self.measure.inline(&input, None).first_baseline
+    }
+
+    fn flow(
+        &mut self,
+        flow: usize,
+        atoms: &[tree::AtomSize],
+        max_width: Option<f32>,
+    ) -> inline::InlineOutput {
+        let Some(spec) = self.flows.get(flow) else {
+            return inline::InlineOutput::default();
+        };
+        let fallback = ComputedStyle::default();
+        let root = self.styles.style(spec.container).unwrap_or(&fallback);
+        let mut next = 0usize;
+        let items = spec
+            .items
+            .iter()
+            .map(|item| match *item {
+                Flow::Open(node) => inline::InlineItem::Open {
+                    node,
+                    style: self.styles.style(node).unwrap_or(root),
+                },
+                Flow::Close(_) => inline::InlineItem::Close,
+                Flow::Text(node) => inline::InlineItem::Text {
+                    node,
+                    text: self
+                        .texts
+                        .get(node)
+                        .and_then(|t| t.as_deref())
+                        .unwrap_or(""),
+                    style: self.styles.style(node).unwrap_or(root),
+                },
+                Flow::Atom(node) => {
+                    let size = atoms.get(next).copied().unwrap_or_default();
+                    next += 1;
+                    inline::InlineItem::Atom {
+                        node,
+                        width: size.width,
+                        height: size.height,
+                        baseline: size.baseline,
+                    }
+                }
+                Flow::Space(_, width) => inline::InlineItem::Space {
+                    node: spec.container,
+                    width,
+                },
+            })
+            .collect();
+        let input = inline::InlineInput { root, items };
+        let mut out = self.measure.inline(&input, max_width);
+        out.atoms = spec
+            .atom_items
+            .iter()
+            .map(|&i| out.pieces.get(i).and_then(|p| p.rect))
+            .collect();
+        out
+    }
+}
+
+fn union(a: Option<Rect>, b: Rect) -> Rect {
+    match a {
+        None => b,
+        Some(a) => {
+            let x = a.x.min(b.x);
+            let y = a.y.min(b.y);
+            Rect {
+                x,
+                y,
+                width: (a.x + a.width).max(b.x + b.width) - x,
+                height: (a.y + a.height).max(b.y + b.height) - y,
+            }
+        }
+    }
+}
+
+fn relative_runs(runs: &[crate::text::GlyphRun], dx: f32, dy: f32) -> Vec<crate::text::GlyphRun> {
+    runs.iter()
+        .map(|run| {
+            let mut run = run.clone();
+            for g in &mut run.glyphs {
+                g.x -= dx;
+                g.y -= dy;
+            }
+            run
+        })
+        .collect()
+}
+
+struct Placing<'a> {
+    styles: &'a StyleResult,
+    texts: &'a [Option<String>],
+    children: &'a [Vec<NodeId>],
+}
+
+impl Placing<'_> {
+    fn place(
+        &self,
+        result: &mut LayoutResult,
+        spec: &FlowSpec,
+        out: &inline::InlineOutput,
+        origin: (f32, f32),
+    ) {
+        let mut open: Vec<(NodeId, Option<Rect>)> = Vec::new();
+        let mut pending: Vec<(NodeId, Rect, Vec<crate::text::GlyphRun>)> = Vec::new();
+        let container = spec.container;
+        for (i, item) in spec.items.iter().enumerate() {
+            let piece = out.pieces.get(i);
+            let rect = piece.and_then(|p| p.rect).map(|r| Rect {
+                x: r.x + origin.0,
+                y: r.y + origin.1,
+                ..r
+            });
+            match *item {
+                Flow::Open(n) => open.push((n, None)),
+                Flow::Close(n) => {
+                    let Some((_, inner)) = open.pop() else {
+                        continue;
+                    };
+                    let (_, padding, border) = self.styles.style(n).map(edges).unwrap_or((
+                        taffy::Rect::zero(),
+                        taffy::Rect::zero(),
+                        taffy::Rect::zero(),
+                    ));
+                    let mut r = inner.unwrap_or(Rect {
+                        x: origin.0,
+                        y: origin.1,
+                        width: 0.0,
+                        height: 0.0,
+                    });
+                    r.y -= padding.top + border.top;
+                    r.height += padding.top + border.top + padding.bottom + border.bottom;
+                    let mut text = None;
+                    if let Some(at) = pending.iter().position(|p| p.0 == n) {
+                        let (_, _, runs) = pending.swap_remove(at);
+                        if !runs.is_empty() {
+                            result
+                                .flow_runs
+                                .insert(n, relative_runs(&runs, r.x - origin.0, r.y - origin.1));
+                        }
+                        text = self.texts.get(n).cloned().flatten();
+                    }
+                    result.boxes[n] = Some(LayoutBox {
+                        node: n,
+                        border_box: r,
+                        border: [border.top, border.right, border.bottom, border.left],
+                        padding: [padding.top, padding.right, padding.bottom, padding.left],
+                        children: self.children.get(n).cloned().unwrap_or_default(),
+                        text,
+                    });
+                    result.containing[n] = Some(container);
+                    result.order.push(n);
+                    if let Some(top) = open.last_mut() {
+                        top.1 = Some(union(top.1, r));
+                    }
+                }
+                Flow::Text(n) => {
+                    let Some(r) = rect else { continue };
+                    let runs = piece.map(|p| p.runs.as_slice()).unwrap_or(&[]);
+                    if self.styles.pseudo(n).is_some() {
+                        pending.push((n, r, runs.to_vec()));
+                    } else {
+                        if !runs.is_empty() {
+                            result
+                                .flow_runs
+                                .insert(n, relative_runs(runs, r.x - origin.0, r.y - origin.1));
+                        }
+                        result.boxes[n] = Some(LayoutBox {
+                            node: n,
+                            border_box: r,
+                            border: [0.0; 4],
+                            padding: [0.0; 4],
+                            children: Vec::new(),
+                            text: self.texts.get(n).cloned().flatten(),
+                        });
+                        result.containing[n] = Some(container);
+                        result.order.push(n);
+                    }
+                    if let Some(top) = open.last_mut() {
+                        top.1 = Some(union(top.1, r));
+                    }
+                }
+                Flow::Atom(_) | Flow::Space(Some(_), _) => {
+                    if let (Some(r), Some(top)) = (rect, open.last_mut()) {
+                        top.1 = Some(union(top.1, r));
+                    }
+                }
+                Flow::Space(None, _) => {}
+            }
+        }
     }
 }
 
@@ -440,20 +1082,31 @@ pub fn layout_skipping(
     measure: &mut dyn TextMeasure,
     skipped: &std::collections::HashMap<NodeId, Size<f32>>,
 ) -> Result<LayoutResult, LayoutError> {
+    let total = styles.styles.len().max(doc.len());
     let mut b = Builder {
         doc,
         styles,
         skipped,
-        intrinsic: vec![None; doc.len()],
+        intrinsic: vec![None; total],
         nodes: Nodes::default(),
-        map: vec![None; doc.len()],
-        texts: vec![None; doc.len()],
-        fields: vec![false; doc.len()],
-        icons: vec![None; doc.len()],
-        children: vec![Vec::new(); doc.len()],
+        map: vec![None; total],
+        texts: vec![None; total],
+        fields: vec![false; total],
+        icons: vec![None; total],
+        children: vec![Vec::new(); total],
         dom_of: Vec::new(),
+        anon: Vec::new(),
+        levels: vec![None; total],
+        flows: Vec::new(),
         too_deep: 0,
     };
+    for (id, text) in b.texts.iter_mut().enumerate().skip(styles.first_pseudo) {
+        *text = styles.style(id).and_then(|s| {
+            s.content
+                .as_deref()
+                .and_then(|c| collapse_whitespace(c, s.white_space))
+        });
+    }
     let size = Size {
         width: viewport.0,
         height: viewport.1,
@@ -467,6 +1120,8 @@ pub fn layout_skipping(
         icons,
         children,
         dom_of,
+        anon,
+        flows,
         too_deep,
         ..
     } = b;
@@ -474,51 +1129,17 @@ pub fn layout_skipping(
         .iter()
         .map(|i| i.as_ref().and_then(|i| i.graphic.clone()))
         .collect();
-    let mut tree = nodes.into_tree(
-        |node: usize, known: Size<Option<f32>>, available: Size<AvailableSpace>| {
-            if let Some(size) = intrinsic.get(node).copied().flatten() {
-                return Size {
-                    width: known.width.unwrap_or(size.width),
-                    height: known.height.unwrap_or(size.height),
-                };
-            }
-            if let Some(icon) = icons.get(node).and_then(|i| i.as_ref()) {
-                let own = styles.style(node).map(|s| s.layout.size);
-                return icon.size(Size {
-                    width: known
-                        .width
-                        .or_else(|| own.and_then(|s| s.width.into_option())),
-                    height: known
-                        .height
-                        .or_else(|| own.and_then(|s| s.height.into_option())),
-                });
-            }
-            if fields.get(node).copied().unwrap_or(false) {
-                let Some(style) = styles.style(node) else {
-                    return Size::ZERO;
-                };
-                return Size {
-                    width: known.width.unwrap_or(style.font_size * 10.0),
-                    height: known.height.unwrap_or(style.line_height_px()),
-                };
-            }
-            let (Some(text), Some(style)) = (texts[node].as_deref(), styles.style(node)) else {
-                return Size::ZERO;
-            };
-            let max = known.width.or(match available.width {
-                AvailableSpace::Definite(w) => Some(w),
-                AvailableSpace::MinContent => Some(0.0),
-                AvailableSpace::MaxContent => None,
-            });
-            let (w, h) = measure.measure(text, style, max);
-            Size {
-                width: known.width.unwrap_or(w),
-                height: known.height.unwrap_or(h),
-            }
-        },
-    );
-    let mut transformed = vec![false; doc.len()];
-    let mut item = vec![false; doc.len()];
+    let mut tree = nodes.into_tree(Host {
+        styles,
+        measure,
+        intrinsic,
+        icons,
+        fields: fields.clone(),
+        texts: &texts,
+        flows: &flows,
+    });
+    let mut transformed = vec![false; total];
+    let mut item = vec![false; total];
     for (n, kids) in children.iter().enumerate() {
         if styles.style(n).is_some_and(|s| {
             matches!(
@@ -531,13 +1152,17 @@ pub fn layout_skipping(
             }
         }
     }
+    let replaced: Vec<bool> = graphics.iter().map(|g| g.is_some()).collect();
     for (i, &n) in dom_of.iter().enumerate() {
+        if anon[i] {
+            continue;
+        }
         if let Some(s) = styles.style(n) {
             transformed[n] = s.transform.active()
                 && (n == doc.root()
                     || item[n]
                     || fields[n]
-                    || icons[n].is_some()
+                    || replaced[n]
                     || s.layout.position.is_out_of_flow()
                     || s.display != crate::style::computed::BoxDisplay::Inline);
             tree.nodes[i].transformed = transformed[n];
@@ -552,53 +1177,72 @@ pub fn layout_skipping(
     );
 
     let mut result = LayoutResult {
-        boxes: vec![None; doc.len()],
+        boxes: vec![None; total],
         root: doc.root(),
         warnings: Vec::new(),
-        containing: vec![None; doc.len()],
+        containing: vec![None; total],
         order: Vec::new(),
-        shift: vec![(0.0, 0.0); doc.len()],
+        shift: vec![(0.0, 0.0); total],
         scrollers: Vec::new(),
         transformed,
-        world: vec![crate::transform::Matrix::ID; doc.len()],
+        world: vec![crate::transform::Matrix::ID; total],
         graphics,
         skipped: skipped.clone(),
+        flow_runs: std::collections::HashMap::new(),
     };
     if too_deep > 0 {
         result.warnings.push(format!(
             "{too_deep} boxes nested deeper than {MAX_BOX_DEPTH} levels were not laid out"
         ));
     }
+    let placing = Placing {
+        styles,
+        texts: &texts,
+        children: &children,
+    };
     let mut stack = vec![(root, 0.0f32, 0.0f32, None)];
     while let Some((tid, ox, oy, cb)) = stack.pop() {
+        let i = usize::from(tid);
         let n = tree.node(tid);
-        let node = dom_of[usize::from(tid)];
-        result.containing[node] = cb;
-        result.order.push(node);
+        let node = dom_of[i];
         let l = n.final_layout;
         let x = ox + l.location.x;
         let y = oy + l.location.y;
-        result.boxes[node] = Some(LayoutBox {
-            node,
-            border_box: Rect {
-                x,
-                y,
-                width: l.size.width,
-                height: l.size.height,
-            },
-            border: [l.border.top, l.border.right, l.border.bottom, l.border.left],
-            padding: [
-                l.padding.top,
-                l.padding.right,
-                l.padding.bottom,
-                l.padding.left,
-            ],
-            children: children[node].clone(),
-            text: texts[node].clone(),
-        });
+        if !anon[i] {
+            result.containing[node] = cb;
+            result.order.push(node);
+            result.boxes[node] = Some(LayoutBox {
+                node,
+                border_box: Rect {
+                    x,
+                    y,
+                    width: l.size.width,
+                    height: l.size.height,
+                },
+                border: [l.border.top, l.border.right, l.border.bottom, l.border.left],
+                padding: [
+                    l.padding.top,
+                    l.padding.right,
+                    l.padding.bottom,
+                    l.padding.left,
+                ],
+                children: children[node].clone(),
+                text: texts[node].clone(),
+            });
+        }
+        if let (Some((flow, _)), Some(out)) = (&n.flow, tree.done.get(&i))
+            && let Some(spec) = flows.get(*flow)
+        {
+            let origin = (
+                x + l.border.left + l.padding.left,
+                y + l.border.top + l.padding.top,
+            );
+            placing.place(&mut result, spec, out, origin);
+        }
+        let parent = if anon[i] { cb } else { Some(node) };
         for &c in n.children.iter().rev() {
             if !tree.node(c).style.position.is_out_of_flow() {
-                stack.push((c, x, y, Some(node)));
+                stack.push((c, x, y, parent));
             }
         }
         for &c in n.hoisted.iter().rev() {
@@ -893,5 +1537,93 @@ mod tests {
         assert_eq!(rect(&l, ids[1]), (12.0, 9.0, 80.0, 16.0));
         assert_eq!(rect(&l, ids[3]).1, 31.0);
         assert_eq!(rect(&l, ids[5]).1, 44.0);
+    }
+    #[test]
+    fn inline_elements_shrink_to_their_text() {
+        let (l, ids) = lay("p { font-size: 10px; line-height: 20px }", |d| {
+            let p = d.append(d.root(), Element::new("p"));
+            let bdi = d.append(p, Element::new("bdi"));
+            d.append_text(bdi, "abcd");
+            vec![p, bdi]
+        });
+        assert_eq!(rect(&l, ids[0]), (0.0, 0.0, 800.0, 20.0));
+        assert_eq!(rect(&l, ids[1]), (0.0, 0.0, 20.0, 20.0));
+    }
+
+    #[test]
+    fn spaces_between_inline_elements_collapse_to_one() {
+        let (l, ids) = lay("p { font-size: 10px; line-height: 20px }", |d| {
+            let p = d.append(d.root(), Element::new("p"));
+            d.append_text(p, "  ");
+            let b = d.append(p, Element::new("b"));
+            d.append_text(b, "ab ");
+            d.append_text(p, "  ");
+            let i = d.append(p, Element::new("i"));
+            d.append_text(i, " cd");
+            d.append_text(p, " ");
+            vec![b, i]
+        });
+        assert_eq!(rect(&l, ids[0]).0, 0.0);
+        assert_eq!(rect(&l, ids[1]).0, 15.0);
+        assert_eq!(rect(&l, ids[1]).2, 10.0);
+    }
+
+    #[test]
+    fn before_content_takes_inline_space_with_its_margin() {
+        let (l, ids) = lay(
+            "p { font-size: 10px; line-height: 20px } p::before { content: \"\u{b7}\"; margin-right: 6px }",
+            |d| {
+                let p = d.append(d.root(), Element::new("p"));
+                let bdi = d.append(p, Element::new("bdi"));
+                d.append_text(bdi, "ab");
+                vec![p, bdi]
+            },
+        );
+        assert_eq!(rect(&l, ids[1]), (11.0, 0.0, 10.0, 20.0));
+        let before = l
+            .boxes
+            .iter()
+            .flatten()
+            .find(|b| b.text.as_deref() == Some("\u{b7}"))
+            .expect("before box");
+        assert_eq!(before.border_box.x, 0.0);
+        assert_eq!(before.border_box.width, 5.0);
+    }
+
+    #[test]
+    fn inline_block_buttons_shrink_to_fit_on_the_line() {
+        let (l, ids) = lay(
+            "div { font-size: 10px; line-height: 20px } button { padding: 0 4px; font: inherit } .m { display: inline-flex; gap: 2px } .m i { width: 3px }",
+            |d| {
+                let div = d.append(d.root(), Element::new("div"));
+                d.append_text(div, "x ");
+                let button = d.append(div, Element::new("button"));
+                d.append_text(button, "Go");
+                let m = d.append(div, Element::new("span").class("m"));
+                d.append(m, Element::new("i"));
+                d.append(m, Element::new("i"));
+                vec![div, button, m]
+            },
+        );
+        assert_eq!(rect(&l, ids[1]).0, 10.0);
+        assert_eq!(rect(&l, ids[1]).2, 18.0);
+        assert_eq!(rect(&l, ids[2]).0, 28.0);
+        assert_eq!(rect(&l, ids[2]).2, 8.0);
+        assert_eq!(rect(&l, ids[0]).2, 800.0);
+    }
+
+    #[test]
+    fn text_beside_a_block_gets_its_own_line_box() {
+        let (l, ids) = lay("div { font-size: 10px; line-height: 20px }", |d| {
+            let outer = d.append(d.root(), Element::new("div"));
+            let s = d.append(outer, Element::new("strong"));
+            d.append_text(s, "Name");
+            let inner = d.append(outer, Element::new("div"));
+            d.append_text(inner, "x");
+            vec![outer, s, inner]
+        });
+        assert_eq!(rect(&l, ids[1]), (0.0, 0.0, 20.0, 20.0));
+        assert_eq!(rect(&l, ids[2]), (0.0, 20.0, 800.0, 20.0));
+        assert_eq!(rect(&l, ids[0]).3, 40.0);
     }
 }

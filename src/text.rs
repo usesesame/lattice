@@ -1,10 +1,12 @@
 use crate::css::sheet::{FontFace, FontSource};
-use crate::layout::TextMeasure;
+use crate::layout::inline::{InlineInput, InlineItem, InlineOutput, InlinePiece};
+use crate::layout::{Rect, TextMeasure};
 use crate::style::computed::{ComputedStyle, LineHeight, TextAlign, TextTransform, WhiteSpace};
 use parley::fontique::FontInfoOverride;
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontData, FontFamily, FontFamilyName, FontStyle,
-    FontWeight, Layout, LayoutContext, PositionedLayoutItem, StyleProperty,
+    FontWeight, InlineBox, Layout, LayoutContext, PositionedLayoutItem, StyleProperty, TextStyle,
+    TextWrapMode, WhiteSpaceCollapse,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -50,6 +52,7 @@ struct Key {
     italic: bool,
     line_height: (u8, u32),
     letter_spacing: u32,
+    white_space: u8,
 }
 
 impl Key {
@@ -67,14 +70,34 @@ impl Key {
             italic: style.italic,
             line_height,
             letter_spacing: style.letter_spacing.to_bits(),
+            white_space: style.white_space as u8,
         }
     }
 }
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Part {
+    Open(Key),
+    Close,
+    Text(Key),
+    Atom(u32, u32, Option<u32>),
+    Space(u32),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct FlowKey {
+    root: Key,
+    parts: Vec<Part>,
+}
+
+const INLINE_SLACK: f32 = 1.0 / 64.0;
 
 pub struct SystemText {
     fonts: FontContext,
     layouts: LayoutContext<()>,
     cache: HashMap<Key, Layout<()>>,
+    flows: LayoutContext<u32>,
+    flow_cache: HashMap<FlowKey, Layout<u32>>,
     generation: u64,
 }
 
@@ -90,6 +113,8 @@ impl SystemText {
             fonts: FontContext::new(),
             layouts: LayoutContext::new(),
             cache: HashMap::new(),
+            flows: LayoutContext::new(),
+            flow_cache: HashMap::new(),
             generation: GENERATIONS.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -143,6 +168,7 @@ impl SystemText {
             .register_fonts(parley::fontique::Blob::new(std::sync::Arc::new(data)), info);
         if !added.is_empty() {
             self.cache.clear();
+            self.flow_cache.clear();
             self.generation = GENERATIONS.fetch_add(1, Ordering::Relaxed);
         }
         added.len()
@@ -282,6 +308,153 @@ fn build(
     builder.build(text)
 }
 
+fn span_style(style: &ComputedStyle, brush: u32) -> TextStyle<'static, 'static, u32> {
+    TextStyle {
+        font_family: FontFamily::List(Cow::Owned(family_names(&style.font_family))),
+        font_size: style.font_size.max(0.0),
+        font_style: if style.italic {
+            FontStyle::Italic
+        } else {
+            FontStyle::Normal
+        },
+        font_weight: FontWeight::new(style.font_weight.clamp(1.0, 1000.0)),
+        brush,
+        line_height: match style.line_height {
+            LineHeight::Normal => parley::LineHeight::MetricsRelative(1.0),
+            LineHeight::Px(v) => parley::LineHeight::Absolute(v),
+            LineHeight::Number(n) => parley::LineHeight::FontSizeRelative(n),
+        },
+        letter_spacing: style.letter_spacing,
+        white_space_collapse: match style.white_space {
+            WhiteSpace::Normal | WhiteSpace::Nowrap => WhiteSpaceCollapse::Collapse,
+            WhiteSpace::Pre | WhiteSpace::PreWrap => WhiteSpaceCollapse::Preserve,
+            WhiteSpace::PreLine => WhiteSpaceCollapse::PreserveBreaks,
+            WhiteSpace::BreakSpaces => WhiteSpaceCollapse::BreakSpaces,
+        },
+        text_wrap_mode: if wraps(style) {
+            TextWrapMode::Wrap
+        } else {
+            TextWrapMode::NoWrap
+        },
+        ..TextStyle::default()
+    }
+}
+
+fn bits(v: f32) -> u32 {
+    if v.is_finite() { v.to_bits() } else { 0 }
+}
+
+fn flow_key(input: &InlineInput<'_>) -> FlowKey {
+    let parts = input
+        .items
+        .iter()
+        .map(|item| match item {
+            InlineItem::Open { style, .. } => Part::Open(Key::new("", style)),
+            InlineItem::Close => Part::Close,
+            InlineItem::Text { text, style, .. } => Part::Text(Key::new(text, style)),
+            InlineItem::Atom {
+                width,
+                height,
+                baseline,
+                ..
+            } => Part::Atom(bits(*width), bits(*height), baseline.map(bits)),
+            InlineItem::Space { width, .. } => Part::Space(bits(*width)),
+        })
+        .collect();
+    FlowKey {
+        root: Key::new("", input.root),
+        parts,
+    }
+}
+
+fn flow_box(id: usize, width: f32, height: f32, baseline: Option<f32>) -> InlineBox {
+    InlineBox {
+        id: id as u64,
+        index: 0,
+        width: if width.is_finite() {
+            width.max(0.0)
+        } else {
+            0.0
+        },
+        height: if height.is_finite() {
+            height.max(0.0)
+        } else {
+            0.0
+        },
+        baseline: baseline.filter(|b| b.is_finite()),
+        vertical_align: parley::VerticalAlign::default(),
+    }
+}
+
+fn union(a: Option<Rect>, b: Rect) -> Rect {
+    match a {
+        None => b,
+        Some(a) => {
+            let x = a.x.min(b.x);
+            let y = a.y.min(b.y);
+            Rect {
+                x,
+                y,
+                width: (a.x + a.width).max(b.x + b.width) - x,
+                height: (a.y + a.height).max(b.y + b.height) - y,
+            }
+        }
+    }
+}
+
+impl SystemText {
+    fn flow(&mut self, input: &InlineInput<'_>) -> &mut Layout<u32> {
+        let key = flow_key(input);
+        if !self.flow_cache.contains_key(&key) {
+            if self.flow_cache.len() >= MAX_CACHED_LAYOUTS {
+                self.flow_cache.clear();
+            }
+            let root = span_style(input.root, u32::MAX);
+            let mut b = self.flows.tree_builder(&mut self.fonts, 1.0, true, &root);
+            let mut budget = MAX_TEXT_BYTES;
+            for (i, item) in input.items.iter().enumerate() {
+                match item {
+                    InlineItem::Open { style, .. } => {
+                        b.push_style_span(span_style(style, i as u32))
+                    }
+                    InlineItem::Close => b.pop_style_span(),
+                    InlineItem::Text { text, style, .. } => {
+                        let shown = transform_text(text, style.text_transform);
+                        let shown = clamp_text(&shown[..]);
+                        let take = if shown.len() <= budget {
+                            shown
+                        } else {
+                            let mut end = budget;
+                            while !shown.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            &shown[..end]
+                        };
+                        budget -= take.len();
+                        b.push_style_span(span_style(style, i as u32));
+                        b.push_text(take);
+                        b.pop_style_span();
+                    }
+                    InlineItem::Atom {
+                        width,
+                        height,
+                        baseline,
+                        ..
+                    } => b.push_inline_box(flow_box(i, *width, *height, *baseline)),
+                    InlineItem::Space { width, .. } => {
+                        b.push_inline_box(flow_box(i, *width, 0.0, None))
+                    }
+                }
+            }
+            let (layout, _) = b.build();
+            self.flow_cache.insert(key.clone(), layout);
+        }
+        self.flow_cache
+            .get_mut(&key)
+            .expect("layout was just inserted")
+    }
+}
+
 fn clamp_text(text: &str) -> &str {
     if text.len() <= MAX_TEXT_BYTES {
         return text;
@@ -366,6 +539,80 @@ impl TextMeasure for SystemText {
 
     fn generation(&self) -> u64 {
         self.generation
+    }
+
+    fn inline(&mut self, input: &InlineInput<'_>, max_width: Option<f32>) -> InlineOutput {
+        let align = alignment(input.root.text_align);
+        let count = input.items.len();
+        let layout = self.flow(input);
+        layout.set_alignment(align, AlignmentOptions::default());
+        layout.break_all_lines(finite_width(max_width).map(|w| w + INLINE_SLACK));
+        let mut out = InlineOutput {
+            width: layout.width(),
+            height: layout.height(),
+            first_baseline: None,
+            pieces: vec![InlinePiece::default(); count],
+            atoms: Vec::new(),
+        };
+        for line in layout.lines() {
+            if out.first_baseline.is_none() {
+                out.first_baseline = Some(line.metrics().baseline);
+            }
+            for item in line.items() {
+                match item {
+                    PositionedLayoutItem::GlyphRun(glyph_run) => {
+                        let i = glyph_run.style().brush as usize;
+                        let Some(piece) = out.pieces.get_mut(i) else {
+                            continue;
+                        };
+                        let run = glyph_run.run();
+                        let m = run.font_metrics();
+                        let rect = Rect {
+                            x: glyph_run.offset(),
+                            y: glyph_run.baseline() - m.ascent.round(),
+                            width: glyph_run.advance(),
+                            height: m.ascent.round() + m.descent.round(),
+                        };
+                        piece.rect = Some(union(piece.rect, rect));
+                        let synthesis = run.synthesis();
+                        piece.runs.push(GlyphRun {
+                            font: run.font().clone(),
+                            size: run.font_size(),
+                            coords: run
+                                .normalized_coords()
+                                .iter()
+                                .map(|c| c.to_bits())
+                                .collect(),
+                            skew: synthesis.skew(),
+                            embolden: synthesis.embolden(),
+                            glyphs: glyph_run
+                                .positioned_glyphs()
+                                .map(|g| PlacedGlyph {
+                                    id: g.id,
+                                    x: g.x,
+                                    y: g.y,
+                                })
+                                .collect(),
+                        });
+                    }
+                    PositionedLayoutItem::InlineBox(b) => {
+                        let Some(piece) = out.pieces.get_mut(b.id as usize) else {
+                            continue;
+                        };
+                        piece.rect = Some(union(
+                            piece.rect,
+                            Rect {
+                                x: b.x,
+                                y: b.y,
+                                width: b.width,
+                                height: b.height,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn caret_xs(&mut self, text: &str, style: &ComputedStyle, at: &[usize]) -> Vec<f32> {

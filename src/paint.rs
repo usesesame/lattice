@@ -461,7 +461,7 @@ impl<'a> Painter<'a> {
             };
             self.out.hits.push(Hit {
                 matrix: self.matrix,
-                node,
+                node: self.styles.real(node),
                 rect: b.border_box,
                 radii: resolve_radii(&s.radii, b.border_box),
                 clip,
@@ -755,6 +755,15 @@ impl<'a> Painter<'a> {
             && s.visible
             && !s.color.is_transparent()
         {
+            if let Some(runs) = self.layout.flow_runs.get(&b.node) {
+                self.out.items.push(Item::Glyphs {
+                    x: b.border_box.x,
+                    y: b.border_box.y,
+                    color: s.color,
+                    runs: runs.clone(),
+                });
+                return;
+            }
             if let Some(shaped) = self.measure.shape(text, s, b.border_box.width) {
                 self.out.items.push(Item::Glyphs {
                     x: b.border_box.x,
@@ -1017,8 +1026,15 @@ impl<'a> Painter<'a> {
         }
         for (cb, cs) in self.children(b) {
             if cb.text.is_some() {
+                if self.styles.pseudo(cb.node).is_some() {
+                    if cs.visible {
+                        self.paint_box_decorations(cb, cs);
+                    }
+                    self.record_hit(cb.node, cb, cs);
+                } else {
+                    self.record_text_hit(b.node, cb, cs);
+                }
                 self.paint_text(cb, cs);
-                self.record_text_hit(b.node, cb, cs);
                 continue;
             }
             if self.layout.transformed[cb.node] || makes_context(cs, s) || is_positioned(cs) {
@@ -1073,8 +1089,15 @@ impl<'a> Painter<'a> {
         }
         for (cb, cs) in self.children(b) {
             if cb.text.is_some() {
+                if self.styles.pseudo(cb.node).is_some() {
+                    if cs.visible {
+                        self.paint_box_decorations(cb, cs);
+                    }
+                    self.record_hit(cb.node, cb, cs);
+                } else {
+                    self.record_text_hit(b.node, cb, cs);
+                }
                 self.paint_text(cb, cs);
-                self.record_text_hit(b.node, cb, cs);
                 continue;
             }
             if self.layout.transformed[cb.node] || makes_context(cs, s) || is_positioned(cs) {

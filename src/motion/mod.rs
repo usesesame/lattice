@@ -664,11 +664,7 @@ pub fn apply(
     if overrides.is_empty() {
         return base.clone();
     }
-    let mut out = StyleResult {
-        styles: base.styles.clone(),
-        warnings: base.warnings.clone(),
-        dark: base.dark,
-    };
+    let mut out = base.derived(base.styles.clone());
     let inherited: Vec<Prop> = ALL.into_iter().filter(|p| p.inherited()).collect();
     for node in doc.descendants(doc.root()) {
         let Some(own) = base.styles.get(node).and_then(|s| s.clone()) else {

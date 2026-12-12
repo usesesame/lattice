@@ -506,11 +506,18 @@ fn overflow_clips_to_the_content_box_unless_visible() {
     let mut c = canvas(1.);
     v.draw(&mut c);
     assert_eq!(c.pixel(14, 15)[3], 0);
-    let (mut v, _) = make("svg{padding:4px}");
-    let mut c = canvas(1.);
-    v.draw(&mut c);
-    assert_eq!(c.pixel(12, 20)[3], 0);
-    assert_eq!(c.pixel(15, 20)[3], 255);
+    for (css, outside) in [
+        ("svg{padding:4px}", false),
+        ("svg{padding:4px;overflow:visible}", true),
+    ] {
+        let (mut v, n) = make(css);
+        let b = v.frame().unwrap().layout.get(n).unwrap().content_box();
+        assert_eq!((b.x, b.width), (14., 20.), "{css}");
+        let mut c = canvas(1.);
+        v.draw(&mut c);
+        assert_eq!(c.pixel(12, 22)[3] > 0, outside, "{css}");
+        assert_eq!(c.pixel(15, 22)[3], 255, "{css}");
+    }
 }
 
 #[test]

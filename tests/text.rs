@@ -275,3 +275,33 @@ fn overflowing_text_ends_in_an_ellipsis_inside_its_box() {
         assert_eq!(&glyphs[..glyphs.len() - 1], &runs[2].1[..glyphs.len() - 1]);
     }
 }
+
+#[test]
+fn inline_text_reports_one_fragment_per_line() {
+    let css = "p { width: 120px; font-size: 16px; line-height: 20px }";
+    let (f, ids) = frame(css, |d| {
+        let p = d.append(d.root(), Element::new("p"));
+        let b = d.append(p, Element::new("b"));
+        let t = d.append_text(b, "Fictional notes wrap onto more than one line here");
+        let one = d.append(d.root(), Element::new("p"));
+        let i = d.append(one, Element::new("i"));
+        let u = d.append_text(i, "Short");
+        vec![t, u]
+    });
+    let lines = f.layout.line_fragments(ids[0]).expect("fragments");
+    let text = f.layout.get(ids[0]).expect("text").border_box;
+    assert!(lines.len() >= 3, "{lines:?}");
+    for pair in lines.windows(2) {
+        assert!((pair[1].y - pair[0].y - 20.0).abs() < 0.01, "{lines:?}");
+    }
+    for l in &lines {
+        assert!(
+            l.x >= text.x - 0.01 && l.x + l.width <= text.x + 120.01,
+            "{l:?}"
+        );
+    }
+    let short = f.layout.line_fragments(ids[1]).expect("short");
+    let b = f.layout.get(ids[1]).expect("short box").border_box;
+    assert_eq!(short.len(), 1);
+    assert!((short[0].width - b.width).abs() < 0.01);
+}

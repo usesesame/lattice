@@ -134,6 +134,7 @@ pub struct LayoutResult {
     pub(crate) graphics: Vec<Option<std::sync::Arc<crate::svg::Graphic>>>,
     pub(crate) skipped: std::collections::HashMap<NodeId, Size<f32>>,
     pub(crate) flow_runs: std::collections::HashMap<NodeId, Vec<crate::text::GlyphRun>>,
+    pub(crate) fragments: std::collections::HashMap<NodeId, Vec<Rect>>,
 }
 
 #[derive(Clone)]
@@ -211,6 +212,21 @@ impl LayoutResult {
 
     pub fn get(&self, node: NodeId) -> Option<&LayoutBox> {
         self.boxes.get(node).and_then(|b| b.as_ref())
+    }
+
+    pub fn line_fragments(&self, node: NodeId) -> Option<Vec<Rect>> {
+        let b = self.get(node)?.border_box;
+        let fragments = self.fragments.get(&node)?;
+        Some(
+            fragments
+                .iter()
+                .map(|r| Rect {
+                    x: r.x + b.x,
+                    y: r.y + b.y,
+                    ..*r
+                })
+                .collect(),
+        )
     }
 
     pub fn containing_block(&self, node: NodeId) -> Option<NodeId> {
@@ -1034,6 +1050,19 @@ impl Placing<'_> {
                                 .flow_runs
                                 .insert(n, relative_runs(runs, r.x - origin.0, r.y - origin.1));
                         }
+                        if let Some(p) = piece {
+                            result.fragments.insert(
+                                n,
+                                p.lines
+                                    .iter()
+                                    .map(|(_, l)| Rect {
+                                        x: l.x + origin.0 - r.x,
+                                        y: l.y + origin.1 - r.y,
+                                        ..*l
+                                    })
+                                    .collect(),
+                            );
+                        }
                         result.boxes[n] = Some(LayoutBox {
                             node: n,
                             border_box: r,
@@ -1189,6 +1218,7 @@ pub fn layout_skipping(
         graphics,
         skipped: skipped.clone(),
         flow_runs: std::collections::HashMap::new(),
+        fragments: std::collections::HashMap::new(),
     };
     if too_deep > 0 {
         result.warnings.push(format!(

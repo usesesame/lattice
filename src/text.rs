@@ -41,6 +41,7 @@ pub struct ShapedText {
     pub runs: Vec<GlyphRun>,
     pub width: f32,
     pub height: f32,
+    pub lines: Vec<Rect>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -340,6 +341,10 @@ fn span_style(style: &ComputedStyle, brush: u32) -> TextStyle<'static, 'static, 
     }
 }
 
+fn content_end(m: &parley::LineMetrics) -> f32 {
+    m.inline_max_coord - m.hanging_advance
+}
+
 fn bits(v: f32) -> u32 {
     if v.is_finite() { v.to_bits() } else { 0 }
 }
@@ -501,12 +506,25 @@ impl TextMeasure for SystemText {
         layout.set_alignment(align, AlignmentOptions::default());
         layout.break_all_lines(width.filter(|_| wrap));
         let mut runs = Vec::new();
+        let mut lines = Vec::new();
         for line in layout.lines() {
+            let end = content_end(line.metrics());
+            let mut extent: Option<Rect> = None;
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                     continue;
                 };
                 let run = glyph_run.run();
+                let m = run.font_metrics();
+                extent = Some(union(
+                    extent,
+                    Rect {
+                        x: glyph_run.offset(),
+                        y: glyph_run.baseline() - m.ascent.round(),
+                        width: glyph_run.advance().min(end - glyph_run.offset()).max(0.0),
+                        height: m.ascent.round() + m.descent.round(),
+                    },
+                ));
                 let synthesis = run.synthesis();
                 let glyphs = glyph_run
                     .positioned_glyphs()
@@ -529,11 +547,13 @@ impl TextMeasure for SystemText {
                     glyphs,
                 });
             }
+            lines.extend(extent);
         }
         Some(ShapedText {
             runs,
             width: layout.width(),
             height: layout.height(),
+            lines,
         })
     }
 
@@ -554,10 +574,11 @@ impl TextMeasure for SystemText {
             pieces: vec![InlinePiece::default(); count],
             atoms: Vec::new(),
         };
-        for line in layout.lines() {
+        for (index, line) in layout.lines().enumerate() {
             if out.first_baseline.is_none() {
                 out.first_baseline = Some(line.metrics().baseline);
             }
+            let end = content_end(line.metrics());
             for item in line.items() {
                 match item {
                     PositionedLayoutItem::GlyphRun(glyph_run) => {
@@ -570,10 +591,14 @@ impl TextMeasure for SystemText {
                         let rect = Rect {
                             x: glyph_run.offset(),
                             y: glyph_run.baseline() - m.ascent.round(),
-                            width: glyph_run.advance(),
+                            width: glyph_run.advance().min(end - glyph_run.offset()).max(0.0),
                             height: m.ascent.round() + m.descent.round(),
                         };
                         piece.rect = Some(union(piece.rect, rect));
+                        match piece.lines.last_mut() {
+                            Some((at, line)) if *at == index => *line = union(Some(*line), rect),
+                            _ => piece.lines.push((index, rect)),
+                        }
                         let synthesis = run.synthesis();
                         piece.runs.push(GlyphRun {
                             font: run.font().clone(),

@@ -36,6 +36,7 @@ pub struct InlineInput<'a> {
 pub struct InlinePiece {
     pub rect: Option<Rect>,
     pub runs: Vec<GlyphRun>,
+    pub lines: Vec<(usize, Rect)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

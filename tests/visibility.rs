@@ -422,3 +422,80 @@ fn a_skipped_button_is_laid_out_before_it_is_revealed() {
         assert!(centred_in_list(&v, list, buttons[15]), "{focus}");
     }
 }
+
+fn clip_rects(v: &View<FixedAdvance>) -> Vec<latticeui::layout::Rect> {
+    let items = &v.frame().expect("frame").display_list.items;
+    let mut pushes = 0;
+    let mut pops = 0;
+    let mut out = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            latticeui::paint::Item::PushClip { rect, .. } => {
+                pushes += 1;
+                out.push(*rect);
+                let next = items[i + 1..]
+                    .iter()
+                    .find(|n| !matches!(n, latticeui::paint::Item::SetTransform(_)));
+                assert!(
+                    !matches!(next, Some(latticeui::paint::Item::PopClip)),
+                    "an empty clip pair at item {i}"
+                );
+            }
+            latticeui::paint::Item::PopClip => pops += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(pushes, pops);
+    out
+}
+
+#[test]
+fn clips_that_enclose_no_drawing_leave_the_display_list() {
+    let css = format!(
+        "{CSS} .list {{ display: block }} .row {{ overflow: hidden }} .in {{ background-color: rgb(1, 2, 3) }}
+        .outer {{ overflow: hidden; width: 50px; height: 20px }}
+        .inner {{ overflow: hidden; width: 20px; height: 10px; transform: translateX(3px) }}
+        .full {{ overflow: hidden; width: 60px; height: 20px }}"
+    );
+    let mut p = page(&css);
+    let mut doc_nodes = Vec::new();
+    {
+        let doc = &mut p.v.doc;
+        let outer = doc.append(doc.root(), Element::new("div").class("outer"));
+        let inner = doc.append(outer, Element::new("div").class("inner"));
+        doc.append(inner, Element::new("div").class("inner"));
+        let full = doc.append(doc.root(), Element::new("div").class("full"));
+        let empty = doc.append(full, Element::new("div").class("inner"));
+        doc.append_text(full, "kept");
+        doc_nodes.extend([outer, inner, full, empty]);
+    }
+    p.v.update().expect("layout");
+    scroll(&mut p.v, 600.0);
+    let shown = heights(&p.v, &p.rows);
+    assert!(shown.contains(&82.0) && shown.contains(&60.0), "{shown:?}");
+    let rects = clip_rects(&p.v);
+    let f = p.v.frame().expect("frame");
+    let pad = |n: NodeId| f.layout.get(n).expect("box").padding_box();
+    let visible_rows: Vec<NodeId> = p
+        .rows
+        .iter()
+        .copied()
+        .filter(|r| {
+            f.layout
+                .get(p.inner[p.rows.iter().position(|x| x == r).unwrap()])
+                .is_some()
+        })
+        .collect();
+    assert!(!visible_rows.is_empty());
+    for r in &p.rows {
+        let laid = f
+            .layout
+            .get(p.inner[p.rows.iter().position(|x| x == r).unwrap()])
+            .is_some();
+        assert_eq!(rects.contains(&pad(*r)), laid, "row {r}");
+    }
+    for n in [doc_nodes[0], doc_nodes[1], doc_nodes[3]] {
+        assert!(!rects.contains(&pad(n)), "node {n}");
+    }
+    assert!(rects.contains(&pad(doc_nodes[2])));
+}

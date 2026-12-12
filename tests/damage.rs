@@ -913,3 +913,63 @@ fn more_edits_than_the_walk_allows_still_redraw_like_a_full_draw() {
         assert!(pixels(&canvas) == whole(&new, 320, 220), "{areas:?}");
     }
 }
+
+fn with_empty_clips(l: &DisplayList) -> DisplayList {
+    let mut items = Vec::new();
+    for item in &l.items {
+        items.push(Item::PushClip {
+            rect: rect(5.0, 5.0, 40.0, 30.0),
+            radii: Radii([4.0; 4]),
+        });
+        items.push(Item::PopClip);
+        items.push(item.clone());
+    }
+    list(items)
+}
+
+#[test]
+fn empty_clip_pairs_change_neither_pixels_nor_damage() {
+    let (w, h) = (320, 220);
+    let mut doc = Document::new();
+    let page = build(&mut doc);
+    let mut stylist = Stylist::new(MediaEnv {
+        width: w as f32,
+        height: h as f32,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(CSS));
+    let mut v = View::new(doc, stylist, SystemText::new());
+    let mut lists = Vec::new();
+    v.update().expect("layout");
+    lists.push(v.frame().expect("frame").display_list.items.clone());
+    v.doc.set_state(page.rows[2], State::HOVER, true);
+    v.update().expect("layout");
+    lists.push(v.frame().expect("frame").display_list.items.clone());
+    v.scroll_by(page.list, 0.0, 37.0);
+    v.update().expect("layout");
+    lists.push(v.frame().expect("frame").display_list.items.clone());
+    toggle(&mut v.doc, page.elements[1], "on");
+    v.update().expect("layout");
+    lists.push(v.frame().expect("frame").display_list.items.clone());
+    let lists: Vec<DisplayList> = lists.into_iter().map(list).collect();
+    let mut canvas = Canvas::new(w, h, 1.0, Rgba::WHITE);
+    let view = (w as f32, h as f32);
+    for pair in lists.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        let (pa, pb) = (with_empty_clips(a), with_empty_clips(b));
+        assert!(whole(&pa, w, h) == whole(a, w, h));
+        assert!(whole(&pb, w, h) == whole(b, w, h));
+        let plain = latticeui::damage::diff(
+            &latticeui::damage::summarize(a, &mut canvas),
+            &latticeui::damage::summarize(b, &mut canvas),
+            view,
+        );
+        let padded = latticeui::damage::diff(
+            &latticeui::damage::summarize(&pa, &mut canvas),
+            &latticeui::damage::summarize(&pb, &mut canvas),
+            view,
+        );
+        assert_eq!(plain, padded);
+        assert!(!plain.is_empty());
+    }
+}

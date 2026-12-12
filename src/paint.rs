@@ -379,6 +379,7 @@ struct Painter<'a> {
     matrix: crate::transform::Matrix,
     clips: Vec<ClipShape>,
     clip_snapshot: Option<Clips>,
+    clip_starts: Vec<(usize, crate::transform::Matrix)>,
 }
 
 struct Deferred {
@@ -484,6 +485,7 @@ impl<'a> Painter<'a> {
     }
 
     fn push_clip(&mut self, shape: ClipShape) {
+        self.clip_starts.push((self.out.items.len(), self.matrix));
         if shape.matrix != self.matrix {
             self.out.items.push(Item::SetTransform(shape.matrix));
         }
@@ -499,7 +501,19 @@ impl<'a> Painter<'a> {
     }
 
     fn pop_clip(&mut self) {
-        self.out.items.push(Item::PopClip);
+        let empty = self.clip_starts.pop().filter(|(start, matrix)| {
+            *matrix == self.matrix
+                && self.out.items[*start..].iter().all(|i| {
+                    matches!(
+                        i,
+                        Item::SetTransform(_) | Item::PushClip { .. } | Item::PopClip
+                    )
+                })
+        });
+        match empty {
+            Some((start, _)) => self.out.items.truncate(start),
+            None => self.out.items.push(Item::PopClip),
+        }
         self.clips.pop();
         self.clip_snapshot = None;
     }
@@ -1223,6 +1237,7 @@ pub fn paint_with_fields(
         matrix: crate::transform::Matrix::ID,
         clips: Vec::new(),
         clip_snapshot: None,
+        clip_starts: Vec::new(),
     };
     let none: Clips = Rc::from(Vec::new());
     p.paint_context(layout.root, none.clone(), none);

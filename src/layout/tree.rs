@@ -252,7 +252,10 @@ impl<M: Measure> Tree<M> {
             {
                 let widest: Vec<AtomSize> =
                     atoms.iter().map(|&a| self.size_atom(a, None).0).collect();
-                width = super::intrinsic_width(self.measure.flow(flow, &widest, None).width, None)
+                width = self
+                    .measure
+                    .flow(flow, &widest, None)
+                    .width
                     .min(room)
                     .max(width);
             }

@@ -892,9 +892,7 @@ impl tree::Measure for Host<'_> {
         if let (None, Some(room)) = (known.width, max)
             && w < room
         {
-            w = intrinsic_width(self.measure.measure(text, style, None).0, None)
-                .min(room)
-                .max(w);
+            w = self.measure.measure(text, style, None).0.min(room).max(w);
         }
         Size {
             width: known.width.unwrap_or(w),

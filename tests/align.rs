@@ -158,3 +158,30 @@ p { margin: 0; font-size: 12px; letter-spacing: 0.0252323px; line-height: 20px }
         assert_eq!(f.layout.get(icon).expect("icon").border_box.x, 157.0);
     }
 }
+
+#[test]
+fn a_rounded_text_width_stays_inside_the_room_it_fits() {
+    let css = "
+.room { width: 100.005px }
+p { margin: 0; width: fit-content; font-size: 10px; letter-spacing: 0.0002px; line-height: 20px }
+";
+    let mut doc = Document::new();
+    let room = doc.append(doc.root(), Element::new("div").class("room"));
+    let p = doc.append(room, Element::new("p"));
+    doc.append_text(p, "abcdefghijklmnopqrst");
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 800.0,
+        height: 800.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(css));
+    let mut v = View::new(doc, stylist, FixedAdvance);
+    v.update().expect("layout");
+    let w = v
+        .frame()
+        .expect("frame")
+        .layout
+        .exact_content_width(p)
+        .expect("width");
+    assert!((100.004..=100.005).contains(&w), "{w}");
+}

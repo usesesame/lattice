@@ -1,5 +1,6 @@
 //! Computes the [flexbox](https://css-tricks.com/snippets/css/a-guide-to-flexbox/) layout algorithm on [`TaffyTree`](crate::TaffyTree) according to the [spec](https://www.w3.org/TR/css-flexbox-1/)
 use crate::compute::common::alignment::{
+    divide_space,
     child_first_baseline, compute_alignment_offset, resolve_self_alignment_safety,
 };
 use crate::geometry::{Line, Point, Rect, Size};
@@ -2343,7 +2344,7 @@ fn distribute_remaining_free_space(flex_lines: &mut [FlexLine], constants: &Algo
         }
 
         if free_space > 0.0 && num_auto_margins > 0 {
-            let margin = free_space / num_auto_margins as f32;
+            let margin = divide_space(free_space, num_auto_margins as usize);
 
             for child in line.items.iter_mut() {
                 if child.margin_is_auto.main_start(constants.dir) {
@@ -2413,11 +2414,11 @@ fn resolve_cross_axis_auto_margins(flex_lines: &mut [FlexLine], constants: &Algo
 
             if child.margin_is_auto.cross_start(constants.dir) && child.margin_is_auto.cross_end(constants.dir) {
                 if constants.is_row {
-                    child.margin.top = free_space / 2.0;
-                    child.margin.bottom = free_space / 2.0;
+                    child.margin.top = divide_space(free_space, 2);
+                    child.margin.bottom = divide_space(free_space, 2);
                 } else {
-                    child.margin.left = free_space / 2.0;
-                    child.margin.right = free_space / 2.0;
+                    child.margin.left = divide_space(free_space, 2);
+                    child.margin.right = divide_space(free_space, 2);
                 }
             } else if child.margin_is_auto.cross_start(constants.dir) {
                 if constants.is_row {
@@ -2500,7 +2501,7 @@ fn align_flex_items_along_cross_axis(
                 free_space
             }
         }
-        AlignItemsKeyword::Center => free_space / 2.0,
+        AlignItemsKeyword::Center => divide_space(free_space, 2),
         AlignItemsKeyword::Baseline => {
             if constants.is_row {
                 if constants.is_wrap_reverse {

@@ -1,6 +1,7 @@
 //! Alignment of tracks and final positioning of items
 use super::types::GridTrack;
 use crate::compute::common::alignment::{
+    divide_space,
     apply_alignment_fallback, child_first_baseline, compute_alignment_offset, resolve_self_alignment_safety,
 };
 use crate::geometry::{InBothAbsAxis, Line, Point, Rect, Size};
@@ -481,7 +482,7 @@ pub(super) fn align_item_within_area(
 
     // Expand auto margins to fill available space
     let auto_margin_count = margin.start.is_none() as u8 + margin.end.is_none() as u8;
-    let auto_margin_size = if auto_margin_count > 0 { free_space / auto_margin_count as f32 } else { 0.0 };
+    let auto_margin_size = if auto_margin_count > 0 { divide_space(free_space, auto_margin_count as usize) } else { 0.0 };
     let resolved_margin = Line {
         start: margin.start.unwrap_or(auto_margin_size) + baseline_shim,
         end: margin.end.unwrap_or(auto_margin_size),
@@ -511,7 +512,8 @@ pub(super) fn align_item_within_area(
             }
         }
         AlignItemsKeyword::Center => {
-            (grid_area_size - resolved_size + resolved_margin.start - resolved_margin.end) / 2.0
+            resolved_margin.start
+                + divide_space(grid_area_size - resolved_size - resolved_margin.start - resolved_margin.end, 2)
         }
         // Normal is resolved, and SelfStart/SelfEnd are resolved to Start/End against
         // the item's own direction, in `align_and_position_item`.

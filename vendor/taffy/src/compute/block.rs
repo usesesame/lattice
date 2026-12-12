@@ -319,7 +319,9 @@ impl BlockContext<'_> {
     }
 }
 
-use super::common::alignment::{apply_alignment_fallback, child_first_baseline, compute_alignment_offset};
+use super::common::alignment::{
+    apply_alignment_fallback, child_first_baseline, compute_alignment_offset, divide_space,
+};
 #[cfg(feature = "content_size")]
 use super::common::scrollable_overflow::{
     ScrollableOverflowContainer, compute_scrollable_overflow_contribution, finalize_scrollable_overflow,
@@ -1675,7 +1677,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             let free_x_space = f32_max(0.0, stretch_width - final_size.width);
             let x_axis_auto_margin_size = {
                 let auto_margin_count = item_margin.left.is_none() as u8 + item_margin.right.is_none() as u8;
-                if auto_margin_count > 0 { free_x_space / auto_margin_count as f32 } else { 0.0 }
+                if auto_margin_count > 0 { divide_space(free_x_space, auto_margin_count as usize) } else { 0.0 }
             };
             let resolved_margin = Rect {
                 left: item_margin.left.unwrap_or(x_axis_auto_margin_size),
@@ -1836,7 +1838,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                     _ => Some(false),
                 };
                 let offset = match align_to_end {
-                    None => free_x_space / 2.0,
+                    None => divide_space(free_x_space, 2),
                     Some(end) if end != direction.is_rtl() => free_x_space,
                     Some(_) => 0.0,
                 };
@@ -1855,8 +1857,8 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                     (TextAlign::LegacyRight, Direction::Rtl) => {
                         // Do nothing. Right aligned by default.
                     }
-                    (TextAlign::LegacyCenter, Direction::Ltr) => location.x += free_x_space / 2.0,
-                    (TextAlign::LegacyCenter, Direction::Rtl) => location.x -= free_x_space / 2.0,
+                    (TextAlign::LegacyCenter, Direction::Ltr) => location.x += divide_space(free_x_space, 2),
+                    (TextAlign::LegacyCenter, Direction::Rtl) => location.x -= divide_space(free_x_space, 2),
                 }
             }
 

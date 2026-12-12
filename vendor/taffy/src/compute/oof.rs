@@ -20,6 +20,7 @@ use crate::util::{MaybeMath, MaybeResolve, ResolveOrZero};
 use crate::{AxisStaticEdge, BoxSizing, Direction};
 
 #[cfg(feature = "content_size")]
+use super::common::alignment::divide_space;
 use super::common::scrollable_overflow::{
     ScrollableOverflowContainer, compute_scrollable_overflow_contribution, finalize_scrollable_overflow,
 };
@@ -66,7 +67,7 @@ fn align_in_line(container: Line<f32>, size: f32, edge: AxisStaticEdge) -> f32 {
     match edge {
         AxisStaticEdge::Start => container.start,
         AxisStaticEdge::End => container.end - size,
-        AxisStaticEdge::Center => (container.start + container.end - size) / 2.0,
+        AxisStaticEdge::Center => container.start + divide_space(container.end - container.start - size, 2),
     }
 }
 
@@ -248,7 +249,7 @@ impl OofAxis {
                         Line { start: 0.0, end: free_space }
                     }
                 } else {
-                    Line { start: free_space / 2.0, end: free_space / 2.0 }
+                    Line { start: divide_space(free_space, 2), end: free_space - divide_space(free_space, 2) }
                 }
             }
         }

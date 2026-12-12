@@ -79,6 +79,15 @@ pub(crate) fn apply_alignment_fallback(
     keyword
 }
 
+/// Divide `space` into `parts` the way WebKit's 1/64 px `LayoutUnit` does, truncating toward zero.
+pub(crate) fn divide_space(space: f32, parts: usize) -> f32 {
+    if !space.is_finite() || parts == 0 {
+        return space / parts as f32;
+    }
+    let raw = (f64::from(space) * 64.0).round() as i64;
+    ((raw / parts as i64) as f64 / 64.0) as f32
+}
+
 /// Generic alignment function that is used:
 ///   - For both align-content and justify-content alignment
 ///   - For both the Flexbox and CSS Grid algorithms
@@ -111,21 +120,21 @@ pub(crate) fn compute_alignment_offset(
                     free_space
                 }
             }
-            AlignContentKeyword::Center => free_space / 2.0,
+            AlignContentKeyword::Center => divide_space(free_space, 2),
             AlignContentKeyword::Normal | AlignContentKeyword::Stretch => 0.0,
             AlignContentKeyword::SpaceBetween => 0.0,
             AlignContentKeyword::SpaceAround => {
                 if free_space >= 0.0 {
-                    (free_space / num_items as f32) / 2.0
+                    divide_space(divide_space(free_space, num_items), 2)
                 } else {
-                    free_space / 2.0
+                    divide_space(free_space, 2)
                 }
             }
             AlignContentKeyword::SpaceEvenly => {
                 if free_space >= 0.0 {
-                    free_space / (num_items + 1) as f32
+                    divide_space(free_space, num_items + 1)
                 } else {
-                    free_space / 2.0
+                    divide_space(free_space, 2)
                 }
             }
         }
@@ -139,9 +148,9 @@ pub(crate) fn compute_alignment_offset(
             | AlignContentKeyword::Center
             | AlignContentKeyword::Normal
             | AlignContentKeyword::Stretch => 0.0,
-            AlignContentKeyword::SpaceBetween => free_space / (num_items - 1) as f32,
-            AlignContentKeyword::SpaceAround => free_space / num_items as f32,
-            AlignContentKeyword::SpaceEvenly => free_space / (num_items + 1) as f32,
+            AlignContentKeyword::SpaceBetween => divide_space(free_space, num_items - 1),
+            AlignContentKeyword::SpaceAround => divide_space(free_space, num_items),
+            AlignContentKeyword::SpaceEvenly => divide_space(free_space, num_items + 1),
         }
     }
 }

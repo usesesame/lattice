@@ -290,27 +290,33 @@ fn baselines_land_on_the_pixel_webkitgtk_picks() {
             let body = doc.append(doc.root(), Element::new("body"));
             doc.append(body, Element::new("div"));
             let p = doc.append(body, Element::new("p"));
-            doc.append_text(p, "Ab");
+            doc.append_text(p, "Ab Ab Ab");
+            let q = doc.append(body, Element::new("p"));
+            let span = doc.append(q, Element::new("span"));
+            doc.append_text(span, "Ab Ab Ab");
             let mut stylist = Stylist::new(MediaEnv::default());
             stylist.add_stylesheet(Stylesheet::parse(&format!(
-                "body {{ margin: 0 }} div {{ height: {pad}px }} p {{ margin: 0; font-family: \"Lattice Baseline Probe\"; font-size: {size}px; line-height: 1.35 }}"
+                "body {{ margin: 0 }} div {{ height: {pad}px }} p {{ margin: 0; width: 1px; font-family: \"Lattice Baseline Probe\"; font-size: {size}px; line-height: 1.35 }}"
             )));
-            let f = render(&doc, &stylist, (400.0, 200.0), &mut text).expect("render");
-            let drawn = f
+            let f = render(&doc, &stylist, (400.0, 400.0), &mut text).expect("render");
+            let mut drawn: Vec<f32> = f
                 .display_list
                 .items
                 .iter()
-                .find_map(|i| match i {
-                    Item::Glyphs { y, runs, .. } => Some(y + runs[0].glyphs[0].y),
-                    _ => None,
+                .flat_map(|i| match i {
+                    Item::Glyphs { y, runs, .. } => runs
+                        .iter()
+                        .flat_map(|r| r.glyphs.iter().map(|g| (y + g.y).round()))
+                        .collect(),
+                    _ => Vec::new(),
                 })
-                .expect("glyphs");
-            let expected = (pad + (line - ascent - descent) / 2.0 + ascent).round();
-            assert_eq!(
-                drawn.round(),
-                expected,
-                "size {size} pad {pad} drawn {drawn}"
-            );
+                .collect();
+            drawn.sort_by(f32::total_cmp);
+            drawn.dedup();
+            let expected: Vec<f32> = (0..6)
+                .map(|k| (pad + k as f32 * line + (line - ascent - descent) / 2.0 + ascent).round())
+                .collect();
+            assert_eq!(drawn, expected, "size {size} pad {pad}");
         }
     }
 }

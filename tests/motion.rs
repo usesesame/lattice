@@ -912,7 +912,7 @@ fn size_animations_lay_out_again() {
 
 #[test]
 fn off_screen_motion_asks_for_no_frames() {
-    let css = "@keyframes k { from { opacity: 0 } to { opacity: 1 } }
+    let css = "*{scrollbar-width:none}@keyframes k { from { opacity: 0 } to { opacity: 1 } }
 .far { position: fixed; left: 0; top: 1000px; animation: k 1s linear infinite }
 .list { height: 50px; overflow-y: auto } .pad { height: 100px }
 .in { animation: k 1s linear infinite }";

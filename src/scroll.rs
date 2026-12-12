@@ -12,6 +12,7 @@ pub struct Scroller {
     pub offset: (f32, f32),
     pub max: (f32, f32),
     pub axes: (bool, bool),
+    pub bar_alpha: f32,
 }
 
 impl Scroller {
@@ -125,11 +126,90 @@ impl Scroller {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct Offsets(pub HashMap<NodeId, (f32, f32)>);
+pub struct Offsets(pub HashMap<NodeId, (f32, f32)>, pub HashMap<NodeId, f32>);
 
 impl Offsets {
     pub fn get(&self, node: NodeId) -> (f32, f32) {
         self.0.get(&node).copied().unwrap_or((0.0, 0.0))
+    }
+
+    pub fn bar_alpha(&self, node: NodeId) -> f32 {
+        self.1
+            .get(&node)
+            .copied()
+            .filter(|a| a.is_finite())
+            .map_or(1.0, |a| a.clamp(0.0, 1.0))
+    }
+}
+
+const FADE_IN: f64 = 1.0;
+const HOLD: f64 = 2.0;
+const FADE_OUT: f64 = 3.0;
+
+fn ease_out_cubic(p: f64) -> f64 {
+    1.0 - (1.0 - p.clamp(0.0, 1.0)).powi(3)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BarFade {
+    shown: f64,
+    from: f64,
+}
+
+impl BarFade {
+    pub fn appeared(now: f64) -> BarFade {
+        BarFade {
+            shown: now,
+            from: 1.0,
+        }
+    }
+
+    fn fading_in(&self, now: f64) -> bool {
+        self.from < 1.0 && now - self.shown < FADE_IN
+    }
+
+    fn full_at(&self) -> f64 {
+        if self.from < 1.0 {
+            self.shown + FADE_IN
+        } else {
+            self.shown
+        }
+    }
+
+    pub fn alpha(&self, now: f64) -> f32 {
+        if self.fading_in(now) {
+            let p = (now - self.shown) / FADE_IN;
+            return (self.from + (1.0 - self.from) * ease_out_cubic(p)) as f32;
+        }
+        let out = now - self.full_at() - HOLD;
+        if out <= 0.0 {
+            1.0
+        } else if out >= FADE_OUT {
+            0.0
+        } else {
+            (1.0 - ease_out_cubic(out / FADE_OUT)) as f32
+        }
+    }
+
+    pub fn show(&mut self, now: f64) {
+        if self.fading_in(now) {
+            return;
+        }
+        *self = BarFade {
+            shown: now,
+            from: f64::from(self.alpha(now)),
+        };
+    }
+
+    pub fn next_change(&self, now: f64) -> Option<f64> {
+        let start = self.full_at() + HOLD;
+        if self.fading_in(now) || (now >= start && now < start + FADE_OUT) {
+            Some(now)
+        } else if now < start {
+            Some(start)
+        } else {
+            None
+        }
     }
 }
 
@@ -296,6 +376,7 @@ pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offs
                 offset,
                 max,
                 axes,
+                bar_alpha: offsets.bar_alpha(node),
             });
         }
     }

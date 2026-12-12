@@ -790,3 +790,78 @@ fn a_fixed_scroller_scrolls_its_own_content_into_view() {
     assert_eq!(v.scroll_offset(panel), (0.0, 110.0));
     assert_eq!(v.scroll_offset(v.doc.root()), (0.0, 0.0));
 }
+
+fn at(v: &mut View<FixedAdvance>, secs: f64) {
+    v.tick(v.origin() + std::time::Duration::from_secs_f64(secs));
+    v.update().expect("layout");
+}
+
+fn thumb_alpha(v: &View<FixedAdvance>) -> f32 {
+    fills(v)
+        .iter()
+        .find(|(r, _)| r.width == 3.0)
+        .map_or(0.0, |(_, c)| c.a / (Rgba::BLACK.a * 0.4))
+}
+
+#[test]
+fn an_overlay_thumb_fades_out_like_webkitgtk_and_comes_back_on_use() {
+    let mut v = view_with(CSS, |d| {
+        list(d, d.root(), "box", 10);
+    });
+    assert!((thumb_alpha(&v) - 1.0).abs() < 1e-4);
+    at(&mut v, 1.99);
+    assert!((thumb_alpha(&v) - 1.0).abs() < 1e-4);
+    at(&mut v, 3.5);
+    assert!(
+        (thumb_alpha(&v) - 0.125).abs() < 1e-3,
+        "{}",
+        thumb_alpha(&v)
+    );
+    at(&mut v, 5.0);
+    assert!(fills(&v).is_empty(), "{:?}", fills(&v));
+    assert_eq!(v.wake(), None);
+
+    send(&mut v, Event::PointerMoved { x: 300.0, y: 50.0 });
+    at(&mut v, 5.5);
+    assert!(fills(&v).is_empty());
+    assert_eq!(v.wake(), None);
+
+    send(&mut v, Event::PointerMoved { x: 50.0, y: 50.0 });
+    assert!(v.wake().is_some());
+    at(&mut v, 6.0);
+    assert!(
+        (thumb_alpha(&v) - 0.875).abs() < 1e-3,
+        "{}",
+        thumb_alpha(&v)
+    );
+    send(&mut v, Event::PointerMoved { x: 60.0, y: 50.0 });
+    at(&mut v, 6.5);
+    assert!((thumb_alpha(&v) - 1.0).abs() < 1e-4);
+    at(&mut v, 8.49);
+    assert!((thumb_alpha(&v) - 1.0).abs() < 1e-4);
+    assert!(send(&mut v, Event::Scroll { dx: 0.0, dy: 10.0 }).0);
+    at(&mut v, 10.49);
+    assert!((thumb_alpha(&v) - 1.0).abs() < 1e-4);
+    at(&mut v, 14.0);
+    assert!(fills(&v).is_empty());
+    assert_eq!(v.wake(), None);
+}
+
+#[test]
+fn a_fading_thumb_damages_only_the_thumb() {
+    let mut v = view_with(CSS, |d| {
+        list(d, d.root(), "box", 10);
+        d.append(d.root(), Element::new("button"));
+    });
+    let mut canvas = latticeui::raster::Canvas::new(400, 300, 1.0, Rgba::WHITE);
+    v.draw(&mut canvas);
+    v.tick(v.origin() + std::time::Duration::from_secs_f64(3.5));
+    let damage = v.draw(&mut canvas);
+    assert!(!damage.is_empty());
+    for d in &damage {
+        assert!(
+            d.x >= 190 && d.x + d.width <= 200 && d.y + d.height <= 40,
+            "{damage:?}"
+        );
+    }
+}

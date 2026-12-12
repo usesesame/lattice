@@ -979,7 +979,7 @@ fn opening_a_disclosure_turns_the_icon_around_its_centre() {
 
 #[test]
 fn offscreen_motion_sleeps_but_ink_overflow_keeps_it_awake() {
-    let css = "@keyframes pulse{to{color:red}}svg{position:absolute;stroke-width:30px;animation:pulse 1s linear infinite}";
+    let css = "*{scrollbar-width:none}@keyframes pulse{to{color:red}}svg{position:absolute;stroke-width:30px;animation:pulse 1s linear infinite}";
     let edge = |overflow: &str, top: f32| {
         let (v, _) = one(
             &format!("{css}svg{{overflow:{overflow};top:{top}px;left:10px}}"),
@@ -991,7 +991,7 @@ fn offscreen_motion_sleeps_but_ink_overflow_keeps_it_awake() {
     assert!(!edge("visible", 400.));
     assert!(edge("visible", 245.));
     assert!(!edge("hidden", 245.));
-    let css = "@keyframes spin{to{transform:rotate(360deg)}}svg{animation:spin 1s linear infinite}";
+    let css = "*{scrollbar-width:none}@keyframes spin{to{transform:rotate(360deg)}}svg{animation:spin 1s linear infinite}";
     let (mut v, ids) = scene(
         &format!(
             "{css}.port{{overflow:auto;height:60px;width:100px}}.spacer{{height:300px}}svg{{position:static}}"

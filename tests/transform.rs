@@ -283,7 +283,7 @@ fn transitions_and_decomposition() {
 #[test]
 fn spinner_damage_and_sleep() {
     let (mut v, n) = view(
-        "@keyframes spin{to{transform:rotate(360deg)}}.box{box-sizing:border-box;width:28px;height:28px;margin:40px;border-radius:50%;border:2px solid red;border-top-color:blue;animation:spin 1s linear infinite}@media(prefers-reduced-motion:reduce){*{animation-duration:.01ms!important;animation-iteration-count:1!important}}",
+        "*{scrollbar-width:none}@keyframes spin{to{transform:rotate(360deg)}}.box{box-sizing:border-box;width:28px;height:28px;margin:40px;border-radius:50%;border:2px solid red;border-top-color:blue;animation:spin 1s linear infinite}@media(prefers-reduced-motion:reduce){*{animation-duration:.01ms!important;animation-iteration-count:1!important}}",
         "div",
     );
     let mut c = canvas();
@@ -320,7 +320,7 @@ fn spinner_damage_and_sleep() {
 #[test]
 fn scrolled_out_spinner_sleeps() {
     let (mut v, n) = view(
-        "@keyframes spin{to{transform:rotate(360deg)}}.spacer{height:100px}.box{overflow:auto;transform:translateY(50px)}.spin{animation:spin 1s infinite}",
+        "*{scrollbar-width:none}@keyframes spin{to{transform:rotate(360deg)}}.spacer{height:100px}.box{overflow:auto;transform:translateY(50px)}.spin{animation:spin 1s infinite}",
         "div",
     );
     v.doc.append(n, Element::new("div").class("spin"));
@@ -635,7 +635,7 @@ fn rotation_crosses_the_view_between_keyframes() {
 #[test]
 fn rotated_scrollport_clips_before_projection() {
     let (mut v, n) = view(
-        "@keyframes pulse{to{opacity:.5}}.box{margin:100px;transform:rotate(45deg);overflow:auto}input{display:block;animation:pulse 1s linear infinite}.space{height:100px}",
+        "*{scrollbar-width:none}@keyframes pulse{to{opacity:.5}}.box{margin:100px;transform:rotate(45deg);overflow:auto}input{display:block;animation:pulse 1s linear infinite}.space{height:100px}",
         "div",
     );
     let f = v.doc.append(n, Element::new("input"));
@@ -675,7 +675,7 @@ fn extreme_negative_extent_does_not_consume_the_far_edge() {
 #[test]
 fn transformed_ancestor_can_hide_all_motion() {
     let (mut v, n) = view(
-        "@keyframes pulse{to{opacity:.5}}.box{transform:translateX(500px)}.kid{animation:pulse 1s infinite}",
+        "*{scrollbar-width:none}@keyframes pulse{to{opacity:.5}}.box{transform:translateX(500px)}.kid{animation:pulse 1s infinite}",
         "div",
     );
     v.doc.append(n, Element::new("div").class("kid"));
@@ -687,7 +687,7 @@ fn transformed_ancestor_can_hide_all_motion() {
 #[test]
 fn translated_rotation_outside_the_view_stays_asleep() {
     let (v, _) = view(
-        "@keyframes t{from{transform:translateX(500px) rotate(0)}to{transform:translateX(500px) rotate(1turn)}}.box{animation:t 1s linear infinite}",
+        "*{scrollbar-width:none}@keyframes t{from{transform:translateX(500px) rotate(0)}to{transform:translateX(500px) rotate(1turn)}}.box{animation:t 1s linear infinite}",
         "div",
     );
     assert_eq!(v.wake_time(), None);
@@ -789,7 +789,7 @@ fn small_offscreen_arcs_stay_asleep() {
     ] {
         let (mut v, n) = view(
             &format!(
-                "@keyframes t{{from{{transform:{from}}}to{{transform:{to}}}}}.box{{position:absolute;left:340px;top:100px;transform-origin:-100px 0;animation:t 1s linear infinite}}"
+                "*{{scrollbar-width:none}}@keyframes t{{from{{transform:{from}}}to{{transform:{to}}}}}.box{{position:absolute;left:340px;top:100px;transform-origin:-100px 0;animation:t 1s linear infinite}}"
             ),
             "div",
         );

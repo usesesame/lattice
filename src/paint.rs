@@ -686,15 +686,21 @@ impl<'a> Painter<'a> {
         let Some(sc) = self.layout.scrollers.iter().find(|sc| sc.node == b.node) else {
             return;
         };
+        let alpha = sc.bar_alpha;
+        if alpha <= 0.0 {
+            return;
+        }
+        let fade = |c: Rgba| c.with_alpha(c.a * alpha);
         let (thumb, track) = match s.scrollbar_color {
             Some((thumb, track)) => (thumb.unwrap_or(s.color), track.unwrap_or(s.color)),
             None => (s.color.with_alpha(s.color.a * 0.4), Rgba::TRANSPARENT),
         };
-        let edge = if self.styles.dark {
+        let (thumb, track) = (fade(thumb), fade(track));
+        let edge = fade(if self.styles.dark {
             Rgba::new(0.0, 0.0, 0.0, 0.2)
         } else {
             Rgba::new(1.0, 1.0, 1.0, 0.4)
-        };
+        });
         let inset = crate::scroll::edge();
         for vertical in [true, false] {
             if !track.is_transparent()

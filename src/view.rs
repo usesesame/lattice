@@ -8,7 +8,7 @@ use crate::motion::{Engine, Need, wake_after};
 use crate::platform::ime::{self, CursorRect, ImeEvent, MAX_IME_TEXT, Preedit, Purpose, TextInput};
 use crate::platform::{Button, ClipboardRequest, Cursor, Event, Key, KeyEvent, Modifiers, Reply};
 use crate::raster::{Canvas, PixelRect};
-use crate::scroll::{Offsets, Scroller, bar_width};
+use crate::scroll::{BarFade, Offsets, Scroller, bar_width};
 use crate::secret::Secret;
 use crate::style::cascade::{StyleResult, Stylist};
 use crate::{Frame, render_styled};
@@ -75,6 +75,7 @@ pub struct View<M: TextMeasure> {
     pointer: Option<(f32, f32)>,
     queued: Vec<Action>,
     scroll: HashMap<NodeRef, (f32, f32)>,
+    bars: HashMap<NodeRef, BarFade>,
     drag: Option<Drag>,
     active: Vec<NodeRef>,
     drawn: Option<(Summary, u64)>,
@@ -118,6 +119,7 @@ impl<M: TextMeasure> View<M> {
             pointer: None,
             queued: Vec::new(),
             scroll: HashMap::new(),
+            bars: HashMap::new(),
             drag: None,
             active: Vec::new(),
             drawn: None,
@@ -393,6 +395,11 @@ impl<M: TextMeasure> View<M> {
             Next::At(t) => soon(t),
             Next::Never => {}
         }
+        for fade in self.bars.values() {
+            if let Some(t) = fade.next_change(self.now) {
+                soon(t);
+            }
+        }
         self.wake = at.map(|t| wake_after(self.now, t));
     }
 
@@ -466,6 +473,10 @@ impl<M: TextMeasure> View<M> {
                 .iter()
                 .filter_map(|(h, o)| Some((doc.resolve(*h)?, *o)))
                 .collect(),
+            self.bars
+                .iter()
+                .filter_map(|(h, f)| Some((doc.resolve(*h)?, f.alpha(self.now))))
+                .collect(),
         );
         let focused = self.focused.filter(|_| self.window_focused);
         let composing = self.ime_field().and_then(|n| doc.handle(n));
@@ -510,6 +521,7 @@ impl<M: TextMeasure> View<M> {
             &mut live,
         )?;
         self.frame = Some(next);
+        self.track_bars();
         self.plan_wake(&out.needs);
         self.frame_serial += 1;
         let doc = &self.doc;
@@ -568,7 +580,42 @@ impl<M: TextMeasure> View<M> {
             return false;
         }
         self.scroll.insert(h, next);
+        self.show_bars(node);
         true
+    }
+
+    fn show_bars(&mut self, node: NodeId) -> bool {
+        let now = self.now;
+        let Some(fade) = self.doc.handle(node).and_then(|h| self.bars.get_mut(&h)) else {
+            return false;
+        };
+        let before = *fade;
+        fade.show(now);
+        *fade != before
+    }
+
+    fn track_bars(&mut self) {
+        let Some(frame) = &self.frame else {
+            self.bars.clear();
+            return;
+        };
+        let mut seen = HashMap::new();
+        for sc in &frame.layout.scrollers {
+            let drawn = frame
+                .styles
+                .style(sc.node)
+                .and_then(|s| bar_width(s.scrollbar_width))
+                .is_some_and(|w| sc.track(true, w).is_some() || sc.track(false, w).is_some());
+            if let (true, Some(h)) = (drawn, self.doc.handle(sc.node)) {
+                let fade = self
+                    .bars
+                    .get(&h)
+                    .copied()
+                    .unwrap_or_else(|| BarFade::appeared(self.now));
+                seen.insert(h, fade);
+            }
+        }
+        self.bars = seen;
     }
 
     pub fn scroll_by(&mut self, node: NodeId, dx: f32, dy: f32) -> bool {
@@ -1159,7 +1206,11 @@ impl<M: TextMeasure> View<M> {
                 self.pointer = Some((*x, *y));
                 let selected = self.drag_field(*x);
                 let hit = self.hit_test(*x, *y);
-                reply.redraw = self.set_hover(hit) || selected;
+                let mut shown = false;
+                for n in self.containers(hit) {
+                    shown |= self.show_bars(n);
+                }
+                reply.redraw = self.set_hover(hit) || selected || shown;
                 reply.cursor = Some(self.cursor_at(hit));
             }
             Event::PointerLeft => {

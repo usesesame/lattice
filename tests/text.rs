@@ -226,3 +226,52 @@ fn inline_text_and_generated_content_paint_inside_their_boxes() {
             .any(|i| matches!(i, Item::Fill { .. }))
     );
 }
+
+#[test]
+fn overflowing_text_ends_in_an_ellipsis_inside_its_box() {
+    let css = "div { width: 80px; overflow: hidden; white-space: nowrap; font-size: 16px } .t { text-overflow: ellipsis } .wide { width: 400px }";
+    let words = "Fictional subtitle text";
+    let (f, _) = frame(css, |d| {
+        for class in ["t", "t", "", "t wide"] {
+            let div = d.append(d.root(), Element::new("div").class(class));
+            if class == "t" && d.children(d.root()).len() == 2 {
+                let bdi = d.append(div, Element::new("bdi"));
+                d.append_text(bdi, words);
+            } else {
+                d.append_text(div, words);
+            }
+        }
+        let dots = d.append(d.root(), Element::new("div").class("wide"));
+        d.append_text(dots, "\u{2026}");
+        vec![]
+    });
+    let runs: Vec<(f32, Vec<(u32, f32)>)> = f
+        .display_list
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Glyphs { x, runs, .. } => Some((
+                *x,
+                runs.iter()
+                    .flat_map(|r| r.glyphs.iter().map(|g| (g.id, g.x)))
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(runs.len(), 5);
+    let dot = runs[4].1[0].0;
+    let full = runs[2].1.len();
+    assert_eq!(runs[3].1.len(), full);
+    assert!(runs[3].1.iter().all(|g| g.0 != dot));
+    for cut in &runs[..2] {
+        let (x, glyphs) = cut;
+        assert!(glyphs.len() < full, "{glyphs:?}");
+        assert_eq!(glyphs.last().map(|g| g.0), Some(dot));
+        assert_eq!(glyphs.iter().filter(|g| g.0 == dot).count(), 1);
+        let last = x + glyphs.last().map_or(0.0, |g| g.1);
+        assert!(last < 80.0, "{last}");
+        assert!(last > 60.0, "{last}");
+        assert_eq!(&glyphs[..glyphs.len() - 1], &runs[2].1[..glyphs.len() - 1]);
+    }
+}

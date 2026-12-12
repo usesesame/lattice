@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use taffy::{Display, Overflow, Position};
 
+const ELLIPSIS: &str = "\u{2026}";
+
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Radii(pub [f32; 4]);
 
@@ -755,21 +757,22 @@ impl<'a> Painter<'a> {
             && s.visible
             && !s.color.is_transparent()
         {
-            if let Some(runs) = self.layout.flow_runs.get(&b.node) {
+            let shaped = match self.layout.flow_runs.get(&b.node) {
+                Some(runs) => Some((runs.clone(), b.border_box.x + b.border_box.width)),
+                None => self
+                    .measure
+                    .shape(text, s, b.border_box.width)
+                    .map(|shaped| (shaped.runs, b.border_box.x + shaped.width)),
+            };
+            if let Some((mut runs, end)) = shaped {
+                if let Some(limit) = self.ellipsis_limit(b.node, end) {
+                    runs = self.ellipsize(runs, s, b.border_box.x, end, limit);
+                }
                 self.out.items.push(Item::Glyphs {
                     x: b.border_box.x,
                     y: b.border_box.y,
                     color: s.color,
-                    runs: runs.clone(),
-                });
-                return;
-            }
-            if let Some(shaped) = self.measure.shape(text, s, b.border_box.width) {
-                self.out.items.push(Item::Glyphs {
-                    x: b.border_box.x,
-                    y: b.border_box.y,
-                    color: s.color,
-                    runs: shaped.runs,
+                    runs,
                 });
                 return;
             }
@@ -782,6 +785,72 @@ impl<'a> Painter<'a> {
                 font_family: s.font_family.clone(),
             });
         }
+    }
+
+    fn ellipsis_limit(&self, text: NodeId, end: f32) -> Option<f32> {
+        let container = self.layout.containing_block(text)?;
+        let style = self.styles.style(container)?;
+        if !style.text_overflow_ellipsis || style.layout.overflow.x == Overflow::Visible {
+            return None;
+        }
+        let content = self.layout.get(container)?.content_box();
+        let right = content.x + content.width;
+        (end > right + 0.01).then_some(right)
+    }
+
+    fn ellipsize(
+        &mut self,
+        runs: Vec<GlyphRun>,
+        s: &ComputedStyle,
+        x: f32,
+        end: f32,
+        limit: f32,
+    ) -> Vec<GlyphRun> {
+        let Some(dots) = self.measure.shape(ELLIPSIS, s, f32::INFINITY) else {
+            return runs;
+        };
+        let Some(baseline) = runs.iter().find_map(|r| r.glyphs.first()).map(|g| g.y) else {
+            return runs;
+        };
+        let starts: Vec<f32> = runs
+            .iter()
+            .flat_map(|r| r.glyphs.iter().map(|g| x + g.x))
+            .collect();
+        let room = limit - dots.width + 0.01;
+        let mut keep = 0;
+        let mut edge = x;
+        for i in 0..starts.len() {
+            let right = starts.get(i + 1).copied().unwrap_or(end);
+            if right > room {
+                break;
+            }
+            keep = i + 1;
+            edge = right;
+        }
+        let mut out = Vec::new();
+        let mut left = keep;
+        for mut run in runs {
+            if left == 0 {
+                break;
+            }
+            let n = run.glyphs.len().min(left);
+            run.glyphs.truncate(n);
+            left -= n;
+            out.push(run);
+        }
+        let dot_baseline = dots
+            .runs
+            .iter()
+            .find_map(|r| r.glyphs.first())
+            .map_or(0.0, |g| g.y);
+        for mut run in dots.runs {
+            for g in &mut run.glyphs {
+                g.x += edge - x;
+                g.y += baseline - dot_baseline;
+            }
+            out.push(run);
+        }
+        out
     }
 
     fn paint_icon(&mut self, b: &LayoutBox, s: &ComputedStyle) {

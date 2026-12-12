@@ -688,26 +688,44 @@ impl<'a> Painter<'a> {
             Some((thumb, track)) => (thumb.unwrap_or(s.color), track.unwrap_or(s.color)),
             None => (s.color.with_alpha(s.color.a * 0.4), Rgba::TRANSPARENT),
         };
-        let radii = Radii([width / 2.0; 4]);
+        let edge = if self.styles.dark {
+            Rgba::new(0.0, 0.0, 0.0, 0.2)
+        } else {
+            Rgba::new(1.0, 1.0, 1.0, 0.4)
+        };
+        let inset = crate::scroll::edge();
         for vertical in [true, false] {
             if !track.is_transparent()
                 && let Some(rect) = sc.track(vertical, width)
             {
                 self.out.items.push(Item::Fill {
                     rect,
-                    radii,
+                    radii: Radii([width / 2.0; 4]),
                     color: track,
                 });
             }
-            if !thumb.is_transparent()
-                && let Some(rect) = sc.thumb(vertical, width)
-            {
-                self.out.items.push(Item::Fill {
-                    rect,
-                    radii,
-                    color: thumb,
-                });
+            if thumb.is_transparent() {
+                continue;
             }
+            let Some(rect) = sc.thumb(vertical, width) else {
+                continue;
+            };
+            self.out.items.push(Item::Fill {
+                rect,
+                radii: Radii([width / 2.0; 4]),
+                color: edge,
+            });
+            let core = Rect {
+                x: rect.x + inset,
+                y: rect.y + inset,
+                width: (rect.width - 2.0 * inset).max(0.0),
+                height: (rect.height - 2.0 * inset).max(0.0),
+            };
+            self.out.items.push(Item::Fill {
+                rect: core,
+                radii: Radii([width / 2.0 - inset; 4]),
+                color: thumb,
+            });
         }
     }
 

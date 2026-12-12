@@ -667,6 +667,7 @@ pub fn apply(
     let mut out = StyleResult {
         styles: base.styles.clone(),
         warnings: base.warnings.clone(),
+        dark: base.dark,
     };
     let inherited: Vec<Prop> = ALL.into_iter().filter(|p| p.inherited()).collect();
     for node in doc.descendants(doc.root()) {

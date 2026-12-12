@@ -123,6 +123,7 @@ pub struct LayoutResult {
     pub(crate) world: Vec<crate::transform::Matrix>,
     pub scrollers: Vec<crate::scroll::Scroller>,
     pub(crate) graphics: Vec<Option<std::sync::Arc<crate::svg::Graphic>>>,
+    pub(crate) skipped: std::collections::HashMap<NodeId, Size<f32>>,
 }
 
 #[derive(Clone)]
@@ -233,6 +234,8 @@ fn collapse_whitespace(text: &str, mode: WhiteSpace) -> Option<String> {
 struct Builder<'a> {
     doc: &'a Document,
     styles: &'a StyleResult,
+    skipped: &'a std::collections::HashMap<NodeId, Size<f32>>,
+    intrinsic: Vec<Option<Size<f32>>>,
     nodes: Nodes,
     map: Vec<Option<taffy::NodeId>>,
     texts: Vec<Option<String>>,
@@ -339,6 +342,17 @@ impl Builder<'_> {
                         self.add(own, Vec::new(), node, true);
                         continue;
                     }
+                    if let Some(&size) = self.skipped.get(&node)
+                        && node != root
+                        && self.doc.element(node).is_some()
+                    {
+                        let own = style
+                            .map(|s| s.layout.clone())
+                            .unwrap_or_else(|| ComputedStyle::default().layout);
+                        self.intrinsic[node] = Some(size);
+                        self.add(own, Vec::new(), node, true);
+                        continue;
+                    }
                     if let Some(e) = self.doc.element(node).filter(|e| e.tag == "svg") {
                         let mut own = style
                             .map(|s| s.layout.clone())
@@ -364,6 +378,14 @@ impl Builder<'_> {
                         .style(node)
                         .map(|s| s.layout.clone())
                         .unwrap_or_else(|| ComputedStyle::default().layout);
+                    if layout.display == taffy::Display::Block
+                        && self.doc.element(node).is_some_and(|e| e.tag == "button")
+                    {
+                        layout.display = taffy::Display::Flex;
+                        layout.flex_direction = taffy::FlexDirection::Column;
+                        layout.justify_content = taffy::JustifyContent::CENTER;
+                        layout.align_items = taffy::AlignItems::STRETCH;
+                    }
                     if node == root {
                         if layout.size.width == Dimension::auto() {
                             layout.size.width = Dimension::length(viewport.width);
@@ -376,6 +398,16 @@ impl Builder<'_> {
                         .into_iter()
                         .filter(|k| self.map[*k].is_some())
                         .collect();
+                    if layout.display == taffy::Display::Grid {
+                        for k in &kids {
+                            if let Some(id) = self.map[*k] {
+                                let child = self.nodes.style_mut(id);
+                                if child.position.is_out_of_flow() && child.justify_self.is_none() {
+                                    child.justify_self = Some(taffy::AlignItems::START);
+                                }
+                            }
+                        }
+                    }
                     let ids = kids.iter().filter_map(|k| self.map[*k]).collect();
                     self.add(layout, ids, node, false);
                     self.children[node] = kids;
@@ -392,9 +424,27 @@ pub fn layout(
     viewport: (f32, f32),
     measure: &mut dyn TextMeasure,
 ) -> Result<LayoutResult, LayoutError> {
+    layout_skipping(
+        doc,
+        styles,
+        viewport,
+        measure,
+        &std::collections::HashMap::new(),
+    )
+}
+
+pub fn layout_skipping(
+    doc: &Document,
+    styles: &StyleResult,
+    viewport: (f32, f32),
+    measure: &mut dyn TextMeasure,
+    skipped: &std::collections::HashMap<NodeId, Size<f32>>,
+) -> Result<LayoutResult, LayoutError> {
     let mut b = Builder {
         doc,
         styles,
+        skipped,
+        intrinsic: vec![None; doc.len()],
         nodes: Nodes::default(),
         map: vec![None; doc.len()],
         texts: vec![None; doc.len()],
@@ -411,6 +461,7 @@ pub fn layout(
     let root = b.build(doc.root(), size);
     let Builder {
         nodes,
+        intrinsic,
         texts,
         fields,
         icons,
@@ -425,6 +476,12 @@ pub fn layout(
         .collect();
     let mut tree = nodes.into_tree(
         |node: usize, known: Size<Option<f32>>, available: Size<AvailableSpace>| {
+            if let Some(size) = intrinsic.get(node).copied().flatten() {
+                return Size {
+                    width: known.width.unwrap_or(size.width),
+                    height: known.height.unwrap_or(size.height),
+                };
+            }
             if let Some(icon) = icons.get(node).and_then(|i| i.as_ref()) {
                 let own = styles.style(node).map(|s| s.layout.size);
                 return icon.size(Size {
@@ -505,6 +562,7 @@ pub fn layout(
         transformed,
         world: vec![crate::transform::Matrix::ID; doc.len()],
         graphics,
+        skipped: skipped.clone(),
     };
     if too_deep > 0 {
         result.warnings.push(format!(
@@ -763,5 +821,77 @@ mod tests {
         let b = l.get(ids[0]).expect("box");
         assert_eq!(b.padding[0], 0.0);
         assert_eq!(b.border_box.width, 0.0);
+    }
+
+    #[test]
+    fn overflowing_grid_rows_keep_their_content_height() {
+        let (l, ids) = lay(
+            ".list { display: grid; height: 100px; overflow-y: auto; align-content: start; gap: 2px }
+             .row { display: flex; align-items: center; padding: 12px }
+             .av { width: 32px; height: 32px; flex: none }
+             .title { display: grid; min-width: 0; gap: 1px }
+             strong { display: block; overflow: hidden; white-space: nowrap; font-size: 15px; line-height: 19px }
+             small { display: flex; font-size: 13px; line-height: 16px }",
+            |d| {
+                let list = d.append(d.root(), Element::new("div").class("list"));
+                let mut v = vec![];
+                for _ in 0..4 {
+                    let row = d.append(list, Element::new("div").class("row"));
+                    d.append(row, Element::new("span").class("av"));
+                    let t = d.append(row, Element::new("span").class("title"));
+                    let s = d.append(t, Element::new("strong"));
+                    d.append_text(s, "Name");
+                    let m = d.append(t, Element::new("small"));
+                    d.append_text(m, "user");
+                    v.push(row);
+                    v.push(s);
+                }
+                v
+            },
+        );
+        for pair in ids.chunks(2) {
+            assert_eq!(rect(&l, pair[0]).3, 60.0);
+            assert_eq!(rect(&l, pair[1]).3, 19.0);
+        }
+        assert_eq!(rect(&l, ids[2]).1, 62.0);
+    }
+
+    #[test]
+    fn absolute_children_of_a_grid_ignore_its_justify_items() {
+        let (l, ids) = lay(
+            ".g { display: grid; width: 48px; justify-items: center; align-items: center; height: 80px }
+             .a { position: absolute; width: 16px; height: 4px }
+             .f { display: flex; width: 48px; height: 80px; align-items: center }",
+            |d| {
+                let g = d.append(d.root(), Element::new("div").class("g"));
+                let a = d.append(g, Element::new("p").class("a"));
+                let f = d.append(d.root(), Element::new("div").class("f"));
+                let b = d.append(f, Element::new("p").class("a"));
+                vec![a, b]
+            },
+        );
+        assert_eq!(rect(&l, ids[0]), (0.0, 38.0, 16.0, 4.0));
+        assert_eq!(rect(&l, ids[1]).1, 118.0);
+    }
+
+    #[test]
+    fn a_flow_button_centres_its_content_vertically() {
+        let (l, ids) = lay(
+            "button { display: block; height: 34px; width: 80px; line-height: 16px; padding: 0 12px }
+             .tall { height: 10px; line-height: 16px }
+             .flex { display: flex; height: 34px }",
+            |d| {
+                let b = d.append(d.root(), Element::new("button"));
+                let t = d.append_text(b, "Select");
+                let s = d.append(d.root(), Element::new("button").class("tall"));
+                let u = d.append_text(s, "Over");
+                let f = d.append(d.root(), Element::new("button").class("flex"));
+                let v = d.append_text(f, "Flex");
+                vec![b, t, s, u, f, v]
+            },
+        );
+        assert_eq!(rect(&l, ids[1]), (12.0, 9.0, 80.0, 16.0));
+        assert_eq!(rect(&l, ids[3]).1, 31.0);
+        assert_eq!(rect(&l, ids[5]).1, 44.0);
     }
 }

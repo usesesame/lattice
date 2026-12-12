@@ -147,6 +147,9 @@ pub struct ComputedStyle {
     pub transform_origin: crate::transform::Origin,
     pub text_transform: TextTransform,
     pub text_overflow_ellipsis: bool,
+    pub content_visibility: ContentVisibility,
+    pub contain_intrinsic: [Option<IntrinsicSize>; 2],
+    pub content: Option<String>,
     pub cursor: String,
     pub pointer_events: bool,
     pub user_select: bool,
@@ -206,6 +209,9 @@ impl Default for ComputedStyle {
             transform_origin: Default::default(),
             text_transform: TextTransform::None,
             text_overflow_ellipsis: false,
+            content_visibility: ContentVisibility::Visible,
+            contain_intrinsic: [None, None],
+            content: None,
             cursor: "auto".into(),
             pointer_events: true,
             user_select: true,
@@ -243,6 +249,9 @@ impl ComputedStyle {
             && self.text_align == other.text_align
             && self.white_space == other.white_space
             && self.text_transform == other.text_transform
+            && self.content_visibility == other.content_visibility
+            && self.contain_intrinsic == other.contain_intrinsic
+            && self.content == other.content
     }
 
     pub fn finish(&mut self) {
@@ -260,7 +269,6 @@ impl ComputedStyle {
             bottom: LengthPercentage::length(widths[2]),
             left: LengthPercentage::length(widths[3]),
         };
-        self.layout.scrollbar_width = crate::scroll::gutter(self);
     }
 
     pub fn used_border_widths(&self) -> [f32; 4] {
@@ -284,6 +292,20 @@ impl ComputedStyle {
             LineHeight::Number(n) => super::value::finite_px(n * self.font_size),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ContentVisibility {
+    #[default]
+    Visible,
+    Auto,
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IntrinsicSize {
+    pub remembered: bool,
+    pub px: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -339,8 +361,6 @@ pub const UNRENDERED: &[&str] = &[
     "accent-color",
     "color-scheme",
     "object-fit",
-    "content-visibility",
-    "contain-intrinsic-size",
     "container-type",
     "will-change",
     "list-style",
@@ -453,6 +473,10 @@ pub fn transfer_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyl
         "transform-origin" => (transform_origin),
         "text-transform" => (text_transform),
         "text-overflow" => (text_overflow_ellipsis),
+        "content-visibility" => (content_visibility),
+        "contain-intrinsic-width" => (contain_intrinsic[0]),
+        "contain-intrinsic-height" => (contain_intrinsic[1]),
+        "content" => (content),
         "cursor" => (cursor),
         "pointer-events" => (pointer_events),
         "user-select" => (user_select),
@@ -726,6 +750,43 @@ pub fn math_range(name: &str) -> Option<MathRange> {
 }
 
 const MAX_FACTOR: f32 = 1.0e6;
+
+fn intrinsic_size(toks: &[Tok]) -> Option<Option<IntrinsicSize>> {
+    let w = words(toks);
+    let (remembered, rest) = match w.as_slice() {
+        [Tok::Ident(a), rest @ ..] if a.eq_ignore_ascii_case("auto") => (true, rest),
+        rest => (false, rest),
+    };
+    match rest {
+        [Tok::Ident(n)] if !remembered && n.eq_ignore_ascii_case("none") => Some(None),
+        [t] => length_px(t)
+            .filter(|v| v.is_finite())
+            .and_then(nonneg)
+            .map(|px| Some(IntrinsicSize { remembered, px })),
+        _ => None,
+    }
+}
+
+pub const MAX_CONTENT_CHARS: usize = 256;
+
+fn content_value(toks: &[Tok]) -> Option<Option<String>> {
+    let w = words(toks);
+    match w.as_slice() {
+        [Tok::Ident(n)] if matches!(n.to_ascii_lowercase().as_str(), "none" | "normal") => {
+            return Some(None);
+        }
+        [] => return None,
+        _ => {}
+    }
+    let mut out = String::new();
+    for t in w {
+        match t {
+            Tok::Str(v) => out.push_str(v),
+            _ => return None,
+        }
+    }
+    Some(Some(out.chars().take(MAX_CONTENT_CHARS).collect()))
+}
 
 fn nonneg(v: f32) -> Option<f32> {
     (v >= 0.0).then_some(v)
@@ -1193,6 +1254,17 @@ pub fn set_longhand(name: &str, toks: &[Tok], s: &mut ComputedStyle, ctx: &LenCt
                 _ => None,
             })
             .map(|v| s.text_overflow_ellipsis = v)),
+        "content-visibility" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "visible" => Some(ContentVisibility::Visible),
+                "auto" => Some(ContentVisibility::Auto),
+                "hidden" => Some(ContentVisibility::Hidden),
+                _ => None,
+            })
+            .map(|v| s.content_visibility = v)),
+        "contain-intrinsic-width" => set(intrinsic_size(toks).map(|v| s.contain_intrinsic[0] = v)),
+        "contain-intrinsic-height" => set(intrinsic_size(toks).map(|v| s.contain_intrinsic[1] = v)),
+        "content" => set(content_value(toks).map(|v| s.content = v)),
         "cursor" => set(ident(toks).map(|v| s.cursor = v)),
         "pointer-events" => set(ident(toks)
             .and_then(|v| match v.as_str() {
@@ -1488,6 +1560,7 @@ pub fn longhands_of(name: &str) -> Vec<&'static str> {
             vec![BORDER_WIDTHS[i], BORDER_STYLES[i], BORDER_COLORS[i]]
         }
         "gap" => vec!["row-gap", "column-gap"],
+        "contain-intrinsic-size" => vec!["contain-intrinsic-width", "contain-intrinsic-height"],
         "flex" => vec!["flex-grow", "flex-shrink", "flex-basis"],
         "flex-flow" => vec!["flex-direction", "flex-wrap"],
         "place-items" => vec!["align-items", "justify-items"],
@@ -1600,6 +1673,26 @@ pub fn expand(name: &str, toks: &[Tok]) -> Option<Option<Expansion>> {
             })
         }
         "outline" => border_parts(toks).and_then(|(w, s, c)| zip(vec![w, s, c])),
+        "contain-intrinsic-size" => {
+            let w: Vec<Tok> = words(toks).into_iter().cloned().collect();
+            let auto = |t: &Tok| matches!(t, Tok::Ident(i) if i.eq_ignore_ascii_case("auto"));
+            let mut axes: Vec<Vec<Tok>> = Vec::new();
+            let mut i = 0;
+            while i < w.len() {
+                if auto(&w[i]) && i + 1 < w.len() {
+                    axes.push(vec![w[i].clone(), Tok::Ws, w[i + 1].clone()]);
+                    i += 2;
+                } else {
+                    axes.push(vec![w[i].clone()]);
+                    i += 1;
+                }
+            }
+            match axes.len() {
+                1 => zip(vec![axes[0].clone(), axes[0].clone()]),
+                2 => zip(axes),
+                _ => None,
+            }
+        }
         "flex" => {
             let w = words(toks);
             let num = |t: &Tok| matches!(t, Tok::Number(_));

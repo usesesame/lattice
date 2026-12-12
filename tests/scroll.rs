@@ -303,17 +303,22 @@ fn fills(v: &View<FixedAdvance>) -> Vec<(latticeui::layout::Rect, Rgba)> {
 }
 
 #[test]
-fn a_thumb_shows_only_for_overflow_and_follows_scrollbar_width_and_color() {
+fn a_thumb_is_an_overlay_sized_like_webkitgtk_and_follows_scrollbar_color() {
     let mut boxed = 0;
     let v = view_with(CSS, |d| {
         boxed = list(d, d.root(), "box", 10).0;
     });
     let thumbs = fills(&v);
-    assert_eq!(thumbs.len(), 1, "{thumbs:?}");
-    let (t, _) = thumbs[0];
-    assert_eq!((t.x, t.width), (192.0, 6.0));
-    assert!(t.y >= 2.0 && t.y + t.height <= 98.0);
-    assert!((t.height - 96.0 / 3.0).abs() < 0.01, "{t:?}");
+    assert_eq!(thumbs.len(), 2, "{thumbs:?}");
+    let rect = |x, y, width, height| latticeui::layout::Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    assert_eq!(thumbs[0].0, rect(193.0, 6.0, 5.0, 28.0));
+    assert_eq!(thumbs[0].1, Rgba::new(1.0, 1.0, 1.0, 0.4));
+    assert_eq!(thumbs[1].0, rect(194.0, 7.0, 3.0, 26.0));
     let v = view_with(CSS, |d| {
         list(d, d.root(), "box", 3);
     });
@@ -326,12 +331,34 @@ fn a_thumb_shows_only_for_overflow_and_follows_scrollbar_width_and_color() {
         list(d, d.root(), "box thin red", 100);
     });
     let f = fills(&v);
-    assert_eq!(f.len(), 2, "{f:?}");
+    assert_eq!(f.len(), 3, "{f:?}");
     assert_eq!(f[0].1, Rgba::new(0.0, 0.0, 1.0, 1.0));
-    assert_eq!(f[1].1, Rgba::new(1.0, 0.0, 0.0, 1.0));
-    assert_eq!(f[1].0.width, 4.0);
-    assert_eq!(f[1].0.height, 24.0);
+    assert_eq!(f[2].1, Rgba::new(1.0, 0.0, 0.0, 1.0));
+    assert_eq!(f[1].0, rect(193.0, 6.0, 5.0, 28.0));
+    let v = view_with(CSS, |d| {
+        list(d, d.root(), "box", 4);
+    });
+    let f = fills(&v);
+    assert_eq!(f[0].0, rect(193.0, 6.0, 5.0, 71.0));
     let _ = boxed;
+}
+
+#[test]
+fn the_thumb_edge_is_dark_in_a_dark_scheme() {
+    let mut doc = Document::new();
+    let root = doc.root();
+    list(&mut doc, root, "box", 10);
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 400.0,
+        height: 300.0,
+        dark: true,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(CSS));
+    let mut v = View::new(doc, stylist, FixedAdvance);
+    v.update().expect("layout");
+    let f = fills(&v);
+    assert_eq!(f[0].1, Rgba::new(0.0, 0.0, 0.0, 0.2));
 }
 
 fn width(v: &View<FixedAdvance>, n: NodeId) -> f32 {
@@ -343,47 +370,21 @@ fn width(v: &View<FixedAdvance>, n: NodeId) -> f32 {
 }
 
 #[test]
-fn a_stable_gutter_keeps_room_for_the_thumb_whether_or_not_it_overflows() {
-    let cases = [
-        ("box", 10, 200.0),
-        ("box stable", 3, 190.0),
-        ("box stable", 10, 190.0),
-        ("box stable thin", 10, 192.0),
-        ("box stable none", 10, 200.0),
-        ("box stable open", 10, 200.0),
-    ];
-    for (class, n, expected) in cases {
-        let mut items = Vec::new();
-        let v = view_with(CSS, |d| {
-            items = list(d, d.root(), class, n).1;
-        });
-        assert_eq!(width(&v, items[0]), expected, "{class} with {n} items");
-        if class == "box stable" && n == 10 {
-            let thumbs = fills(&v);
-            assert_eq!(thumbs.len(), 1, "{thumbs:?}");
-            assert!(thumbs[0].0.x >= expected, "{thumbs:?}");
-        }
-    }
-}
-
-#[test]
-fn changing_only_the_gutter_or_the_bar_width_lays_the_list_out_again() {
-    let (mut b, mut items) = (0, Vec::new());
-    let mut v = view_with(CSS, |d| {
-        (b, items) = list(d, d.root(), "box", 10);
-    });
-    assert_eq!(width(&v, items[0]), 200.0);
-    for (classes, expected) in [
-        (&["box", "stable"][..], 190.0),
-        (&["box", "stable", "thin"][..], 192.0),
-        (&["box", "stable", "none"][..], 200.0),
-        (&["box", "stable"][..], 190.0),
-        (&["box"][..], 200.0),
+fn an_overlay_thumb_takes_no_room_even_with_a_stable_gutter() {
+    for class in [
+        "box",
+        "box stable",
+        "box stable thin",
+        "box stable none",
+        "box stable open",
     ] {
-        let classes: Vec<String> = classes.iter().map(|c| c.to_string()).collect();
-        v.doc.set_classes(b, &classes);
-        v.update().expect("layout");
-        assert_eq!(width(&v, items[0]), expected, "{classes:?}");
+        for n in [3, 10] {
+            let mut items = Vec::new();
+            let v = view_with(CSS, |d| {
+                items = list(d, d.root(), class, n).1;
+            });
+            assert_eq!(width(&v, items[0]), 200.0, "{class} with {n} items");
+        }
     }
 }
 
@@ -419,7 +420,7 @@ fn dragging_a_thumb_scrolls_and_never_clicks_or_focuses_what_is_under_it() {
     );
     assert_eq!(v.focused(), None);
     let moved = v.scroll_offset(boxed).1;
-    assert!((moved - 32.0 * 200.0 / 64.0).abs() < 0.5, "{moved}");
+    assert!((moved - 32.0 * 200.0 / 60.0).abs() < 0.5, "{moved}");
     let (_, after) = send(&mut v, Event::PointerMoved { x: 195.0, y: 90.0 });
     assert!(after.is_empty());
     assert_eq!(v.scroll_offset(boxed).1, moved);

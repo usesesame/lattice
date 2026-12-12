@@ -70,6 +70,10 @@ impl Nodes {
         NodeId::from(self.nodes.len() - 1)
     }
 
+    pub fn style_mut(&mut self, id: NodeId) -> &mut Style {
+        &mut self.nodes[usize::from(id)].style
+    }
+
     pub fn into_tree<M: Measure>(self, measure: M) -> Tree<M> {
         Tree {
             nodes: self.nodes,
@@ -111,6 +115,9 @@ impl<M: Measure> Tree<M> {
             AvailableSpace::Definite(x) => AvailableSpace::Definite(bound_offset(x)),
             other => other,
         });
+        if inputs.available_space.height == AvailableSpace::MinContent {
+            inputs.available_space.height = AvailableSpace::MaxContent;
+        }
         if inputs.run_mode == RunMode::PerformHiddenLayout {
             self.node_mut(id).final_layout = Layout::with_order(0);
             return compute_hidden_layout(self, id);

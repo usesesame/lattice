@@ -73,6 +73,7 @@ pub struct Styled {
 pub struct StyleResult {
     pub styles: Vec<Option<Styled>>,
     pub warnings: BTreeSet<String>,
+    pub dark: bool,
 }
 
 impl StyleResult {
@@ -383,6 +384,7 @@ impl Stylist {
         let mut result = StyleResult {
             styles: vec![None; doc.len()],
             warnings: self.sheet_warnings().cloned().collect(),
+            dark: self.env.dark,
         };
         for (si, sheet) in self.sheets.iter().enumerate() {
             for rule in &sheet.rules {

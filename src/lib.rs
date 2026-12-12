@@ -17,6 +17,7 @@ pub mod text;
 pub mod transform;
 pub mod ui;
 pub mod view;
+pub mod visibility;
 
 pub use accesskit;
 
@@ -31,6 +32,7 @@ pub struct Frame {
     pub display_list: DisplayList,
     pub warnings: Vec<String>,
     pub layout_reused: bool,
+    visibility: visibility::Visibility,
     viewport: (f32, f32),
     content_version: u64,
     measure_generation: u64,
@@ -62,7 +64,7 @@ pub fn render_scrolled(
     finish(
         doc,
         stylist.compute(doc),
-        None,
+        (None, visibility::Visibility::default()),
         viewport,
         (measure, generation),
         offsets,
@@ -140,7 +142,7 @@ pub fn render_styled(
         return finish(
             doc,
             styles,
-            None,
+            (None, visibility::Visibility::default()),
             viewport,
             (measure, generation),
             offsets,
@@ -167,7 +169,7 @@ pub fn render_styled(
     finish(
         doc,
         styles,
-        kept,
+        (kept, previous.visibility),
         viewport,
         (measure, generation),
         offsets,
@@ -178,18 +180,48 @@ pub fn render_styled(
 fn finish(
     doc: &Document,
     styles: StyleResult,
-    kept: Option<LayoutResult>,
+    (kept, mut visibility): (Option<LayoutResult>, visibility::Visibility),
     viewport: (f32, f32),
     (measure, measure_generation): (&mut dyn TextMeasure, u64),
     offsets: &mut scroll::Offsets,
     live: &mut std::collections::HashMap<dom::NodeId, field::Live>,
 ) -> Result<Frame, LayoutError> {
-    let layout_reused = kept.is_some();
+    let gated = styles
+        .styles
+        .iter()
+        .flatten()
+        .any(|s| s.style.content_visibility != style::computed::ContentVisibility::Visible);
+    if !gated {
+        visibility = visibility::Visibility::default();
+    }
+    let mut skips = if gated {
+        visibility.skips(doc, &styles)
+    } else {
+        std::collections::HashMap::new()
+    };
+    let mut layout_reused = false;
     let mut layout = match kept {
-        Some(l) => l,
-        None => layout::layout(doc, &styles, viewport, measure)?,
+        Some(l) if l.skipped == skips => {
+            layout_reused = true;
+            l
+        }
+        _ => layout::layout_skipping(doc, &styles, viewport, measure, &skips)?,
     };
     scroll::apply(&mut layout, &styles, offsets);
+    for _ in 0..visibility::MAX_PASSES {
+        if !gated {
+            break;
+        }
+        visibility.observe(doc, &styles, &layout, viewport, &skips);
+        let next = visibility.skips(doc, &styles);
+        if next == skips {
+            break;
+        }
+        skips = next;
+        layout = layout::layout_skipping(doc, &styles, viewport, measure, &skips)?;
+        layout_reused = false;
+        scroll::apply(&mut layout, &styles, offsets);
+    }
     let fields = field_paints(doc, &layout, live);
     let (display_list, scrolls) = paint::paint_with_fields(&styles, &layout, measure, &fields);
     for (node, scroll) in scrolls {
@@ -208,6 +240,7 @@ fn finish(
         display_list,
         warnings,
         layout_reused,
+        visibility,
         viewport,
         content_version: doc.content_version(),
         measure_generation,

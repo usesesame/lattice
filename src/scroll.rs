@@ -24,22 +24,20 @@ impl Scroller {
     }
 }
 
-const INSET: f32 = 2.0;
-const MIN_THUMB: f32 = 24.0;
+const SIDE: f32 = 2.0;
+const END: f32 = 6.0;
+const EDGE: f32 = 1.0;
+const MIN_THUMB: f32 = 40.0;
 
 pub fn bar_width(w: ScrollbarWidth) -> Option<f32> {
     match w {
-        ScrollbarWidth::Auto => Some(6.0),
-        ScrollbarWidth::Thin => Some(4.0),
+        ScrollbarWidth::Auto | ScrollbarWidth::Thin => Some(3.0 + 2.0 * EDGE),
         ScrollbarWidth::None => None,
     }
 }
 
-pub fn gutter(s: &ComputedStyle) -> f32 {
-    match bar_width(s.scrollbar_width) {
-        Some(width) if s.scrollbar_gutter => width + 2.0 * INSET,
-        _ => 0.0,
-    }
+pub fn edge() -> f32 {
+    EDGE
 }
 
 impl Scroller {
@@ -57,62 +55,72 @@ impl Scroller {
         }
         let p = self.port;
         let corner = if self.shows(!vertical) {
-            width + INSET
+            width + SIDE
         } else {
             0.0
         };
         let r = if vertical {
             Rect {
-                x: p.x + p.width - INSET - width,
-                y: p.y + INSET,
+                x: p.x + p.width - SIDE - width,
+                y: p.y,
                 width,
-                height: p.height - 2.0 * INSET - corner,
+                height: p.height - corner,
             }
         } else {
             Rect {
-                x: p.x + INSET,
-                y: p.y + p.height - INSET - width,
-                width: p.width - 2.0 * INSET - corner,
+                x: p.x,
+                y: p.y + p.height - SIDE - width,
+                width: p.width - corner,
                 height: width,
             }
         };
         (r.width > 0.0 && r.height > 0.0 && r.x >= p.x && r.y >= p.y).then_some(r)
     }
 
-    pub fn thumb(&self, vertical: bool, width: f32) -> Option<Rect> {
+    fn slot(&self, vertical: bool, width: f32) -> Option<(Rect, f32, f32)> {
         let t = self.track(vertical, width)?;
         let (len, view, max, off) = if vertical {
             (t.height, self.port.height, self.max.1, self.offset.1)
         } else {
             (t.width, self.port.width, self.max.0, self.offset.0)
         };
-        let size = (len * view / (view + max)).clamp(MIN_THUMB.min(len), len);
+        let size = (view * len / (view + max))
+            .round()
+            .clamp(MIN_THUMB.min(len), len);
         let at = (len - size) * (off / max).clamp(0.0, 1.0);
+        Some((t, size, at))
+    }
+
+    pub fn thumb(&self, vertical: bool, width: f32) -> Option<Rect> {
+        let (t, size, at) = self.slot(vertical, width)?;
+        let drawn = size - 2.0 * END;
+        if drawn <= 0.0 {
+            return None;
+        }
         Some(if vertical {
             Rect {
-                y: t.y + at,
-                height: size,
+                y: t.y + at + END,
+                height: drawn,
                 ..t
             }
         } else {
             Rect {
-                x: t.x + at,
-                width: size,
+                x: t.x + at + END,
+                width: drawn,
                 ..t
             }
         })
     }
 
     pub fn offset_for_thumb(&self, vertical: bool, width: f32, start: f32) -> Option<f32> {
-        let t = self.track(vertical, width)?;
-        let thumb = self.thumb(vertical, width)?;
-        let (len, size, origin, max) = if vertical {
-            (t.height, thumb.height, t.y, self.max.1)
+        let (t, size, _) = self.slot(vertical, width)?;
+        let (len, origin, max) = if vertical {
+            (t.height, t.y, self.max.1)
         } else {
-            (t.width, thumb.width, t.x, self.max.0)
+            (t.width, t.x, self.max.0)
         };
         let room = len - size;
-        (room > 0.0).then(|| ((start - origin) / room).clamp(0.0, 1.0) * max)
+        (room > 0.0).then(|| ((start - END - origin) / room).clamp(0.0, 1.0) * max)
     }
 }
 

@@ -516,6 +516,10 @@ pub trait Program {
 
     fn update(&mut self, msg: Self::Msg, cx: &mut Context);
 
+    fn resized(&mut self, _width: f32, _height: f32) -> bool {
+        false
+    }
+
     fn close_requested(&mut self, cx: &mut Context) {
         cx.close();
     }
@@ -560,6 +564,12 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         let reply = self.view.handle(event, &mut self.actions);
         let actions = std::mem::take(&mut self.actions);
         let mut more = self.apply(actions);
+        if let platform::Event::Resized { width, height, .. } = *event
+            && self.program.resized(width, height)
+        {
+            self.tree.patch(&mut self.view.doc, self.program.view());
+            more.redraw = true;
+        }
         more.redraw |= reply.redraw;
         more.cursor = reply.cursor;
         more.close |= reply.close;

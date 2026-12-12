@@ -604,3 +604,52 @@ fn a_tree_never_builds_into_a_node_that_took_its_containers_slot() {
     assert_eq!(doc.children(stranger), &[own][..]);
     assert_eq!(tree.warnings().len(), 1);
 }
+
+struct Breakpoint {
+    wide: bool,
+    asked: usize,
+}
+
+impl Program for Breakpoint {
+    type Msg = ();
+
+    fn view(&self) -> El<()> {
+        el("div").class(if self.wide { "wide" } else { "narrow" })
+    }
+
+    fn update(&mut self, _: (), _: &mut Context) {}
+
+    fn resized(&mut self, width: f32, _height: f32) -> bool {
+        self.asked += 1;
+        let wide = width > 960.0;
+        let changed = wide != self.wide;
+        self.wide = wide;
+        changed
+    }
+}
+
+#[test]
+fn a_program_can_rebuild_its_view_when_the_window_crosses_a_width() {
+    let mut rt = Runtime::new(
+        Breakpoint {
+            wide: true,
+            asked: 0,
+        },
+        stylist(),
+        FixedAdvance,
+    );
+    assert_eq!(shape(&rt.view().doc), "<div.wide></>");
+    let resize = |width| Event::Resized {
+        width,
+        height: 600.0,
+        scale: 1.0,
+    };
+    assert!(rt.dispatch(&resize(960.0)).redraw);
+    assert_eq!(shape(&rt.view().doc), "<div.narrow></>");
+    rt.dispatch(&resize(961.0));
+    assert_eq!(shape(&rt.view().doc), "<div.wide></>");
+    rt.dispatch(&resize(1200.0));
+    assert_eq!(shape(&rt.view().doc), "<div.wide></>");
+    rt.dispatch(&Event::PointerMoved { x: 1.0, y: 1.0 });
+    assert_eq!(rt.program.asked, 3);
+}

@@ -1595,6 +1595,13 @@ impl Program for Preview {
         )
     }
 
+    fn resized(&mut self, width: f32, _height: f32) -> bool {
+        let wide = width > 960.0;
+        let changed = wide != self.wide;
+        self.wide = wide;
+        changed
+    }
+
     fn update(&mut self, msg: Msg, cx: &mut Context) {
         let last = self.logins.len().saturating_sub(1);
         match msg {

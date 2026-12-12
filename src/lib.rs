@@ -65,7 +65,7 @@ pub fn render_scrolled(
     finish(
         doc,
         stylist.compute(doc),
-        (None, visibility::Visibility::default()),
+        (None, visibility::Visibility::default(), Vec::new()),
         viewport,
         (measure, generation),
         offsets,
@@ -143,7 +143,7 @@ pub fn render_styled(
         return finish(
             doc,
             styles,
-            (None, visibility::Visibility::default()),
+            (None, visibility::Visibility::default(), Vec::new()),
             viewport,
             (measure, generation),
             offsets,
@@ -166,11 +166,12 @@ pub fn render_styled(
                 (None, None) => true,
                 _ => false,
             });
+    let anchors = scroll::anchors(doc, &previous.styles, &previous.layout, offsets);
     let kept = reusable.then_some(previous.layout);
     finish(
         doc,
         styles,
-        (kept, previous.visibility),
+        (kept, previous.visibility, anchors),
         viewport,
         (measure, generation),
         offsets,
@@ -181,7 +182,11 @@ pub fn render_styled(
 fn finish(
     doc: &Document,
     styles: StyleResult,
-    (kept, mut visibility): (Option<LayoutResult>, visibility::Visibility),
+    (kept, mut visibility, mut anchors): (
+        Option<LayoutResult>,
+        visibility::Visibility,
+        Vec<scroll::Anchor>,
+    ),
     viewport: (f32, f32),
     (measure, measure_generation): (&mut dyn TextMeasure, u64),
     offsets: &mut scroll::Offsets,
@@ -209,6 +214,7 @@ fn finish(
         _ => layout::layout_skipping(doc, &styles, viewport, measure, &skips)?,
     };
     scroll::apply(&mut layout, &styles, offsets);
+    scroll::hold(doc, &styles, &mut layout, offsets, &mut anchors);
     let mut relevance_pending = false;
     for pass in 1..=visibility::MAX_PASSES {
         if !gated {
@@ -223,6 +229,7 @@ fn finish(
         layout = layout::layout_skipping(doc, &styles, viewport, measure, &skips)?;
         layout_reused = false;
         scroll::apply(&mut layout, &styles, offsets);
+        scroll::hold(doc, &styles, &mut layout, offsets, &mut anchors);
         relevance_pending = pass == visibility::MAX_PASSES;
     }
     let relevance_pending = visibility.settle(relevance_pending);

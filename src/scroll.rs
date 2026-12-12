@@ -427,3 +427,202 @@ pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offs
     layout.scrollers = scrollers;
     layout.update_matrices(styles);
 }
+
+#[derive(Clone, Debug)]
+pub(crate) struct Anchor {
+    scroller: crate::dom::NodeRef,
+    node: crate::dom::NodeRef,
+    axes: (bool, bool),
+    at: (f32, f32),
+    want: (f32, f32),
+    chain: Vec<(crate::dom::NodeRef, std::rc::Rc<ComputedStyle>)>,
+}
+
+fn in_content(layout: &LayoutResult, s: &Scroller, node: NodeId) -> Option<Rect> {
+    let b = layout.get(node)?.border_box;
+    Some(Rect {
+        x: b.x - s.port.x + s.offset.0.round(),
+        y: b.y - s.port.y + s.offset.1.round(),
+        ..b
+    })
+}
+
+fn excluded(s: &ComputedStyle) -> bool {
+    !s.overflow_anchor
+        || matches!(
+            s.layout.position,
+            taffy::Position::Absolute | taffy::Position::Fixed
+        )
+}
+
+struct Pick<'a> {
+    doc: &'a crate::dom::Document,
+    styles: &'a StyleResult,
+    layout: &'a LayoutResult,
+    scroller: &'a Scroller,
+    view: Rect,
+}
+
+impl Pick<'_> {
+    fn within(&self, parent: NodeId) -> Option<NodeId> {
+        for &child in self.doc.children(parent) {
+            if self.styles.style(child).is_some_and(excluded) {
+                continue;
+            }
+            let Some(r) = in_content(self.layout, self.scroller, child) else {
+                match self.within(child) {
+                    Some(found) => return Some(found),
+                    None => continue,
+                }
+            };
+            if r.width <= 0.0 || r.height <= 0.0 {
+                continue;
+            }
+            let v = self.view;
+            let inside = r.x >= v.x
+                && r.y >= v.y
+                && r.x + r.width <= v.x + v.width
+                && r.y + r.height <= v.y + v.height;
+            if inside {
+                return Some(child);
+            }
+            let touches = r.x < v.x + v.width
+                && v.x < r.x + r.width
+                && r.y < v.y + v.height
+                && v.y < r.y + r.height;
+            if touches {
+                let nested = self.layout.scrollers.iter().any(|s| s.node == child);
+                return Some(
+                    (!nested)
+                        .then(|| self.within(child))
+                        .flatten()
+                        .unwrap_or(child),
+                );
+            }
+        }
+        None
+    }
+}
+
+pub(crate) fn anchors(
+    doc: &crate::dom::Document,
+    styles: &StyleResult,
+    layout: &LayoutResult,
+    offsets: &Offsets,
+) -> Vec<Anchor> {
+    let mut out = Vec::new();
+    for s in &layout.scrollers {
+        let Some(style) = styles.style(s.node).filter(|st| st.overflow_anchor) else {
+            continue;
+        };
+        let want = offsets.get(s.node);
+        let want = (clean(want.0, s.max.0), clean(want.1, s.max.1));
+        let at = (want.0.round(), want.1.round());
+        let axes = (s.axes.0 && at.0 > 0.0, s.axes.1 && at.1 > 0.0);
+        if !axes.0 && !axes.1 {
+            continue;
+        }
+        let inset = |c: crate::style::computed::Corner, len: f32| c.px + c.percent / 100.0 * len;
+        let pad = style.scroll_padding;
+        let (top, bottom) = (inset(pad[0], s.port.height), inset(pad[2], s.port.height));
+        let (left, right) = (inset(pad[3], s.port.width), inset(pad[1], s.port.width));
+        let pick = Pick {
+            doc,
+            styles,
+            layout,
+            scroller: s,
+            view: Rect {
+                x: at.0 + left,
+                y: at.1 + top,
+                width: (s.port.width - left - right).max(0.0),
+                height: (s.port.height - top - bottom).max(0.0),
+            },
+        };
+        let Some(node) = pick.within(s.node) else {
+            continue;
+        };
+        let (Some(r), Some(scroller), Some(handle)) = (
+            in_content(layout, s, node),
+            doc.handle(s.node),
+            doc.handle(node),
+        ) else {
+            continue;
+        };
+        let chain = std::iter::successors(Some(node), |n| doc.parent(*n))
+            .take_while(|n| *n != s.node)
+            .filter_map(|n| {
+                let style = styles.styles.get(n)?.as_ref()?.style.clone();
+                Some((doc.handle(n)?, style))
+            })
+            .collect();
+        out.push(Anchor {
+            scroller,
+            node: handle,
+            axes,
+            at: (r.x, r.y),
+            want,
+            chain,
+        });
+    }
+    out
+}
+
+fn moves(old: &std::rc::Rc<ComputedStyle>, new: &ComputedStyle) -> bool {
+    if std::ptr::eq(old.as_ref(), new) {
+        return false;
+    }
+    let (a, b) = (&old.layout, &new.layout);
+    a.position != b.position
+        || a.inset != b.inset
+        || a.margin != b.margin
+        || a.padding != b.padding
+        || a.size != b.size
+        || a.min_size != b.min_size
+        || a.max_size != b.max_size
+        || old.transform != new.transform
+}
+
+pub(crate) fn hold(
+    doc: &crate::dom::Document,
+    styles: &StyleResult,
+    layout: &mut LayoutResult,
+    offsets: &mut Offsets,
+    anchors: &mut Vec<Anchor>,
+) {
+    let mut moved = false;
+    anchors.retain_mut(|a| {
+        let (Some(scroller), Some(node)) = (doc.resolve(a.scroller), doc.resolve(a.node)) else {
+            return false;
+        };
+        let suppressed = a.chain.iter().any(|(h, old)| {
+            doc.resolve(*h)
+                .and_then(|n| styles.style(n))
+                .is_none_or(|new| moves(old, new))
+        });
+        let Some(s) = layout.scrollers.iter().find(|s| s.node == scroller) else {
+            return false;
+        };
+        let Some(r) = in_content(layout, s, node).filter(|_| !suppressed) else {
+            return false;
+        };
+        let d = (
+            if a.axes.0 { r.x - a.at.0 } else { 0.0 },
+            if a.axes.1 { r.y - a.at.1 } else { 0.0 },
+        );
+        a.at = (r.x, r.y);
+        if d != (0.0, 0.0) {
+            a.want = (a.want.0 + d.0, a.want.1 + d.1);
+            let o = offsets.get(scroller);
+            let next = (
+                if a.axes.0 { a.want.0 } else { o.0 },
+                if a.axes.1 { a.want.1 } else { o.1 },
+            );
+            offsets.0.insert(scroller, next);
+            moved = true;
+        }
+        true
+    });
+    if moved {
+        apply(layout, styles, offsets);
+    }
+}

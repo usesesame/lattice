@@ -137,6 +137,7 @@ pub struct ComputedStyle {
     pub outline_offset: f32,
     pub scroll_padding: [Corner; 4],
     pub scroll_margin: [f32; 4],
+    pub overflow_anchor: bool,
     pub font_family: Vec<String>,
     pub font_size: f32,
     pub font_weight: f32,
@@ -201,6 +202,7 @@ impl Default for ComputedStyle {
             outline_offset: 0.0,
             scroll_padding: [Corner::default(); 4],
             scroll_margin: [0.0; 4],
+            overflow_anchor: true,
             font_family: vec!["sans-serif".into()],
             font_size: 16.0,
             font_weight: 400.0,
@@ -473,6 +475,7 @@ pub fn transfer_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyl
         "scroll-margin-right" => (scroll_margin[1]),
         "scroll-margin-bottom" => (scroll_margin[2]),
         "scroll-margin-left" => (scroll_margin[3]),
+        "overflow-anchor" => (overflow_anchor),
         "font-family" => (font_family),
         "font-size" => (font_size),
         "font-weight" => (font_weight),
@@ -1297,6 +1300,13 @@ pub fn set_longhand(name: &str, toks: &[Tok], s: &mut ComputedStyle, ctx: &LenCt
                 _ => None,
             })
             .map(|v| s.content_visibility = v)),
+        "overflow-anchor" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "auto" => Some(true),
+                "none" => Some(false),
+                _ => None,
+            })
+            .map(|v| s.overflow_anchor = v)),
         "contain-intrinsic-width" => set(intrinsic_size(toks).map(|v| s.contain_intrinsic[0] = v)),
         "contain-intrinsic-height" => set(intrinsic_size(toks).map(|v| s.contain_intrinsic[1] = v)),
         "content" => set(content_value(toks).map(|v| s.content = v)),

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-taffy = { version = "0.16", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size", "parse", "calc"] }
+taffy = { path = "vendor/taffy", version = "=0.16.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size", "parse", "calc"] }
 cssparser = "0.38"
 parley = "=0.14.0"
 skrifa = "=0.50.0"

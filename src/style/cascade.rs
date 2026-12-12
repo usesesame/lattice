@@ -32,6 +32,7 @@ textarea { padding: 2px }
 code, pre, kbd, samp { font-family: monospace }
 pre { white-space: pre }
 svg { overflow: hidden }
+a[href] { text-decoration: underline }
 bdi { unicode-bidi: plaintext }
 bdi[dir=ltr], bdi[dir=rtl] { unicode-bidi: isolate }
 ";
@@ -742,6 +743,7 @@ impl Stylist {
                     let mut text_style = inherit_from(&parent_style);
                     text_style.display = super::computed::BoxDisplay::Inline;
                     text_style.unicode_bidi = parent_style.unicode_bidi;
+                    text_style.decorations = parent_style.decorations.clone();
                     text_style.finish();
                     Rc::new(text_style)
                 })
@@ -1248,6 +1250,7 @@ impl Stylist {
             warnings.insert(format!("{name} is parsed but not rendered yet"));
         }
         style.finish();
+        style.propagate_decorations(parent);
         Styled {
             style: Rc::new(style),
             custom,

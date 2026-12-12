@@ -536,6 +536,19 @@ impl Canvas {
                     self.draw_run(*x, *y, *color, run);
                 }
             }
+            Item::Decoration { rect, color, ink } => {
+                let gaps = match ink {
+                    Some(ink) if self.matrix == Matrix::ID => self.ink_gaps(*rect, ink),
+                    _ => Vec::new(),
+                };
+                for piece in crate::decoration::segments(*rect, gaps) {
+                    self.draw_item(&Item::Fill {
+                        rect: piece,
+                        radii: Radii::default(),
+                        color: *color,
+                    });
+                }
+            }
             Item::PushClip { rect, radii } => {
                 let shape = Shape::new(*rect, *radii, s);
                 let r = m.bounds(Rect {
@@ -748,6 +761,38 @@ impl Canvas {
         let base_y = gy.round();
         let mask = self.glyphs.mask(run, g.id, run.size * s, step)?;
         Some((base_x + mask.left as f32, base_y + mask.top as f32, mask))
+    }
+
+    fn ink_gaps(&mut self, rect: Rect, (ox, oy, runs): &(f32, f32, Vec<GlyphRun>)) -> Vec<(f32, f32)> {
+        let s = self.scale;
+        if !(s.is_finite() && s > 0.0) {
+            return Vec::new();
+        }
+        let top = (rect.y * s).round();
+        let bottom = ((rect.y + rect.height) * s).round();
+        let mut gaps = Vec::new();
+        for run in runs {
+            for g in &run.glyphs {
+                let Some((x0, y0, mask)) = self.place_glyph(*ox, *oy, run, g) else {
+                    continue;
+                };
+                let first = (top - y0).max(0.0) as usize;
+                let last = ((bottom - y0).max(0.0) as usize).min(mask.height);
+                let mut cols: Option<(usize, usize)> = None;
+                for row in first..last {
+                    let line = &mask.coverage[row * mask.width..(row + 1) * mask.width];
+                    for (col, c) in line.iter().enumerate() {
+                        if *c > 0 {
+                            cols = Some(cols.map_or((col, col), |(a, b)| (a.min(col), b.max(col))));
+                        }
+                    }
+                }
+                if let Some((a, b)) = cols {
+                    gaps.push(((x0 + a as f32 - s) / s, (x0 + b as f32 + 1.0 + s) / s));
+                }
+            }
+        }
+        gaps
     }
 
     fn draw_run(&mut self, ox: f32, oy: f32, color: Rgba, run: &GlyphRun) {

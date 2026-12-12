@@ -191,3 +191,25 @@ fn embolden(mask: &mut GlyphMask, by: usize) {
     mask.width = width;
     mask.coverage = out;
 }
+
+pub(crate) struct LineMetrics {
+    pub ascent: f32,
+    pub underline: Option<f32>,
+}
+
+pub(crate) fn line_metrics(run: &GlyphRun) -> Option<LineMetrics> {
+    if !run.size.is_finite() || run.size <= 0.0 || run.size > MAX_GLYPH_PPEM {
+        return None;
+    }
+    let font = FontRef::from_index(run.font.data.data(), run.font.index).ok()?;
+    let coords: Vec<NormalizedCoord> = run
+        .coords
+        .iter()
+        .map(|c| NormalizedCoord::from_bits(*c))
+        .collect();
+    let m = font.metrics(Size::new(run.size), LocationRef::new(&coords));
+    Some(LineMetrics {
+        ascent: m.ascent,
+        underline: m.underline.map(|d| d.thickness),
+    })
+}

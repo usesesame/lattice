@@ -134,6 +134,32 @@ fn hash_item(item: &Item) -> u64 {
                 }
             }
         }
+        Item::Decoration {
+            rect: r,
+            color: c,
+            ink,
+        } => {
+            rect(&mut h, r);
+            color(&mut h, c);
+            if let Some(ink) = ink {
+                let (x, y, runs) = ink.as_ref();
+                f(&mut h, *x);
+                f(&mut h, *y);
+                for run in runs {
+                    run.font.data.id().hash(&mut h);
+                    run.font.index.hash(&mut h);
+                    f(&mut h, run.size);
+                    run.coords.hash(&mut h);
+                    run.skew.map(f32::to_bits).hash(&mut h);
+                    run.embolden.hash(&mut h);
+                    for g in &run.glyphs {
+                        g.id.hash(&mut h);
+                        f(&mut h, g.x);
+                        f(&mut h, g.y);
+                    }
+                }
+            }
+        }
         Item::Text {
             rect: r,
             text,
@@ -195,7 +221,7 @@ fn reach(item: &Item, canvas: &mut Canvas) -> Option<Rect> {
         | Item::LinearGradient { rect, radii, .. }
         | Item::Border { rect, radii, .. }
         | Item::PushClip { rect, radii } => Some(m.rounded_bounds(*rect, *radii)),
-        Item::Text { rect, .. } => Some(m.bounds(*rect)),
+        Item::Text { rect, .. } | Item::Decoration { rect, .. } => Some(m.bounds(*rect)),
 
         Item::Shadow {
             rect,

@@ -1,5 +1,6 @@
 pub mod css;
 pub mod damage;
+mod decoration;
 pub mod dom;
 pub mod field;
 pub mod glyph;

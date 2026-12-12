@@ -1,4 +1,5 @@
 use crate::css::token::{Tok, split_commas, words};
+use crate::decoration;
 use crate::dom::NodeId;
 use crate::layout::{LayoutBox, LayoutResult, Rect, TextMeasure};
 use crate::style::cascade::StyleResult;
@@ -75,6 +76,11 @@ pub enum Item {
         y: f32,
         color: Rgba,
         runs: Vec<GlyphRun>,
+    },
+    Decoration {
+        rect: Rect,
+        color: Rgba,
+        ink: Option<Box<(f32, f32, Vec<GlyphRun>)>>,
     },
     Text {
         rect: Rect,
@@ -775,27 +781,50 @@ impl<'a> Painter<'a> {
             && !s.color.is_transparent()
         {
             let shaped = match self.layout.flow_runs.get(&b.node) {
-                Some(runs) => Some((runs.clone(), b.border_box.x + b.border_box.width)),
+                Some(runs) => Some((
+                    runs.clone(),
+                    b.border_box.x + b.border_box.width,
+                    self.layout
+                        .fragments
+                        .get(&b.node)
+                        .cloned()
+                        .unwrap_or_default(),
+                )),
                 None => {
                     let width = self
                         .layout
                         .exact_content_width(b.node)
                         .unwrap_or(b.border_box.width);
-                    self.measure
-                        .shape(text, s, width)
-                        .map(|shaped| (shaped.runs, b.border_box.x + shaped.width))
+                    self.measure.shape(text, s, width).map(|shaped| {
+                        (shaped.runs, b.border_box.x + shaped.width, shaped.lines)
+                    })
                 }
             };
-            if let Some((mut runs, end)) = shaped {
+            if let Some((mut runs, end, lines)) = shaped {
+                let mut right = None;
                 if let Some(limit) = self.ellipsis_limit(b.node, end) {
                     runs = self.ellipsize(runs, s, b.border_box.x, end, limit);
+                    right = Some(limit);
                 }
+                let origin = (
+                    b.border_box.x,
+                    b.border_box.y + self.layout.exact_offset_y(b.node),
+                );
+                let lines = decoration::Lines {
+                    origin,
+                    runs: &runs,
+                    lines: &lines,
+                    right,
+                };
+                let (under, through) = decoration::items(s, &lines);
+                self.out.items.extend(under);
                 self.out.items.push(Item::Glyphs {
-                    x: b.border_box.x,
-                    y: b.border_box.y + self.layout.exact_offset_y(b.node),
+                    x: origin.0,
+                    y: origin.1,
                     color: s.color,
                     runs,
                 });
+                self.out.items.extend(through);
                 return;
             }
             self.out.items.push(Item::Text {

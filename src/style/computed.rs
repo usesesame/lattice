@@ -152,6 +152,11 @@ pub struct ComputedStyle {
     pub text_overflow_ellipsis: bool,
     pub content_visibility: ContentVisibility,
     pub unicode_bidi: UnicodeBidi,
+    pub decoration_line: u8,
+    pub decoration_color: Option<Rgba>,
+    pub decoration_thickness: Thickness,
+    pub underline_offset: Option<f32>,
+    pub decorations: Vec<Decoration>,
     pub contain_intrinsic: [Option<IntrinsicSize>; 2],
     pub content: Option<String>,
     pub cursor: String,
@@ -218,6 +223,11 @@ impl Default for ComputedStyle {
             text_overflow_ellipsis: false,
             content_visibility: ContentVisibility::Visible,
             unicode_bidi: UnicodeBidi::Normal,
+            decoration_line: 0,
+            decoration_color: None,
+            decoration_thickness: Thickness::Auto,
+            underline_offset: None,
+            decorations: Vec::new(),
             contain_intrinsic: [None, None],
             content: None,
             cursor: "auto".into(),
@@ -311,6 +321,25 @@ pub enum ContentVisibility {
     Hidden,
 }
 
+pub const UNDERLINE: u8 = 1;
+pub const OVERLINE: u8 = 2;
+pub const LINE_THROUGH: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum Thickness {
+    #[default]
+    Auto,
+    FromFont,
+    Px(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Decoration {
+    pub lines: u8,
+    pub color: Rgba,
+    pub thickness: Thickness,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum UnicodeBidi {
     #[default]
@@ -334,6 +363,7 @@ pub enum ScrollbarWidth {
 }
 
 pub const INHERITED: &[&str] = &[
+    "text-underline-offset",
     "scrollbar-color",
     "caret-color",
     "fill",
@@ -361,7 +391,6 @@ pub const UNRENDERED: &[&str] = &[
     "filter",
     "backdrop-filter",
     "mask-image",
-    "text-decoration",
     "font-variant-numeric",
     "font-variation-settings",
     "font-optical-sizing",
@@ -500,6 +529,10 @@ pub fn transfer_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyl
         "text-overflow" => (text_overflow_ellipsis),
         "content-visibility" => (content_visibility),
         "unicode-bidi" => (unicode_bidi),
+        "text-decoration-line" => (decoration_line),
+        "text-decoration-color" => (decoration_color),
+        "text-decoration-thickness" => (decoration_thickness),
+        "text-underline-offset" => (underline_offset),
         "contain-intrinsic-width" => (contain_intrinsic[0]),
         "contain-intrinsic-height" => (contain_intrinsic[1]),
         "content" => (content),
@@ -520,6 +553,7 @@ pub fn transfer_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyl
         return true;
     }
     match name {
+        "text-decoration-style" => true,
         "grid-template-columns" => {
             dst.layout.grid_template_columns = src.layout.grid_template_columns.clone();
             dst.layout.grid_template_column_names = src.layout.grid_template_column_names.clone();
@@ -1311,6 +1345,25 @@ pub fn set_longhand(name: &str, toks: &[Tok], s: &mut ComputedStyle, ctx: &LenCt
                 _ => None,
             })
             .map(|v| s.content_visibility = v)),
+        "text-decoration-line" => set(decoration_lines(toks).map(|v| s.decoration_line = v)),
+        "text-decoration-color" => set(color_or_current(toks).map(|v| s.decoration_color = v)),
+        "text-decoration-thickness" => set(match single(toks) {
+            Some(Tok::Ident(i)) if i.eq_ignore_ascii_case("auto") => Some(Thickness::Auto),
+            Some(Tok::Ident(i)) if i.eq_ignore_ascii_case("from-font") => Some(Thickness::FromFont),
+            Some(t) => length_px(t)
+                .filter(|v| v.is_finite())
+                .and_then(nonneg)
+                .map(Thickness::Px),
+            None => None,
+        }
+        .map(|v| s.decoration_thickness = v)),
+        "text-decoration-style" => ident(toks).filter(|v| v == "solid").is_some(),
+        "text-underline-offset" => set(match single(toks) {
+            Some(Tok::Ident(i)) if i.eq_ignore_ascii_case("auto") => Some(None),
+            Some(t) => length_px(t).filter(|v| v.is_finite()).map(Some),
+            None => None,
+        }
+        .map(|v| s.underline_offset = v)),
         "unicode-bidi" => set(ident(toks)
             .and_then(|v| match v.as_str() {
                 "normal" => Some(UnicodeBidi::Normal),
@@ -1610,6 +1663,88 @@ fn border_parts(toks: &[Tok]) -> Option<(Vec<Tok>, Vec<Tok>, Vec<Tok>)> {
     ))
 }
 
+fn decoration_lines(toks: &[Tok]) -> Option<u8> {
+    let w = words(toks);
+    if let [Tok::Ident(i)] = w.as_slice()
+        && i.eq_ignore_ascii_case("none")
+    {
+        return Some(0);
+    }
+    let mut lines = 0u8;
+    for t in &w {
+        let Tok::Ident(i) = t else { return None };
+        let bit = match i.to_ascii_lowercase().as_str() {
+            "underline" => UNDERLINE,
+            "overline" => OVERLINE,
+            "line-through" => LINE_THROUGH,
+            _ => return None,
+        };
+        if lines & bit != 0 {
+            return None;
+        }
+        lines |= bit;
+    }
+    (lines != 0).then_some(lines)
+}
+
+fn decoration_parts(toks: &[Tok]) -> Option<(Vec<Tok>, Vec<Tok>, Vec<Tok>)> {
+    let mut lines: Vec<Tok> = Vec::new();
+    let mut solid = false;
+    let mut color = None;
+    let mut thickness = None;
+    for t in words(toks) {
+        let id = match t {
+            Tok::Ident(i) => Some(i.to_ascii_lowercase()),
+            _ => None,
+        };
+        match id.as_deref() {
+            Some("none" | "underline" | "overline" | "line-through") => {
+                if !lines.is_empty() {
+                    lines.push(Tok::Ws);
+                }
+                lines.push(t.clone());
+            }
+            Some("solid") if !solid => solid = true,
+            Some("auto" | "from-font") if thickness.is_none() => thickness = Some(tok_list(t)),
+            _ if color.is_none() && color_token(t, Rgba::BLACK).is_some() => {
+                color = Some(tok_list(t))
+            }
+            _ if thickness.is_none() && length_px(t).is_some() => thickness = Some(tok_list(t)),
+            _ => return None,
+        }
+    }
+    if !lines.is_empty() && decoration_lines(&lines).is_none() {
+        return None;
+    }
+    Some((
+        if lines.is_empty() { kw("none") } else { lines },
+        color.unwrap_or_else(|| kw("currentcolor")),
+        thickness.unwrap_or_else(|| kw("auto")),
+    ))
+}
+
+impl ComputedStyle {
+    pub(crate) fn propagate_decorations(&mut self, parent: &ComputedStyle) {
+        let atomic = matches!(
+            self.display,
+            BoxDisplay::InlineBlock | BoxDisplay::InlineFlex | BoxDisplay::InlineGrid
+        ) || matches!(self.layout.position, Position::Absolute | Position::Fixed);
+        let mut out = if atomic {
+            Vec::new()
+        } else {
+            parent.decorations.clone()
+        };
+        if self.decoration_line != 0 {
+            out.push(Decoration {
+                lines: self.decoration_line,
+                color: self.decoration_color.unwrap_or(self.color),
+                thickness: self.decoration_thickness,
+            });
+        }
+        self.decorations = out;
+    }
+}
+
 pub fn longhands_of(name: &str) -> Vec<&'static str> {
     match name {
         "margin" => MARGINS.to_vec(),
@@ -1658,6 +1793,11 @@ pub fn longhands_of(name: &str) -> Vec<&'static str> {
         "grid-column" => vec!["grid-column-start", "grid-column-end"],
         "overflow" => vec!["overflow-x", "overflow-y"],
         "outline" => vec!["outline-width", "outline-style", "outline-color"],
+        "text-decoration" => vec![
+            "text-decoration-line",
+            "text-decoration-color",
+            "text-decoration-thickness",
+        ],
         "background" => vec!["background-color", "background-image"],
         "font" => vec![
             "font-style",
@@ -1773,6 +1913,7 @@ pub fn expand(name: &str, toks: &[Tok]) -> Option<Option<Expansion>> {
             })
         }
         "outline" => border_parts(toks).and_then(|(w, s, c)| zip(vec![w, s, c])),
+        "text-decoration" => decoration_parts(toks).and_then(|(l, c, t)| zip(vec![l, c, t])),
         "contain-intrinsic-size" => {
             let w: Vec<Tok> = words(toks).into_iter().cloned().collect();
             let auto = |t: &Tok| matches!(t, Tok::Ident(i) if i.eq_ignore_ascii_case("auto"));

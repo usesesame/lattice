@@ -307,3 +307,60 @@ fn inline_text_reports_one_fragment_per_line() {
     assert_eq!(short.len(), 1);
     assert!((short[0].width - b.width).abs() < 0.01);
 }
+
+#[test]
+fn text_that_fits_its_unrounded_box_ends_without_an_ellipsis() {
+    let css = "div { display: flex; flex-direction: column; align-items: start; font-size: 13px } .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }";
+    let words = [
+        "adatum.example",
+        "fabrikam.example",
+        "forum.litware.example",
+        "contoso.example",
+        "tailspin.example",
+        "northwind.example",
+        "wingtip.example",
+        "proseware.example",
+        "fourthcoffee.example",
+        "lucerne.example",
+    ];
+    let (f, ids) = frame(css, |d| {
+        let div = d.append(d.root(), Element::new("div"));
+        let mut ids = Vec::new();
+        for w in words {
+            let s = d.append(div, Element::new("span").class("t"));
+            let bdi = d.append(s, Element::new("bdi"));
+            let text = d.append_text(bdi, w);
+            ids.push(s);
+            ids.push(text);
+        }
+        let dots = d.append(div, Element::new("span"));
+        d.append_text(dots, "\u{2026}");
+        ids
+    });
+    let mut rounded_down = 0;
+    for pair in ids.chunks(2) {
+        let shown = f.layout.get(pair[0]).expect("span").border_box.width;
+        let exact = f.layout.line_fragments(pair[1]).expect("line")[0].width;
+        if exact > shown + 0.01 {
+            rounded_down += 1;
+        }
+    }
+    assert!(rounded_down > 0, "no box was rounded below its text");
+    let runs: Vec<Vec<u32>> = f
+        .display_list
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Glyphs { runs, .. } => Some(
+                runs.iter()
+                    .flat_map(|r| r.glyphs.iter().map(|g| g.id))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect();
+    let dot = runs.last().expect("dots")[0];
+    for run in &runs[..runs.len() - 1] {
+        assert!(!run.contains(&dot), "{run:?}");
+    }
+}

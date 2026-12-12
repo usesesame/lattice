@@ -45,7 +45,7 @@ pub struct Node {
     pub hoisted: Vec<NodeId>,
     pub flow: Option<(usize, Rc<[NodeId]>)>,
     pub final_layout: Layout,
-    unrounded: Layout,
+    pub(crate) unrounded: Layout,
     cache: Cache,
     detail: DetailedLayoutInfo,
 }

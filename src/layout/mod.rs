@@ -135,6 +135,7 @@ pub struct LayoutResult {
     pub(crate) skipped: std::collections::HashMap<NodeId, Size<f32>>,
     pub(crate) flow_runs: std::collections::HashMap<NodeId, Vec<crate::text::GlyphRun>>,
     pub(crate) fragments: std::collections::HashMap<NodeId, Vec<Rect>>,
+    pub(crate) exact_widths: Vec<f32>,
 }
 
 #[derive(Clone)]
@@ -231,6 +232,10 @@ impl LayoutResult {
 
     pub fn containing_block(&self, node: NodeId) -> Option<NodeId> {
         self.containing.get(node).copied().flatten()
+    }
+
+    pub(crate) fn exact_content_width(&self, node: NodeId) -> Option<f32> {
+        self.exact_widths.get(node).copied()
     }
 }
 
@@ -1224,6 +1229,7 @@ pub fn layout_skipping(
         skipped: skipped.clone(),
         flow_runs: std::collections::HashMap::new(),
         fragments: std::collections::HashMap::new(),
+        exact_widths: vec![0.0; total],
     };
     if too_deep > 0 {
         result.warnings.push(format!(
@@ -1244,6 +1250,10 @@ pub fn layout_skipping(
         let x = ox + l.location.x;
         let y = oy + l.location.y;
         if !anon[i] {
+            let u = n.unrounded;
+            result.exact_widths[node] =
+                (u.size.width - u.border.left - u.border.right - u.padding.left - u.padding.right)
+                    .max(0.0);
             result.containing[node] = cb;
             result.order.push(node);
             result.boxes[node] = Some(LayoutBox {

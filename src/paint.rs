@@ -794,7 +794,11 @@ impl<'a> Painter<'a> {
             return None;
         }
         let content = self.layout.get(container)?.content_box();
-        let right = content.x + content.width;
+        let width = self
+            .layout
+            .exact_content_width(container)
+            .unwrap_or(content.width);
+        let right = content.x + width;
         (end > right + 0.01).then_some(right)
     }
 

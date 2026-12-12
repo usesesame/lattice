@@ -5,6 +5,25 @@ use crate::style::computed::{ComputedStyle, ScrollbarWidth};
 use std::collections::HashMap;
 use taffy::Overflow;
 
+pub const MIN_INTERSECT_FOR_REVEAL: f32 = 32.0;
+
+pub fn reveal((start, len): (f32, f32), (port, plen): (f32, f32), enough: f32) -> f32 {
+    let end = start + len;
+    let shown = (end.min(port + plen) - start.max(port)).max(0.0);
+    if shown >= len || shown >= enough || shown >= plen {
+        0.0
+    } else if shown > 0.0 {
+        let bottom = (end > port + plen && len < plen) || (end < port + plen && len > plen);
+        if bottom {
+            end - (port + plen)
+        } else {
+            start - port
+        }
+    } else {
+        start + (len - plen) / 2.0 - port
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scroller {
     pub node: NodeId,

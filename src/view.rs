@@ -671,13 +671,18 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub fn scroll_into_view(&mut self, node: NodeId) -> bool {
-        let Some(mut rect) = self
-            .frame
-            .as_ref()
-            .and_then(|f| f.layout.get(node))
-            .map(|b| b.border_box)
-        else {
+        let Some((mut rect, margin)) = self.frame.as_ref().and_then(|f| {
+            let b = f.layout.get(node)?.border_box;
+            let m = f.styles.style(node).map_or([0.0; 4], |s| s.scroll_margin);
+            Some((b, m))
+        }) else {
             return false;
+        };
+        rect = crate::layout::Rect {
+            x: rect.x - margin[3],
+            y: rect.y - margin[0],
+            width: (rect.width + margin[1] + margin[3]).max(0.0),
+            height: (rect.height + margin[0] + margin[2]).max(0.0),
         };
         let mut moved = false;
         let chain = self.containers(Some(node));
@@ -704,17 +709,27 @@ impl<M: TextMeasure> View<M> {
                 y: rect.y - shown.1,
                 ..rect
             };
-            let need = |start: f32, len: f32, port: f32, plen: f32| {
-                if start < port {
-                    start - port
-                } else if start + len > port + plen {
-                    (start + len - (port + plen)).min(start - port)
-                } else {
-                    0.0
-                }
-            };
-            let dx = need(r.x, r.width, sc.port.x, sc.port.width);
-            let dy = need(r.y, r.height, sc.port.y, sc.port.height);
+            let pad = self
+                .frame
+                .as_ref()
+                .and_then(|f| f.styles.style(n))
+                .map_or([Default::default(); 4], |s| s.scroll_padding);
+            let inset =
+                |c: crate::style::computed::Corner, len: f32| c.px + c.percent / 100.0 * len;
+            let (top, bottom) = (inset(pad[0], sc.port.height), inset(pad[2], sc.port.height));
+            let (left, right) = (inset(pad[3], sc.port.width), inset(pad[1], sc.port.width));
+            let dx = crate::scroll::reveal(
+                (r.x, r.width),
+                (sc.port.x + left, (sc.port.width - left - right).max(0.0)),
+                crate::scroll::MIN_INTERSECT_FOR_REVEAL,
+            );
+            let dy = crate::scroll::reveal(
+                (r.y, r.height),
+                (sc.port.y + top, (sc.port.height - top - bottom).max(0.0)),
+                f32::INFINITY,
+            );
+            let dx = (now.0 + dx).round() - now.0;
+            let dy = (now.1 + dy).round() - now.1;
             let before = self.scroll_offset(n);
             if self.scroll_by(n, dx, dy) {
                 moved = true;

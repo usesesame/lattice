@@ -135,6 +135,8 @@ pub struct ComputedStyle {
     pub outline_style: BorderStyle,
     pub outline_color: Option<Rgba>,
     pub outline_offset: f32,
+    pub scroll_padding: [Corner; 4],
+    pub scroll_margin: [f32; 4],
     pub font_family: Vec<String>,
     pub font_size: f32,
     pub font_weight: f32,
@@ -197,6 +199,8 @@ impl Default for ComputedStyle {
             outline_style: BorderStyle::None,
             outline_color: None,
             outline_offset: 0.0,
+            scroll_padding: [Corner::default(); 4],
+            scroll_margin: [0.0; 4],
             font_family: vec!["sans-serif".into()],
             font_size: 16.0,
             font_weight: 400.0,
@@ -461,6 +465,14 @@ pub fn transfer_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyl
         "outline-style" => (outline_style),
         "outline-color" => (outline_color),
         "outline-offset" => (outline_offset),
+        "scroll-padding-top" => (scroll_padding[0]),
+        "scroll-padding-right" => (scroll_padding[1]),
+        "scroll-padding-bottom" => (scroll_padding[2]),
+        "scroll-padding-left" => (scroll_padding[3]),
+        "scroll-margin-top" => (scroll_margin[0]),
+        "scroll-margin-right" => (scroll_margin[1]),
+        "scroll-margin-bottom" => (scroll_margin[2]),
+        "scroll-margin-left" => (scroll_margin[3]),
         "font-family" => (font_family),
         "font-size" => (font_size),
         "font-weight" => (font_weight),
@@ -922,6 +934,13 @@ fn svg_paint(toks: &[Tok]) -> Option<crate::svg::Paint> {
     })
 }
 
+fn scroll_padding(toks: &[Tok]) -> Option<Corner> {
+    match words(toks).as_slice() {
+        [Tok::Ident(i)] if i.eq_ignore_ascii_case("auto") => Some(Corner::default()),
+        _ => corner(toks),
+    }
+}
+
 fn corner(toks: &[Tok]) -> Option<Corner> {
     match words(toks).as_slice() {
         [Tok::Percent(p)] if *p >= 0.0 => Some(Corner {
@@ -1144,6 +1163,22 @@ pub fn set_longhand(name: &str, toks: &[Tok], s: &mut ComputedStyle, ctx: &LenCt
         "outline-offset" => set(single(toks)
             .and_then(length_px)
             .map(|v| s.outline_offset = v)),
+        "scroll-padding-top"
+        | "scroll-padding-right"
+        | "scroll-padding-bottom"
+        | "scroll-padding-left" => {
+            let side = side_index(name);
+            set(scroll_padding(toks).map(|v| s.scroll_padding[side] = v))
+        }
+        "scroll-margin-top"
+        | "scroll-margin-right"
+        | "scroll-margin-bottom"
+        | "scroll-margin-left" => {
+            let side = side_index(name);
+            set(single(toks)
+                .and_then(length_px)
+                .map(|v| s.scroll_margin[side] = v))
+        }
         "font-family" => set(split_commas(toks)
             .iter()
             .map(|p| match words(p).as_slice() {
@@ -1485,6 +1520,18 @@ pub type Expansion = Vec<(&'static str, Vec<Tok>)>;
 
 const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
 const MARGINS: [&str; 4] = ["margin-top", "margin-right", "margin-bottom", "margin-left"];
+const SCROLL_PADDINGS: [&str; 4] = [
+    "scroll-padding-top",
+    "scroll-padding-right",
+    "scroll-padding-bottom",
+    "scroll-padding-left",
+];
+const SCROLL_MARGINS: [&str; 4] = [
+    "scroll-margin-top",
+    "scroll-margin-right",
+    "scroll-margin-bottom",
+    "scroll-margin-left",
+];
 const PADDINGS: [&str; 4] = [
     "padding-top",
     "padding-right",
@@ -1538,6 +1585,12 @@ pub fn longhands_of(name: &str) -> Vec<&'static str> {
     match name {
         "margin" => MARGINS.to_vec(),
         "padding" => PADDINGS.to_vec(),
+        "scroll-padding" => SCROLL_PADDINGS.to_vec(),
+        "scroll-margin" => SCROLL_MARGINS.to_vec(),
+        "scroll-padding-block" => vec!["scroll-padding-top", "scroll-padding-bottom"],
+        "scroll-padding-inline" => vec!["scroll-padding-left", "scroll-padding-right"],
+        "scroll-margin-block" => vec!["scroll-margin-top", "scroll-margin-bottom"],
+        "scroll-margin-inline" => vec!["scroll-margin-left", "scroll-margin-right"],
         "inset" => vec!["top", "right", "bottom", "left"],
         "border-width" => BORDER_WIDTHS.to_vec(),
         "border-style" => BORDER_STYLES.to_vec(),
@@ -1606,6 +1659,14 @@ pub fn logical_alias(name: &str) -> Option<&'static str> {
         "padding-block-end" => "padding-bottom",
         "padding-inline-start" => "padding-left",
         "padding-inline-end" => "padding-right",
+        "scroll-padding-block-start" => "scroll-padding-top",
+        "scroll-padding-block-end" => "scroll-padding-bottom",
+        "scroll-padding-inline-start" => "scroll-padding-left",
+        "scroll-padding-inline-end" => "scroll-padding-right",
+        "scroll-margin-block-start" => "scroll-margin-top",
+        "scroll-margin-block-end" => "scroll-margin-bottom",
+        "scroll-margin-inline-start" => "scroll-margin-left",
+        "scroll-margin-inline-end" => "scroll-margin-right",
         "inset-block-start" => "top",
         "inset-block-end" => "bottom",
         "inset-inline-start" => "left",
@@ -1654,15 +1715,25 @@ pub fn expand(name: &str, toks: &[Tok]) -> Option<Option<Expansion>> {
     };
     Some(match name {
         "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color"
-        | "border-radius" => {
+        | "border-radius" | "scroll-padding" | "scroll-margin" => {
             if words(toks).iter().any(|t| matches!(t, Tok::Delim('/'))) {
                 None
             } else {
                 boxes(toks).and_then(|b| zip(b.to_vec()))
             }
         }
-        "margin-block" | "margin-inline" | "padding-block" | "padding-inline" | "inset-block"
-        | "inset-inline" | "gap" | "overflow" => pair(toks).and_then(|p| zip(p.to_vec())),
+        "scroll-padding-block"
+        | "scroll-padding-inline"
+        | "scroll-margin-block"
+        | "scroll-margin-inline"
+        | "margin-block"
+        | "margin-inline"
+        | "padding-block"
+        | "padding-inline"
+        | "inset-block"
+        | "inset-inline"
+        | "gap"
+        | "overflow" => pair(toks).and_then(|p| zip(p.to_vec())),
         "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
             border_parts(toks).and_then(|(w, s, c)| {
                 let sides = names.len() / 3;
@@ -1874,6 +1945,10 @@ mod tests {
         for sh in [
             "margin",
             "padding",
+            "scroll-padding",
+            "scroll-margin",
+            "scroll-padding-block",
+            "scroll-margin-inline",
             "inset",
             "border",
             "border-radius",

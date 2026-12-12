@@ -265,7 +265,7 @@ fn tab_scrolls_the_newly_focused_element_into_view() {
         send(&mut v, Event::Key(key(Key::Tab)));
     }
     assert_eq!(v.focused(), Some(buttons[4]));
-    assert_eq!(v.scroll_offset(boxed), (0.0, 50.0));
+    assert_eq!(v.scroll_offset(boxed), (0.0, 85.0));
     let b = top(&v, buttons[4]);
     assert!((0.0..=70.0).contains(&b), "{b}");
     let mut back = key(Key::Tab);
@@ -863,5 +863,131 @@ fn a_fading_thumb_damages_only_the_thumb() {
             d.x >= 190 && d.x + d.width <= 200 && d.y + d.height <= 40,
             "{damage:?}"
         );
+    }
+}
+
+#[test]
+fn revealing_an_element_follows_webkitgtk() {
+    const PAGE: &str = "
+.s { display: grid; gap: 2px; align-content: start; height: 200px; width: 200px; overflow-y: auto; padding: 3px 12px 4px 0 }
+.p { scroll-padding: 4px 0 }
+.m button { scroll-margin: 10px 0 }
+button { height: 36px; display: block; padding: 0; border: 0 }
+.h { display: flex; gap: 2px; width: 200px; height: 60px; overflow-x: auto; padding: 0; scroll-padding: 0 4px }
+.h button { width: 36px; flex: none }
+.e { scroll-padding: 10% 0 }
+.t { display: grid; gap: 2px; align-content: start; height: 100px; width: 200px; overflow-y: auto }
+.t button { height: 150px }
+";
+    type Steps = &'static [(f32, usize, f32)];
+    let cases: [(&str, Steps); 6] = [
+        (
+            "s e",
+            &[
+                (0., 4, 5.),
+                (0., 5, 108.),
+                (0., 10, 298.),
+                (24., 5, 43.),
+                (320., 8, 286.),
+                (400., 8, 222.),
+            ],
+        ),
+        (
+            "t",
+            &[
+                (20., 0, 20.),
+                (100., 0, 50.),
+                (0., 1, 177.),
+                (100., 1, 152.),
+                (200., 1, 200.),
+                (50., 2, 329.),
+            ],
+        ),
+        (
+            "s p",
+            &[
+                (0., 4, 0.),
+                (0., 5, 26.),
+                (0., 10, 298.),
+                (400., 8, 222.),
+                (320., 8, 303.),
+                (0., 19, 558.),
+                (200., 2, 0.),
+                (100., 6, 100.),
+                (24., 5, 26.),
+                (26., 6, 146.),
+                (20., 5, 26.),
+            ],
+        ),
+        (
+            "s",
+            &[
+                (0., 4, 0.),
+                (0., 5, 22.),
+                (0., 10, 298.),
+                (400., 8, 222.),
+                (320., 8, 307.),
+                (0., 19, 558.),
+                (200., 2, 0.),
+                (100., 6, 100.),
+                (24., 5, 24.),
+                (26., 6, 60.),
+                (20., 5, 22.),
+            ],
+        ),
+        (
+            "s m",
+            &[
+                (0., 4, 0.),
+                (0., 5, 32.),
+                (0., 10, 298.),
+                (400., 8, 222.),
+                (320., 8, 297.),
+                (0., 19, 558.),
+                (200., 2, 0.),
+                (100., 6, 100.),
+                (24., 5, 32.),
+                (26., 6, 70.),
+                (20., 5, 32.),
+            ],
+        ),
+        (
+            "h",
+            &[
+                (0., 4, 0.),
+                (0., 5, 30.),
+                (0., 6, 146.),
+                (20., 5, 30.),
+                (8., 5, 30.),
+                (0., 12, 374.),
+                (300., 4, 70.),
+                (27., 5, 27.),
+                (29., 5, 29.),
+                (26., 5, 26.),
+            ],
+        ),
+    ];
+    for (class, steps) in cases {
+        let mut scroller = 0;
+        let mut buttons = Vec::new();
+        let mut v = view_with(PAGE, |d| {
+            scroller = d.append(d.root(), Element::new("div").class(class));
+            buttons = (0..20)
+                .map(|_| d.append(scroller, Element::new("button")))
+                .collect();
+        });
+        let horizontal = class == "h";
+        for &(start, i, want) in steps {
+            if horizontal {
+                v.scroll_to(scroller, start, 0.0);
+            } else {
+                v.scroll_to(scroller, 0.0, start);
+            }
+            v.update().expect("layout");
+            v.scroll_into_view(buttons[i]);
+            let (x, y) = v.scroll_offset(scroller);
+            let got = if horizontal { x } else { y };
+            assert_eq!(got, want, "{class} from {start} to button {i}");
+        }
     }
 }

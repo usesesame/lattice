@@ -229,9 +229,9 @@ fn inline_text_and_generated_content_paint_inside_their_boxes() {
 
 #[test]
 fn overflowing_text_ends_in_an_ellipsis_inside_its_box() {
-    let css = "div { width: 80px; overflow: hidden; white-space: nowrap; font-size: 16px } .t { text-overflow: ellipsis } .wide { width: 400px }";
+    let css = "div { width: 80px; overflow: hidden; white-space: nowrap; font-size: 16px } .t { text-overflow: ellipsis } .wide { width: 400px } .fit { display: inline-block; width: auto }";
     let words = "Fictional subtitle text";
-    let (f, _) = frame(css, |d| {
+    let (f, ids) = frame(css, |d| {
         for class in ["t", "t", "", "t wide"] {
             let div = d.append(d.root(), Element::new("div").class(class));
             if class == "t" && d.children(d.root()).len() == 2 {
@@ -241,10 +241,12 @@ fn overflowing_text_ends_in_an_ellipsis_inside_its_box() {
                 d.append_text(div, words);
             }
         }
-        let dots = d.append(d.root(), Element::new("div").class("wide"));
+        let dots = d.append(d.root(), Element::new("div").class("fit"));
         d.append_text(dots, "\u{2026}");
-        vec![]
+        vec![dots]
     });
+    let advance = f.layout.get(ids[0]).expect("ellipsis box").border_box.width;
+    assert!(advance > 4.0, "{advance}");
     let runs: Vec<(f32, Vec<(u32, f32)>)> = f
         .display_list
         .items
@@ -270,7 +272,7 @@ fn overflowing_text_ends_in_an_ellipsis_inside_its_box() {
         assert_eq!(glyphs.last().map(|g| g.0), Some(dot));
         assert_eq!(glyphs.iter().filter(|g| g.0 == dot).count(), 1);
         let last = x + glyphs.last().map_or(0.0, |g| g.1);
-        assert!(last < 80.0, "{last}");
+        assert!(last + advance <= 80.01, "{last} {advance}");
         assert!(last > 60.0, "{last}");
         assert_eq!(&glyphs[..glyphs.len() - 1], &runs[2].1[..glyphs.len() - 1]);
     }

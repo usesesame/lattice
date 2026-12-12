@@ -4,7 +4,70 @@ use latticeui::paint::Item;
 use latticeui::style::cascade::Stylist;
 use latticeui::text::{MAX_FONT_BYTES, SystemText};
 use latticeui::{Frame, render};
-use std::cell::RefCell;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::{Cell, RefCell};
+
+struct Largest;
+
+thread_local! {
+    static LARGEST: Cell<usize> = const { Cell::new(0) };
+}
+
+fn note(size: usize) {
+    let _ = LARGEST.try_with(|c| c.set(c.get().max(size)));
+}
+
+unsafe impl GlobalAlloc for Largest {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        note(layout.size());
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        note(layout.size());
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        note(new_size);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: Largest = Largest;
+
+fn declared_woff2(table_length: u32, compressed: usize) -> Vec<u8> {
+    let mut length = Vec::new();
+    let mut rest = table_length;
+    loop {
+        length.insert(0, (rest & 0x7f) as u8);
+        rest >>= 7;
+        if rest == 0 {
+            break;
+        }
+    }
+    let last = length.len() - 1;
+    for byte in &mut length[..last] {
+        *byte |= 0x80;
+    }
+    let directory = 1 + length.len();
+    let total = (48 + directory + compressed).div_ceil(4) * 4;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"wOF2");
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&(total as u32).to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&(table_length + 12 + 16).to_be_bytes());
+    out.extend_from_slice(&(compressed as u32).to_be_bytes());
+    out.extend_from_slice(&[0; 24]);
+    out.push(0);
+    out.extend_from_slice(&length);
+    out.resize(total, 0x5a);
+    out
+}
 
 fn draw(text: &mut SystemText, family: &str) -> Frame {
     let mut doc = Document::new();
@@ -192,4 +255,18 @@ fn a_woff2_font_face_loads_through_the_fetch_function() {
     assert!(text.has_family("Lattice Woff2 Face"));
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("Lattice Woff1 Face"));
+}
+
+#[test]
+fn a_woff2_that_declares_tables_over_the_cap_allocates_nothing_for_them() {
+    let declared = MAX_FONT_BYTES as u32 + (8 << 20);
+    for font in [
+        declared_woff2(declared, 500_000),
+        declared_woff2(declared, 410_000),
+    ] {
+        LARGEST.with(|c| c.set(0));
+        assert!(latticeui::text::decode_font(font).is_none());
+        let largest = LARGEST.with(Cell::get);
+        assert!(largest < 1 << 20, "{largest}");
+    }
 }

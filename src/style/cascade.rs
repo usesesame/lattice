@@ -6,10 +6,10 @@ use super::computed::{
 use super::value::{
     CustomProps, LenCtx, absolutize, has_var, resolve_custom_props, substitute_vars,
 };
-use crate::css::selector::{PseudoElement, Specificity};
+use crate::css::selector::{Combinator, Pseudo, PseudoElement, Selector, Specificity};
 use crate::css::sheet::{Declaration, MediaEnv, Stylesheet, parse_declarations};
 use crate::css::token::{Tok, words};
-use crate::dom::{Document, NodeId};
+use crate::dom::{Document, NodeId, State};
 use crate::motion::value::Prop;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -91,6 +91,7 @@ pub struct StyleResult {
     pub first_pseudo: NodeId,
     pub pseudos: Vec<PseudoBox>,
     pseudo_index: HashMap<NodeId, [Option<NodeId>; 2]>,
+    states: Vec<State>,
 }
 
 impl StyleResult {
@@ -119,6 +120,7 @@ impl StyleResult {
             first_pseudo: self.first_pseudo,
             pseudos: self.pseudos.clone(),
             pseudo_index: self.pseudo_index.clone(),
+            states: self.states.clone(),
         }
     }
 
@@ -201,9 +203,59 @@ struct Scratch<'a> {
 
 type ShareKey = (usize, usize, Vec<(u32, u32, Specificity)>);
 
+#[derive(Clone, Copy, Debug, Default)]
+struct StateReach {
+    siblings: State,
+    focus_within: bool,
+}
+
+impl StateReach {
+    fn add(&mut self, sel: &Selector) {
+        fn walk(sel: &Selector, states: &mut State, siblings: &mut bool, within: &mut bool) {
+            for (compound, combinator) in &sel.parts {
+                if matches!(
+                    combinator,
+                    Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+                ) {
+                    *siblings = true;
+                }
+                for p in &compound.pseudos {
+                    let bit = match p {
+                        Pseudo::Hover => State::HOVER,
+                        Pseudo::Active => State::ACTIVE,
+                        Pseudo::Focus => State::FOCUS,
+                        Pseudo::FocusVisible => State::FOCUS_VISIBLE,
+                        Pseudo::FocusWithin => {
+                            *within = true;
+                            State::FOCUS
+                        }
+                        Pseudo::Disabled | Pseudo::Enabled => State::DISABLED,
+                        Pseudo::Checked => State::CHECKED,
+                        Pseudo::Not(list) | Pseudo::Is(list) | Pseudo::Where(list) => {
+                            for inner in list {
+                                walk(inner, states, siblings, within);
+                            }
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    *states = states.union(bit);
+                }
+            }
+        }
+        let (mut states, mut siblings, mut within) = (State::default(), false, false);
+        walk(sel, &mut states, &mut siblings, &mut within);
+        if siblings {
+            self.siblings = self.siblings.union(states);
+        }
+        self.focus_within |= within;
+    }
+}
+
 pub struct Stylist {
     sheets: Vec<Stylesheet>,
     index: RuleIndex,
+    reach: StateReach,
     generation: u64,
     pub env: MediaEnv,
 }
@@ -265,6 +317,7 @@ impl Stylist {
         let mut stylist = Stylist {
             sheets: Vec::new(),
             index: RuleIndex::default(),
+            reach: StateReach::default(),
             generation: 0,
             env,
         };
@@ -285,6 +338,9 @@ impl Stylist {
             });
         }
         self.index.add(self.sheets.len(), &sheet);
+        for sel in sheet.rules.iter().flat_map(|r| &r.selectors) {
+            self.reach.add(sel);
+        }
         self.sheets.push(sheet);
         self.generation += 1;
     }
@@ -439,9 +495,49 @@ impl Stylist {
     }
 
     pub fn compute(&self, doc: &Document) -> StyleResult {
+        self.cascade(doc, None)
+    }
+
+    pub fn restyle(&self, doc: &Document, prev: &StyleResult) -> StyleResult {
+        if prev.states.len() != doc.len() || prev.dark != self.env.dark {
+            return self.compute(doc);
+        }
+        let mut dirty = vec![false; doc.len()];
+        let mut changed = false;
+        for (node, was) in prev.states.iter().enumerate() {
+            let now = doc.state(node);
+            if *was == now {
+                continue;
+            }
+            changed = true;
+            let flipped = was.difference(now);
+            if self.reach.focus_within && flipped.contains(State::FOCUS) {
+                return self.compute(doc);
+            }
+            let top = match flipped.intersects(self.reach.siblings) {
+                true => doc.parent(node).unwrap_or(node),
+                false => node,
+            };
+            if dirty[top] {
+                continue;
+            }
+            for n in doc.descendants(top) {
+                dirty[n] = true;
+            }
+        }
+        if !changed {
+            return prev.clone();
+        }
+        self.cascade(doc, Some((prev, &dirty)))
+    }
+
+    fn cascade(&self, doc: &Document, reuse: Option<(&StyleResult, &[bool])>) -> StyleResult {
         let mut result = StyleResult {
             styles: vec![None; doc.len()],
-            warnings: self.sheet_warnings().cloned().collect(),
+            warnings: match reuse {
+                Some((prev, _)) => prev.warnings.clone(),
+                None => self.sheet_warnings().cloned().collect(),
+            },
             dark: self.env.dark,
             ..StyleResult::default()
         };
@@ -476,6 +572,17 @@ impl Stylist {
         let mut backup = ComputedStyle::default();
         let mut text_styles: HashMap<usize, Rc<ComputedStyle>> = HashMap::new();
         for node in doc.descendants(doc.root()) {
+            if let Some((prev, dirty)) = reuse
+                && !dirty[node]
+            {
+                result.styles[node] = prev.styles[node].clone();
+                if node == doc.root()
+                    && let Some(s) = &result.styles[node]
+                {
+                    root_font = s.style.font_size;
+                }
+                continue;
+            }
             let parent = doc.parent(node).and_then(|p| result.styles[p].clone());
             let (parent_style, parent_custom) = match &parent {
                 Some(p) => (p.style.clone(), p.custom.clone()),
@@ -543,7 +650,8 @@ impl Stylist {
             }
             result.styles[node] = Some(styled);
         }
-        self.generate(doc, &active, &mut result, root_font);
+        self.generate(doc, &active, &mut result, root_font, reuse);
+        result.states = (0..doc.len()).map(|n| doc.state(n)).collect();
         result
     }
 
@@ -553,6 +661,7 @@ impl Stylist {
         active: &[Vec<bool>],
         result: &mut StyleResult,
         root_font: f32,
+        reuse: Option<(&StyleResult, &[bool])>,
     ) {
         result.first_pseudo = result.styles.len();
         if self.index.generated.is_empty() {
@@ -562,6 +671,18 @@ impl Stylist {
         let mut backup = ComputedStyle::default();
         let mut made: Vec<(PseudoBox, Styled)> = Vec::new();
         for node in doc.descendants(doc.root()) {
+            if let Some((prev, dirty)) = reuse
+                && !dirty[node]
+            {
+                for id in prev.pseudo_of(node).into_iter().flatten() {
+                    if let (Some(pseudo), Some(Some(styled))) =
+                        (prev.pseudo(id), prev.styles.get(id))
+                    {
+                        made.push((pseudo, styled.clone()));
+                    }
+                }
+                continue;
+            }
             if doc
                 .element(node)
                 .is_none_or(|e| e.tag == "svg" || crate::field::is_text_field(e))

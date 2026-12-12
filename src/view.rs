@@ -62,6 +62,8 @@ impl std::fmt::Debug for Action {
     }
 }
 
+type StyleKey = (u64, u64, MediaEnv, u64);
+
 pub struct View<M: TextMeasure> {
     pub doc: Document,
     pub stylist: Stylist,
@@ -94,7 +96,7 @@ pub struct View<M: TextMeasure> {
     origin: Instant,
     now: f64,
     motion: Engine,
-    base: Option<((u64, MediaEnv, u64), StyleResult)>,
+    base: Option<(StyleKey, u64, StyleResult)>,
     wake: Option<f64>,
     blink: Blink,
     blink_settings: BlinkSettings,
@@ -192,17 +194,18 @@ impl<M: TextMeasure> View<M> {
 
     fn base_styles(&mut self) -> StyleResult {
         let key = (
-            self.doc.revision(),
+            self.doc.content_version(),
+            self.doc.revision_without_states(),
             self.stylist.env,
             self.stylist.generation(),
         );
-        if let Some((k, styles)) = &self.base
-            && *k == key
-        {
-            return styles.clone();
-        }
-        let styles = self.stylist.compute(&self.doc);
-        self.base = Some((key, styles.clone()));
+        let revision = self.doc.revision();
+        let styles = match &self.base {
+            Some((k, r, styles)) if *k == key && *r == revision => return styles.clone(),
+            Some((k, _, styles)) if *k == key => self.stylist.restyle(&self.doc, styles),
+            _ => self.stylist.compute(&self.doc),
+        };
+        self.base = Some((key, revision, styles.clone()));
         styles
     }
 

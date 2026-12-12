@@ -18,6 +18,18 @@ impl State {
         self.0 & other.0 == other.0
     }
 
+    pub(crate) fn union(self, other: State) -> State {
+        State(self.0 | other.0)
+    }
+
+    pub(crate) fn difference(self, other: State) -> State {
+        State(self.0 ^ other.0)
+    }
+
+    pub(crate) fn intersects(self, other: State) -> bool {
+        self.0 & other.0 != 0
+    }
+
     fn set(&mut self, other: State, on: bool) {
         if on {
             self.0 |= other.0;
@@ -162,6 +174,7 @@ pub struct Document {
     next_generation: u64,
     content_version: u64,
     revision: u64,
+    state_changes: u64,
 }
 
 impl Default for Document {
@@ -185,6 +198,7 @@ impl Document {
             next_generation: 1,
             content_version: next_content_version(),
             revision: 0,
+            state_changes: 0,
         }
     }
 
@@ -509,6 +523,10 @@ impl Document {
         self.revision
     }
 
+    pub(crate) fn revision_without_states(&self) -> u64 {
+        self.revision - self.state_changes
+    }
+
     fn live_element_mut(&mut self, id: NodeId) -> Option<&mut Element> {
         if !self.is_live(id) {
             return None;
@@ -573,6 +591,7 @@ impl Document {
         if self.is_live(id) && self.nodes[id].state.contains(state) != on {
             self.nodes[id].state.set(state, on);
             self.revision += 1;
+            self.state_changes += 1;
         }
     }
 

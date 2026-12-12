@@ -1564,10 +1564,38 @@ mod tests {
                 vec![b, t, s, u, f, v]
             },
         );
-        assert_eq!(rect(&l, ids[1]), (12.0, 9.0, 80.0, 16.0));
+        assert_eq!(rect(&l, ids[1]), (12.0, 9.0, 56.0, 16.0));
         assert_eq!(rect(&l, ids[3]).1, 31.0);
         assert_eq!(rect(&l, ids[5]).1, 44.0);
     }
+    #[test]
+    fn form_controls_start_from_the_webkitgtk_box_defaults() {
+        let (l, ids) = lay(
+            "button { display: grid; width: 32px; height: 32px; place-items: center; border: 1px solid transparent }
+             .c { display: block; width: 17px; height: 17px }
+             .flat { padding: 0 }
+             input, textarea { display: block; width: 100px; height: 20px; border: 0 }",
+            |d| {
+                let b = d.append(d.root(), Element::new("button"));
+                let c = d.append(b, Element::new("span").class("c"));
+                let f = d.append(d.root(), Element::new("button").class("flat"));
+                let g = d.append(f, Element::new("span").class("c"));
+                let i = d.append(d.root(), Element::new("input"));
+                let t = d.append(d.root(), Element::new("textarea"));
+                vec![b, c, f, g, i, t]
+            },
+        );
+        let (bx, by, bw, bh) = rect(&l, ids[0]);
+        assert_eq!((bw, bh), (32.0, 32.0));
+        let (cx, cy, _, _) = rect(&l, ids[1]);
+        assert_eq!((cx - bx, cy - by), (8.0, 7.0));
+        let (fx, fy, _, _) = rect(&l, ids[2]);
+        let (gx, gy, _, _) = rect(&l, ids[3]);
+        assert_eq!((gx - fx, gy - fy), (8.0, 8.0));
+        assert_eq!(rect(&l, ids[4]).2, 102.0);
+        assert_eq!(rect(&l, ids[5]).2, 104.0);
+    }
+
     #[test]
     fn inline_elements_shrink_to_their_text() {
         let (l, ids) = lay("p { font-size: 10px; line-height: 20px }", |d| {

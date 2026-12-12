@@ -369,7 +369,7 @@ fn nested_clip_gradient_shadow_and_damage() {
 #[test]
 fn field_geometry_and_composition() {
     let (mut v, n) = view(
-        "input{width:100px;height:20px;font-size:16px;line-height:20px;transform-origin:0 0;transform:translate(80px,20px) rotate(90deg) scale(2);caret-color:red;color:blue}",
+        "input{padding:0;width:100px;height:20px;font-size:16px;line-height:20px;transform-origin:0 0;transform:translate(80px,20px) rotate(90deg) scale(2);caret-color:red;color:blue}",
         "input",
     );
     v.doc.set_attr(n, "value", Some("abcd"));

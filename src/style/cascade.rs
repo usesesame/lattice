@@ -25,6 +25,10 @@ h3 { font-size: 1.17em; font-weight: bold }
 strong, b { font-weight: bold }
 em, i { font-style: italic }
 button, input, meter, progress, select, textarea { display: inline-block; font: inherit }
+button { padding: 2px 6px 3px 6px; box-sizing: border-box; text-align: center }
+input { padding: 1px }
+input[type=search], select { box-sizing: border-box }
+textarea { padding: 2px }
 code, pre, kbd, samp { font-family: monospace }
 pre { white-space: pre }
 svg { overflow: hidden }

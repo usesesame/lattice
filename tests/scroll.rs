@@ -19,6 +19,7 @@ const CSS: &str = "
 .red { scrollbar-color: rgb(255, 0, 0) rgb(0, 0, 255) }
 .cover { position: absolute; left: 0; top: 0; width: 400px; height: 300px }
 button { display: block; height: 30px; width: 100px }
+input { padding: 0 }
 .pin { position: fixed; left: 300px; top: 40px; width: 50px; height: 20px }
 .low { top: 200px }
 .far { position: fixed; left: 0; top: 1000px; width: 10px; height: 10px }

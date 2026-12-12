@@ -869,7 +869,12 @@ impl tree::Measure for Host<'_> {
             AvailableSpace::MinContent => Some(0.0),
             AvailableSpace::MaxContent => None,
         };
-        let (w, h) = self.measure.measure(text, style, max);
+        let (mut w, h) = self.measure.measure(text, style, max);
+        if let (None, Some(room)) = (known.width, max)
+            && w < room
+        {
+            w = self.measure.measure(text, style, None).0.min(room).max(w);
+        }
         Size {
             width: known.width.unwrap_or(w),
             height: known.height.unwrap_or(h),
@@ -1568,6 +1573,33 @@ mod tests {
         assert_eq!(rect(&l, ids[3]).1, 31.0);
         assert_eq!(rect(&l, ids[5]).1, 44.0);
     }
+    #[test]
+    fn wrapped_text_fills_the_width_its_shrink_to_fit_box_was_offered() {
+        let (l, ids) = lay(
+            ".g { display: grid; width: 300px; justify-items: center; place-content: center }
+             p { max-width: 100px; margin: 0; font-size: 10px; line-height: 10px }
+             .long { max-width: 20px }",
+            |d| {
+                let g = d.append(d.root(), Element::new("div").class("g"));
+                let leaf = d.append(g, Element::new("p"));
+                d.append_text(leaf, "aaaaa bbbbb ccccc ddddd");
+                let flow = d.append(g, Element::new("p"));
+                let span = d.append(flow, Element::new("span"));
+                d.append_text(span, "aaaaa bbbbb");
+                d.append_text(flow, " ccccc ddddd");
+                let short = d.append(g, Element::new("p"));
+                d.append_text(short, "aaaaa");
+                let long = d.append(g, Element::new("p").class("long"));
+                d.append_text(long, "aaaaaaaa");
+                vec![leaf, flow, short, long]
+            },
+        );
+        assert_eq!(rect(&l, ids[0]), (100.0, 0.0, 100.0, 20.0));
+        assert_eq!(rect(&l, ids[1]), (100.0, 20.0, 100.0, 20.0));
+        assert_eq!(rect(&l, ids[2]).2, 25.0);
+        assert_eq!(rect(&l, ids[3]).2, 20.0);
+    }
+
     #[test]
     fn form_controls_start_from_the_webkitgtk_box_defaults() {
         let (l, ids) = lay(

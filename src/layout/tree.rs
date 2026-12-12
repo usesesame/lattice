@@ -236,7 +236,7 @@ impl<M: Measure> Tree<M> {
             y: padding.top + border.top,
         };
         let mut kept = None;
-        let mut output = compute_leaf_layout(inputs, &style, resolve, |_, available| {
+        let mut output = compute_leaf_layout(inputs, &style, resolve, |known, available| {
             let max = match available.width {
                 AvailableSpace::Definite(w) => Some(w.max(0.0)),
                 AvailableSpace::MinContent => Some(0.0),
@@ -246,8 +246,21 @@ impl<M: Measure> Tree<M> {
                 atoms.iter().map(|&a| self.size_atom(a, max)).collect();
             let sizes: Vec<AtomSize> = sized.iter().map(|s| s.0).collect();
             let out = self.measure.flow(flow, &sizes, max);
+            let mut width = out.width;
+            if let (None, Some(room)) = (known.width, max)
+                && width < room
+            {
+                let widest: Vec<AtomSize> =
+                    atoms.iter().map(|&a| self.size_atom(a, None).0).collect();
+                width = self
+                    .measure
+                    .flow(flow, &widest, None)
+                    .width
+                    .min(room)
+                    .max(width);
+            }
             let size = Size {
-                width: out.width,
+                width,
                 height: out.height,
             };
             kept = Some((out, sized, max));

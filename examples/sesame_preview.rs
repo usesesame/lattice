@@ -52,7 +52,9 @@ impl App for Window {
     }
 
     fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {
+        let started = std::time::Instant::now();
         let areas = self.runtime.draw(canvas);
+        let spent = started.elapsed().as_secs_f64() * 1000.0;
         if self.frame_log {
             let pixels: usize = areas.iter().map(|a| a.width * a.height).sum();
             let wall = std::time::SystemTime::now()
@@ -60,7 +62,7 @@ impl App for Window {
                 .map_or(0.0, |d| d.as_secs_f64());
             let view = self.runtime.view();
             eprintln!(
-                "frame clock {:.4} wall {wall:.4} areas {} pixels {pixels} caret {:.3}",
+                "frame clock {:.4} wall {wall:.4} draw_ms {spent:.3} areas {} pixels {pixels} caret {:.3}",
                 view.clock(),
                 areas.len(),
                 view.caret_alpha()
@@ -77,6 +79,19 @@ fn fail(message: String) -> ! {
 
 fn main() {
     let dark = std::env::args().nth(1).as_deref() == Some("dark");
+    let scene = std::env::args().nth(2);
+    let (width, height) = match std::env::args()
+        .nth(3)
+        .as_deref()
+        .map(|s| s.split_once('x'))
+    {
+        Some(Some((w, h))) => match (w.parse::<u32>(), h.parse::<u32>()) {
+            (Ok(w), Ok(h)) if (1..=8192).contains(&w) && (1..=8192).contains(&h) => (w, h),
+            _ => fail("the size is WIDTHxHEIGHT".into()),
+        },
+        Some(None) => fail("the size is WIDTHxHEIGHT".into()),
+        None => (1180, 760),
+    };
     let Some(checkout) = std::env::var_os("SESAME_UI").map(PathBuf::from) else {
         fail("set SESAME_UI to a Sesame desktop checkout".into());
     };
@@ -84,10 +99,16 @@ fn main() {
     for w in &loaded.warnings {
         eprintln!("warning: {w}");
     }
-    let (width, height) = (1180, 760);
     let stylist = sesame::stylist(loaded.sheet, width as f32, height as f32, dark);
     let mut window = Window {
-        runtime: Runtime::new(sesame::Preview::new(dark), stylist, loaded.text),
+        runtime: Runtime::new(
+            match scene.as_deref() {
+                Some(name) => sesame::Preview::scene(dark, width > 960, name),
+                None => sesame::Preview::new(dark),
+            },
+            stylist,
+            loaded.text,
+        ),
         frame_log: std::env::var_os("LATTICE_FRAME_LOG").is_some(),
     };
     sesame::start(&mut window.runtime);

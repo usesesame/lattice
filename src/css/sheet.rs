@@ -772,7 +772,7 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                ("./a.woff2", Some("woff2-variations"), false),
+                ("./a.woff2", Some("woff2-variations"), true),
                 ("b.ttf", Some("truetype"), true),
                 ("c.otf", None, true),
             ]

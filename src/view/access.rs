@@ -277,7 +277,7 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
     }
 
     fn rendered(&self, n: NodeId) -> bool {
-        self.view.rendered(n)
+        self.view.reachable(n)
     }
 
     fn visible(&self, n: NodeId) -> bool {
@@ -601,8 +601,8 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
     fn element_node(&self, n: NodeId, el: &Element, role: Role) -> ak::Node {
         let view = self.view;
         let mut node = ak::Node::new(role);
-        if let Some(b) = view.frame.as_ref().and_then(|f| f.layout.get(n)) {
-            node.set_bounds(self.bounds(n, b.border_box));
+        if let Some((owner, b)) = view.placed_box(n) {
+            node.set_bounds(self.bounds(owner, b));
         }
         let name = self.name(n, el, role);
         if !name.is_empty() {
@@ -765,6 +765,8 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
                 content.y1.min(clipped.y1).max(content.y0.max(clipped.y0)),
             );
             run.set_bounds(inner);
+        } else if let Some((owner, b)) = view.placed_box(n) {
+            run.set_bounds(self.bounds(owner, b));
         }
         if let Some(f) = view.fields.get(&handle) {
             let at_char = |b: usize| {
@@ -826,9 +828,8 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
                     continue;
                 }
                 let mut label = ak::Node::new(Role::Label);
-                if let Some(b) = view.frame.as_ref().and_then(|f| f.layout.get(n)) {
-                    let owner = doc.parent(n).unwrap_or(n);
-                    label.set_bounds(self.bounds(owner, b.border_box));
+                if let Some((owner, b)) = view.placed_box(n) {
+                    label.set_bounds(self.bounds(owner, b));
                 }
                 label.set_value(text);
                 self.push(Some(parent), Some(n), handle.generation(), label);

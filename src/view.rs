@@ -400,6 +400,9 @@ impl<M: TextMeasure> View<M> {
                 soon(t);
             }
         }
+        if self.frame.as_ref().is_some_and(|f| f.relevance_pending) {
+            soon(self.now);
+        }
         self.wake = at.map(|t| wake_after(self.now, t));
     }
 
@@ -1055,7 +1058,29 @@ impl<M: TextMeasure> View<M> {
             .is_some_and(|f| f.layout.get(node).is_some())
     }
 
-    fn reachable(&self, node: NodeId) -> bool {
+    pub(crate) fn placed_box(&self, node: NodeId) -> Option<(NodeId, crate::layout::Rect)> {
+        let f = self.frame.as_ref()?;
+        if let Some(b) = f.layout.get(node) {
+            let owner = match self.doc.text(node) {
+                Some(_) => self.doc.parent(node).unwrap_or(node),
+                None => node,
+            };
+            return Some((owner, b.border_box));
+        }
+        if !self.skipped_until_relevant(node) {
+            return None;
+        }
+        let mut at = self.doc.parent(node);
+        while let Some(a) = at {
+            if f.layout.skipped.contains_key(&a) {
+                return f.layout.get(a).map(|b| (a, b.border_box));
+            }
+            at = self.doc.parent(a);
+        }
+        None
+    }
+
+    pub(crate) fn reachable(&self, node: NodeId) -> bool {
         self.rendered(node) || self.skipped_until_relevant(node)
     }
 

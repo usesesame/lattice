@@ -32,6 +32,7 @@ pub struct Frame {
     pub display_list: DisplayList,
     pub warnings: Vec<String>,
     pub layout_reused: bool,
+    relevance_pending: bool,
     visibility: visibility::Visibility,
     viewport: (f32, f32),
     content_version: u64,
@@ -208,7 +209,8 @@ fn finish(
         _ => layout::layout_skipping(doc, &styles, viewport, measure, &skips)?,
     };
     scroll::apply(&mut layout, &styles, offsets);
-    for _ in 0..visibility::MAX_PASSES {
+    let mut relevance_pending = false;
+    for pass in 1..=visibility::MAX_PASSES {
         if !gated {
             break;
         }
@@ -221,6 +223,7 @@ fn finish(
         layout = layout::layout_skipping(doc, &styles, viewport, measure, &skips)?;
         layout_reused = false;
         scroll::apply(&mut layout, &styles, offsets);
+        relevance_pending = pass == visibility::MAX_PASSES;
     }
     let fields = field_paints(doc, &layout, live);
     let (display_list, scrolls) = paint::paint_with_fields(&styles, &layout, measure, &fields);
@@ -240,6 +243,7 @@ fn finish(
         display_list,
         warnings,
         layout_reused,
+        relevance_pending,
         visibility,
         viewport,
         content_version: doc.content_version(),

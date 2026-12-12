@@ -187,14 +187,20 @@ fn skipped_buttons() -> (View<FixedAdvance>, NodeId, Vec<NodeId>) {
     let mut buttons = Vec::new();
     for i in 0..20 {
         let r = doc.append(list, Element::new("div").class("row"));
-        buttons.push(doc.append(r, Element::new("button").class("in")));
+        let b = doc.append(r, Element::new("button").class("in"));
+        doc.append_text(b, &format!("Entry {i}"));
+        buttons.push(b);
         if i == 19 {
+            let hidden = doc.append(r, Element::new("button").attr("hidden", ""));
+            doc.append_text(hidden, "Hidden");
             let gone = doc.append(r, Element::new("div").class("none"));
-            doc.append(gone, Element::new("button").class("in"));
+            let inner = doc.append(gone, Element::new("button").class("in"));
+            doc.append_text(inner, "Gone");
         }
     }
     let ghost = doc.append(doc.root(), Element::new("div").class("ghost"));
-    doc.append(ghost, Element::new("button").class("in"));
+    let b = doc.append(ghost, Element::new("button").class("in"));
+    doc.append_text(b, "Ghost");
     let mut stylist = Stylist::new(MediaEnv {
         width: 1000.0,
         height: 600.0,
@@ -241,4 +247,54 @@ fn tab_reaches_buttons_in_skipped_rows_and_scrolls_them_into_view() {
         top >= l.y - 0.01 && top + b.height <= l.y + l.height + 0.01,
         "{top} {offset} {b:?} {l:?}"
     );
+}
+
+#[test]
+fn screen_readers_find_buttons_in_skipped_rows() {
+    let (mut v, _, buttons) = skipped_buttons();
+    assert!(v.frame().expect("frame").layout.get(buttons[19]).is_none());
+    let update = v.accessibility("List", true);
+    let named: Vec<_> = update
+        .nodes
+        .iter()
+        .map(|(_, n)| n)
+        .filter(|n| n.role() == accesskit::Role::Button)
+        .collect();
+    let labels: Vec<_> = named.iter().filter_map(|n| n.label()).collect();
+    let want: Vec<String> = (0..20).map(|i| format!("Entry {i}")).collect();
+    assert_eq!(labels, want);
+    assert_eq!(named.len(), 20);
+    assert!(named.iter().all(|n| n.bounds().is_some()));
+    for (_, n) in &update.nodes {
+        for text in [n.label(), n.value()].into_iter().flatten() {
+            assert!(!["Hidden", "Gone", "Ghost"].contains(&text), "{text}");
+        }
+    }
+}
+
+#[test]
+fn rows_keep_turning_relevant_until_the_screen_is_filled() {
+    let mut p = page(&format!(
+        "{CSS} * {{ scrollbar-width: none }} .row {{ contain-intrinsic-size: auto 2000px }} .in {{ height: 20px }}"
+    ));
+    let laid_out = |v: &View<FixedAdvance>| {
+        let f = v.frame().expect("frame");
+        p.inner
+            .iter()
+            .take_while(|r| f.layout.get(**r).is_some())
+            .count()
+    };
+    assert!(laid_out(&p.v) < 7);
+    let mut frames = 0;
+    while let Some(at) = p.v.wake() {
+        frames += 1;
+        assert!(frames < 10, "relevance never settled");
+        p.v.tick(at);
+        p.v.update().expect("layout");
+    }
+    assert_eq!(laid_out(&p.v), 7);
+    let f = p.v.frame().expect("frame");
+    let list = f.layout.get(p.list).expect("list").border_box;
+    let last = f.layout.get(p.rows[6]).expect("row").border_box;
+    assert!(last.y < list.y + list.height && last.y + last.height > list.y + list.height);
 }

@@ -12,6 +12,8 @@ zeno = "=0.3.3"
 icu_segmenter = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 accesskit = "=0.25.2"
+wuff = { version = "=0.2.10", default-features = false }
+brotli-decompressor = { version = "=6.4.1", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "=0.31.15"

@@ -131,6 +131,8 @@ impl FontSource {
                     | "truetype-variations"
                     | "opentype-variations"
                     | "collection"
+                    | "woff2"
+                    | "woff2-variations"
             ),
         }
     }

@@ -127,9 +127,12 @@ impl SystemText {
     }
 
     fn register(&mut self, data: Vec<u8>, family: Option<&str>) -> usize {
-        if data.len() > MAX_FONT_BYTES || family.is_some_and(|f| f.trim().is_empty()) {
+        if family.is_some_and(|f| f.trim().is_empty()) {
             return 0;
         }
+        let Some(data) = decode_font(data) else {
+            return 0;
+        };
         let info = family.map(|name| FontInfoOverride {
             family_name: Some(name),
             ..FontInfoOverride::default()
@@ -156,6 +159,87 @@ impl SystemText {
         }
         self.cache.get_mut(&key).expect("layout was just inserted")
     }
+}
+
+pub fn decode_font(data: Vec<u8>) -> Option<Vec<u8>> {
+    if data.len() > MAX_FONT_BYTES {
+        return None;
+    }
+    if !data.starts_with(b"wOF2") {
+        return Some(data);
+    }
+    wuff::decompress_woff2_with_custom_brotli(&data, &mut brotli)
+        .ok()
+        .filter(|font| font.len() <= MAX_FONT_BYTES)
+}
+
+struct Cells<T>(Box<[T]>);
+
+impl<T> Default for Cells<T> {
+    fn default() -> Self {
+        Cells(Vec::new().into_boxed_slice())
+    }
+}
+
+impl<T> brotli_decompressor::SliceWrapper<T> for Cells<T> {
+    fn slice(&self) -> &[T] {
+        &self.0
+    }
+}
+
+impl<T> brotli_decompressor::SliceWrapperMut<T> for Cells<T> {
+    fn slice_mut(&mut self) -> &mut [T] {
+        &mut self.0
+    }
+}
+
+struct Heap;
+
+impl<T: Clone + Default> brotli_decompressor::Allocator<T> for Heap {
+    type AllocatedMemory = Cells<T>;
+    fn alloc_cell(&mut self, len: usize) -> Cells<T> {
+        Cells(vec![T::default(); len].into_boxed_slice())
+    }
+    fn free_cell(&mut self, _data: Cells<T>) {}
+}
+
+#[derive(Debug)]
+struct BrotliFailed;
+
+impl std::fmt::Display for BrotliFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("brotli stream rejected")
+    }
+}
+
+impl std::error::Error for BrotliFailed {}
+
+fn brotli(input: &[u8], expected: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState};
+    if expected > MAX_FONT_BYTES || input.len() > MAX_FONT_BYTES {
+        return Err(Box::new(BrotliFailed));
+    }
+    let mut output = vec![0u8; expected];
+    let mut available_in = input.len();
+    let mut input_offset = 0usize;
+    let mut available_out = output.len();
+    let mut output_offset = 0usize;
+    let mut total_out = 0usize;
+    let mut state = BrotliState::new(Heap, Heap, Heap);
+    let result = BrotliDecompressStream(
+        &mut available_in,
+        &mut input_offset,
+        input,
+        &mut available_out,
+        &mut output_offset,
+        &mut output,
+        &mut total_out,
+        &mut state,
+    );
+    if !matches!(result, BrotliResult::ResultSuccess) || output_offset != expected {
+        return Err(Box::new(BrotliFailed));
+    }
+    Ok(output)
 }
 
 fn family_names(families: &[String]) -> Vec<FontFamilyName<'static>> {

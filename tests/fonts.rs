@@ -102,10 +102,94 @@ fn font_faces_load_from_the_first_readable_source_and_report_the_rest() {
     });
     assert_eq!(
         asked.into_inner(),
-        vec!["b.ttf", "c.ttf", "gone.ttf", "huge.ttf", "junk.otf"]
+        vec![
+            "a.woff2", "b.ttf", "c.ttf", "gone.ttf", "huge.ttf", "junk.otf"
+        ]
     );
     assert!(text.has_family("Lattice Face Probe"));
     assert!(!text.has_family("Lattice Missing Probe"));
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("Lattice Missing Probe"));
+}
+
+const MONO_WOFF2: &[u8] = include_bytes!("fonts/spline-sans-mono-latin-wght-normal.woff2");
+
+#[test]
+fn a_woff2_font_decodes_to_a_font_that_draws_text() {
+    let decoded = latticeui::text::decode_font(MONO_WOFF2.to_vec()).expect("decoded");
+    assert!(decoded.len() > MONO_WOFF2.len());
+    assert!(decoded.starts_with(&[0, 1, 0, 0]) || decoded.starts_with(b"true"));
+    let font = skrifa::FontRef::new(&decoded).expect("font");
+    use skrifa::raw::TableProvider;
+    assert!(font.glyf().is_ok() && font.loca(None).is_ok() && font.fvar().is_ok());
+    let mut text = SystemText::new();
+    assert!(text.register_font_as(MONO_WOFF2.to_vec(), "Lattice Woff2 Probe") > 0);
+    let drawn = run_fonts(&draw(&mut text, "\"Lattice Woff2 Probe\""));
+    assert!(!drawn.is_empty());
+    assert!(drawn.iter().all(|f| *f == decoded));
+}
+
+#[test]
+fn damaged_woff2_input_fails_closed() {
+    let mut text = SystemText::new();
+    assert_eq!(text.register_font(b"wOF2".to_vec()), 0);
+    assert_eq!(
+        text.register_font(b"wOF2 and then nothing useful".to_vec()),
+        0
+    );
+    for cut in (4..MONO_WOFF2.len()).step_by(97) {
+        assert!(
+            latticeui::text::decode_font(MONO_WOFF2[..cut].to_vec()).is_none(),
+            "truncated at {cut}"
+        );
+    }
+    let mut flipped = 0;
+    for at in (0..MONO_WOFF2.len()).step_by(61) {
+        let mut bytes = MONO_WOFF2.to_vec();
+        bytes[at] ^= 0xa5;
+        if let Some(out) = latticeui::text::decode_font(bytes) {
+            assert!(out.len() <= MAX_FONT_BYTES);
+        } else {
+            flipped += 1;
+        }
+    }
+    assert!(flipped > 0);
+    for at in 4..48 {
+        let mut bytes = MONO_WOFF2.to_vec();
+        bytes[at] = 0xff;
+        if let Some(out) = latticeui::text::decode_font(bytes) {
+            assert!(out.len() <= MAX_FONT_BYTES, "header byte {at}");
+        }
+    }
+}
+
+#[test]
+fn oversized_woff2_input_is_refused_before_decoding() {
+    let mut huge = MONO_WOFF2.to_vec();
+    huge.resize(MAX_FONT_BYTES + 1, 0);
+    let started = std::time::Instant::now();
+    assert!(latticeui::text::decode_font(huge.clone()).is_none());
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    let mut text = SystemText::new();
+    assert_eq!(text.register_font(huge), 0);
+    assert!(latticeui::text::decode_font(vec![0; 16]).is_some());
+}
+
+#[test]
+fn a_woff2_font_face_loads_through_the_fetch_function() {
+    let sheet = Stylesheet::parse(
+        "@font-face { font-family: \"Lattice Woff2 Face\"; src: url(m.woff2) format(\"woff2-variations\") }
+         @font-face { font-family: \"Lattice Woff1 Face\"; src: url(m.woff) format(\"woff\") }",
+    );
+    assert!(sheet.warnings.is_empty(), "{:?}", sheet.warnings);
+    let asked = RefCell::new(Vec::new());
+    let mut text = SystemText::new();
+    let warnings = text.load_font_faces(&sheet.font_faces, |source| {
+        asked.borrow_mut().push(source.url.clone());
+        Some(MONO_WOFF2.to_vec())
+    });
+    assert_eq!(asked.into_inner(), vec!["m.woff2"]);
+    assert!(text.has_family("Lattice Woff2 Face"));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("Lattice Woff1 Face"));
 }

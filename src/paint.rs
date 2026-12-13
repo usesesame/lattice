@@ -557,6 +557,56 @@ impl<'a> Painter<'a> {
         chain.reverse();
         chain.into()
     }
+    fn skipped_culled(&self, b: &LayoutBox, s: &ComputedStyle, clips: &[ClipShape]) -> bool {
+        if self.matrix != crate::transform::Matrix::ID
+            || clips.is_empty()
+            || !b.children.is_empty()
+            || !s.background_image.is_empty()
+            || self.layout.transformed[b.node]
+            || !self.layout.skipped.contains_key(&b.node)
+        {
+            return false;
+        }
+        let r = b.border_box;
+        let mut x0 = r.x;
+        let mut y0 = r.y;
+        let mut x1 = r.x + r.width;
+        let mut y1 = r.y + r.height;
+        for sh in &s.box_shadow {
+            if sh.inset {
+                continue;
+            }
+            let pad = sh.spread + sh.blur.max(0.0) * 3.0 + 2.0;
+            x0 = x0.min(r.x + sh.x - pad);
+            y0 = y0.min(r.y + sh.y - pad);
+            x1 = x1.max(r.x + sh.x + r.width + pad);
+            y1 = y1.max(r.y + sh.y + r.height + pad);
+        }
+        if s.outline_style.draws() && s.outline_width > 0.0 {
+            let grow = (s.outline_offset + s.outline_width).max(0.0) + 1.0;
+            x0 -= grow;
+            y0 -= grow;
+            x1 += grow;
+            y1 += grow;
+        }
+        x0 -= 1.0;
+        y0 -= 1.0;
+        x1 += 1.0;
+        y1 += 1.0;
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            return false;
+        }
+        clips.iter().any(|c| {
+            c.matrix == crate::transform::Matrix::ID
+                && (c.rect.width <= 0.0
+                    || c.rect.height <= 0.0
+                    || x1 <= c.rect.x
+                    || x0 >= c.rect.x + c.rect.width
+                    || y1 <= c.rect.y
+                    || y0 >= c.rect.y + c.rect.height)
+        })
+    }
+
     fn collect(&self, node: NodeId, content: &Clips, abs: &Clips, out: &mut Vec<Deferred>) {
         let (Some(b), Some(parent)) = (self.layout.get(node), self.styles.style(node)) else {
             return;
@@ -568,6 +618,16 @@ impl<'a> Painter<'a> {
             if cb.text.is_some() {
                 continue;
             }
+            let clips_slice: Option<&[ClipShape]> = match cs.layout.position {
+                Position::Absolute => Some(abs),
+                Position::Fixed => None,
+                _ => Some(content),
+            };
+            if let Some(cs_clips) = clips_slice
+                && self.skipped_culled(cb, cs, cs_clips)
+            {
+                continue;
+            }
             let clips = match cs.layout.position {
                 Position::Absolute => abs.clone(),
                 Position::Fixed => self
@@ -577,6 +637,9 @@ impl<'a> Painter<'a> {
                     .map_or_else(|| Clips::from([]), |p| self.fixed_clips(p)),
                 _ => content.clone(),
             };
+            if clips_slice.is_none() && self.skipped_culled(cb, cs, &clips) {
+                continue;
+            }
             let inner = with_clip(&clips, overflow_clip(cb, cs, self.layout));
             let inner_abs = if self.layout.transformed[child] || is_positioned(cs) {
                 inner.clone()
@@ -909,7 +972,7 @@ impl<'a> Painter<'a> {
     }
 
     fn paint_icon(&mut self, b: &LayoutBox, s: &ComputedStyle) {
-        let Some(graphic) = self.layout.graphics.get(b.node).and_then(|g| g.as_ref()) else {
+        let Some(graphic) = self.layout.graphics.get(&b.node) else {
             return;
         };
         if !s.visible {
@@ -1065,6 +1128,7 @@ impl<'a> Painter<'a> {
             self.out.items.push(Item::SetTransform(self.matrix));
         }
         let layer = s.opacity < 1.0;
+        let layer_start = self.out.items.len();
         if layer {
             self.out.items.push(Item::PushLayer { opacity: s.opacity });
         }
@@ -1096,7 +1160,18 @@ impl<'a> Painter<'a> {
             self.within(&clips, |p| p.paint_end(b, s));
         }
         if layer {
-            self.out.items.push(Item::PopLayer);
+            let drew_anything = s.opacity > 0.0
+                && self.out.items[layer_start + 1..].iter().any(|item| {
+                    !matches!(
+                        item,
+                        Item::PushClip { .. } | Item::PopClip | Item::SetTransform(_)
+                    )
+                });
+            if drew_anything {
+                self.out.items.push(Item::PopLayer);
+            } else {
+                self.out.items.truncate(layer_start);
+            }
         }
         if self.matrix != previous {
             self.out.items.push(Item::SetTransform(previous));
@@ -1124,14 +1199,6 @@ impl<'a> Painter<'a> {
         });
     }
 
-    fn children(&self, b: &LayoutBox) -> Vec<(&'a LayoutBox, &'a ComputedStyle)> {
-        let (layout, styles) = (self.layout, self.styles);
-        b.children
-            .iter()
-            .filter_map(|&c| Some((layout.get(c)?, styles.style(c)?)))
-            .collect()
-    }
-
     fn paint_flow(&mut self, b: &LayoutBox, s: &ComputedStyle) {
         if lays_out_items(s) {
             self.paint_items(b, s);
@@ -1148,7 +1215,10 @@ impl<'a> Painter<'a> {
         if let Some(c) = own {
             self.push_clip(c);
         }
-        for (cb, cs) in self.children(b) {
+        for &child in &b.children {
+            let (Some(cb), Some(cs)) = (self.layout.get(child), self.styles.style(child)) else {
+                continue;
+            };
             if cb.text.is_some() {
                 if self.styles.pseudo(cb.node).is_some() {
                     if cs.visible {
@@ -1161,7 +1231,11 @@ impl<'a> Painter<'a> {
                 self.paint_text(cb, cs);
                 continue;
             }
-            if self.layout.transformed[cb.node] || makes_context(cs, s) || is_positioned(cs) {
+            if self.layout.transformed[cb.node]
+                || makes_context(cs, s)
+                || is_positioned(cs)
+                || self.skipped_culled(cb, cs, &self.clips)
+            {
                 continue;
             }
             if cs.visible {
@@ -1183,11 +1257,15 @@ impl<'a> Painter<'a> {
         if let Some(c) = own {
             self.push_clip(c);
         }
-        for (cb, cs) in self.children(b) {
+        for &child in &b.children {
+            let (Some(cb), Some(cs)) = (self.layout.get(child), self.styles.style(child)) else {
+                continue;
+            };
             if cb.text.is_some()
                 || self.layout.transformed[cb.node]
                 || makes_context(cs, s)
                 || is_positioned(cs)
+                || self.skipped_culled(cb, cs, &self.clips)
             {
                 continue;
             }
@@ -1211,7 +1289,10 @@ impl<'a> Painter<'a> {
         if let Some(c) = own {
             self.push_clip(c);
         }
-        for (cb, cs) in self.children(b) {
+        for &child in &b.children {
+            let (Some(cb), Some(cs)) = (self.layout.get(child), self.styles.style(child)) else {
+                continue;
+            };
             if cb.text.is_some() {
                 if self.styles.pseudo(cb.node).is_some() {
                     if cs.visible {
@@ -1224,7 +1305,11 @@ impl<'a> Painter<'a> {
                 self.paint_text(cb, cs);
                 continue;
             }
-            if self.layout.transformed[cb.node] || makes_context(cs, s) || is_positioned(cs) {
+            if self.layout.transformed[cb.node]
+                || makes_context(cs, s)
+                || is_positioned(cs)
+                || self.skipped_culled(cb, cs, &self.clips)
+            {
                 continue;
             }
             if lays_out_items(cs) {

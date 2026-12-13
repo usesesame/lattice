@@ -973,3 +973,66 @@ fn empty_clip_pairs_change_neither_pixels_nor_damage() {
         assert!(!plain.is_empty());
     }
 }
+
+#[test]
+fn more_than_64_changed_items_in_two_disjoint_regions_stay_two_rects() {
+    let blue = Rgba::new(0.0, 0.0, 1.0, 1.0);
+    let red = Rgba::new(1.0, 0.0, 0.0, 1.0);
+    let green = Rgba::new(0.0, 0.7, 0.0, 1.0);
+    let make = |left_color: Rgba, right_color: Rgba| {
+        let mut items = vec![fill(rect(0.0, 0.0, 800.0, 400.0), Rgba::WHITE)];
+        for i in 0..40 {
+            let x = 10.0 + (i % 10) as f32 * 5.0;
+            let y = 20.0 + (i / 10) as f32 * 5.0;
+            items.push(fill(rect(x, y, 6.0, 6.0), left_color));
+        }
+        for i in 0..40 {
+            let x = 600.0 + (i % 10) as f32 * 5.0;
+            let y = 240.0 + (i / 10) as f32 * 5.0;
+            items.push(fill(rect(x, y, 6.0, 6.0), right_color));
+        }
+        list(items)
+    };
+    let old = make(blue, blue);
+    let new = make(red, green);
+    let (canvas, areas) = partial_after(&old, &new, 800, 400);
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    let total: usize = areas.iter().map(|a| a.width * a.height).sum();
+    assert!(total < 10_000, "merged across gap: {areas:?}");
+    assert!(pixels(&canvas) == whole(&new, 800, 400));
+}
+
+#[test]
+fn zero_opacity_and_empty_layers_are_elided_while_preserving_hit_testing() {
+    let css = "
+    html, body { margin: 0 }
+    .zero { position: absolute; left: 10px; top: 10px; width: 40px; height: 24px; opacity: 0; background-color: rgb(255, 0, 0) }
+    .empty { position: absolute; left: 60px; top: 10px; width: 40px; height: 24px; opacity: 0.4 }
+    .visible { position: absolute; left: 110px; top: 10px; width: 40px; height: 24px; opacity: 0.5; background-color: rgb(0, 0, 255) }
+    ";
+    let mut doc = Document::new();
+    let zero = doc.append(doc.root(), Element::new("button").class("zero"));
+    let _empty = doc.append(doc.root(), Element::new("div").class("empty"));
+    let _visible = doc.append(doc.root(), Element::new("div").class("visible"));
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 200.0,
+        height: 80.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(css));
+    let mut view = View::new(doc, stylist, SystemText::new());
+    view.update().expect("layout");
+    let frame = view.frame().expect("frame");
+    let layer_count = frame
+        .display_list
+        .items
+        .iter()
+        .filter(|i| matches!(i, Item::PushLayer { .. }))
+        .count();
+    assert_eq!(layer_count, 1);
+    assert_eq!(frame.display_list.hit_test(20.0, 20.0), Some(zero));
+    let mut canvas = Canvas::new(200, 80, 1.0, Rgba::WHITE);
+    canvas.draw(&frame.display_list);
+    assert_eq!(canvas.pixel(20, 20), [255, 255, 255, 255]);
+    assert_eq!(canvas.pixel(125, 20), [128, 128, 255, 255]);
+}

@@ -3,9 +3,11 @@ use latticeui::dom::{Document, NodeId};
 use latticeui::layout::FixedAdvance;
 use latticeui::platform::{Button, Event, Key, KeyEvent, Modifiers};
 use latticeui::style::cascade::Stylist;
-use latticeui::ui::{Child, Context, El, Program, Runtime, Tree, el, text};
+use latticeui::ui::{Child, Context, El, Program, Runtime, Tree, el, memo, text};
 use latticeui::view::Action;
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 const CSS: &str = "
 .list { display: flex; flex-direction: column; gap: 4px; padding: 4px }
@@ -652,4 +654,224 @@ fn a_program_can_rebuild_its_view_when_the_window_crosses_a_width() {
     assert_eq!(shape(&rt.view().doc), "<div.wide></>");
     rt.dispatch(&Event::PointerMoved { x: 1.0, y: 1.0 });
     assert_eq!(rt.program.asked, 3);
+}
+
+fn find_by_id(doc: &Document, id: &str) -> Option<NodeId> {
+    doc.descendants(doc.root())
+        .into_iter()
+        .find(|n| doc.element(*n).and_then(|e| e.id.as_deref()) == Some(id))
+}
+
+#[test]
+fn memo_hit_skips_build_and_preserves_handlers_and_dom_parity() {
+    let builds = Rc::new(Cell::new(0usize));
+    let mut doc = Document::new();
+    let mut tree: Tree<usize> = Tree::new(&doc, doc.root());
+
+    let build_list = |selected: usize, count: usize, counter: &Rc<Cell<usize>>| -> El<usize> {
+        el("div").class("list").children((0..count).map(|i| {
+            let is_sel = i == selected;
+            let counter = Rc::clone(counter);
+            memo(format!("row-{i}"), (i, is_sel), move || {
+                counter.set(counter.get() + 1);
+                el("button")
+                    .id(&format!("btn-{i}"))
+                    .class_if("selected", is_sel)
+                    .on_click(i)
+                    .text(format!("item {i}"))
+            })
+        }))
+    };
+
+    tree.patch(&mut doc, build_list(0, 200, &builds));
+    assert_eq!(builds.get(), 200);
+    let rev_after_initial = doc.revision();
+
+    let handles_before: Vec<_> = (0..200)
+        .map(|i| {
+            let id = find_by_id(&doc, &format!("btn-{i}")).expect("row mounted");
+            doc.handle(id).expect("handle")
+        })
+        .collect();
+
+    builds.set(0);
+    tree.patch(&mut doc, build_list(0, 200, &builds));
+    assert_eq!(builds.get(), 0);
+    assert_eq!(doc.revision(), rev_after_initial);
+
+    builds.set(0);
+    tree.patch(&mut doc, build_list(5, 200, &builds));
+    assert_eq!(builds.get(), 2);
+
+    for (i, expected_handle) in handles_before.iter().enumerate() {
+        let id = find_by_id(&doc, &format!("btn-{i}")).expect("row still mounted");
+        assert_eq!(doc.handle(id), Some(*expected_handle));
+    }
+
+    let untouched_id = find_by_id(&doc, "btn-42").expect("untouched row");
+    assert_eq!(
+        tree.messages(&doc, &[Action::Click(untouched_id)]),
+        vec![42]
+    );
+    let selected_id = find_by_id(&doc, "btn-5").expect("selected row");
+    assert_eq!(tree.messages(&doc, &[Action::Click(selected_id)]), vec![5]);
+
+    let mut fresh_doc = Document::new();
+    let mut fresh_tree: Tree<usize> = Tree::new(&fresh_doc, fresh_doc.root());
+    fresh_tree.patch(
+        &mut fresh_doc,
+        el("div").class("list").children((0..200).map(|i| {
+            el("button")
+                .key(format!("row-{i}"))
+                .id(&format!("btn-{i}"))
+                .class_if("selected", i == 5)
+                .on_click(i)
+                .text(format!("item {i}"))
+        })),
+    );
+    assert_eq!(shape(&doc), shape(&fresh_doc));
+}
+
+#[test]
+fn memo_miss_handles_dep_change_type_change_tag_change_and_handler_removal() {
+    let builds = Rc::new(Cell::new(0usize));
+    let mut doc = Document::new();
+    let mut tree: Tree<u32> = Tree::new(&doc, doc.root());
+
+    let b = Rc::clone(&builds);
+    tree.patch(
+        &mut doc,
+        el("div").child(memo("k", 1u32, move || {
+            b.set(b.get() + 1);
+            el("button").id("target").on_click(10).text("v1")
+        })),
+    );
+    assert_eq!(builds.get(), 1);
+    let first_node = find_by_id(&doc, "target").expect("mounted");
+    let first_handle = doc.handle(first_node).expect("handle");
+    assert_eq!(tree.messages(&doc, &[Action::Click(first_node)]), vec![10]);
+
+    let b = Rc::clone(&builds);
+    tree.patch(
+        &mut doc,
+        el("div").child(memo("k", 2u32, move || {
+            b.set(b.get() + 1);
+            el("button").id("target").on_click(20).text("v2")
+        })),
+    );
+    assert_eq!(builds.get(), 2);
+    let second_node = find_by_id(&doc, "target").expect("updated in place");
+    assert_eq!(doc.handle(second_node), Some(first_handle));
+    assert_eq!(tree.messages(&doc, &[Action::Click(second_node)]), vec![20]);
+
+    let b = Rc::clone(&builds);
+    tree.patch(
+        &mut doc,
+        el("div").child(memo("k", "dep-type-str", move || {
+            b.set(b.get() + 1);
+            el("button").id("target").text("no-handler")
+        })),
+    );
+    assert_eq!(builds.get(), 3);
+    let third_node = find_by_id(&doc, "target").expect("still button");
+    assert_eq!(doc.handle(third_node), Some(first_handle));
+    assert_eq!(
+        tree.messages(&doc, &[Action::Click(third_node)]),
+        Vec::<u32>::new()
+    );
+
+    let b = Rc::clone(&builds);
+    tree.patch(
+        &mut doc,
+        el("div").child(memo("k", 99i64, move || {
+            b.set(b.get() + 1);
+            el("section").id("target").on_click(30).text("new-tag")
+        })),
+    );
+    assert_eq!(builds.get(), 4);
+    let fourth_node = find_by_id(&doc, "target").expect("replaced tag");
+    assert_ne!(doc.handle(fourth_node), Some(first_handle));
+    assert_eq!(
+        doc.element(fourth_node).map(|e| e.tag.as_str()),
+        Some("section")
+    );
+    assert_eq!(tree.messages(&doc, &[Action::Click(fourth_node)]), vec![30]);
+
+    tree.patch(&mut doc, el("div"));
+    assert!(find_by_id(&doc, "target").is_none());
+    assert_eq!(
+        tree.messages(&doc, &[Action::Click(fourth_node)]),
+        Vec::<u32>::new()
+    );
+}
+
+#[test]
+fn memo_duplicate_keys_reorder_external_removal_and_el_map_safety() {
+    let builds = Rc::new(Cell::new(0usize));
+    let mut doc = Document::new();
+    let mut tree: Tree<u32> = Tree::new(&doc, doc.root());
+
+    let make = |keys: &[&'static str], counter: &Rc<Cell<usize>>| -> El<u32> {
+        el("div").children(keys.iter().enumerate().map(|(i, k)| {
+            let counter = Rc::clone(counter);
+            let k_owned = (*k).to_string();
+            memo(*k, (*k, 1u32), move || {
+                counter.set(counter.get() + 1);
+                el("button")
+                    .id(&format!("item-{k_owned}-{i}"))
+                    .on_click(i as u32)
+                    .text(k_owned)
+            })
+        }))
+    };
+
+    tree.patch(&mut doc, make(&["a", "b", "c"], &builds));
+    assert_eq!(builds.get(), 3);
+    assert!(tree.warnings().is_empty());
+    let ha = doc.handle(find_by_id(&doc, "item-a-0").unwrap()).unwrap();
+    let hb = doc.handle(find_by_id(&doc, "item-b-1").unwrap()).unwrap();
+    let hc = doc.handle(find_by_id(&doc, "item-c-2").unwrap()).unwrap();
+
+    builds.set(0);
+    tree.patch(&mut doc, make(&["c", "a", "b"], &builds));
+    assert_eq!(builds.get(), 0);
+    let root = tree.root_node(&doc).unwrap();
+    let child_handles: Vec<_> = doc
+        .children(root)
+        .iter()
+        .map(|&id| doc.handle(id).unwrap())
+        .collect();
+    assert_eq!(child_handles, vec![hc, ha, hb]);
+
+    let node_a = doc.resolve(ha).unwrap();
+    doc.remove(node_a).expect("external remove");
+    builds.set(0);
+    tree.patch(&mut doc, make(&["c", "a", "b"], &builds));
+    assert_eq!(builds.get(), 1);
+    assert!(doc.resolve(ha).is_none());
+    assert_eq!(doc.children(root).len(), 3);
+
+    tree.patch(&mut doc, make(&["dup", "dup"], &builds));
+    assert_eq!(tree.warnings().len(), 1);
+    assert!(tree.warnings()[0].contains("duplicate key"));
+
+    let mut map_doc = Document::new();
+    let mut map_tree: Tree<u32> = Tree::new(&map_doc, map_doc.root());
+    let build_mapped = |offset: u32| -> El<u32> {
+        el("div")
+            .child(memo("m", 7u32, || el("button").id("mapped").on_click(1u32)))
+            .map(move |v| v + offset)
+    };
+    map_tree.patch(&mut map_doc, build_mapped(10));
+    let mapped_id = find_by_id(&map_doc, "mapped").unwrap();
+    assert_eq!(
+        map_tree.messages(&map_doc, &[Action::Click(mapped_id)]),
+        vec![11]
+    );
+    map_tree.patch(&mut map_doc, build_mapped(100));
+    let mapped_id = find_by_id(&map_doc, "mapped").unwrap();
+    assert_eq!(
+        map_tree.messages(&map_doc, &[Action::Click(mapped_id)]),
+        vec![101]
+    );
 }

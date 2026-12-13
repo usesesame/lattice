@@ -744,3 +744,195 @@ fn a_click_shows_focus_visible_on_text_entry_but_not_on_buttons() {
     click(&mut v, nodes[0]);
     assert!(!v.doc.state(nodes[0]).contains(State::FOCUS_VISIBLE));
 }
+
+#[test]
+fn key_release_does_not_force_synchronous_update_while_pointer_release_still_does() {
+    let mut doc = Document::new();
+    let btn = doc.append(doc.root(), Element::new("button").class("b"));
+    let mut stylist = Stylist::new(MediaEnv::default());
+    stylist.add_stylesheet(Stylesheet::parse(
+        ".b { width: 100px; height: 40px; opacity: 1 } .b[data-dim] { opacity: 0.25 } .b[data-off] { display: none }",
+    ));
+    let mut v = View::new(doc, stylist, FixedAdvance);
+    v.update().expect("layout");
+    let c = centre(&v, btn);
+
+    v.doc.set_attr(btn, "data-dim", Some(""));
+    let mut actions = Vec::new();
+    v.handle(
+        &Event::Key(KeyEvent {
+            key: Key::Char('a'),
+            pressed: false,
+            repeat: false,
+            text: None,
+            modifiers: Modifiers::default(),
+        }),
+        &mut actions,
+    );
+    assert!(
+        (v.frame()
+            .expect("frame")
+            .styles
+            .style(btn)
+            .expect("style")
+            .opacity
+            - 1.0)
+            .abs()
+            < 1e-4
+    );
+
+    v.handle(&Event::PointerMoved { x: c.0, y: c.1 }, &mut actions);
+    assert!(
+        (v.frame()
+            .expect("frame")
+            .styles
+            .style(btn)
+            .expect("style")
+            .opacity
+            - 0.25)
+            .abs()
+            < 1e-4
+    );
+
+    v.handle(
+        &Event::PointerButton {
+            button: Button::Left,
+            pressed: true,
+        },
+        &mut actions,
+    );
+    v.doc.set_attr(btn, "data-off", Some(""));
+    actions.clear();
+    v.handle(
+        &Event::PointerButton {
+            button: Button::Left,
+            pressed: false,
+        },
+        &mut actions,
+    );
+    assert!(!actions.contains(&Action::Click(btn)), "{actions:?}");
+}
+
+struct CountingMeasure {
+    generation: std::cell::Cell<u64>,
+}
+
+impl latticeui::layout::TextMeasure for CountingMeasure {
+    fn measure(
+        &mut self,
+        text: &str,
+        style: &latticeui::style::computed::ComputedStyle,
+        max_width: Option<f32>,
+    ) -> (f32, f32) {
+        FixedAdvance.measure(text, style, max_width)
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.get()
+    }
+}
+
+#[test]
+fn zero_damage_draw_skips_rerender_and_every_invalidation_rerenders() {
+    let css = "
+        body { background-color: rgb(250, 250, 250); margin: 0 }
+        @media (prefers-color-scheme: dark) { body { background-color: rgb(20, 20, 20) } }
+        .list { height: 60px; width: 120px; overflow: auto; scrollbar-width: none }
+        .row { height: 40px; background-color: rgb(220, 220, 220) }
+        .row:nth-child(2) { background-color: rgb(180, 200, 220) }
+        .btn { display: block; width: 80px; height: 24px; background-color: rgb(100, 120, 140) }
+        .btn.alt { background-color: rgb(200, 80, 80) }
+        .btn:hover { background-color: rgb(140, 160, 180) }
+        input { display: block; width: 100px; height: 24px; color: rgb(10, 10, 10); caret-color: rgb(200, 0, 0) }
+    ";
+    let mut doc = Document::new();
+    let body = doc.append(doc.root(), Element::new("body"));
+    let list = doc.append(body, Element::new("div").class("list"));
+    for _ in 0..4 {
+        doc.append(list, Element::new("div").class("row"));
+    }
+    let btn = doc.append(body, Element::new("button").class("btn"));
+    doc.append_text(btn, "Go");
+    let field = doc.append(body, Element::new("input").attr("value", "abc"));
+
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 200.0,
+        height: 200.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(css));
+    let mut v = View::new(
+        doc,
+        stylist,
+        CountingMeasure {
+            generation: std::cell::Cell::new(1),
+        },
+    );
+    let mut canvas =
+        latticeui::raster::Canvas::new(200, 200, 1.0, latticeui::style::value::Rgba::WHITE);
+
+    assert!(!v.draw(&mut canvas).is_empty());
+    let first_serial = v.frame_serial();
+    assert!(v.draw(&mut canvas).is_empty());
+    assert_eq!(v.frame_serial(), first_serial);
+
+    v.doc.set_classes(btn, &["btn".into(), "alt".into()]);
+    assert!(!v.draw(&mut canvas).is_empty());
+    assert!(v.frame_serial() > first_serial);
+    assert!(v.draw(&mut canvas).is_empty());
+
+    let btn_box = v
+        .frame()
+        .expect("frame")
+        .layout
+        .get(btn)
+        .expect("btn")
+        .border_box;
+    let mut actions = Vec::new();
+    v.handle(
+        &Event::PointerMoved {
+            x: btn_box.x + 5.0,
+            y: btn_box.y + 5.0,
+        },
+        &mut actions,
+    );
+    assert!(!v.draw(&mut canvas).is_empty());
+    assert!(v.draw(&mut canvas).is_empty());
+
+    assert!(v.scroll_to(list, 0.0, 40.0));
+    assert!(!v.draw(&mut canvas).is_empty());
+    assert!(v.draw(&mut canvas).is_empty());
+
+    assert!(v.focus(Some(field), true));
+    assert!(!v.draw(&mut canvas).is_empty());
+    let wake = v.wake().expect("blink wake");
+    v.tick(wake + std::time::Duration::from_millis(200));
+    assert!(!v.draw(&mut canvas).is_empty());
+
+    v.stylist.env.dark = true;
+    assert!(!v.draw(&mut canvas).is_empty());
+    assert!(v.draw(&mut canvas).is_empty());
+
+    v.handle(
+        &Event::Resized {
+            width: 240.0,
+            height: 200.0,
+            scale: 1.0,
+        },
+        &mut actions,
+    );
+    canvas.ensure(240, 200, 1.0, latticeui::style::value::Rgba::WHITE);
+    assert!(!v.draw(&mut canvas).is_empty());
+    assert!(v.draw(&mut canvas).is_empty());
+
+    let before_gen = v.frame_serial();
+    v.measure.generation.set(2);
+    v.update().expect("layout");
+    assert!(v.frame_serial() > before_gen);
+    assert!(!v.frame().expect("frame").layout_reused);
+
+    let mut fresh_canvas =
+        latticeui::raster::Canvas::new(240, 200, 1.0, latticeui::style::value::Rgba::WHITE);
+    assert!(!v.draw(&mut fresh_canvas).is_empty());
+    assert!(v.draw(&mut fresh_canvas).is_empty());
+}

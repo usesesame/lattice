@@ -2,6 +2,14 @@
 name = "latticeui"
 version = "0.1.0"
 edition = "2024"
+description = "Native Rust desktop UI framework with real CSS styling, incremental layout, accessibility, and explicit secret handling"
+license = "MIT"
+repository = "https://github.com/usesesame/lattice"
+readme = "README.md"
+publish = false
+
+[features]
+bench-metrics = []
 
 [dependencies]
 taffy = { path = "vendor/taffy", version = "=0.16.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size", "parse", "calc"] }
@@ -29,3 +37,11 @@ accesskit_consumer = "=0.39.3"
 [[example]]
 name = "sesame_preview"
 test = true
+
+[[example]]
+name = "task_picker"
+test = true
+
+[[example]]
+name = "preview_bench"
+required-features = ["bench-metrics"]

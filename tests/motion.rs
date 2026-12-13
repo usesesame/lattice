@@ -1433,3 +1433,174 @@ fn motion_started_between_frames_starts_at_the_frame_that_draws_it() {
         style(&v, ids[0]).opacity
     );
 }
+
+#[test]
+fn incremental_motion_engine_matches_full_cascade_across_transitions_and_animations() {
+    use latticeui::motion::Engine;
+
+    let css = "
+    @keyframes fade { from { opacity: 0.2 } to { opacity: 1.0 } }
+    .box { opacity: 1.0; background-color: rgb(0, 0, 0); transition: background-color 1s linear, opacity 1s linear 0.2s }
+    .box.on { background-color: rgb(200, 0, 0); opacity: 0.4 }
+    .anim { animation: fade 1s linear infinite }
+    .anim.paused { animation-play-state: paused }
+    @media (prefers-reduced-motion: reduce) {
+        .box { transition-duration: 0.01ms !important; transition-delay: 0s !important }
+    }
+    ";
+    let mut doc = Document::new();
+    let root = doc.append(doc.root(), Element::new("div"));
+    let box_id = doc.append(root, Element::new("div").class("box"));
+    let anim_id = doc.append(root, Element::new("div").class("anim"));
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 400.0,
+        height: 300.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(BASE));
+    stylist.add_stylesheet(Stylesheet::parse(css));
+
+    let mut inc_engine = Engine::default();
+    let mut full_engine = Engine::default();
+
+    let mut prev_inc = stylist.compute(&doc);
+    let mut check_step = |doc: &Document,
+                          stylist: &Stylist,
+                          prev_inc: &mut latticeui::style::cascade::StyleResult,
+                          now: f64,
+                          frame: bool,
+                          same_style: bool| {
+        if !same_style {
+            *prev_inc = stylist.restyle(doc, prev_inc);
+        }
+        let full_style = stylist.compute(doc);
+        let inc_out = inc_engine.update(doc, prev_inc, stylist, now, frame);
+        let full_out = full_engine.update(doc, &full_style, stylist, now, frame);
+        assert_eq!(inc_out.overrides, full_out.overrides);
+        assert_eq!(inc_out.needs, full_out.needs);
+        assert_eq!(
+            inc_engine.transition_count(),
+            full_engine.transition_count()
+        );
+        assert_eq!(inc_engine.animation_count(), full_engine.animation_count());
+    };
+
+    check_step(&doc, &stylist, &mut prev_inc, 0.0, true, true);
+    check_step(&doc, &stylist, &mut prev_inc, 0.25, true, true);
+
+    doc.set_classes(box_id, &["box".into(), "on".into()]);
+    check_step(&doc, &stylist, &mut prev_inc, 0.3, false, false);
+    check_step(&doc, &stylist, &mut prev_inc, 0.6, true, true);
+
+    doc.set_classes(box_id, &["box".into()]);
+    check_step(&doc, &stylist, &mut prev_inc, 0.7, true, false);
+
+    doc.set_classes(anim_id, &["anim".into(), "paused".into()]);
+    check_step(&doc, &stylist, &mut prev_inc, 0.8, true, false);
+    check_step(&doc, &stylist, &mut prev_inc, 1.0, true, true);
+
+    stylist.env.reduced_motion = true;
+    doc.set_classes(box_id, &["box".into(), "on".into()]);
+    check_step(&doc, &stylist, &mut prev_inc, 1.1, true, false);
+}
+
+#[test]
+fn incremental_motion_display_none_ancestor_propagation_and_removal_cleanup() {
+    let css = "
+    @keyframes pulse { from { opacity: 0.2 } to { opacity: 1.0 } }
+    .child { opacity: 1.0; transition: opacity 1s linear; animation: pulse 1s linear infinite }
+    .child.dim { opacity: 0.3 }
+    .hidden { display: none }
+    ";
+    let (mut v, ids) = view_with(css, |d| {
+        let wrap = d.append(d.root(), Element::new("div"));
+        let mid = d.append(wrap, Element::new("div"));
+        let child = d.append(mid, Element::new("div").class("child"));
+        let extra = d.append(wrap, Element::new("div").class("child"));
+        vec![wrap, mid, child, extra]
+    });
+    at(&mut v, 0.1);
+    assert_eq!(v.motion().animation_count(), 2);
+
+    v.doc.set_inline_style(ids[0], Some("display: none"));
+    at(&mut v, 0.2);
+    assert_eq!(v.motion().animation_count(), 0);
+    assert_eq!(v.motion().transition_count(), 0);
+
+    classes(&mut v, ids[2], "child dim");
+    v.doc.set_inline_style(ids[0], None);
+    at(&mut v, 0.3);
+    assert_eq!(v.motion().animation_count(), 2);
+    assert_eq!(
+        v.motion().transition_count(),
+        0,
+        "reshown subtree must not start transitions from pre-hide styles"
+    );
+
+    v.doc.remove(ids[3]).expect("remove extra");
+    at(&mut v, 0.4);
+    assert_eq!(v.motion().animation_count(), 1);
+
+    let reused = v.doc.append(ids[0], Element::new("div").class("child"));
+    assert_eq!(reused, ids[3]);
+    at(&mut v, 0.5);
+    assert_eq!(v.motion().animation_count(), 2);
+    assert_eq!(v.motion().transition_count(), 0);
+}
+
+#[test]
+fn targeted_motion_apply_updates_only_overridden_and_inheriting_descendants() {
+    use latticeui::motion::value::{Prop, Value};
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    let css = "
+    .parent { color: rgb(10, 20, 30); opacity: 1.0 }
+    .own-color { color: rgb(0, 128, 0) }
+    .sibling { color: rgb(40, 50, 60); opacity: 1.0 }
+    ";
+    let mut doc = Document::new();
+    let root = doc.append(doc.root(), Element::new("div"));
+    let parent = doc.append(root, Element::new("div").class("parent"));
+    let inherit_child = doc.append(parent, Element::new("span"));
+    let own_child = doc.append(parent, Element::new("span").class("own-color"));
+    let sibling = doc.append(root, Element::new("div").class("sibling"));
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 400.0,
+        height: 300.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(BASE));
+    stylist.add_stylesheet(Stylesheet::parse(css));
+    let base = stylist.compute(&doc);
+
+    let mut non_inherited = HashMap::new();
+    non_inherited.insert(sibling, vec![(Prop::Opacity, Value::Number(0.5))]);
+    let applied_non = latticeui::motion::apply(&doc, &base, &non_inherited);
+    assert!(near(applied_non.style(sibling).unwrap().opacity, 0.5));
+    assert!(Rc::ptr_eq(
+        &applied_non.styles[parent].as_ref().unwrap().style,
+        &base.styles[parent].as_ref().unwrap().style
+    ));
+    assert!(Rc::ptr_eq(
+        &applied_non.styles[inherit_child].as_ref().unwrap().style,
+        &base.styles[inherit_child].as_ref().unwrap().style
+    ));
+
+    let red = Rgba::from_u8(255, 0, 0, 255);
+    let mut inherited = HashMap::new();
+    inherited.insert(parent, vec![(Prop::Color, Value::Color(red))]);
+    inherited.insert(sibling, vec![(Prop::Opacity, Value::Number(0.25))]);
+    let applied_inh = latticeui::motion::apply(&doc, &base, &inherited);
+    assert_eq!(applied_inh.style(parent).unwrap().color, red);
+    assert_eq!(applied_inh.style(inherit_child).unwrap().color, red);
+    assert_eq!(
+        applied_inh.style(own_child).unwrap().color,
+        Rgba::from_u8(0, 128, 0, 255)
+    );
+    assert!(near(applied_inh.style(sibling).unwrap().opacity, 0.25));
+    assert_eq!(
+        applied_inh.style(sibling).unwrap().color,
+        Rgba::from_u8(40, 50, 60, 255)
+    );
+}

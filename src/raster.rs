@@ -52,17 +52,68 @@ struct Clip {
     y0: usize,
     x1: usize,
     y1: usize,
+    solid_x0: usize,
+    solid_y0: usize,
+    solid_x1: usize,
+    solid_y1: usize,
+    shapes: Vec<Shape>,
     mask: Option<Vec<f32>>,
 }
 
 impl Clip {
+    fn rect(x0: usize, y0: usize, x1: usize, y1: usize) -> Clip {
+        Clip {
+            x0,
+            y0,
+            x1,
+            y1,
+            solid_x0: x0,
+            solid_y0: y0,
+            solid_x1: x1,
+            solid_y1: y1,
+            shapes: Vec::new(),
+            mask: None,
+        }
+    }
+
+    fn is_masked(&self) -> bool {
+        self.mask.is_some() || !self.shapes.is_empty()
+    }
+
     fn at(&self, x: usize, y: usize) -> f32 {
         if x < self.x0 || y < self.y0 || x >= self.x1 || y >= self.y1 {
             return 0.0;
         }
-        self.mask.as_ref().map_or(1.0, |m| {
-            m[(y - self.y0) * (self.x1 - self.x0) + (x - self.x0)]
-        })
+        if let Some(m) = &self.mask {
+            return m[(y - self.y0) * (self.x1 - self.x0) + (x - self.x0)];
+        }
+        if x >= self.solid_x0 && x < self.solid_x1 && y >= self.solid_y0 && y < self.solid_y1 {
+            return 1.0;
+        }
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let mut cov = 1.0;
+        for shape in &self.shapes {
+            cov *= shape.coverage(px, py);
+            if cov <= 0.0 {
+                return 0.0;
+            }
+        }
+        cov
+    }
+}
+
+fn area_to_solid_pixels(a: Area) -> (usize, usize, usize, usize) {
+    if a.x1 < a.x0 || a.y1 < a.y0 || a.x1 < 0.5 || a.y1 < 0.5 {
+        return (0, 0, 0, 0);
+    }
+    let sx0 = (a.x0 - 0.5).ceil().max(0.0) as usize;
+    let sy0 = (a.y0 - 0.5).ceil().max(0.0) as usize;
+    let sx1 = ((a.x1 - 0.5).floor() + 1.0).max(0.0) as usize;
+    let sy1 = ((a.y1 - 0.5).floor() + 1.0).max(0.0) as usize;
+    if sx1 <= sx0 || sy1 <= sy0 {
+        (0, 0, 0, 0)
+    } else {
+        (sx0, sy0, sx1, sy1)
     }
 }
 
@@ -159,6 +210,24 @@ impl Shape {
             && [self.x, self.y, self.w, self.h]
                 .iter()
                 .all(|v| (v - v.round()).abs() < 1e-4)
+    }
+
+    fn solid_pixels(&self) -> (usize, usize, usize, usize) {
+        if self.w <= 0.0 || self.h <= 0.0 {
+            return (0, 0, 0, 0);
+        }
+        if self.is_pixel_aligned_rect() {
+            let x0 = self.x.round().max(0.0) as usize;
+            let y0 = self.y.round().max(0.0) as usize;
+            let x1 = (self.x + self.w).round().max(0.0) as usize;
+            let y1 = (self.y + self.h).round().max(0.0) as usize;
+            return if x1 <= x0 || y1 <= y0 {
+                (0, 0, 0, 0)
+            } else {
+                (x0, y0, x1, y1)
+            };
+        }
+        area_to_solid_pixels(self.solid())
     }
 
     fn bounds(&self, pad: f32) -> (f32, f32, f32, f32) {
@@ -266,17 +335,9 @@ impl Canvas {
             for y in a.y..y1 {
                 self.data[y * self.width + a.x..y * self.width + x1].fill(bg);
             }
-            self.clips.push(Clip {
-                x0: a.x,
-                y0: a.y,
-                x1,
-                y1,
-                mask: None,
-            });
+            self.clips.push(Clip::rect(a.x, a.y, x1, y1));
             self.clip_floor = self.clips.len();
-            for item in &list.items {
-                self.draw_item(item);
-            }
+            self.draw_list(&list.items);
             self.close_open();
         }
         self.stamp = next_stamp();
@@ -287,8 +348,11 @@ impl Canvas {
         out.clear();
         let x1 = (a.x + a.width).min(self.width);
         let y1 = (a.y + a.height).min(self.height);
-        for y in a.y..y1.max(a.y) {
-            for Px([r, g, b, al]) in &self.data[y * self.width + a.x.min(x1)..y * self.width + x1] {
+        let x0 = a.x.min(x1);
+        let y0 = a.y.min(y1);
+        out.reserve((y1 - y0) * (x1 - x0) * 4);
+        for y in y0..y1 {
+            for Px([r, g, b, al]) in &self.data[y * self.width + x0..y * self.width + x1] {
                 out.extend_from_slice(&[c(*b), c(*g), c(*r), c(*al)]);
             }
         }
@@ -318,6 +382,28 @@ impl Canvas {
             y1 = y1.min(c.y1);
         }
         (x0, y0, x1.max(x0), y1.max(y0))
+    }
+
+    fn transformed_pixel_range(
+        &self,
+        matrix: Matrix,
+        bounds: (f32, f32, f32, f32),
+    ) -> (usize, usize, usize, usize) {
+        if matrix == Matrix::ID {
+            return self.pixel_range(bounds);
+        }
+        let m = matrix.device(self.scale);
+        if m.inverse().is_none() {
+            return (0, 0, 0, 0);
+        }
+        let (x, y, right, bottom) = bounds;
+        let r = m.bounds(Rect {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        });
+        self.pixel_range((r.x, r.y, r.x + r.width, r.y + r.height))
     }
 
     fn for_each(
@@ -351,7 +437,10 @@ impl Canvas {
         mut f: impl FnMut(f32, f32) -> Option<Px>,
     ) {
         let (x0, y0, x1, y1) = self.pixel_range(bounds);
-        let masked = self.clips.last().is_some_and(|c| c.mask.is_some());
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let masked = self.clips.last().is_some_and(Clip::is_masked);
         for y in y0..y1 {
             let cy = y as f32 + 0.5;
             let skip = hole.filter(|h| cy >= h.y0 && cy <= h.y1).map(|h| {
@@ -383,11 +472,157 @@ impl Canvas {
     }
 
     pub fn draw(&mut self, list: &DisplayList) {
-        for item in &list.items {
-            self.draw_item(item);
-        }
+        self.draw_list(&list.items);
         self.close_open();
         self.stamp = next_stamp();
+    }
+
+    fn draw_list(&mut self, items: &[Item]) {
+        let mut i = 0;
+        while i < items.len() {
+            if let Item::PushLayer { opacity } = items[i]
+                && let Some(end) = find_matching_pop_layer(items, i + 1)
+            {
+                if opacity <= 0.0 {
+                    for item in &items[i + 1..end] {
+                        if let Item::SetTransform(m) = item {
+                            self.matrix = *m;
+                        }
+                    }
+                    i = end + 1;
+                    continue;
+                }
+                let (lx0, ly0, lx1, ly1, end_matrix) = self.layer_pixel_bounds(&items[i + 1..end]);
+                if lx0 >= lx1 || ly0 >= ly1 {
+                    self.matrix = end_matrix;
+                    i = end + 1;
+                    continue;
+                }
+                self.push_layer_rect(lx0, ly0, lx1, ly1, opacity);
+                i += 1;
+                continue;
+            }
+            self.draw_item(&items[i]);
+            i += 1;
+        }
+    }
+
+    fn push_layer_rect(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, opacity: f32) {
+        let (x0, y0) = (x0.min(self.width), y0.min(self.height));
+        let (x1, y1) = (x1.min(self.width).max(x0), y1.min(self.height).max(y0));
+        let mut below = Vec::with_capacity((x1 - x0) * (y1 - y0));
+        for y in y0..y1 {
+            let row = &mut self.data[y * self.width + x0..y * self.width + x1];
+            below.extend_from_slice(row);
+            row.fill(Px::default());
+        }
+        self.layers.push(Layer {
+            below,
+            x0,
+            y0,
+            x1,
+            y1,
+            opacity,
+            clip_depth: self.clips.len(),
+        });
+    }
+
+    fn layer_pixel_bounds(&mut self, items: &[Item]) -> (usize, usize, usize, usize, Matrix) {
+        let saved_matrix = self.matrix;
+        let mut local_matrix = self.matrix;
+        let s = self.scale;
+        let mut x0 = usize::MAX;
+        let mut y0 = usize::MAX;
+        let mut x1 = 0usize;
+        let mut y1 = 0usize;
+        let mut add = |a: usize, b: usize, c: usize, d: usize| {
+            if a < c && b < d {
+                x0 = x0.min(a);
+                y0 = y0.min(b);
+                x1 = x1.max(c);
+                y1 = y1.max(d);
+            }
+        };
+        for item in items {
+            match item {
+                Item::SetTransform(m) => local_matrix = *m,
+                Item::Fill { rect, radii, .. }
+                | Item::LinearGradient { rect, radii, .. }
+                | Item::Border { rect, radii, .. } => {
+                    let shape = Shape::new(*rect, *radii, s);
+                    let (a, b, c, d) =
+                        self.transformed_pixel_range(local_matrix, shape.bounds(1.0));
+                    add(a, b, c, d);
+                }
+                Item::Shadow {
+                    rect,
+                    radii,
+                    blur,
+                    inset,
+                    clip,
+                    clip_radii,
+                    ..
+                } => {
+                    let shape = Shape::new(*rect, *radii, s);
+                    let clip = Shape::new(*clip, *clip_radii, s);
+                    let sigma = (blur * s / 2.0).max(0.0);
+                    let bounds = if *inset {
+                        clip.bounds(1.0)
+                    } else {
+                        shape.bounds(3.0 * sigma + 1.0)
+                    };
+                    let (a, b, c, d) = self.transformed_pixel_range(local_matrix, bounds);
+                    add(a, b, c, d);
+                }
+                Item::Decoration { rect, .. } => {
+                    let shape = Shape::new(*rect, Radii::default(), s);
+                    let (a, b, c, d) =
+                        self.transformed_pixel_range(local_matrix, shape.bounds(1.0));
+                    add(a, b, c, d);
+                }
+                Item::Glyphs { x, y, runs, .. } => {
+                    self.matrix = local_matrix;
+                    for run in runs {
+                        for g in &run.glyphs {
+                            if let Some((gx0, gy0, mask)) = self.place_glyph(*x, *y, run, g) {
+                                let (a, b, c, d) = self.pixel_range((
+                                    gx0,
+                                    gy0,
+                                    gx0 + mask.width as f32,
+                                    gy0 + mask.height as f32,
+                                ));
+                                add(a, b, c, d);
+                            }
+                        }
+                    }
+                    self.matrix = saved_matrix;
+                }
+                Item::Graphic(d) => {
+                    self.matrix = local_matrix;
+                    let device = self.graphic_device(d);
+                    self.matrix = saved_matrix;
+                    for (shape, kind, _) in crate::svg::inks(d) {
+                        if let Some(bounds) =
+                            crate::svg::prepare(shape, kind, device).and_then(|p| p.bounds())
+                        {
+                            let (a, b, c, d) = self.pixel_range(bounds);
+                            add(a, b, c, d);
+                        }
+                    }
+                }
+                Item::PushClip { .. }
+                | Item::PopClip
+                | Item::PushLayer { .. }
+                | Item::PopLayer
+                | Item::Text { .. } => {}
+            }
+        }
+        self.matrix = saved_matrix;
+        if x0 >= x1 || y0 >= y1 {
+            (0, 0, 0, 0, local_matrix)
+        } else {
+            (x0, y0, x1, y1, local_matrix)
+        }
     }
 
     fn close_open(&mut self) {
@@ -407,17 +642,92 @@ impl Canvas {
         match item {
             Item::SetTransform(m) => self.matrix = *m,
             Item::Fill { rect, radii, color } => {
+                if color.a <= 0.0 {
+                    return;
+                }
                 let shape = Shape::new(*rect, *radii, s);
-                let solid = shape.solid();
                 let full = premul(*color, 1.0);
                 let color = *color;
-                self.for_each(shape.bounds(1.0), None, |x, y| {
-                    if m == Matrix::ID && solid.contains(x, y) {
-                        return Some(full);
+                if m == Matrix::ID {
+                    let (x0, y0, x1, y1) = self.pixel_range(shape.bounds(1.0));
+                    if x0 >= x1 || y0 >= y1 {
+                        return;
                     }
-                    let c = coverage(shape, x, y);
-                    (c > 0.0).then(|| premul(color, c))
-                });
+                    let (mut sx0, mut sy0, mut sx1, mut sy1) = shape.solid_pixels();
+                    sx0 = sx0.max(x0);
+                    sy0 = sy0.max(y0);
+                    sx1 = sx1.min(x1);
+                    sy1 = sy1.min(y1);
+                    if let Some(c) = self.clips.last() {
+                        if c.mask.is_some() {
+                            sx0 = 0;
+                            sy0 = 0;
+                            sx1 = 0;
+                            sy1 = 0;
+                        } else {
+                            sx0 = sx0.max(c.solid_x0);
+                            sy0 = sy0.max(c.solid_y0);
+                            sx1 = sx1.min(c.solid_x1);
+                            sy1 = sy1.min(c.solid_y1);
+                        }
+                    }
+                    let has_solid = sx0 < sx1 && sy0 < sy1;
+                    let opaque = full.0[3] >= 1.0;
+                    let active_clip = self.clips.last();
+                    let masked = active_clip.is_some_and(Clip::is_masked);
+                    let solid = shape.solid();
+                    let width = self.width;
+                    let data = &mut self.data;
+                    for y in y0..y1 {
+                        let cy = y as f32 + 0.5;
+                        let row_base = y * width;
+                        let blend_range = |data: &mut [Px], start: usize, end: usize| {
+                            for x in start..end {
+                                let clip = if masked {
+                                    active_clip.map_or(1.0, |c| c.at(x, y))
+                                } else {
+                                    1.0
+                                };
+                                if clip <= 0.0 {
+                                    continue;
+                                }
+                                let px = x as f32 + 0.5;
+                                let mut src = if solid.contains(px, cy) {
+                                    full
+                                } else {
+                                    let c = shape.coverage(px, cy);
+                                    if c <= 0.0 {
+                                        continue;
+                                    }
+                                    premul(color, c)
+                                };
+                                if clip < 1.0 {
+                                    src.0.iter_mut().for_each(|v| *v *= clip);
+                                }
+                                over(&mut data[row_base + x], src);
+                            }
+                        };
+                        if has_solid && y >= sy0 && y < sy1 {
+                            blend_range(data, x0, sx0);
+                            let span = &mut data[row_base + sx0..row_base + sx1];
+                            if opaque {
+                                span.fill(full);
+                            } else {
+                                for dst in span {
+                                    over(dst, full);
+                                }
+                            }
+                            blend_range(data, sx1, x1);
+                        } else {
+                            blend_range(data, x0, x1);
+                        }
+                    }
+                } else {
+                    self.for_each(shape.bounds(1.0), None, |x, y| {
+                        let c = coverage(shape, x, y);
+                        (c > 0.0).then(|| premul(color, c))
+                    });
+                }
             }
             Item::LinearGradient {
                 rect,
@@ -519,7 +829,21 @@ impl Canvas {
                 } else {
                     shape.bounds(3.0 * sigma + 1.0)
                 };
-                let hole = (!inset && clip.w > 0.0 && clip.h > 0.0).then(|| clip.solid());
+                let hole = if !inset && clip.w > 0.0 && clip.h > 0.0 {
+                    Some(clip.solid())
+                } else if inset && shape.w > 0.0 && shape.h > 0.0 {
+                    let max_r = shape.r.iter().fold(0.0f32, |a, b| a.max(*b));
+                    let pad = max_r + if sigma < 0.01 { 0.5 } else { 3.2 * sigma + 0.5 };
+                    let a = Area {
+                        x0: shape.x + pad,
+                        y0: shape.y + pad,
+                        x1: shape.x + shape.w - pad,
+                        y1: shape.y + shape.h - pad,
+                    };
+                    (a.x1 > a.x0 && a.y1 > a.y0).then_some(a)
+                } else {
+                    None
+                };
                 self.for_each(bounds, hole, |x, y| {
                     let c = if inset {
                         (1.0 - soft(x, y)) * coverage(clip, x, y)
@@ -562,30 +886,80 @@ impl Canvas {
                 } else {
                     (0, 0, 0, 0)
                 };
-                let parent_masked = self.clips.last().is_some_and(|c| c.mask.is_some());
-                let mask = (parent_masked || m != Matrix::ID || !shape.is_pixel_aligned_rect())
-                    .then(|| {
-                        let mut m = Vec::with_capacity((x1 - x0) * (y1 - y0));
-                        for y in y0..y1 {
-                            for x in x0..x1 {
-                                m.push(
-                                    self.clip_at(x, y)
-                                        * inv.map_or(0., |i| {
-                                            let (px, py) = i.point(x as f32 + 0.5, y as f32 + 0.5);
-                                            coverage(shape, px, py)
-                                        }),
-                                );
+                if x0 >= x1 || y0 >= y1 {
+                    self.clips.push(Clip::rect(0, 0, 0, 0));
+                    return;
+                }
+                let parent_has_mask = self.clips.last().is_some_and(|c| c.mask.is_some());
+                if parent_has_mask || m != Matrix::ID {
+                    let mut mask = Vec::with_capacity((x1 - x0) * (y1 - y0));
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            mask.push(
+                                self.clip_at(x, y)
+                                    * inv.map_or(0., |i| {
+                                        let (px, py) = i.point(x as f32 + 0.5, y as f32 + 0.5);
+                                        coverage(shape, px, py)
+                                    }),
+                            );
+                        }
+                    }
+                    self.clips.push(Clip {
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        solid_x0: 0,
+                        solid_y0: 0,
+                        solid_x1: 0,
+                        solid_y1: 0,
+                        shapes: Vec::new(),
+                        mask: Some(mask),
+                    });
+                } else {
+                    let (mut sx0, mut sy0, mut sx1, mut sy1) = (x0, y0, x1, y1);
+                    let mut shapes = Vec::new();
+                    if let Some(parent) = self.clips.last() {
+                        for &ps in &parent.shapes {
+                            let (psx0, psy0, psx1, psy1) = ps.solid_pixels();
+                            if !(psx0 <= x0 && psx1 >= x1 && psy0 <= y0 && psy1 >= y1) {
+                                shapes.push(ps);
+                                sx0 = sx0.max(psx0);
+                                sy0 = sy0.max(psy0);
+                                sx1 = sx1.min(psx1);
+                                sy1 = sy1.min(psy1);
                             }
                         }
-                        m
+                    }
+                    if !shape.is_pixel_aligned_rect() {
+                        let (nsx0, nsy0, nsx1, nsy1) = shape.solid_pixels();
+                        if !(nsx0 <= x0 && nsx1 >= x1 && nsy0 <= y0 && nsy1 >= y1) {
+                            shapes.push(shape);
+                            sx0 = sx0.max(nsx0);
+                            sy0 = sy0.max(nsy0);
+                            sx1 = sx1.min(nsx1);
+                            sy1 = sy1.min(nsy1);
+                        }
+                    }
+                    if sx1 <= sx0 || sy1 <= sy0 {
+                        sx0 = 0;
+                        sy0 = 0;
+                        sx1 = 0;
+                        sy1 = 0;
+                    }
+                    self.clips.push(Clip {
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        solid_x0: sx0,
+                        solid_y0: sy0,
+                        solid_x1: sx1,
+                        solid_y1: sy1,
+                        shapes,
+                        mask: None,
                     });
-                self.clips.push(Clip {
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    mask,
-                });
+                }
             }
             Item::PopClip => {
                 let floor = self
@@ -603,23 +977,7 @@ impl Canvas {
                     .map_or((0, 0, self.width, self.height), |c| {
                         (c.x0, c.y0, c.x1, c.y1)
                     });
-                let (x0, y0) = (x0.min(self.width), y0.min(self.height));
-                let (x1, y1) = (x1.min(self.width).max(x0), y1.min(self.height).max(y0));
-                let mut below = Vec::with_capacity((x1 - x0) * (y1 - y0));
-                for y in y0..y1 {
-                    let row = &mut self.data[y * self.width + x0..y * self.width + x1];
-                    below.extend_from_slice(row);
-                    row.fill(Px::default());
-                }
-                self.layers.push(Layer {
-                    below,
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    opacity: *opacity,
-                    clip_depth: self.clips.len(),
-                });
+                self.push_layer_rect(x0, y0, x1, y1, *opacity);
             }
             Item::PopLayer => {
                 if let Some(layer) = self.layers.pop() {
@@ -800,24 +1158,66 @@ impl Canvas {
     }
 
     fn draw_run(&mut self, ox: f32, oy: f32, color: Rgba, run: &GlyphRun) {
+        if color.a <= 0.0 {
+            return;
+        }
+        let a_scale = color.a / 255.0;
         for g in &run.glyphs {
             let Some((x0, y0, mask)) = self.place_glyph(ox, oy, run, g) else {
                 continue;
             };
             let bounds = (x0, y0, x0 + mask.width as f32, y0 + mask.height as f32);
-            self.pixels(bounds, None, |px, py| {
-                let ix = (px - x0).floor();
-                let iy = (py - y0).floor();
-                if ix < 0.0 || iy < 0.0 {
-                    return None;
-                }
-                let (ix, iy) = (ix as usize, iy as usize);
-                if ix >= mask.width || iy >= mask.height {
-                    return None;
-                }
-                let c = mask.coverage[iy * mask.width + ix];
-                (c > 0).then(|| premul(color, f32::from(c) / 255.0))
+            let (px0, py0, px1, py1) = self.pixel_range(bounds);
+            if px0 >= px1 || py0 >= py1 {
+                continue;
+            }
+            let clip_solid = self.clips.last().is_none_or(|c| {
+                c.mask.is_none()
+                    && px0 >= c.solid_x0
+                    && px1 <= c.solid_x1
+                    && py0 >= c.solid_y0
+                    && py1 <= c.solid_y1
             });
+            if clip_solid && x0.fract() == 0.0 && y0.fract() == 0.0 {
+                let ox_i = x0 as isize;
+                let oy_i = y0 as isize;
+                let rx0 = px0.max(ox_i.max(0) as usize);
+                let rx1 = px1.min((ox_i + mask.width as isize).max(0) as usize);
+                if rx0 < rx1 {
+                    let ix_start = (rx0 as isize - ox_i) as usize;
+                    let span_len = rx1 - rx0;
+                    for y in py0..py1 {
+                        let iy = y as isize - oy_i;
+                        if iy < 0 || iy as usize >= mask.height {
+                            continue;
+                        }
+                        let mask_start = iy as usize * mask.width + ix_start;
+                        let mask_slice = &mask.coverage[mask_start..mask_start + span_len];
+                        let dst_start = y * self.width + rx0;
+                        let dst_slice = &mut self.data[dst_start..dst_start + span_len];
+                        for (dst, &c) in dst_slice.iter_mut().zip(mask_slice) {
+                            if c != 0 {
+                                let a = f32::from(c) * a_scale;
+                                over(dst, Px([color.r * a, color.g * a, color.b * a, a]));
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.pixels(bounds, None, |px, py| {
+                    let ix = (px - x0).floor();
+                    let iy = (py - y0).floor();
+                    if ix < 0.0 || iy < 0.0 {
+                        return None;
+                    }
+                    let (ix, iy) = (ix as usize, iy as usize);
+                    if ix >= mask.width || iy >= mask.height {
+                        return None;
+                    }
+                    let c = mask.coverage[iy * mask.width + ix];
+                    (c > 0).then(|| premul(color, f32::from(c) / 255.0))
+                });
+            }
         }
     }
 
@@ -860,6 +1260,23 @@ impl Canvas {
         }
         crate::png::encode_rgba(self.width as u32, self.height as u32, &rgba)
     }
+}
+
+fn find_matching_pop_layer(items: &[Item], start: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    for (idx, item) in items.iter().enumerate().skip(start) {
+        match item {
+            Item::PushLayer { .. } => depth += 1,
+            Item::PopLayer => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn gradient_at(stops: &[GradientStop], t: f32) -> Px {
@@ -1154,6 +1571,124 @@ mod tests {
                     got,
                     want
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn inset_shadow_hole_matches_no_hole_per_pixel_reference() {
+        let (w, h) = (64, 48);
+        let color = Rgba::new(0.1, 0.2, 0.3, 0.65);
+        for (blur, radii) in [
+            (0.0f32, Radii([0.0; 4])),
+            (4.0, Radii([6.0; 4])),
+            (10.0, Radii([8.0, 4.0, 8.0, 4.0])),
+        ] {
+            let rect = r(4.0, 4.0, 56.0, 40.0);
+            let item = Item::Shadow {
+                rect,
+                radii,
+                blur,
+                color,
+                inset: true,
+                clip: rect,
+                clip_radii: radii,
+            };
+            let mut fast = Canvas::new(w, h, 1.0, Rgba::WHITE);
+            fast.draw(&DisplayList {
+                items: vec![item],
+                hits: Vec::new(),
+                warnings: Vec::new(),
+            });
+            let mut ref_c = Canvas::new(w, h, 1.0, Rgba::WHITE);
+            let shape = Shape::new(rect, radii, 1.0);
+            let clip = Shape::new(rect, radii, 1.0);
+            let sigma = (blur / 2.0).max(0.0);
+            ref_c.pixels(clip.bounds(1.0), None, |x, y| {
+                let soft = if sigma < 0.01 {
+                    shape.coverage(x, y)
+                } else {
+                    0.5 * (1.0 - erf(shape.sdf(x, y) / (sigma * std::f32::consts::SQRT_2)))
+                };
+                let c = (1.0 - soft) * clip.coverage(x, y);
+                (c > 0.001).then(|| premul(color, c))
+            });
+            for y in 0..h {
+                for x in 0..w {
+                    assert_eq!(
+                        fast.pixel(x, y),
+                        ref_c.pixel(x, y),
+                        "blur {blur} at {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_layers_and_analytical_nested_clips_match_full_clip_reference() {
+        let (w, h) = (80, 60);
+        let items = vec![
+            Item::PushClip {
+                rect: r(4.0, 4.0, 72.0, 52.0),
+                radii: Radii([12.0; 4]),
+            },
+            Item::Fill {
+                rect: r(0.0, 0.0, 80.0, 60.0),
+                radii: Radii::default(),
+                color: Rgba::new(0.95, 0.95, 0.98, 1.0),
+            },
+            Item::PushClip {
+                rect: r(18.0, 18.0, 44.0, 24.0),
+                radii: Radii::default(),
+            },
+            Item::PushLayer { opacity: 0.5 },
+            Item::Fill {
+                rect: r(22.0, 20.0, 18.0, 14.0),
+                radii: Radii([4.0; 4]),
+                color: Rgba::new(0.2, 0.4, 0.9, 1.0),
+            },
+            Item::PushLayer { opacity: 0.5 },
+            Item::Fill {
+                rect: r(28.0, 24.0, 16.0, 12.0),
+                radii: Radii::default(),
+                color: Rgba::new(0.9, 0.1, 0.1, 1.0),
+            },
+            Item::PopLayer,
+            Item::PopLayer,
+            Item::PushLayer { opacity: 0.0 },
+            Item::Fill {
+                rect: r(0.0, 0.0, 80.0, 60.0),
+                radii: Radii::default(),
+                color: Rgba::BLACK,
+            },
+            Item::PopLayer,
+            Item::PopClip,
+            Item::PushLayer { opacity: 0.6 },
+            Item::SetTransform(Matrix([1.0, 0.0, 0.0, 1.0, 10.0, 5.0])),
+            Item::Fill {
+                rect: r(50.0, 35.0, 16.0, 12.0),
+                radii: Radii([3.0; 4]),
+                color: Rgba::new(0.1, 0.7, 0.3, 1.0),
+            },
+            Item::SetTransform(Matrix::ID),
+            Item::PopLayer,
+            Item::PopClip,
+        ];
+        let mut fast = Canvas::new(w, h, 1.0, Rgba::WHITE);
+        fast.draw(&DisplayList {
+            items: items.clone(),
+            hits: Vec::new(),
+            warnings: Vec::new(),
+        });
+        let mut full = Canvas::new(w, h, 1.0, Rgba::WHITE);
+        for item in &items {
+            full.draw_item(item);
+        }
+        full.close_open();
+        for y in 0..h {
+            for x in 0..w {
+                assert_eq!(fast.pixel(x, y), full.pixel(x, y), "at {x},{y}");
             }
         }
     }

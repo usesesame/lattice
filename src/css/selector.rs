@@ -1,5 +1,7 @@
 use super::token::{Tok, split_commas};
 use crate::dom::{Document, NodeId, State};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Specificity(pub u32, pub u32, pub u32);
@@ -350,6 +352,110 @@ fn parse_attr(inner: &[Tok]) -> Result<AttrSel, SelectorError> {
     })
 }
 
+#[derive(Default)]
+pub(crate) struct MatchCache {
+    siblings: HashMap<NodeId, Vec<NodeId>>,
+    sibling_index: Vec<u32>,
+    type_parents: HashSet<NodeId>,
+    type_index: Vec<u32>,
+    focus_within: Option<HashSet<NodeId>>,
+}
+
+impl MatchCache {
+    fn ensure_siblings(&mut self, doc: &Document, parent: NodeId) -> &[NodeId] {
+        if self.sibling_index.len() < doc.len() {
+            self.sibling_index.resize(doc.len(), u32::MAX);
+        }
+        let indices = &mut self.sibling_index;
+        self.siblings.entry(parent).or_insert_with(|| {
+            let mut elems = Vec::new();
+            for &child in doc.children(parent) {
+                if doc.element(child).is_some() {
+                    indices[child] = elems.len() as u32;
+                    elems.push(child);
+                }
+            }
+            elems
+        })
+    }
+
+    fn sibling_pos_and_len(&mut self, doc: &Document, node: NodeId) -> (usize, usize) {
+        let Some(parent) = doc.parent(node) else {
+            return (0, 1);
+        };
+        let len = self.ensure_siblings(doc, parent).len();
+        let idx = self.sibling_index[node];
+        let pos = if idx == u32::MAX { 0 } else { idx as usize };
+        (pos, len)
+    }
+
+    fn prev_element_sibling(&mut self, doc: &Document, node: NodeId) -> Option<NodeId> {
+        let parent = doc.parent(node)?;
+        let _ = self.ensure_siblings(doc, parent);
+        let idx = self.sibling_index[node];
+        if idx == 0 || idx == u32::MAX {
+            return None;
+        }
+        self.siblings
+            .get(&parent)
+            .and_then(|elems| elems.get(idx as usize - 1).copied())
+    }
+
+    fn preceding_siblings_bound(
+        &mut self,
+        doc: &Document,
+        node: NodeId,
+    ) -> Option<(NodeId, usize)> {
+        let parent = doc.parent(node)?;
+        let _ = self.ensure_siblings(doc, parent);
+        let idx = self.sibling_index[node];
+        if idx == 0 || idx == u32::MAX {
+            return None;
+        }
+        Some((parent, idx as usize))
+    }
+
+    fn type_pos(&mut self, doc: &Document, node: NodeId) -> usize {
+        let Some(parent) = doc.parent(node) else {
+            return 0;
+        };
+        if self.type_index.len() < doc.len() {
+            self.type_index.resize(doc.len(), u32::MAX);
+        }
+        if self.type_parents.insert(parent) {
+            let mut counts: HashMap<&str, u32> = HashMap::new();
+            for &child in doc.children(parent) {
+                if let Some(el) = doc.element(child) {
+                    let entry = counts.entry(el.tag.as_str()).or_insert(0);
+                    self.type_index[child] = *entry;
+                    *entry += 1;
+                }
+            }
+        }
+        let idx = self.type_index[node];
+        if idx == u32::MAX { 0 } else { idx as usize }
+    }
+
+    fn contains_focus(&mut self, doc: &Document, node: NodeId) -> bool {
+        let set = self.focus_within.get_or_insert_with(|| {
+            let mut out = HashSet::new();
+            for n in 0..doc.len() {
+                if doc.state(n).contains(State::FOCUS) {
+                    let mut at = Some(n);
+                    while let Some(cur) = at {
+                        if !out.insert(cur) {
+                            break;
+                        }
+                        at = doc.parent(cur);
+                    }
+                }
+            }
+            out
+        });
+        set.contains(&node)
+    }
+}
+
 impl Selector {
     pub fn specificity(&self) -> Specificity {
         let mut s = self
@@ -364,7 +470,18 @@ impl Selector {
     }
 
     pub fn matches(&self, doc: &Document, node: NodeId) -> bool {
-        matches_from(&self.parts, 0, doc, node)
+        let mut none: Option<&mut MatchCache> = None;
+        matches_from(&self.parts, 0, doc, node, &mut none)
+    }
+
+    pub(crate) fn matches_cached(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        cache: &mut MatchCache,
+    ) -> bool {
+        let mut some = Some(cache);
+        matches_from(&self.parts, 0, doc, node, &mut some)
     }
 }
 
@@ -393,23 +510,18 @@ impl Compound {
     }
 
     pub fn may_match(&self, doc: &Document, node: NodeId) -> bool {
-        let Some(el) = doc.element(node) else {
-            return false;
-        };
-        self.tag.as_ref().is_none_or(|t| *t == el.tag)
-            && self.id.as_ref().is_none_or(|id| el.id.as_ref() == Some(id))
-            && self.classes.iter().all(|c| el.has_class(c))
-            && self
-                .attrs
-                .iter()
-                .all(|a| attr_matches(a, attr_value(el, &a.name).as_deref()))
+        self.matches_basic(doc, node)
     }
 
-    fn matches(&self, doc: &Document, node: NodeId) -> bool {
+    fn matches_basic(&self, doc: &Document, node: NodeId) -> bool {
         let Some(el) = doc.element(node) else {
             return false;
         };
-        if self.tag.as_ref().is_some_and(|t| *t != el.tag) {
+        if self
+            .tag
+            .as_ref()
+            .is_some_and(|t| !t.eq_ignore_ascii_case(&el.tag))
+        {
             return false;
         }
         if self
@@ -422,22 +534,28 @@ impl Compound {
         if !self.classes.iter().all(|c| el.has_class(c)) {
             return false;
         }
-        if !self
-            .attrs
+        self.attrs
             .iter()
             .all(|a| attr_matches(a, attr_value(el, &a.name).as_deref()))
-        {
-            return false;
-        }
-        self.pseudos.iter().all(|p| pseudo_matches(p, doc, node))
+    }
+
+    fn matches_pseudos(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        cache: &mut Option<&mut MatchCache>,
+    ) -> bool {
+        self.pseudos
+            .iter()
+            .all(|p| pseudo_matches(p, doc, node, cache))
     }
 }
 
-fn attr_value(el: &crate::dom::Element, name: &str) -> Option<String> {
+fn attr_value<'a>(el: &'a crate::dom::Element, name: &str) -> Option<Cow<'a, str>> {
     match name {
-        "class" if !el.classes.is_empty() => Some(el.classes.join(" ")),
-        "id" => el.id.clone(),
-        _ => el.get_attr(name).map(str::to_string),
+        "class" if !el.classes.is_empty() => Some(Cow::Owned(el.classes.join(" "))),
+        "id" => el.id.as_deref().map(Cow::Borrowed),
+        _ => el.get_attr(name).map(Cow::Borrowed),
     }
 }
 
@@ -445,16 +563,37 @@ fn attr_matches(sel: &AttrSel, value: Option<&str>) -> bool {
     let Some(value) = value else {
         return false;
     };
-    let (v, want) = if sel.ignore_case {
-        (value.to_ascii_lowercase(), sel.value.to_ascii_lowercase())
-    } else {
-        (value.to_string(), sel.value.clone())
-    };
+    if matches!(sel.op, AttrOp::Exists) {
+        return true;
+    }
+    if !sel.ignore_case {
+        let want = sel.value.as_str();
+        return match sel.op {
+            AttrOp::Exists => true,
+            AttrOp::Equals => value == want,
+            AttrOp::Includes => value.split_ascii_whitespace().any(|w| w == want),
+            AttrOp::DashMatch => {
+                value == want
+                    || value
+                        .strip_prefix(want)
+                        .is_some_and(|rest| rest.starts_with('-'))
+            }
+            AttrOp::Prefix => !want.is_empty() && value.starts_with(want),
+            AttrOp::Suffix => !want.is_empty() && value.ends_with(want),
+            AttrOp::Substring => !want.is_empty() && value.contains(want),
+        };
+    }
+    let v = value.to_ascii_lowercase();
+    let want = sel.value.to_ascii_lowercase();
     match sel.op {
         AttrOp::Exists => true,
         AttrOp::Equals => v == want,
         AttrOp::Includes => v.split_ascii_whitespace().any(|w| w == want),
-        AttrOp::DashMatch => v == want || v.starts_with(&format!("{want}-")),
+        AttrOp::DashMatch => {
+            v == want
+                || v.strip_prefix(want.as_str())
+                    .is_some_and(|rest| rest.starts_with('-'))
+        }
         AttrOp::Prefix => !want.is_empty() && v.starts_with(&want),
         AttrOp::Suffix => !want.is_empty() && v.ends_with(&want),
         AttrOp::Substring => !want.is_empty() && v.contains(&want),
@@ -470,23 +609,56 @@ fn nth_matches(a: i32, b: i32, index: i32) -> bool {
     diff % a == 0 && diff / a >= 0
 }
 
-fn pseudo_matches(p: &Pseudo, doc: &Document, node: NodeId) -> bool {
-    let state = doc.state(node);
-    let siblings = || doc.element_siblings(node);
-    let position = |list: &[NodeId]| list.iter().position(|n| *n == node).unwrap_or(0) as i32;
-    let same_type = || -> Vec<NodeId> {
-        let tag = doc.element(node).map(|e| e.tag.clone());
-        doc.element_siblings(node)
-            .into_iter()
-            .filter(|n| doc.element(*n).map(|e| e.tag.clone()) == tag)
-            .collect()
+fn uncached_sibling_pos_and_len(doc: &Document, node: NodeId) -> (usize, usize) {
+    let Some(parent) = doc.parent(node) else {
+        return (0, 1);
     };
+    let mut pos = 0usize;
+    let mut len = 0usize;
+    for child in doc.element_children(parent) {
+        if child == node {
+            pos = len;
+        }
+        len += 1;
+    }
+    (pos, len)
+}
+
+fn uncached_type_pos(doc: &Document, node: NodeId) -> usize {
+    let Some(parent) = doc.parent(node) else {
+        return 0;
+    };
+    let Some(tag) = doc.element(node).map(|e| e.tag.as_str()) else {
+        return 0;
+    };
+    let mut pos = 0usize;
+    for child in doc.element_children(parent) {
+        if child == node {
+            return pos;
+        }
+        if doc.element(child).is_some_and(|e| e.tag == tag) {
+            pos += 1;
+        }
+    }
+    pos
+}
+
+fn pseudo_matches(
+    p: &Pseudo,
+    doc: &Document,
+    node: NodeId,
+    cache: &mut Option<&mut MatchCache>,
+) -> bool {
+    let state = doc.state(node);
     match p {
         Pseudo::Hover => state.contains(State::HOVER),
         Pseudo::Active => state.contains(State::ACTIVE),
         Pseudo::Focus => state.contains(State::FOCUS),
         Pseudo::FocusVisible => state.contains(State::FOCUS_VISIBLE),
-        Pseudo::FocusWithin => doc.contains_focus(node),
+        Pseudo::FocusWithin => match cache.as_deref_mut() {
+            Some(c) => c.contains_focus(doc, node),
+            None => doc.contains_focus(node),
+        },
         Pseudo::Disabled => is_disabled(doc, node),
         Pseudo::Enabled => is_form_control(doc, node) && !is_disabled(doc, node),
         Pseudo::Checked => state.contains(State::CHECKED),
@@ -495,25 +667,38 @@ fn pseudo_matches(p: &Pseudo, doc: &Document, node: NodeId) -> bool {
             .children(node)
             .iter()
             .all(|c| doc.text(*c).is_some_and(str::is_empty)),
-        Pseudo::FirstChild => position(&siblings()) == 0,
-        Pseudo::LastChild => {
-            let s = siblings();
-            position(&s) as usize + 1 == s.len()
+        Pseudo::FirstChild => doc.is_first_element_child(node),
+        Pseudo::LastChild => doc.is_last_element_child(node),
+        Pseudo::OnlyChild => doc.is_only_element_child(node),
+        Pseudo::FirstOfType => doc.is_first_of_type(node),
+        Pseudo::LastOfType => doc.is_last_of_type(node),
+        Pseudo::NthChild(a, b) => {
+            let (pos, _) = match cache.as_deref_mut() {
+                Some(c) => c.sibling_pos_and_len(doc, node),
+                None => uncached_sibling_pos_and_len(doc, node),
+            };
+            nth_matches(*a, *b, pos as i32 + 1)
         }
-        Pseudo::OnlyChild => siblings().len() == 1,
-        Pseudo::FirstOfType => position(&same_type()) == 0,
-        Pseudo::LastOfType => {
-            let s = same_type();
-            position(&s) as usize + 1 == s.len()
-        }
-        Pseudo::NthChild(a, b) => nth_matches(*a, *b, position(&siblings()) + 1),
         Pseudo::NthLastChild(a, b) => {
-            let s = siblings();
-            nth_matches(*a, *b, s.len() as i32 - position(&s))
+            let (pos, len) = match cache.as_deref_mut() {
+                Some(c) => c.sibling_pos_and_len(doc, node),
+                None => uncached_sibling_pos_and_len(doc, node),
+            };
+            nth_matches(*a, *b, len as i32 - pos as i32)
         }
-        Pseudo::NthOfType(a, b) => nth_matches(*a, *b, position(&same_type()) + 1),
-        Pseudo::Not(list) => !list.iter().any(|s| s.matches(doc, node)),
-        Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(|s| s.matches(doc, node)),
+        Pseudo::NthOfType(a, b) => {
+            let pos = match cache.as_deref_mut() {
+                Some(c) => c.type_pos(doc, node),
+                None => uncached_type_pos(doc, node),
+            };
+            nth_matches(*a, *b, pos as i32 + 1)
+        }
+        Pseudo::Not(list) => !list
+            .iter()
+            .any(|s| matches_from(&s.parts, 0, doc, node, cache)),
+        Pseudo::Is(list) | Pseudo::Where(list) => list
+            .iter()
+            .any(|s| matches_from(&s.parts, 0, doc, node, cache)),
     }
 }
 
@@ -530,9 +715,21 @@ fn matches_from(
     index: usize,
     doc: &Document,
     node: NodeId,
+    cache: &mut Option<&mut MatchCache>,
 ) -> bool {
     let (compound, combinator) = &parts[index];
-    if !compound.matches(doc, node) {
+    if !compound.matches_basic(doc, node) {
+        return false;
+    }
+    if let Some(Combinator::Child) = combinator {
+        let Some(parent) = doc.parent(node) else {
+            return false;
+        };
+        if !parts[index + 1].0.matches_basic(doc, parent) {
+            return false;
+        }
+    }
+    if !compound.matches_pseudos(doc, node, cache) {
         return false;
     }
     let Some(combinator) = combinator else {
@@ -542,19 +739,48 @@ fn matches_from(
     match combinator {
         Combinator::Child => doc
             .parent(node)
-            .is_some_and(|p| matches_from(parts, next, doc, p)),
+            .is_some_and(|p| matches_from(parts, next, doc, p, cache)),
         Combinator::Descendant => doc
             .ancestors(node)
-            .any(|a| matches_from(parts, next, doc, a)),
+            .any(|a| matches_from(parts, next, doc, a, cache)),
         Combinator::NextSibling => {
-            let s = doc.element_siblings(node);
-            let i = s.iter().position(|n| *n == node).unwrap_or(0);
-            i > 0 && matches_from(parts, next, doc, s[i - 1])
+            let prev = match cache.as_deref_mut() {
+                Some(c) => c.prev_element_sibling(doc, node),
+                None => doc.prev_element_sibling(node),
+            };
+            prev.is_some_and(|p| matches_from(parts, next, doc, p, cache))
         }
         Combinator::SubsequentSibling => {
-            let s = doc.element_siblings(node);
-            let i = s.iter().position(|n| *n == node).unwrap_or(0);
-            s[..i].iter().any(|p| matches_from(parts, next, doc, *p))
+            let bound = cache
+                .as_deref_mut()
+                .map(|c| c.preceding_siblings_bound(doc, node));
+            match bound {
+                Some(Some((parent, idx))) => {
+                    for i in 0..idx {
+                        let prev = cache.as_deref().expect("checked").siblings[&parent][i];
+                        if matches_from(parts, next, doc, prev, cache) {
+                            return true;
+                        }
+                    }
+                    false
+                }
+                Some(None) => false,
+                None => {
+                    let Some(parent) = doc.parent(node) else {
+                        return false;
+                    };
+                    for &sib in doc.children(parent) {
+                        if sib == node {
+                            break;
+                        }
+                        if doc.element(sib).is_some() && matches_from(parts, next, doc, sib, cache)
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                }
+            }
         }
     }
 }
@@ -748,5 +974,133 @@ mod tests {
         assert!(nth_matches(2, 1, 5));
         assert!(!nth_matches(i32::MAX, i32::MIN, 1));
         assert!(nth_matches(0, 7, 7));
+    }
+
+    #[test]
+    fn cached_and_uncached_structural_selectors_ignore_text_nodes_and_match_root() {
+        let mut doc = Document::new();
+        let box_el = doc.append(doc.root(), Element::new("div").class("list"));
+        doc.append_text(box_el, "leading");
+        let a = doc.append(box_el, Element::new("div").class("a"));
+        doc.append_text(box_el, "between");
+        let s = doc.append(box_el, Element::new("span").class("b"));
+        doc.append_text(box_el, "mid");
+        let c = doc.append(box_el, Element::new("div").class("c"));
+        doc.append_text(box_el, "trailing");
+        let solo_wrap = doc.append(doc.root(), Element::new("section").class("other"));
+        doc.append_text(solo_wrap, "before");
+        let solo = doc.append(solo_wrap, Element::new("div"));
+        doc.append_text(solo_wrap, "after");
+
+        let selectors = [
+            ":first-child",
+            ":last-child",
+            ":only-child",
+            ":first-of-type",
+            ":last-of-type",
+            ":nth-child(1)",
+            ":nth-child(2)",
+            ":nth-child(odd)",
+            ":nth-last-child(1)",
+            ":nth-last-child(2)",
+            ":nth-of-type(2)",
+            ":nth-of-type(2n+1)",
+            ".other > div:first-child",
+            ".other > div:nth-child(2)",
+            ".list > div:nth-child(odd)",
+            ".a + .b",
+            ".a ~ .c",
+            "div + div",
+            "div ~ div",
+        ];
+        let parsed: Vec<Selector> = selectors.iter().map(|src| one(src)).collect();
+        let mut cache = MatchCache::default();
+        for n in [doc.root(), box_el, a, s, c, solo_wrap, solo] {
+            for (src, sel) in selectors.iter().zip(&parsed) {
+                assert_eq!(
+                    sel.matches(&doc, n),
+                    sel.matches_cached(&doc, n, &mut cache),
+                    "mismatch for {src} on node {n}"
+                );
+            }
+        }
+        assert!(one(":first-child").matches(&doc, doc.root()));
+        assert!(one(":last-child").matches(&doc, doc.root()));
+        assert!(one(":only-child").matches(&doc, doc.root()));
+        assert!(one(":first-of-type").matches(&doc, doc.root()));
+        assert!(one(":last-of-type").matches(&doc, doc.root()));
+        assert!(one(":first-child").matches(&doc, a));
+        assert!(one(":last-child").matches(&doc, c));
+        assert!(one(":only-child").matches(&doc, solo));
+        assert!(one(":first-of-type").matches(&doc, a));
+        assert!(one(":last-of-type").matches(&doc, c));
+        assert!(one(":nth-of-type(2)").matches(&doc, c));
+        assert!(one(".a + .b").matches(&doc, s));
+        assert!(one(".a ~ .c").matches(&doc, c));
+        assert!(!one("div + div").matches(&doc, c));
+        assert!(one("div ~ div").matches(&doc, c));
+
+        doc.remove(s).expect("remove middle span");
+        let mut fresh = MatchCache::default();
+        for n in [a, c] {
+            for (src, sel) in selectors.iter().zip(&parsed) {
+                assert_eq!(
+                    sel.matches(&doc, n),
+                    sel.matches_cached(&doc, n, &mut fresh),
+                    "after mutation mismatch for {src} on node {n}"
+                );
+            }
+        }
+        assert!(one("div + div").matches_cached(&doc, c, &mut fresh));
+    }
+
+    #[test]
+    fn cached_focus_within_matches_document_focus_across_moves() {
+        let mut doc = Document::new();
+        let shell = doc.append(doc.root(), Element::new("div").class("shell"));
+        let left = doc.append(shell, Element::new("div").class("left"));
+        let left_btn = doc.append(left, Element::new("button"));
+        let right = doc.append(shell, Element::new("div").class("right"));
+        let right_btn = doc.append(right, Element::new("button"));
+        let nodes = [doc.root(), shell, left, left_btn, right, right_btn];
+        let s_within = one(":focus-within");
+        let s_not = one(":not(:focus-within)");
+
+        for target in [None, Some(left_btn), Some(right_btn), None] {
+            for &n in &nodes {
+                doc.set_state(n, State::FOCUS, target == Some(n));
+            }
+            let mut cache = MatchCache::default();
+            for &n in &nodes {
+                assert_eq!(
+                    s_within.matches_cached(&doc, n, &mut cache),
+                    doc.contains_focus(n),
+                    "focus-within mismatch for node {n}"
+                );
+                assert_eq!(
+                    s_not.matches_cached(&doc, n, &mut cache),
+                    !doc.contains_focus(n),
+                    "not(focus-within) mismatch for node {n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dash_match_and_case_insensitive_attributes_match_exact_rules() {
+        let mut doc = Document::new();
+        let a = doc.append(
+            doc.root(),
+            Element::new("div")
+                .id("Main-Box")
+                .attr("lang", "en-US")
+                .attr("data-tag", "english"),
+        );
+        assert!(one("[lang|=en]").matches(&doc, a));
+        assert!(one("[lang|=\"EN\" i]").matches(&doc, a));
+        assert!(!one("[data-tag|=en]").matches(&doc, a));
+        assert!(one("[id=\"Main-Box\"]").matches(&doc, a));
+        assert!(one("[id=\"main-box\" i]").matches(&doc, a));
+        assert!(!one("[id=\"main-box\"]").matches(&doc, a));
     }
 }

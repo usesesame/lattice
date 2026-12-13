@@ -5,6 +5,8 @@ pub mod dom;
 pub mod field;
 pub mod glyph;
 pub mod layout;
+#[cfg(feature = "bench-metrics")]
+pub mod metrics;
 pub mod motion;
 pub mod paint;
 pub mod platform;
@@ -71,6 +73,8 @@ pub fn render_scrolled(
         (measure, generation),
         offsets,
         &mut std::collections::HashMap::new(),
+        #[cfg(feature = "bench-metrics")]
+        None,
     )
 }
 
@@ -139,6 +143,54 @@ pub fn render_styled(
     offsets: &mut scroll::Offsets,
     live: &mut std::collections::HashMap<dom::NodeId, field::Live>,
 ) -> Result<Frame, LayoutError> {
+    render_styled_inner(
+        previous,
+        doc,
+        styles,
+        viewport,
+        measure,
+        offsets,
+        live,
+        #[cfg(feature = "bench-metrics")]
+        None,
+    )
+}
+
+#[cfg(feature = "bench-metrics")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_styled_measured(
+    previous: Option<Frame>,
+    doc: &Document,
+    styles: StyleResult,
+    viewport: (f32, f32),
+    measure: &mut dyn TextMeasure,
+    offsets: &mut scroll::Offsets,
+    live: &mut std::collections::HashMap<dom::NodeId, field::Live>,
+    metrics: &mut metrics::RenderMetrics,
+) -> Result<Frame, LayoutError> {
+    render_styled_inner(
+        previous,
+        doc,
+        styles,
+        viewport,
+        measure,
+        offsets,
+        live,
+        Some(metrics),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_styled_inner(
+    previous: Option<Frame>,
+    doc: &Document,
+    styles: StyleResult,
+    viewport: (f32, f32),
+    measure: &mut dyn TextMeasure,
+    offsets: &mut scroll::Offsets,
+    live: &mut std::collections::HashMap<dom::NodeId, field::Live>,
+    #[cfg(feature = "bench-metrics")] metrics: Option<&mut metrics::RenderMetrics>,
+) -> Result<Frame, LayoutError> {
     let generation = measure.generation();
     let Some(previous) = previous else {
         return finish(
@@ -149,13 +201,44 @@ pub fn render_styled(
             (measure, generation),
             offsets,
             live,
+            #[cfg(feature = "bench-metrics")]
+            metrics,
         );
     };
-    let reusable = previous.viewport == viewport
-        && previous.content_version == doc.content_version()
-        && previous.measure_generation == generation
-        && previous.styles.styles.len() == styles.styles.len()
-        && previous
+    let same_styles = if previous.styles.serial() == styles.serial() {
+        true
+    } else if previous.styles.styles.len() != styles.styles.len() {
+        false
+    } else if previous.styles.doc_id() == styles.doc_id()
+        && styles.parent_serial() == Some(previous.styles.serial())
+        && styles.removed_nodes().is_empty()
+        && previous.styles.pseudos == styles.pseudos
+    {
+        styles.changed_nodes().iter().all(|&n| {
+            match (
+                previous.styles.styles.get(n).and_then(|s| s.as_ref()),
+                styles.styles.get(n).and_then(|s| s.as_ref()),
+            ) {
+                (Some(a), Some(b)) => {
+                    std::rc::Rc::ptr_eq(&a.style, &b.style) || a.style.same_layout(&b.style)
+                }
+                (None, None) => true,
+                _ => false,
+            }
+        }) && (styles.first_pseudo..styles.styles.len()).all(|n| {
+            match (
+                previous.styles.styles.get(n).and_then(|s| s.as_ref()),
+                styles.styles.get(n).and_then(|s| s.as_ref()),
+            ) {
+                (Some(a), Some(b)) => {
+                    std::rc::Rc::ptr_eq(&a.style, &b.style) || a.style.same_layout(&b.style)
+                }
+                (None, None) => true,
+                _ => false,
+            }
+        })
+    } else {
+        previous
             .styles
             .styles
             .iter()
@@ -166,7 +249,12 @@ pub fn render_styled(
                 }
                 (None, None) => true,
                 _ => false,
-            });
+            })
+    };
+    let reusable = previous.viewport == viewport
+        && previous.content_version == doc.content_version()
+        && previous.measure_generation == generation
+        && same_styles;
     let anchors = scroll::anchors(doc, &previous.styles, &previous.layout, offsets);
     let kept = reusable.then_some(previous.layout);
     finish(
@@ -177,9 +265,12 @@ pub fn render_styled(
         (measure, generation),
         offsets,
         live,
+        #[cfg(feature = "bench-metrics")]
+        metrics,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish(
     doc: &Document,
     styles: StyleResult,
@@ -192,12 +283,15 @@ fn finish(
     (measure, measure_generation): (&mut dyn TextMeasure, u64),
     offsets: &mut scroll::Offsets,
     live: &mut std::collections::HashMap<dom::NodeId, field::Live>,
+    #[cfg(feature = "bench-metrics")] mut metrics: Option<&mut metrics::RenderMetrics>,
 ) -> Result<Frame, LayoutError> {
-    let gated = styles
-        .styles
-        .iter()
-        .flatten()
-        .any(|s| s.style.content_visibility != style::computed::ContentVisibility::Visible);
+    #[cfg(feature = "bench-metrics")]
+    let layout_started = std::time::Instant::now();
+    #[cfg(feature = "bench-metrics")]
+    let mut layout_passes = 0usize;
+    #[cfg(feature = "bench-metrics")]
+    let mut visibility_passes = 0usize;
+    let gated = !styles.cv_nodes().is_empty();
     if !gated {
         visibility = visibility::Visibility::default();
     }
@@ -212,7 +306,26 @@ fn finish(
             layout_reused = true;
             l
         }
-        _ => layout::layout_skipping(doc, &styles, viewport, measure, &skips)?,
+        Some(mut l) => {
+            let old = l.skipped.clone();
+            if layout::patch_skips(&mut l, doc, &styles, measure, &old, &skips)? {
+                layout_reused = true;
+                l
+            } else {
+                #[cfg(feature = "bench-metrics")]
+                {
+                    layout_passes += 1;
+                }
+                layout::layout_skipping(doc, &styles, viewport, measure, &skips)?
+            }
+        }
+        None => {
+            #[cfg(feature = "bench-metrics")]
+            {
+                layout_passes += 1;
+            }
+            layout::layout_skipping(doc, &styles, viewport, measure, &skips)?
+        }
     };
     scroll::apply(&mut layout, &styles, offsets);
     scroll::hold(doc, &styles, &mut layout, offsets, &mut anchors);
@@ -221,25 +334,51 @@ fn finish(
         if !gated {
             break;
         }
+        #[cfg(feature = "bench-metrics")]
+        {
+            visibility_passes += 1;
+        }
         visibility.observe(doc, &styles, &layout, viewport, &skips);
         let next = visibility.skips(doc, &styles);
         if next == skips {
             break;
         }
-        skips = next;
-        layout = layout::layout_skipping(doc, &styles, viewport, measure, &skips)?;
-        layout_reused = false;
+        if layout::patch_skips(&mut layout, doc, &styles, measure, &skips, &next)? {
+            skips = next;
+        } else {
+            skips = next;
+            #[cfg(feature = "bench-metrics")]
+            {
+                layout_passes += 1;
+            }
+            layout = layout::layout_skipping(doc, &styles, viewport, measure, &skips)?;
+            layout_reused = false;
+        }
         scroll::apply(&mut layout, &styles, offsets);
         scroll::hold(doc, &styles, &mut layout, offsets, &mut anchors);
         relevance_pending = pass == visibility::MAX_PASSES;
     }
     let relevance_pending = visibility.settle(relevance_pending);
+    #[cfg(feature = "bench-metrics")]
+    if let Some(m) = metrics.as_deref_mut() {
+        m.layout += layout_started.elapsed();
+        m.layout_passes += layout_passes;
+        m.layout_reused += usize::from(layout_reused);
+        m.visibility_passes += visibility_passes;
+    }
+    #[cfg(feature = "bench-metrics")]
+    let paint_started = std::time::Instant::now();
     let fields = field_paints(doc, &layout, live);
     let (display_list, scrolls) = paint::paint_with_fields(&styles, &layout, measure, &fields);
     for (node, scroll) in scrolls {
         if let Some(l) = live.get_mut(&node) {
             l.scroll = scroll;
         }
+    }
+    #[cfg(feature = "bench-metrics")]
+    if let Some(m) = metrics {
+        m.paint += paint_started.elapsed();
+        m.display_items = display_list.items.len();
     }
     let mut warnings: Vec<String> = styles.warnings.iter().cloned().collect();
     warnings.extend(layout.warnings.iter().cloned());
@@ -266,11 +405,11 @@ fn field_paints(
     live: &std::collections::HashMap<dom::NodeId, field::Live>,
 ) -> std::collections::HashMap<dom::NodeId, paint::FieldPaint> {
     let mut out = std::collections::HashMap::new();
-    for node in 0..doc.len() {
+    for node in doc.text_fields() {
         let Some(el) = doc.element(node) else {
             continue;
         };
-        if !field::is_text_field(el) || layout.get(node).is_none() {
+        if layout.get(node).is_none() {
             continue;
         }
         let state = live.get(&node).cloned().unwrap_or_default();

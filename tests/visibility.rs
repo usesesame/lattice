@@ -499,3 +499,214 @@ fn clips_that_enclose_no_drawing_leave_the_display_list() {
     }
     assert!(rects.contains(&pad(doc_nodes[2])));
 }
+
+fn canvas_bytes(canvas: &latticeui::raster::Canvas) -> Vec<u8> {
+    let mut out = Vec::new();
+    canvas.write_argb8888(&mut out);
+    out
+}
+
+fn fresh_pixels(v: &View<FixedAdvance>, css: &str, w: usize, h: usize) -> Vec<u8> {
+    let mut stylist = Stylist::new(v.stylist.env);
+    stylist.add_stylesheet(Stylesheet::parse(css));
+    let mut fresh = View::new(v.doc.clone(), stylist, FixedAdvance);
+    fresh.update().expect("layout");
+    for sc in v.scrollers() {
+        let off = v.scroll_offset(sc.node);
+        if off != (0.0, 0.0) {
+            fresh.scroll_to(sc.node, off.0, off.1);
+        }
+    }
+    let mut canvas =
+        latticeui::raster::Canvas::new(w, h, 1.0, latticeui::style::value::Rgba::WHITE);
+    fresh.draw(&mut canvas);
+    canvas_bytes(&canvas)
+}
+
+#[test]
+fn scroll_skip_splice_matches_full_layout_and_falls_back_on_variable_rows() {
+    let css = "
+* { scrollbar-width: none }
+.list { height: 180px; width: 320px; overflow: auto; display: flex; flex-direction: column }
+.row { position: relative; content-visibility: auto; contain-intrinsic-size: auto 36px; display: flex; align-items: center; height: 36px; flex-shrink: 0 }
+.row .label { height: 20px; width: 140px; background-color: rgb(40, 80, 120) }
+.row.tall { height: auto }
+.row.tall .label { height: 120px }
+.row.xform { transform: translateX(4px) }
+.row.has-fixed .pin { position: fixed; top: 0; left: 0; width: 10px; height: 10px }
+";
+    let mut doc = Document::new();
+    let list = doc.append(doc.root(), Element::new("div").class("list"));
+    let mut rows = Vec::new();
+    let mut labels = Vec::new();
+    for i in 0..80 {
+        let r = doc.append(list, Element::new("div").class("row"));
+        let l = doc.append(r, Element::new("div").class("label"));
+        doc.append_text(l, &format!("Row {i}"));
+        rows.push(r);
+        labels.push(l);
+    }
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 320.0,
+        height: 200.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(css));
+    let mut v = View::new(doc, stylist, FixedAdvance);
+    let mut canvas =
+        latticeui::raster::Canvas::new(320, 200, 1.0, latticeui::style::value::Rgba::WHITE);
+    v.draw(&mut canvas);
+
+    for offset in [120.0f32, 360.0, 1200.0, 0.0] {
+        v.scroll_to(list, 0.0, offset);
+        v.draw(&mut canvas);
+        assert!(
+            v.frame().expect("frame").layout_reused,
+            "uniform scroll to {offset} should splice without full layout"
+        );
+        assert_eq!(canvas_bytes(&canvas), fresh_pixels(&v, css, 320, 200));
+    }
+
+    v.doc.set_classes(rows[25], &["row".into(), "tall".into()]);
+    v.draw(&mut canvas);
+    v.scroll_to(list, 0.0, 25.0 * 36.0);
+    v.draw(&mut canvas);
+    let tall_h = v
+        .frame()
+        .expect("frame")
+        .layout
+        .get(rows[25])
+        .expect("tall row")
+        .border_box
+        .height;
+    assert!((tall_h - 120.0).abs() < 1.0, "tall row height {tall_h}");
+    assert_eq!(canvas_bytes(&canvas), fresh_pixels(&v, css, 320, 200));
+
+    v.doc.set_classes(rows[25], &["row".into()]);
+    v.doc.set_classes(rows[40], &["row".into(), "xform".into()]);
+    let pin = v.doc.append(rows[41], Element::new("div").class("pin"));
+    v.doc
+        .set_classes(rows[41], &["row".into(), "has-fixed".into()]);
+    v.scroll_to(list, 0.0, 0.0);
+    v.draw(&mut canvas);
+    v.scroll_to(list, 0.0, 40.0 * 36.0);
+    v.draw(&mut canvas);
+    assert!(v.frame().expect("frame").layout.get(pin).is_some());
+    assert_eq!(canvas_bytes(&canvas), fresh_pixels(&v, css, 320, 200));
+    let _ = labels;
+}
+
+#[test]
+fn fast_visibility_matches_nested_scrollers_focus_reveal_and_removals() {
+    let css = "
+* { scrollbar-width: none }
+.outer { height: 220px; width: 320px; overflow: auto }
+.partial { overflow-x: hidden; overflow-y: visible; width: 300px }
+.inner { height: 140px; width: 280px; overflow: auto }
+.row { content-visibility: auto; contain-intrinsic-size: auto 40px }
+.in { height: 40px; display: block }
+";
+    let mut doc = Document::new();
+    let outer = doc.append(doc.root(), Element::new("div").class("outer"));
+    let partial = doc.append(outer, Element::new("div").class("partial"));
+    let inner = doc.append(partial, Element::new("div").class("inner"));
+    let mut rows = Vec::new();
+    let mut btns = Vec::new();
+    for i in 0..30 {
+        let r = doc.append(inner, Element::new("div").class("row"));
+        let b = doc.append(r, Element::new("button").class("in"));
+        doc.append_text(b, &format!("Item {i}"));
+        rows.push(r);
+        btns.push(b);
+    }
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 320.0,
+        height: 240.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(css));
+    let mut v = View::new(doc, stylist, FixedAdvance);
+    v.update().expect("layout");
+    assert!(v.frame().expect("frame").layout.get(btns[0]).is_some());
+    assert!(v.frame().expect("frame").layout.get(btns[20]).is_none());
+
+    v.focus(Some(btns[20]), true);
+    v.update().expect("layout");
+    assert!(v.frame().expect("frame").layout.get(btns[20]).is_some());
+
+    v.scroll_to(inner, 0.0, 240.0);
+    v.update().expect("layout");
+    assert!(v.frame().expect("frame").layout.get(btns[20]).is_some());
+    assert!(v.frame().expect("frame").layout.get(btns[6]).is_some());
+
+    v.doc.remove(rows[0]).expect("remove");
+    v.update().expect("layout");
+    let mut canvas =
+        latticeui::raster::Canvas::new(320, 240, 1.0, latticeui::style::value::Rgba::WHITE);
+    v.draw(&mut canvas);
+    assert_eq!(canvas_bytes(&canvas), fresh_pixels(&v, css, 320, 240));
+}
+
+#[test]
+fn clip_culled_skipped_rows_match_pixels_hit_test_and_shadows() {
+    let css = "
+* { scrollbar-width: none }
+.list { height: 120px; width: 240px; overflow: hidden; display: flex; flex-direction: column }
+.row { position: relative; content-visibility: auto; contain-intrinsic-size: auto 40px; height: 40px; flex-shrink: 0; background-color: rgb(230, 235, 240) }
+.row.glow { box-shadow: 0 -24px 8px 4px rgb(220, 40, 40) }
+.row .label { height: 20px }
+";
+    let mut doc = Document::new();
+    let list = doc.append(doc.root(), Element::new("div").class("list"));
+    let mut rows = Vec::new();
+    for i in 0..400 {
+        let el = if i == 3 {
+            Element::new("div").class("row glow")
+        } else {
+            Element::new("div").class("row")
+        };
+        let r = doc.append(list, el);
+        let l = doc.append(r, Element::new("div").class("label"));
+        doc.append_text(l, &format!("R{i}"));
+        rows.push(r);
+    }
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 240.0,
+        height: 200.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(css));
+    let mut v = View::new(doc, stylist, FixedAdvance);
+    let mut canvas =
+        latticeui::raster::Canvas::new(240, 200, 1.0, latticeui::style::value::Rgba::WHITE);
+    v.draw(&mut canvas);
+
+    let f = v.frame().expect("frame");
+    assert!(
+        f.display_list.items.len() < 80,
+        "clipped skipped rows inflated display list to {}",
+        f.display_list.items.len()
+    );
+    assert_eq!(
+        v.hit_test(20.0, 10.0).map(|n| v
+            .doc
+            .ancestors(n)
+            .chain(std::iter::once(n))
+            .any(|a| a == rows[0])),
+        Some(true)
+    );
+    assert!(v.hit_test(20.0, 160.0).is_none_or(|n| n == v.doc.root()));
+
+    let mut saw_red_glow = false;
+    for y in 95..120 {
+        let px = canvas.pixel(120, y);
+        if px[0] > px[1] + 5 {
+            saw_red_glow = true;
+            break;
+        }
+    }
+    assert!(
+        saw_red_glow,
+        "shadow from skipped row below clip was culled"
+    );
+}

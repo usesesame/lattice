@@ -1,4 +1,5 @@
 use crate::secret::Secret;
+use std::collections::VecDeque;
 
 pub type NodeId = usize;
 
@@ -162,19 +163,68 @@ impl std::fmt::Display for TreeError {
 }
 
 static CONTENT_VERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static DOC_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) const MAX_CHANGE_LOG: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChangeKind {
+    State(NodeId),
+    InlineStyle(NodeId),
+    Props(NodeId),
+    Text(NodeId),
+    Children(NodeId),
+    Inserted(NodeId),
+    Removed(NodeId),
+    ElementMut(NodeId),
+    NoStyle,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Change {
+    revision: u64,
+    kind: ChangeKind,
+}
 
 fn next_content_version() -> u64 {
     CONTENT_VERSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-#[derive(Clone, Debug)]
+fn next_doc_id() -> u64 {
+    DOC_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Debug)]
 pub struct Document {
+    doc_id: u64,
     nodes: Vec<Node>,
     free: Vec<NodeId>,
     next_generation: u64,
     content_version: u64,
     revision: u64,
-    state_changes: u64,
+    change_log: VecDeque<Change>,
+    log_base_rev: u64,
+    text_fields: std::collections::HashSet<NodeId>,
+    focus_nodes: std::collections::HashSet<NodeId>,
+    reveal_nodes: std::collections::HashSet<NodeId>,
+}
+
+impl Clone for Document {
+    fn clone(&self) -> Self {
+        Document {
+            doc_id: next_doc_id(),
+            nodes: self.nodes.clone(),
+            free: self.free.clone(),
+            next_generation: self.next_generation,
+            content_version: self.content_version,
+            revision: self.revision,
+            change_log: self.change_log.clone(),
+            log_base_rev: self.log_base_rev,
+            text_fields: self.text_fields.clone(),
+            focus_nodes: self.focus_nodes.clone(),
+            reveal_nodes: self.reveal_nodes.clone(),
+        }
+    }
 }
 
 impl Default for Document {
@@ -186,6 +236,7 @@ impl Default for Document {
 impl Document {
     pub fn new() -> Self {
         Document {
+            doc_id: next_doc_id(),
             nodes: vec![Node {
                 kind: NodeKind::Element(Element::new("root")),
                 parent: None,
@@ -198,8 +249,79 @@ impl Document {
             next_generation: 1,
             content_version: next_content_version(),
             revision: 0,
-            state_changes: 0,
+            change_log: VecDeque::new(),
+            log_base_rev: 0,
+            text_fields: std::collections::HashSet::new(),
+            focus_nodes: std::collections::HashSet::new(),
+            reveal_nodes: std::collections::HashSet::new(),
         }
+    }
+
+    pub(crate) fn text_fields(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.text_fields
+            .iter()
+            .copied()
+            .filter(|&id| self.element(id).is_some_and(crate::field::is_text_field))
+    }
+
+    pub(crate) fn focus_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.focus_nodes
+            .iter()
+            .copied()
+            .filter(|&id| self.is_live(id) && self.nodes[id].state.contains(State::FOCUS))
+    }
+
+    pub(crate) fn reveal_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.reveal_nodes
+            .iter()
+            .copied()
+            .filter(|&id| self.is_live(id) && self.nodes[id].state.contains(State::REVEAL))
+    }
+
+    fn sync_text_field(&mut self, id: NodeId) {
+        if self.element(id).is_some_and(crate::field::is_text_field) {
+            self.text_fields.insert(id);
+        } else {
+            self.text_fields.remove(&id);
+        }
+    }
+
+    fn invalidate_change_log(&mut self) {
+        self.revision += 1;
+        self.log_base_rev = self.revision;
+        self.change_log.clear();
+    }
+
+    pub(crate) fn doc_id(&self) -> u64 {
+        self.doc_id
+    }
+
+    pub(crate) fn log_base_rev(&self) -> u64 {
+        self.log_base_rev
+    }
+
+    pub(crate) fn changes_since(&self, rev: u64) -> impl Iterator<Item = ChangeKind> + '_ {
+        self.change_log
+            .iter()
+            .filter(move |c| c.revision > rev)
+            .map(|c| c.kind)
+    }
+
+    pub(crate) fn live_generation(&self, id: NodeId) -> Option<u64> {
+        self.nodes.get(id).filter(|n| n.live).map(|n| n.generation)
+    }
+
+    fn record_change(&mut self, kind: ChangeKind) {
+        self.revision += 1;
+        if self.change_log.len() >= MAX_CHANGE_LOG
+            && let Some(dropped) = self.change_log.pop_front()
+        {
+            self.log_base_rev = dropped.revision;
+        }
+        self.change_log.push_back(Change {
+            revision: self.revision,
+            kind,
+        });
     }
 
     pub fn root(&self) -> NodeId {
@@ -279,8 +401,10 @@ impl Document {
             }
         };
         self.nodes[parent].children.insert(at, id);
+        self.sync_text_field(id);
         self.content_version = next_content_version();
-        self.revision += 1;
+        self.record_change(ChangeKind::Inserted(id));
+        self.record_change(ChangeKind::Children(parent));
         Ok(id)
     }
 
@@ -326,10 +450,11 @@ impl Document {
         if !self.is_live(id) {
             return Err(TreeError::Removed);
         }
+        let parent = self.nodes[id].parent.unwrap_or(self.root());
         self.detach(id);
         self.free_subtree(id);
         self.content_version = next_content_version();
-        self.revision += 1;
+        self.record_change(ChangeKind::Children(parent));
         Ok(())
     }
 
@@ -345,7 +470,7 @@ impl Document {
         let mut parents: Vec<NodeId> = gone.iter().filter_map(|n| self.nodes[*n].parent).collect();
         parents.sort_unstable();
         parents.dedup();
-        for p in parents {
+        for &p in &parents {
             self.nodes[p].children.retain(|c| !gone.contains(c));
         }
         let mut sorted: Vec<NodeId> = gone.into_iter().collect();
@@ -357,18 +482,31 @@ impl Document {
             }
         }
         self.content_version = next_content_version();
-        self.revision += 1;
+        for p in parents {
+            self.record_change(ChangeKind::Children(p));
+        }
     }
 
     fn free_subtree(&mut self, id: NodeId) {
-        for n in self.descendants(id).into_iter().rev() {
+        let nodes = self.descendants(id);
+        let overflow = nodes.len() > MAX_CHANGE_LOG;
+        for &n in nodes.iter().rev() {
             let node = &mut self.nodes[n];
             node.live = false;
             node.parent = None;
             node.children = Vec::new();
             node.state = State::default();
             node.kind = NodeKind::Text(String::new());
+            self.text_fields.remove(&n);
+            self.focus_nodes.remove(&n);
+            self.reveal_nodes.remove(&n);
             self.free.push(n);
+            if !overflow {
+                self.record_change(ChangeKind::Removed(n));
+            }
+        }
+        if overflow {
+            self.invalidate_change_log();
         }
     }
 
@@ -391,12 +529,18 @@ impl Document {
         if parent == id || self.ancestors(parent).any(|a| a == id) {
             return Err(TreeError::Cycle);
         }
+        let old_parent = self.nodes[id].parent;
         self.detach(id);
         let at = self.slot_for(parent, before)?;
         self.nodes[parent].children.insert(at, id);
         self.nodes[id].parent = Some(parent);
         self.content_version = next_content_version();
-        self.revision += 1;
+        self.record_change(ChangeKind::Children(parent));
+        if let Some(old) = old_parent
+            && old != parent
+        {
+            self.record_change(ChangeKind::Children(old));
+        }
         Ok(())
     }
 
@@ -417,7 +561,7 @@ impl Document {
         }
         self.nodes[parent].children = order.to_vec();
         self.content_version = next_content_version();
-        self.revision += 1;
+        self.record_change(ChangeKind::Children(parent));
         Ok(())
     }
 
@@ -442,7 +586,8 @@ impl Document {
             }
             (None, None) => return,
         }
-        self.revision += 1;
+        self.sync_text_field(id);
+        self.record_change(ChangeKind::Props(id));
     }
 
     pub fn set_attrs(&mut self, id: NodeId, attrs: &[(String, String)]) {
@@ -451,7 +596,8 @@ impl Document {
         };
         if el.attrs != attrs {
             el.attrs = attrs.to_vec();
-            self.revision += 1;
+            self.sync_text_field(id);
+            self.record_change(ChangeKind::Props(id));
         }
     }
 
@@ -461,7 +607,7 @@ impl Document {
         };
         if el.secret != value {
             el.secret = value;
-            self.revision += 1;
+            self.record_change(ChangeKind::NoStyle);
         }
     }
 
@@ -483,7 +629,7 @@ impl Document {
         }
         el.graphic = graphic;
         self.content_version = next_content_version();
-        self.revision += 1;
+        self.record_change(ChangeKind::NoStyle);
     }
 
     pub fn set_classes(&mut self, id: NodeId, classes: &[String]) {
@@ -494,7 +640,7 @@ impl Document {
             return;
         }
         el.classes = classes.to_vec();
-        self.revision += 1;
+        self.record_change(ChangeKind::Props(id));
     }
 
     pub fn set_id(&mut self, id: NodeId, value: Option<&str>) {
@@ -505,7 +651,7 @@ impl Document {
             return;
         }
         el.id = value.map(str::to_string);
-        self.revision += 1;
+        self.record_change(ChangeKind::Props(id));
     }
 
     pub fn set_inline_style(&mut self, id: NodeId, css: Option<&str>) {
@@ -516,15 +662,11 @@ impl Document {
             return;
         }
         el.inline_style = css.map(str::to_string);
-        self.revision += 1;
+        self.record_change(ChangeKind::InlineStyle(id));
     }
 
     pub fn revision(&self) -> u64 {
         self.revision
-    }
-
-    pub(crate) fn revision_without_states(&self) -> u64 {
-        self.revision - self.state_changes
     }
 
     fn live_element_mut(&mut self, id: NodeId) -> Option<&mut Element> {
@@ -550,7 +692,8 @@ impl Document {
 
     pub fn element_mut(&mut self, id: NodeId) -> Option<&mut Element> {
         if self.is_live(id) {
-            self.revision += 1;
+            self.text_fields.insert(id);
+            self.record_change(ChangeKind::ElementMut(id));
         }
         self.live_element_mut(id)
     }
@@ -570,8 +713,9 @@ impl Document {
             && t != text
         {
             self.content_version = next_content_version();
-            self.revision += 1;
             *t = text.to_string();
+            let parent = self.nodes[id].parent.unwrap_or(self.root());
+            self.record_change(ChangeKind::Text(parent));
         }
     }
 
@@ -590,8 +734,21 @@ impl Document {
     pub fn set_state(&mut self, id: NodeId, state: State, on: bool) {
         if self.is_live(id) && self.nodes[id].state.contains(state) != on {
             self.nodes[id].state.set(state, on);
-            self.revision += 1;
-            self.state_changes += 1;
+            if state.contains(State::FOCUS) {
+                if self.nodes[id].state.contains(State::FOCUS) {
+                    self.focus_nodes.insert(id);
+                } else {
+                    self.focus_nodes.remove(&id);
+                }
+            }
+            if state.contains(State::REVEAL) {
+                if self.nodes[id].state.contains(State::REVEAL) {
+                    self.reveal_nodes.insert(id);
+                } else {
+                    self.reveal_nodes.remove(&id);
+                }
+            }
+            self.record_change(ChangeKind::State(id));
         }
     }
 
@@ -608,6 +765,82 @@ impl Document {
             Some(p) => self.element_children(p).collect(),
             None => vec![id],
         }
+    }
+
+    pub(crate) fn is_first_element_child(&self, id: NodeId) -> bool {
+        match self.parent(id) {
+            Some(p) => self.element_children(p).next() == Some(id),
+            None => true,
+        }
+    }
+
+    pub(crate) fn is_last_element_child(&self, id: NodeId) -> bool {
+        match self.parent(id) {
+            Some(p) => {
+                self.children(p)
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|c| self.element(*c).is_some())
+                    == Some(id)
+            }
+            None => true,
+        }
+    }
+
+    pub(crate) fn is_only_element_child(&self, id: NodeId) -> bool {
+        match self.parent(id) {
+            Some(p) => {
+                let mut it = self.element_children(p);
+                it.next() == Some(id) && it.next().is_none()
+            }
+            None => true,
+        }
+    }
+
+    pub(crate) fn is_first_of_type(&self, id: NodeId) -> bool {
+        let Some(tag) = self.element(id).map(|e| e.tag.as_str()) else {
+            return false;
+        };
+        match self.parent(id) {
+            Some(p) => {
+                self.element_children(p)
+                    .find(|c| self.element(*c).is_some_and(|e| e.tag == tag))
+                    == Some(id)
+            }
+            None => true,
+        }
+    }
+
+    pub(crate) fn is_last_of_type(&self, id: NodeId) -> bool {
+        let Some(tag) = self.element(id).map(|e| e.tag.as_str()) else {
+            return false;
+        };
+        match self.parent(id) {
+            Some(p) => {
+                self.children(p)
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|c| self.element(*c).is_some_and(|e| e.tag == tag))
+                    == Some(id)
+            }
+            None => true,
+        }
+    }
+
+    pub(crate) fn prev_element_sibling(&self, id: NodeId) -> Option<NodeId> {
+        let parent = self.parent(id)?;
+        let mut prev = None;
+        for &child in self.children(parent) {
+            if child == id {
+                return prev;
+            }
+            if self.element(child).is_some() {
+                prev = Some(child);
+            }
+        }
+        None
     }
 
     pub fn ancestors(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
@@ -837,5 +1070,43 @@ mod tests {
         let v = doc.content_version();
         doc.remove(t).expect("remove");
         assert_ne!(doc.content_version(), v);
+    }
+
+    #[test]
+    fn text_fields_and_reveal_nodes_track_all_mutations() {
+        let mut doc = Document::new();
+        let text_in = doc.append(doc.root(), Element::new("input"));
+        let check_in = doc.append(doc.root(), Element::new("input").attr("type", "checkbox"));
+        let search_in = doc.append(doc.root(), Element::new("input").attr("type", "search"));
+        let plain = doc.append(doc.root(), Element::new("span"));
+
+        let fields =
+            |d: &Document| -> std::collections::BTreeSet<NodeId> { d.text_fields().collect() };
+        assert_eq!(
+            fields(&doc),
+            std::collections::BTreeSet::from([text_in, search_in])
+        );
+
+        doc.set_attr(check_in, "type", Some("password"));
+        assert!(fields(&doc).contains(&check_in));
+
+        doc.set_attrs(text_in, &[("type".into(), "checkbox".into())]);
+        assert!(!fields(&doc).contains(&text_in));
+
+        doc.element_mut(plain).expect("el").tag = "input".into();
+        assert!(fields(&doc).contains(&plain));
+
+        doc.set_state(plain, State::REVEAL, true);
+        doc.set_state(search_in, State::FOCUS, true);
+        assert_eq!(doc.reveal_nodes().collect::<Vec<_>>(), vec![plain]);
+        assert_eq!(doc.focus_nodes().collect::<Vec<_>>(), vec![search_in]);
+
+        doc.remove(plain).expect("remove");
+        doc.remove(search_in).expect("remove");
+        assert!(!fields(&doc).contains(&plain));
+        assert!(!fields(&doc).contains(&search_in));
+        assert!(doc.reveal_nodes().next().is_none());
+        assert!(doc.focus_nodes().next().is_none());
+        assert_eq!(fields(&doc), std::collections::BTreeSet::from([check_in]));
     }
 }

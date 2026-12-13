@@ -304,8 +304,18 @@ pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offs
     if layout.shift.len() != n {
         layout.shift = vec![(0.0, 0.0); n];
     }
-    let mut inner: Vec<Option<Extent>> = vec![None; n];
+    let mut inner: HashMap<NodeId, Extent> = HashMap::new();
+    let mut cached_parent: Option<(NodeId, Extent)> = None;
     for &node in layout.order.iter().rev() {
+        if let Some((cp, ce)) = cached_parent
+            && cp == node
+        {
+            inner
+                .entry(cp)
+                .and_modify(|v| *v = v.include(ce))
+                .or_insert(ce);
+            cached_parent = None;
+        }
         let Some(parent) = layout.containing[node] else {
             continue;
         };
@@ -320,7 +330,7 @@ pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offs
             ..b.border_box
         };
         let mut extent = Extent::new(r);
-        if let Some(child) = inner[node] {
+        if let Some(&child) = inner.get(&node) {
             let (cx, cy) = styles.style(node).map_or((false, false), clips);
             extent = extent.include(child);
             if cx {
@@ -340,7 +350,23 @@ pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offs
                 extent = extent.mapped(m);
             }
         }
-        inner[parent] = Some(inner[parent].map_or(extent, |v| v.include(extent)));
+        if let Some((cp, ref mut ce)) = cached_parent {
+            if cp == parent {
+                *ce = ce.include(extent);
+                continue;
+            }
+            inner
+                .entry(cp)
+                .and_modify(|v| *v = v.include(*ce))
+                .or_insert(*ce);
+        }
+        cached_parent = Some((parent, extent));
+    }
+    if let Some((cp, ce)) = cached_parent {
+        inner
+            .entry(cp)
+            .and_modify(|v| *v = v.include(ce))
+            .or_insert(ce);
     }
     let mut scrollers = Vec::new();
     let mut applied: HashMap<NodeId, (f32, f32)> = HashMap::new();
@@ -359,9 +385,11 @@ pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offs
         let (sx, sy) = layout.shift[node];
         let port = b.padding_box();
         let base = (port.x - sx, port.y - sy);
-        let content = inner[node].map_or((f32::NEG_INFINITY, f32::NEG_INFINITY), |r| {
-            (r.right, r.bottom)
-        });
+        let content = inner
+            .get(&node)
+            .map_or((f32::NEG_INFINITY, f32::NEG_INFINITY), |r| {
+                (r.right, r.bottom)
+            });
         let max = (
             if axes.0 {
                 (content.0 + b.padding[1] - base.0 - port.width).max(0.0)
@@ -402,28 +430,28 @@ pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offs
     offsets
         .0
         .retain(|node, _| scrollers.iter().any(|s| s.node == *node));
-    let mut next = vec![(0.0f32, 0.0f32); n];
     for &node in &layout.order {
         let from = layout.containing[node]
             .filter(|_| !layout.pinned(styles, node))
             .map_or((0.0, 0.0), |p| {
-                let (px, py) = next[p];
+                let (px, py) = layout.shift[p];
                 let (ox, oy) = applied.get(&p).copied().unwrap_or((0.0, 0.0));
                 (px - ox, py - oy)
             });
-        next[node] = from;
         let old = layout.shift[node];
-        if let Some(b) = layout.boxes[node].as_mut() {
-            b.border_box.x += from.0 - old.0;
-            b.border_box.y += from.1 - old.1;
+        if from != old {
+            layout.shift[node] = from;
+            if let Some(b) = layout.boxes[node].as_mut() {
+                b.border_box.x += from.0 - old.0;
+                b.border_box.y += from.1 - old.1;
+            }
         }
     }
     for s in &mut scrollers {
-        let (dx, dy) = next[s.node];
+        let (dx, dy) = layout.shift[s.node];
         s.port.x += dx;
         s.port.y += dy;
     }
-    layout.shift = next;
     layout.scrollers = scrollers;
     layout.update_matrices(styles);
 }

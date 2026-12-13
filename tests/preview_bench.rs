@@ -1,0 +1,407 @@
+#[path = "../examples/shared/icons.rs"]
+mod icons;
+#[path = "../examples/shared/preview_bench_core.rs"]
+mod preview_bench_core;
+#[path = "../examples/shared/sesame.rs"]
+mod sesame;
+
+use preview_bench_core::{
+    BenchConfig, BenchSession, format_report, load_verified_assets, run_suite, summarize_ms,
+};
+use sesame::Preview;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("lattice-{prefix}-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        TempDir(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const TEST_TOKENS_CSS: &str = r#"
+@font-face {
+  font-family: "Test Mono";
+  font-style: normal;
+  font-weight: 400;
+  src: url("./fonts/test-mono.woff2") format("woff2");
+}
+:root {
+  font-family: "Test Mono", monospace;
+  font-size: 14px;
+  color: #1c1c1c;
+  background-color: #ffffff;
+}
+"#;
+
+const TEST_APP_CSS: &str = r#"
+html, body { margin: 0; height: 100%; }
+svg { width: 16px; height: 16px; flex: none; }
+#app { display: grid; grid-template-rows: 36px minmax(0, 1fr); height: 100%; }
+.app-chrome { display: flex; align-items: center; height: 36px; overflow: hidden; }
+.app-shell { display: grid; grid-template-columns: 180px minmax(0, 1fr); min-height: 0; height: 100%; }
+.sidebar { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.workspace { display: flex; flex-direction: column; min-height: 0; height: 100%; }
+.vault-view-header { display: flex; align-items: center; height: 40px; }
+.vault-layout { display: grid; grid-template-columns: 340px auto minmax(0, 1fr); flex: 1; min-height: 0; }
+.entry-list-panel { display: flex; flex-direction: column; min-height: 0; height: 700px; }
+.panel-heading { display: flex; align-items: center; height: 40px; }
+.search-box { display: flex; align-items: center; height: 36px; }
+.search-box input { width: 220px; height: 28px; }
+.vault-list-tools { display: flex; align-items: center; height: 32px; }
+.entry-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; min-height: 0; flex: 1; overflow-y: auto; align-content: start; }
+.entry-row { display: flex; align-items: center; height: 58px; content-visibility: auto; contain-intrinsic-size: auto 58px; }
+.entry-row.selected { background-color: #e4eefc; }
+.entry-row-main { display: flex; flex: 1; height: 48px; align-items: center; }
+.login-card-area { display: flex; flex-direction: column; min-height: 0; }
+"#;
+
+fn write_valid_fixture(dir: &Path) {
+    let fonts_dir = dir.join("design/fonts");
+    let src_dir = dir.join("src");
+    std::fs::create_dir_all(&fonts_dir).expect("create design/fonts");
+    std::fs::create_dir_all(&src_dir).expect("create src");
+    std::fs::write(dir.join("design/tokens.css"), TEST_TOKENS_CSS).expect("write tokens.css");
+    std::fs::write(dir.join("src/app.css"), TEST_APP_CSS).expect("write app.css");
+    let test_font = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fonts/spline-sans-mono-latin-wght-normal.woff2");
+    std::fs::copy(&test_font, fonts_dir.join("test-mono.woff2")).expect("copy test font");
+}
+
+#[test]
+fn rejects_missing_or_incomplete_assets() {
+    let missing = TempDir::new("missing-assets");
+    let absent = missing.path().join("does-not-exist");
+    assert!(load_verified_assets(&absent).is_err());
+
+    let no_tokens = TempDir::new("no-tokens");
+    std::fs::create_dir_all(no_tokens.path().join("src")).unwrap();
+    std::fs::write(no_tokens.path().join("src/app.css"), TEST_APP_CSS).unwrap();
+    assert!(load_verified_assets(no_tokens.path()).is_err());
+
+    let no_app = TempDir::new("no-app");
+    std::fs::create_dir_all(no_app.path().join("design")).unwrap();
+    std::fs::write(no_app.path().join("design/tokens.css"), TEST_TOKENS_CSS).unwrap();
+    assert!(load_verified_assets(no_app.path()).is_err());
+
+    let no_font_face = TempDir::new("no-font-face");
+    std::fs::create_dir_all(no_font_face.path().join("design")).unwrap();
+    std::fs::create_dir_all(no_font_face.path().join("src")).unwrap();
+    std::fs::write(
+        no_font_face.path().join("design/tokens.css"),
+        ":root { color: #111; }",
+    )
+    .unwrap();
+    std::fs::write(no_font_face.path().join("src/app.css"), TEST_APP_CSS).unwrap();
+    assert!(load_verified_assets(no_font_face.path()).is_err());
+
+    let missing_font_file = TempDir::new("missing-font-file");
+    write_valid_fixture(missing_font_file.path());
+    std::fs::remove_file(
+        missing_font_file
+            .path()
+            .join("design/fonts/test-mono.woff2"),
+    )
+    .unwrap();
+    assert!(load_verified_assets(missing_font_file.path()).is_err());
+
+    let valid = TempDir::new("valid-assets");
+    write_valid_fixture(valid.path());
+    let (_, meta) = load_verified_assets(valid.path()).expect("valid fixture loads");
+    assert_eq!(meta.font_face_count, 1);
+    assert_eq!(meta.font_files_verified, 1);
+    assert_eq!(meta.fingerprint_hex.len(), 16);
+}
+
+#[test]
+fn rejects_empty_samples_and_invalid_config() {
+    let dir = TempDir::new("cfg");
+    let mut cfg = BenchConfig::with_assets(dir.path().to_path_buf());
+    cfg.samples = 0;
+    assert!(cfg.validate().is_err());
+
+    let mut cfg = BenchConfig::with_assets(dir.path().to_path_buf());
+    cfg.sizes.clear();
+    assert!(cfg.validate().is_err());
+
+    let mut cfg = BenchConfig::with_assets(dir.path().to_path_buf());
+    cfg.sizes = vec![1];
+    assert!(cfg.validate().is_err());
+
+    let mut cfg = BenchConfig::with_assets(dir.path().to_path_buf());
+    cfg.scroll_step = 0.0;
+    assert!(cfg.validate().is_err());
+
+    let mut cfg = BenchConfig::with_assets(dir.path().to_path_buf());
+    cfg.scroll_step = f32::NAN;
+    assert!(cfg.validate().is_err());
+
+    assert!(summarize_ms(&[]).is_err());
+    assert!(summarize_ms(&[f64::NAN]).is_err());
+    assert!(summarize_ms(&[-0.1]).is_err());
+}
+
+#[test]
+fn summary_statistics_compute_exact_median_and_nearest_rank_p95() {
+    let single = summarize_ms(&[4.2]).expect("single sample");
+    assert_eq!(single.count, 1);
+    assert_eq!(single.median_ms, 4.2);
+    assert_eq!(single.p95_ms, 4.2);
+
+    let odd = summarize_ms(&[9.0, 1.0, 5.0, 3.0, 7.0]).expect("odd samples");
+    assert_eq!(odd.count, 5);
+    assert_eq!(odd.median_ms, 5.0);
+    assert_eq!(odd.p95_ms, 9.0);
+    assert_eq!(odd.min_ms, 1.0);
+    assert_eq!(odd.max_ms, 9.0);
+
+    let even_input: Vec<f64> = (1..=20).rev().map(f64::from).collect();
+    let even = summarize_ms(&even_input).expect("even samples");
+    assert_eq!(even.count, 20);
+    assert_eq!(even.median_ms, 10.5);
+    assert_eq!(even.p95_ms, 19.0);
+}
+
+#[test]
+fn rejects_noop_selection_search_and_scroll() {
+    let fixture = TempDir::new("noop-checks");
+    write_valid_fixture(fixture.path());
+
+    let (loaded, _) = load_verified_assets(fixture.path()).unwrap();
+    let mut session = BenchSession::new(loaded, 1360, 860, false, 40).unwrap();
+    let (row_a_idx, row_a_title, row_a_pt) = session.visible_row_target(0).unwrap();
+    let (row_b_idx, row_b_title, _) = session.visible_row_target(1).unwrap();
+
+    assert!(
+        session
+            .select_change_at(row_a_pt, row_a_idx, &row_a_title, true)
+            .is_err()
+    );
+    assert!(
+        session
+            .select_change_at((5.0, 5.0), row_b_idx, &row_b_title, true)
+            .is_err()
+    );
+
+    assert!(session.search_type_query("nor").is_err());
+    assert!(session.search_clear_active().is_err());
+
+    session.focus_search().unwrap();
+    assert!(session.search_type_query("zzzz").is_err());
+
+    let (loaded2, _) = load_verified_assets(fixture.path()).unwrap();
+    let mut session2 = BenchSession::new(loaded2, 1360, 860, false, 40).unwrap();
+    session2.focus_search().unwrap();
+    assert!(session2.search_type_query("e").is_err());
+
+    let (loaded3, _) = load_verified_assets(fixture.path()).unwrap();
+    let mut session3 = BenchSession::new(loaded3, 1360, 860, false, 40).unwrap();
+    assert!(session3.scroll_fixed_at((5.0, 5.0), 180.0).is_err());
+
+    let (loaded4, _) = load_verified_assets(fixture.path()).unwrap();
+    let mut small = BenchSession::new(loaded4, 1360, 860, false, 4).unwrap();
+    assert!(small.scroll_fixed_at((120.0, 200.0), 180.0).is_err());
+}
+
+#[test]
+fn warmup_exclusion_correctness_and_output_hygiene() {
+    let fixture = TempDir::new("suite-run");
+    write_valid_fixture(fixture.path());
+    let mut cfg = BenchConfig::with_assets(fixture.path().to_path_buf());
+    cfg.sizes = vec![40];
+    cfg.warmups = 2;
+    cfg.samples = 3;
+    cfg.scroll_step = 120.0;
+
+    let report = run_suite(&cfg).expect("suite succeeds");
+    assert_eq!(report.sizes.len(), 1);
+    let size = &report.sizes[0];
+    assert_eq!(size.entry_count, 40);
+    assert_eq!(size.search_match_count, 2);
+    assert_eq!(size.actions.len(), 4);
+    for action in &size.actions {
+        assert_eq!(action.total.count, 3, "warmups leaked into {}", action.name);
+        assert!(action.damage_areas_last > 0);
+        assert!(action.damage_pixels_last > 0);
+    }
+
+    let formatted = format_report(&report);
+    assert!(
+        formatted.contains("do not include Wayland upload, compositing or screen presentation")
+    );
+    assert!(!formatted.contains("demo-"));
+    assert!(!formatted.contains("correct-horse"));
+}
+
+#[test]
+fn fictional_list_has_unique_keys_at_100_2000_and_10000_entries() {
+    for count in [100usize, 2_000, 10_000] {
+        let preview = Preview::with_count(false, true, count);
+        assert_eq!(preview.entry_count(), count);
+        assert_eq!(preview.shown_count(), count);
+        assert!(preview.detail_open());
+        let mut seen = HashSet::with_capacity(count);
+        for i in 0..count {
+            let title = preview.entry_title(i).expect("entry exists");
+            assert!(
+                seen.insert(title.to_string()),
+                "duplicate title {title} at {count}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "bench-metrics")]
+#[test]
+fn row_construction_reuse_and_stage_metrics_match_expected_counts() {
+    let fixture = TempDir::new("metrics-counts");
+    write_valid_fixture(fixture.path());
+    let (loaded, _) = load_verified_assets(fixture.path()).unwrap();
+    let mut session = BenchSession::new(loaded, 1360, 860, false, 40).unwrap();
+
+    let (row_b_idx, row_b_title, row_b_pt) = session.visible_row_target(1).unwrap();
+    let sel = session
+        .select_change_at(row_b_pt, row_b_idx, &row_b_title, true)
+        .expect("select_change succeeds");
+    assert!(sel.dispatch.view_rebuilt);
+    assert_eq!(sel.dispatch.patch_counts.tracked_elements_built, 2);
+    assert_eq!(sel.dispatch.patch_counts.tracked_elements_reused, 40);
+    assert_eq!(sel.dispatch.patch_counts.tracked_elements_created, 0);
+    assert_eq!(sel.dispatch.patch_counts.tracked_elements_removed, 0);
+    assert_eq!(sel.dispatch.patch_counts.tracked_elements_mutated, 2);
+    assert_eq!(sel.draw.render.style_full_cascades, 0);
+    assert!(sel.draw.render.style_incremental >= 1);
+    assert!(sel.draw.render.nodes_restyled < 250);
+    assert!(sel.draw.damage_areas >= 2, "{}", sel.draw.damage_areas);
+    assert!(
+        sel.draw.damage_pixels < 220_000,
+        "{}",
+        sel.draw.damage_pixels
+    );
+
+    session.focus_search().unwrap();
+    let typed = session
+        .search_type_query("nor")
+        .expect("search_type succeeds");
+    assert!(typed.dispatch.view_rebuilt);
+    assert_eq!(typed.dispatch.patch_counts.tracked_elements_built, 0);
+    assert_eq!(typed.dispatch.patch_counts.tracked_elements_created, 0);
+    assert_eq!(typed.dispatch.patch_counts.tracked_elements_removed, 38);
+    assert!(typed.dispatch.patch_counts.tracked_elements_reused > 0);
+
+    let cleared = session
+        .search_clear_active()
+        .expect("search_clear succeeds");
+    assert!(cleared.dispatch.view_rebuilt);
+    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_built, 38);
+    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_reused, 2);
+    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_created, 38);
+    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_removed, 0);
+
+    let (_, center, _) = session.list_scroller_info().unwrap();
+    let scrolled = session
+        .scroll_fixed_at(center, 120.0)
+        .expect("scroll_fixed succeeds");
+    assert!(!scrolled.dispatch.view_rebuilt);
+    assert_eq!(scrolled.dispatch.patch_counts.tracked_elements_built, 0);
+    assert_eq!(scrolled.dispatch.patch_counts.tracked_elements_reused, 0);
+    assert_eq!(scrolled.dispatch.patch_counts.tracked_elements_created, 0);
+    assert_eq!(scrolled.dispatch.patch_counts.tracked_elements_removed, 0);
+    assert_eq!(scrolled.draw.render.layout_passes, 0);
+    assert!(scrolled.draw.damage_areas > 0);
+}
+
+#[cfg(feature = "bench-metrics")]
+#[test]
+fn sesame_noop_draw_skips_render_and_damage() {
+    let fixture = TempDir::new("noop-draw");
+    write_valid_fixture(fixture.path());
+    let (loaded, _) = load_verified_assets(fixture.path()).unwrap();
+    let preview = Preview::with_count(false, true, 40);
+    let stylist = sesame::stylist(loaded.sheet, 1360.0, 860.0, false);
+    let mut rt = latticeui::ui::Runtime::new(preview, stylist, loaded.text);
+    sesame::start(&mut rt);
+    let mut canvas =
+        latticeui::raster::Canvas::new(1360, 860, 1.0, latticeui::style::value::Rgba::WHITE);
+    let first = rt.view_mut().draw(&mut canvas);
+    assert!(!first.is_empty());
+
+    let second = rt.view_mut().draw(&mut canvas);
+    assert!(second.is_empty());
+    let m = rt.view().last_draw_metrics();
+    assert_eq!(m.damage_areas, 0);
+    assert_eq!(m.damage_pixels, 0);
+    assert_eq!(m.render.passes, 0);
+}
+
+#[cfg(feature = "bench-metrics")]
+#[test]
+fn sesame_toggle_favourite_rebuilds_only_one_row() {
+    let fixture = TempDir::new("fav-memo");
+    write_valid_fixture(fixture.path());
+    let (loaded, _) = load_verified_assets(fixture.path()).unwrap();
+    let preview = Preview::with_count(false, true, 40);
+    let stylist = sesame::stylist(loaded.sheet, 1360.0, 860.0, false);
+    let mut rt = latticeui::ui::Runtime::new(preview, stylist, loaded.text);
+    rt.track_element_class("entry-row");
+    sesame::start(&mut rt);
+    let mut canvas =
+        latticeui::raster::Canvas::new(1360, 860, 1.0, latticeui::style::value::Rgba::WHITE);
+    rt.view_mut().draw(&mut canvas);
+
+    let fav_node = rt
+        .view()
+        .doc
+        .descendants(rt.view().doc.root())
+        .into_iter()
+        .find(|&n| {
+            rt.view()
+                .doc
+                .element(n)
+                .is_some_and(|e| e.has_class("entry-favourite"))
+        })
+        .expect("favourite button exists");
+    let box_rect = rt
+        .view()
+        .frame()
+        .expect("frame")
+        .layout
+        .get(fav_node)
+        .expect("favourite layout box")
+        .border_box;
+    let pt = (
+        box_rect.x + box_rect.width * 0.5,
+        box_rect.y + box_rect.height * 0.5,
+    );
+    rt.dispatch(&latticeui::platform::Event::PointerMoved { x: pt.0, y: pt.1 });
+    rt.dispatch(&latticeui::platform::Event::PointerButton {
+        button: latticeui::platform::Button::Left,
+        pressed: true,
+    });
+    rt.dispatch(&latticeui::platform::Event::PointerButton {
+        button: latticeui::platform::Button::Left,
+        pressed: false,
+    });
+    let counts = &rt.last_dispatch_metrics().patch_counts;
+    assert_eq!(counts.tracked_elements_built, 1);
+    assert_eq!(counts.tracked_elements_reused, 40);
+    assert_eq!(counts.tracked_elements_mutated, 1);
+}

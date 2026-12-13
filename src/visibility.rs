@@ -1,4 +1,4 @@
-use crate::dom::{Document, NodeId, NodeRef, State};
+use crate::dom::{Document, NodeId, NodeRef};
 use crate::layout::{LayoutResult, Rect};
 use crate::style::cascade::StyleResult;
 use crate::style::computed::{ComputedStyle, ContentVisibility};
@@ -48,6 +48,93 @@ fn clipped(a: Rect, clip: Rect, axes: (bool, bool)) -> Rect {
     r
 }
 
+#[derive(Clone, Copy)]
+enum ClipChain {
+    Box(Option<Rect>),
+    Slow,
+}
+
+fn intersect_rects(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.x.max(b.x);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y0 = a.y.max(b.y);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    (x0 <= x1 && y0 <= y1).then_some(Rect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    })
+}
+
+fn resolve_clip_chain(
+    start: NodeId,
+    styles: &StyleResult,
+    layout: &LayoutResult,
+    screen: Rect,
+    cache: &mut HashMap<NodeId, ClipChain>,
+) -> ClipChain {
+    if let Some(&hit) = cache.get(&start) {
+        return hit;
+    }
+    let mut chain = Vec::new();
+    let mut at = Some(start);
+    let mut current = ClipChain::Box(Some(screen));
+    while let Some(a) = at {
+        if let Some(&hit) = cache.get(&a) {
+            current = hit;
+            break;
+        }
+        chain.push(a);
+        at = layout.containing_block(a);
+    }
+    for &a in chain.iter().rev() {
+        current = match current {
+            ClipChain::Slow => ClipChain::Slow,
+            ClipChain::Box(eff) => {
+                if let (Some(ab), Some(astyle)) = (layout.get(a), styles.style(a)) {
+                    let axes = crate::scroll::clips(astyle);
+                    if axes.0 && axes.1 {
+                        ClipChain::Box(eff.and_then(|r| intersect_rects(r, ab.padding_box())))
+                    } else if axes.0 || axes.1 {
+                        ClipChain::Slow
+                    } else {
+                        ClipChain::Box(eff)
+                    }
+                } else {
+                    ClipChain::Box(eff)
+                }
+            }
+        };
+        cache.insert(a, current);
+    }
+    current
+}
+
+fn reaches_slow(
+    node: NodeId,
+    mut rect: Rect,
+    styles: &StyleResult,
+    layout: &LayoutResult,
+    screen: Rect,
+) -> bool {
+    let mut at = layout.containing_block(node);
+    while let Some(a) = at {
+        if let (Some(ab), Some(astyle)) = (layout.get(a), styles.style(a)) {
+            let axes = crate::scroll::clips(astyle);
+            if axes.0 || axes.1 {
+                let clip = ab.padding_box();
+                if !reaches(rect, clip) {
+                    return false;
+                }
+                rect = clipped(rect, clip, axes);
+            }
+        }
+        at = layout.containing_block(a);
+    }
+    reaches(rect, screen)
+}
+
 impl Visibility {
     pub fn settle(&mut self, unsettled: bool) -> bool {
         self.pending_frames = if unsettled {
@@ -64,7 +151,7 @@ impl Visibility {
 
     pub fn skips(&self, doc: &Document, styles: &StyleResult) -> HashMap<NodeId, Size<f32>> {
         let mut out = HashMap::new();
-        for node in 0..doc.len() {
+        for &node in styles.cv_nodes() {
             let Some(style) = styles.style(node) else {
                 continue;
             };
@@ -104,11 +191,8 @@ impl Visibility {
             height: viewport.1,
         };
         let mut focused: HashSet<NodeId> = HashSet::new();
-        for node in 0..doc.len() {
-            if doc.element(node).is_some()
-                && (doc.state(node).contains(State::FOCUS)
-                    || doc.state(node).contains(State::REVEAL))
-            {
+        for node in doc.focus_nodes().chain(doc.reveal_nodes()) {
+            if doc.element(node).is_some() {
                 let mut at = Some(node);
                 while let Some(n) = at {
                     if !focused.insert(n) {
@@ -118,8 +202,9 @@ impl Visibility {
                 }
             }
         }
+        let mut clip_cache: HashMap<NodeId, ClipChain> = HashMap::new();
         let mut relevant = HashSet::new();
-        for node in 0..doc.len() {
+        for &node in styles.cv_nodes() {
             let Some(style) = styles.style(node) else {
                 continue;
             };
@@ -133,24 +218,22 @@ impl Visibility {
                 let c = b.content_box();
                 self.remembered.insert(handle, (c.width, c.height));
             }
-            let mut rect = b.border_box;
-            let mut shown = true;
-            let mut at = layout.containing_block(node);
-            while let Some(a) = at {
-                if let (Some(ab), Some(astyle)) = (layout.get(a), styles.style(a)) {
-                    let axes = crate::scroll::clips(astyle);
-                    if axes.0 || axes.1 {
-                        let clip = ab.padding_box();
-                        if !reaches(rect, clip) {
-                            shown = false;
-                            break;
-                        }
-                        rect = clipped(rect, clip, axes);
-                    }
-                }
-                at = layout.containing_block(a);
+            if focused.contains(&node) {
+                relevant.insert(handle);
+                continue;
             }
-            if (shown && reaches(rect, screen)) || focused.contains(&node) {
+            let shown = if b.border_box.width < 0.0 || b.border_box.height < 0.0 {
+                reaches_slow(node, b.border_box, styles, layout, screen)
+            } else if let Some(cb) = layout.containing_block(node) {
+                match resolve_clip_chain(cb, styles, layout, screen, &mut clip_cache) {
+                    ClipChain::Box(Some(eff)) => reaches(b.border_box, eff),
+                    ClipChain::Box(None) => false,
+                    ClipChain::Slow => reaches_slow(node, b.border_box, styles, layout, screen),
+                }
+            } else {
+                reaches(b.border_box, screen)
+            };
+            if shown {
                 relevant.insert(handle);
             }
         }

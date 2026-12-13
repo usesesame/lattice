@@ -1,3 +1,4 @@
+use crate::Frame;
 use crate::css::sheet::MediaEnv;
 use crate::damage::{Damage, Summary, diff, summarize};
 use crate::dom::{Document, NodeId, NodeRef, State};
@@ -11,7 +12,6 @@ use crate::raster::{Canvas, PixelRect};
 use crate::scroll::{BarFade, Offsets, Scroller, bar_width};
 use crate::secret::Secret;
 use crate::style::cascade::{StyleResult, Stylist};
-use crate::{Frame, render_styled};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -62,7 +62,25 @@ impl std::fmt::Debug for Action {
     }
 }
 
-type StyleKey = (u64, u64, MediaEnv, u64);
+type StyleKey = (u64, MediaEnv, u64);
+
+#[derive(Clone, PartialEq)]
+struct FrameKey {
+    doc_id: u64,
+    doc_revision: u64,
+    env: MediaEnv,
+    stylist_gen: u64,
+    viewport: (u32, u32),
+    scale: u32,
+    measure_gen: u64,
+    focused: Option<NodeRef>,
+    window_focused: bool,
+    preedit: Option<(NodeRef, Preedit)>,
+    caret_alpha: u32,
+    fields: Vec<(NodeRef, usize, usize, u32)>,
+    scroll: Vec<(NodeRef, u32, u32)>,
+    bars: Vec<(NodeRef, u32)>,
+}
 
 pub struct View<M: TextMeasure> {
     pub doc: Document,
@@ -81,6 +99,9 @@ pub struct View<M: TextMeasure> {
     drag: Option<Drag>,
     active: Vec<NodeRef>,
     drawn: Option<(Summary, u64)>,
+    drawn_serial: Option<(u64, u64)>,
+    last_frame_key: Option<FrameKey>,
+    motion_idle: bool,
     fields: HashMap<NodeRef, Field>,
     selecting: Option<NodeRef>,
     modifiers: Modifiers,
@@ -103,6 +124,10 @@ pub struct View<M: TextMeasure> {
     blink_seen: Option<NodeRef>,
     drawing: bool,
     caret_alpha: f32,
+    #[cfg(feature = "bench-metrics")]
+    render_metrics: crate::metrics::RenderMetrics,
+    #[cfg(feature = "bench-metrics")]
+    last_draw: crate::metrics::DrawMetrics,
 }
 
 impl<M: TextMeasure> View<M> {
@@ -125,6 +150,9 @@ impl<M: TextMeasure> View<M> {
             drag: None,
             active: Vec::new(),
             drawn: None,
+            drawn_serial: None,
+            last_frame_key: None,
+            motion_idle: false,
             fields: HashMap::new(),
             selecting: None,
             modifiers: Modifiers::default(),
@@ -147,7 +175,21 @@ impl<M: TextMeasure> View<M> {
             blink_seen: None,
             drawing: false,
             caret_alpha: 1.0,
+            #[cfg(feature = "bench-metrics")]
+            render_metrics: crate::metrics::RenderMetrics::default(),
+            #[cfg(feature = "bench-metrics")]
+            last_draw: crate::metrics::DrawMetrics::default(),
         }
+    }
+
+    #[cfg(feature = "bench-metrics")]
+    pub fn take_render_metrics(&mut self) -> crate::metrics::RenderMetrics {
+        std::mem::take(&mut self.render_metrics)
+    }
+
+    #[cfg(feature = "bench-metrics")]
+    pub fn last_draw_metrics(&self) -> &crate::metrics::DrawMetrics {
+        &self.last_draw
     }
 
     pub fn origin(&self) -> Instant {
@@ -193,18 +235,50 @@ impl<M: TextMeasure> View<M> {
     }
 
     fn base_styles(&mut self) -> StyleResult {
+        #[cfg(feature = "bench-metrics")]
+        let started = Instant::now();
         let key = (
-            self.doc.content_version(),
-            self.doc.revision_without_states(),
+            self.doc.doc_id(),
             self.stylist.env,
             self.stylist.generation(),
         );
         let revision = self.doc.revision();
         let styles = match &self.base {
-            Some((k, r, styles)) if *k == key && *r == revision => return styles.clone(),
-            Some((k, _, styles)) if *k == key => self.stylist.restyle(&self.doc, styles),
-            _ => self.stylist.compute(&self.doc),
+            Some((k, r, styles)) if *k == key && *r == revision => {
+                #[cfg(feature = "bench-metrics")]
+                {
+                    self.render_metrics.style += started.elapsed();
+                    self.render_metrics.style_cache_hits += 1;
+                }
+                return styles.clone();
+            }
+            Some((k, _, styles)) if *k == key => {
+                let next = self.stylist.restyle(&self.doc, styles);
+                #[cfg(feature = "bench-metrics")]
+                {
+                    if next.was_full_cascade() {
+                        self.render_metrics.style_full_cascades += 1;
+                    } else {
+                        self.render_metrics.style_incremental += 1;
+                    }
+                    self.render_metrics.nodes_restyled += next.restyled();
+                }
+                next
+            }
+            _ => {
+                let next = self.stylist.compute(&self.doc);
+                #[cfg(feature = "bench-metrics")]
+                {
+                    self.render_metrics.style_full_cascades += 1;
+                    self.render_metrics.nodes_restyled += next.restyled();
+                }
+                next
+            }
         };
+        #[cfg(feature = "bench-metrics")]
+        {
+            self.render_metrics.style += started.elapsed();
+        }
         self.base = Some((key, revision, styles.clone()));
         styles
     }
@@ -349,8 +423,7 @@ impl<M: TextMeasure> View<M> {
             let ink = frame
                 .layout
                 .graphics
-                .get(d)
-                .and_then(|g| g.as_ref())
+                .get(&d)
                 .filter(|_| visible)
                 .and_then(|g| crate::svg::resolve(g, s, b.content_box()))
                 .and_then(|drawing| crate::svg::local_ink(&drawing));
@@ -424,14 +497,78 @@ impl<M: TextMeasure> View<M> {
         self.frame.as_ref()
     }
 
+    pub fn frame_serial(&self) -> u64 {
+        self.frame_serial
+    }
+
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
         self.frame.as_ref()?.display_list.hit_test(x, y)
+    }
+
+    fn frame_key(&self, caret_alpha: f32) -> FrameKey {
+        let mut fields: Vec<(NodeRef, usize, usize, u32)> = self
+            .fields
+            .iter()
+            .map(|(&h, f)| (h, f.anchor, f.caret, f.scroll.to_bits()))
+            .collect();
+        fields.sort_unstable_by_key(|(h, _, _, _)| (h.id(), h.generation()));
+        let mut scroll: Vec<(NodeRef, u32, u32)> = self
+            .scroll
+            .iter()
+            .map(|(&h, &(x, y))| (h, x.to_bits(), y.to_bits()))
+            .collect();
+        scroll.sort_unstable_by_key(|(h, _, _)| (h.id(), h.generation()));
+        let mut bars: Vec<(NodeRef, u32)> = self
+            .bars
+            .iter()
+            .map(|(&h, f)| (h, f.alpha(self.now).to_bits()))
+            .collect();
+        bars.sort_unstable_by_key(|(h, _)| (h.id(), h.generation()));
+        FrameKey {
+            doc_id: self.doc.doc_id(),
+            doc_revision: self.doc.revision(),
+            env: self.stylist.env,
+            stylist_gen: self.stylist.generation(),
+            viewport: (self.viewport.0.to_bits(), self.viewport.1.to_bits()),
+            scale: self.scale.to_bits(),
+            measure_gen: self.measure.generation(),
+            focused: self.focused,
+            window_focused: self.window_focused,
+            preedit: self.preedit.clone(),
+            caret_alpha: caret_alpha.to_bits(),
+            fields,
+            scroll,
+            bars,
+        }
     }
 
     pub fn update(&mut self) -> Result<(), crate::layout::LayoutError> {
         self.prune();
         self.frame_revision = self.doc.revision();
-        self.render_frame()?;
+        let skipped = if self.frame.as_ref().is_some_and(|f| !f.relevance_pending)
+            && self.motion_idle
+            && !self.fields.values().any(|f| f.pending().is_some())
+            && self.last_frame_key.as_ref().is_some_and(|k| {
+                k.doc_id == self.doc.doc_id() && k.doc_revision == self.doc.revision()
+            }) {
+            let alpha = self.update_blink();
+            let key = self.frame_key(alpha);
+            if self.last_frame_key.as_ref() == Some(&key) {
+                if let Some(f) = &mut self.frame {
+                    f.layout_reused = true;
+                }
+                self.caret_alpha = alpha;
+                self.plan_wake(&[]);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !skipped {
+            self.render_frame()?;
+        }
         let lost_focus = self
             .focused()
             .is_some_and(|f| !self.focusable(f) || !self.rendered(f))
@@ -449,19 +586,34 @@ impl<M: TextMeasure> View<M> {
     }
 
     fn render_frame(&mut self) -> Result<(), crate::layout::LayoutError> {
+        #[cfg(feature = "bench-metrics")]
+        {
+            self.render_metrics.passes += 1;
+        }
         let base = self.base_styles();
+        #[cfg(feature = "bench-metrics")]
+        let motion_started = Instant::now();
         let out = self
             .motion
             .update(&self.doc, &base, &self.stylist, self.now, self.drawing);
-        let styles = crate::motion::apply(&self.doc, &base, &out.overrides);
+        let styles = if out.overrides.is_empty() {
+            base
+        } else {
+            crate::motion::apply(&self.doc, &base, &out.overrides)
+        };
+        #[cfg(feature = "bench-metrics")]
+        {
+            self.render_metrics.motion += motion_started.elapsed();
+        }
         self.fields.retain(|h, _| {
             self.doc
                 .resolve(*h)
                 .and_then(|n| self.doc.element(n))
                 .is_some_and(field::is_text_field)
         });
-        for node in 0..self.doc.len() {
-            if let Some(el) = self.doc.element(node).filter(|el| field::is_text_field(el))
+        let text_fields: Vec<NodeId> = self.doc.text_fields().collect();
+        for &node in &text_fields {
+            if let Some(el) = self.doc.element(node)
                 && let Some(h) = self.doc.handle(node)
             {
                 let value = field::value_of(el);
@@ -492,10 +644,7 @@ impl<M: TextMeasure> View<M> {
             .filter(|(h, _)| Some(*h) == composing)
             .cloned();
         let mut live = HashMap::new();
-        for node in 0..doc.len() {
-            if doc.element(node).is_none_or(|el| !field::is_text_field(el)) {
-                continue;
-            }
+        for &node in &text_fields {
             let Some(h) = doc.handle(node) else {
                 continue;
             };
@@ -517,7 +666,19 @@ impl<M: TextMeasure> View<M> {
                 },
             );
         }
-        let next = render_styled(
+        #[cfg(feature = "bench-metrics")]
+        let next = crate::render_styled_measured(
+            self.frame.take(),
+            &self.doc,
+            styles,
+            self.viewport,
+            &mut self.measure,
+            &mut offsets,
+            &mut live,
+            &mut self.render_metrics,
+        )?;
+        #[cfg(not(feature = "bench-metrics"))]
+        let next = crate::render_styled(
             self.frame.take(),
             &self.doc,
             styles,
@@ -541,6 +702,11 @@ impl<M: TextMeasure> View<M> {
             .into_iter()
             .filter_map(|(n, o)| Some((doc.handle(n)?, o)))
             .collect();
+        self.motion_idle = out.overrides.is_empty()
+            && out.needs.is_empty()
+            && self.motion.transition_count() == 0
+            && self.motion.animation_count() == 0;
+        self.last_frame_key = Some(self.frame_key(alpha));
         Ok(())
     }
 
@@ -896,15 +1062,44 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {
+        #[cfg(feature = "bench-metrics")]
+        let draw_started = Instant::now();
+        #[cfg(feature = "bench-metrics")]
+        {
+            self.render_metrics = crate::metrics::RenderMetrics::default();
+        }
         self.drawing = true;
         let updated = self.update();
         self.drawing = false;
         if let Err(e) = updated {
             eprintln!("lattice: layout failed: {}", e.0);
         }
+        #[cfg(feature = "bench-metrics")]
+        let render_metrics = std::mem::take(&mut self.render_metrics);
         let Some(frame) = &self.frame else {
+            #[cfg(feature = "bench-metrics")]
+            {
+                self.last_draw = crate::metrics::DrawMetrics {
+                    total: draw_started.elapsed(),
+                    render: render_metrics,
+                    ..Default::default()
+                };
+            }
             return Vec::new();
         };
+        if self.drawn_serial == Some((self.frame_serial, canvas.stamp())) {
+            #[cfg(feature = "bench-metrics")]
+            {
+                self.last_draw = crate::metrics::DrawMetrics {
+                    total: draw_started.elapsed(),
+                    render: render_metrics,
+                    ..Default::default()
+                };
+            }
+            return Vec::new();
+        }
+        #[cfg(feature = "bench-metrics")]
+        let damage_started = Instant::now();
         let area = crate::damage::area_of(canvas);
         let summary = summarize(&frame.display_list, canvas);
         let damage = match &self.drawn {
@@ -918,10 +1113,29 @@ impl<M: TextMeasure> View<M> {
                 .filter_map(|r| canvas.to_pixels(r))
                 .collect(),
         };
+        #[cfg(feature = "bench-metrics")]
+        let damage_time = damage_started.elapsed();
+        #[cfg(feature = "bench-metrics")]
+        let raster_started = Instant::now();
         if !areas.is_empty() {
             canvas.redraw(&frame.display_list, &areas);
         }
+        #[cfg(feature = "bench-metrics")]
+        let raster_time = raster_started.elapsed();
         self.drawn = Some((summary, canvas.stamp()));
+        self.drawn_serial = Some((self.frame_serial, canvas.stamp()));
+        #[cfg(feature = "bench-metrics")]
+        {
+            let damage_pixels = areas.iter().map(|a| a.width * a.height).sum();
+            self.last_draw = crate::metrics::DrawMetrics {
+                total: draw_started.elapsed(),
+                render: render_metrics,
+                damage: damage_time,
+                raster: raster_time,
+                damage_areas: areas.len(),
+                damage_pixels,
+            };
+        }
         areas
     }
 
@@ -1235,6 +1449,7 @@ impl<M: TextMeasure> View<M> {
         self.prune();
         if self.frame.is_some()
             && self.frame_revision != self.doc.revision()
+            && needs_fresh_frame(event)
             && let Err(e) = self.update()
         {
             eprintln!("lattice: layout failed: {}", e.0);
@@ -1825,6 +2040,19 @@ pub fn html_integer(value: &str) -> Option<i32> {
     });
     let v = if negative { -magnitude } else { magnitude };
     Some(v.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+}
+
+fn needs_fresh_frame(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::PointerMoved { .. }
+            | Event::PointerButton {
+                button: Button::Left,
+                ..
+            }
+            | Event::Scroll { .. }
+            | Event::Access(_)
+    ) || matches!(event, Event::Key(key) if key.pressed)
 }
 
 fn overlaps(a: Rect, b: Rect) -> bool {

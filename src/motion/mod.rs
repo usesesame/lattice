@@ -241,22 +241,33 @@ fn sample_track(track: &Track, p: f64, before: bool, fallback: Easing) -> Option
     Some(interpolate(&a.value, &b.value, eased))
 }
 
-#[derive(Debug, Default)]
-struct NodeMotion {
+#[derive(Clone, Debug, Default)]
+struct Slot {
+    handle: Option<NodeRef>,
+    rendered: bool,
     before: Option<Rc<ComputedStyle>>,
+}
+
+#[derive(Debug, Default)]
+struct ActiveMotion {
     transitions: Vec<Transition>,
     animations: Vec<Animation>,
 }
 
 #[derive(Default)]
 pub struct Engine {
-    nodes: HashMap<NodeRef, NodeMotion>,
+    doc_id: u64,
+    last_serial: Option<u64>,
+    last_doc_rev: u64,
+    slots: Vec<Slot>,
+    active: HashMap<NodeRef, ActiveMotion>,
 }
 
 impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Engine")
-            .field("nodes", &self.nodes.len())
+            .field("slots", &self.slots.len())
+            .field("active", &self.active.len())
             .field("transitions", &self.transition_count())
             .field("animations", &self.animation_count())
             .finish()
@@ -293,12 +304,26 @@ fn shown(style: &ComputedStyle, prop: Prop) -> Value {
     resolve(read(style, prop), style)
 }
 
+fn has_animations(style: &ComputedStyle) -> bool {
+    style.motion.animation_name.iter().any(Option::is_some)
+}
+
+fn has_transitions(style: &ComputedStyle) -> bool {
+    let m = &style.motion;
+    !m.transition_property.is_empty()
+        && m.transition_property
+            .iter()
+            .any(|p| !matches!(p, TransitionProperty::None))
+        && (m.transition_duration.iter().any(|&d| d > 0.0)
+            || m.transition_delay.iter().any(|&d| d > 0.0))
+}
+
 impl Engine {
     pub(crate) fn transform_targets(
         &self,
         handle: NodeRef,
     ) -> impl Iterator<Item = &crate::transform::Transform> {
-        self.nodes.get(&handle).into_iter().flat_map(|entry| {
+        self.active.get(&handle).into_iter().flat_map(|entry| {
             let transitions = entry.transitions.iter().map(|t| &t.to);
             let frames = entry
                 .animations
@@ -315,19 +340,23 @@ impl Engine {
     }
 
     pub fn transition_count(&self) -> usize {
-        self.nodes.values().map(|n| n.transitions.len()).sum()
+        self.active.values().map(|n| n.transitions.len()).sum()
     }
 
     pub fn animation_count(&self) -> usize {
-        self.nodes.values().map(|n| n.animations.len()).sum()
+        self.active.values().map(|n| n.animations.len()).sum()
     }
 
     pub fn clear(&mut self) {
-        self.nodes.clear();
+        self.doc_id = 0;
+        self.last_serial = None;
+        self.last_doc_rev = 0;
+        self.slots.clear();
+        self.active.clear();
     }
 
     fn settle(&mut self, now: f64) {
-        for node in self.nodes.values_mut() {
+        for node in self.active.values_mut() {
             for t in &mut node.transitions {
                 if let Some(b) = t.born.take() {
                     t.start += (now - b).max(0.0);
@@ -343,6 +372,78 @@ impl Engine {
         }
     }
 
+    fn clear_slot(&mut self, node: NodeId) {
+        if let Some(slot) = self.slots.get_mut(node) {
+            if let Some(old_handle) = slot.handle.take() {
+                self.active.remove(&old_handle);
+            }
+            slot.rendered = false;
+            slot.before = None;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_node(
+        &mut self,
+        doc: &Document,
+        base: &StyleResult,
+        stylist: &Stylist,
+        root_font: f32,
+        now: f64,
+        born: Option<f64>,
+        node: NodeId,
+        parent_ok: bool,
+    ) -> (bool, bool) {
+        let prev_rendered = self.slots[node].rendered;
+        let Some(styled) = base.styles.get(node).and_then(|s| s.as_ref()) else {
+            self.clear_slot(node);
+            return (prev_rendered, false);
+        };
+        let on = parent_ok && styled.style.display != BoxDisplay::None;
+        if !on {
+            self.clear_slot(node);
+            return (prev_rendered, false);
+        }
+        if doc.text(node).is_some() {
+            self.slots[node].rendered = true;
+            return (prev_rendered, true);
+        }
+        let Some(handle) = doc.handle(node) else {
+            self.clear_slot(node);
+            return (prev_rendered, false);
+        };
+        let same_node = self.slots[node].handle == Some(handle);
+        if !same_node {
+            if let Some(old_handle) = self.slots[node].handle.replace(handle) {
+                self.active.remove(&old_handle);
+            }
+            self.slots[node].before = None;
+        }
+        self.slots[node].rendered = true;
+        let changed = !self.slots[node]
+            .before
+            .as_ref()
+            .is_some_and(|b| Rc::ptr_eq(b, &styled.style));
+        if changed {
+            let needs_motion = self.active.contains_key(&handle)
+                || has_animations(&styled.style)
+                || (self.slots[node].before.is_some() && has_transitions(&styled.style));
+            if needs_motion {
+                let mut motion = self.active.remove(&handle).unwrap_or_default();
+                update_animations(&mut motion, &styled.style, now, born);
+                let animated = animated_props(&mut motion, styled, stylist, root_font, now);
+                if let Some(before) = &self.slots[node].before {
+                    update_transitions(&mut motion, before, &styled.style, animated, now, born);
+                }
+                if !motion.transitions.is_empty() || !motion.animations.is_empty() {
+                    self.active.insert(handle, motion);
+                }
+            }
+            self.slots[node].before = Some(styled.style.clone());
+        }
+        (prev_rendered, true)
+    }
+
     pub fn update(
         &mut self,
         doc: &Document,
@@ -356,51 +457,133 @@ impl Engine {
         }
         let born = (!frame).then_some(now);
         let mut out = Output::default();
-        let mut rendered = vec![false; doc.len()];
-        let mut seen: Vec<NodeRef> = Vec::new();
         let root_font = base.style(doc.root()).map_or(16.0, |s| s.font_size);
-        for node in doc.descendants(doc.root()) {
-            let parent_ok = doc.parent(node).is_none_or(|p| rendered[p]);
-            let Some(styled) = base.styles.get(node).and_then(|s| s.as_ref()) else {
-                continue;
-            };
-            let on = parent_ok && styled.style.display != BoxDisplay::None;
-            rendered[node] = on;
-            if !on || doc.text(node).is_some() {
-                continue;
-            }
-            let Some(handle) = doc.handle(node) else {
-                continue;
-            };
-            seen.push(handle);
-            let entry = self.nodes.entry(handle).or_default();
-            let changed = !entry
-                .before
-                .as_ref()
-                .is_some_and(|b| Rc::ptr_eq(b, &styled.style));
-            if changed {
-                update_animations(entry, &styled.style, now, born);
-                let animated = animated_props(entry, styled, stylist, root_font, now);
-                if let Some(before) = entry.before.clone() {
-                    update_transitions(entry, &before, &styled.style, animated, now, born);
+        let doc_id = doc.doc_id();
+        let doc_rev = doc.revision();
+        let serial = base.serial();
+        let same_state = self.doc_id == doc_id
+            && base.doc_id() == doc_id
+            && self.last_serial == Some(serial)
+            && self.last_doc_rev == doc_rev
+            && serial != 0;
+        let incremental = !same_state
+            && self.doc_id == doc_id
+            && base.doc_id() == doc_id
+            && !base.was_full_cascade()
+            && base.parent_serial().is_some()
+            && base.parent_serial() == self.last_serial
+            && base.doc_revision() == doc_rev;
+        if !same_state {
+            if incremental {
+                if self.slots.len() < doc.len() {
+                    self.slots.resize_with(doc.len(), Slot::default);
                 }
-                entry.before = Some(styled.style.clone());
-            }
-            let values = evaluate(entry, styled, stylist, root_font, now, node, &mut out.needs);
-            if !values.is_empty() {
-                out.overrides.insert(node, values);
+                for &removed in base.removed_nodes() {
+                    self.clear_slot(removed);
+                }
+                for &node in base.changed_nodes() {
+                    if node >= self.slots.len() || !doc.is_live(node) {
+                        continue;
+                    }
+                    let parent_ok = doc
+                        .parent(node)
+                        .is_none_or(|p| self.slots.get(p).is_some_and(|s| s.rendered));
+                    let (was_on, is_on) =
+                        self.sync_node(doc, base, stylist, root_font, now, born, node, parent_ok);
+                    if was_on != is_on {
+                        for d in doc.descendants(node).into_iter().skip(1) {
+                            let d_parent_ok = doc
+                                .parent(d)
+                                .is_none_or(|p| self.slots.get(p).is_some_and(|s| s.rendered));
+                            self.sync_node(
+                                doc,
+                                base,
+                                stylist,
+                                root_font,
+                                now,
+                                born,
+                                d,
+                                d_parent_ok,
+                            );
+                        }
+                    }
+                }
+            } else {
+                if self.doc_id != doc_id {
+                    self.slots.clear();
+                    self.active.clear();
+                }
+                if self.slots.len() < doc.len() {
+                    self.slots.resize_with(doc.len(), Slot::default);
+                }
+                let mut seen = vec![false; self.slots.len()];
+                for node in doc.descendants(doc.root()) {
+                    let parent_ok = doc
+                        .parent(node)
+                        .is_none_or(|p| self.slots.get(p).is_some_and(|s| s.rendered));
+                    let (_, is_on) =
+                        self.sync_node(doc, base, stylist, root_font, now, born, node, parent_ok);
+                    if is_on && node < seen.len() {
+                        seen[node] = true;
+                    }
+                }
+                for (node, &was_seen) in seen.iter().enumerate() {
+                    if !was_seen && (self.slots[node].rendered || self.slots[node].handle.is_some())
+                    {
+                        self.clear_slot(node);
+                    }
+                }
             }
         }
-        seen.sort_unstable_by_key(|h| (h.id(), h.generation()));
-        self.nodes.retain(|h, _| {
-            seen.binary_search_by_key(&(h.id(), h.generation()), |s| (s.id(), s.generation()))
-                .is_ok()
-        });
+        self.doc_id = doc_id;
+        self.last_serial = (base.doc_id() == doc_id && serial != 0).then_some(serial);
+        self.last_doc_rev = doc_rev;
+        if !self.active.is_empty() {
+            let mut active_handles: Vec<NodeRef> = self.active.keys().copied().collect();
+            active_handles.sort_unstable_by_key(|h| (h.id(), h.generation()));
+            for handle in active_handles {
+                let Some(node) = doc.resolve(handle) else {
+                    self.active.remove(&handle);
+                    continue;
+                };
+                if !self
+                    .slots
+                    .get(node)
+                    .is_some_and(|s| s.rendered && s.handle == Some(handle))
+                {
+                    self.active.remove(&handle);
+                    continue;
+                }
+                let Some(styled) = base.styles.get(node).and_then(|s| s.as_ref()) else {
+                    self.active.remove(&handle);
+                    continue;
+                };
+                let mut drop_entry = false;
+                if let Some(motion) = self.active.get_mut(&handle) {
+                    let values = evaluate(
+                        motion,
+                        styled,
+                        stylist,
+                        root_font,
+                        now,
+                        node,
+                        &mut out.needs,
+                    );
+                    if !values.is_empty() {
+                        out.overrides.insert(node, values);
+                    }
+                    drop_entry = motion.transitions.is_empty() && motion.animations.is_empty();
+                }
+                if drop_entry {
+                    self.active.remove(&handle);
+                }
+            }
+        }
         out
     }
 }
 
-fn update_animations(entry: &mut NodeMotion, style: &ComputedStyle, now: f64, born: Option<f64>) {
+fn update_animations(entry: &mut ActiveMotion, style: &ComputedStyle, now: f64, born: Option<f64>) {
     let names = &style.motion.animation_name;
     let mut old = std::mem::take(&mut entry.animations);
     for (i, name) in names.iter().enumerate() {
@@ -499,7 +682,7 @@ fn tracks(a: &mut Animation, styled: &Styled, stylist: &Stylist, root_font: f32)
 }
 
 fn animated_props(
-    entry: &mut NodeMotion,
+    entry: &mut ActiveMotion,
     styled: &Styled,
     stylist: &Stylist,
     root_font: f32,
@@ -520,7 +703,7 @@ fn animated_props(
 }
 
 fn update_transitions(
-    entry: &mut NodeMotion,
+    entry: &mut ActiveMotion,
     before: &ComputedStyle,
     after_style: &ComputedStyle,
     animated: u16,
@@ -600,7 +783,7 @@ fn update_transitions(
 }
 
 fn evaluate(
-    entry: &mut NodeMotion,
+    entry: &mut ActiveMotion,
     styled: &Styled,
     stylist: &Stylist,
     root_font: f32,
@@ -666,36 +849,68 @@ pub fn apply(
     }
     let mut out = base.derived(base.styles.clone());
     let inherited: Vec<Prop> = ALL.into_iter().filter(|p| p.inherited()).collect();
-    for node in doc.descendants(doc.root()) {
+    let mut inherited_nodes: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+    for (&node, list) in overrides {
+        if doc.is_live(node) && list.iter().any(|(p, _)| p.inherited()) {
+            inherited_nodes.insert(node);
+        }
+    }
+    let mut inherited_roots: Vec<NodeId> = inherited_nodes
+        .iter()
+        .copied()
+        .filter(|&n| !doc.ancestors(n).any(|a| inherited_nodes.contains(&a)))
+        .collect();
+    inherited_roots.sort_unstable();
+    let mut visited: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+    for root in inherited_roots {
+        for node in doc.descendants(root) {
+            visited.insert(node);
+            let Some(own) = base.styles.get(node).and_then(|s| s.clone()) else {
+                continue;
+            };
+            let parent = doc.parent(node).and_then(|p| {
+                let b = base.styles.get(p)?.as_ref()?;
+                let a = out.styles.get(p)?.as_ref()?;
+                (!Rc::ptr_eq(&a.style, &b.style)).then(|| a.style.clone())
+            });
+            let list = overrides.get(&node);
+            if parent.is_none() && list.is_none() {
+                continue;
+            }
+            let mut style = (*own.style).clone();
+            if let Some(parent) = &parent {
+                for &p in &inherited {
+                    if own.style.own & p.bit() == 0 {
+                        write(&mut style, p, &read(parent, p));
+                    }
+                }
+            }
+            for (p, v) in list.into_iter().flatten() {
+                write(&mut style, *p, v);
+            }
+            if list.is_none()
+                && inherited
+                    .iter()
+                    .all(|p| read(&style, *p) == read(&own.style, *p))
+            {
+                continue;
+            }
+            out.styles[node] = Some(Styled {
+                style: Rc::new(style),
+                custom: own.custom,
+            });
+        }
+    }
+    for (&node, list) in overrides {
+        if visited.contains(&node) || !doc.is_live(node) {
+            continue;
+        }
         let Some(own) = base.styles.get(node).and_then(|s| s.clone()) else {
             continue;
         };
-        let parent = doc.parent(node).and_then(|p| {
-            let b = base.styles.get(p)?.as_ref()?;
-            let a = out.styles.get(p)?.as_ref()?;
-            (!Rc::ptr_eq(&a.style, &b.style)).then(|| a.style.clone())
-        });
-        let list = overrides.get(&node);
-        if parent.is_none() && list.is_none() {
-            continue;
-        }
         let mut style = (*own.style).clone();
-        if let Some(parent) = &parent {
-            for &p in &inherited {
-                if own.style.own & p.bit() == 0 {
-                    write(&mut style, p, &read(parent, p));
-                }
-            }
-        }
-        for (p, v) in list.into_iter().flatten() {
+        for (p, v) in list {
             write(&mut style, *p, v);
-        }
-        if list.is_none()
-            && inherited
-                .iter()
-                .all(|p| read(&style, *p) == read(&own.style, *p))
-        {
-            continue;
         }
         out.styles[node] = Some(Styled {
             style: Rc::new(style),

@@ -316,3 +316,391 @@ fn a_tab_press_restyles_only_the_rows_it_leaves_and_enters() {
         &next.styles[p.entries[5]].as_ref().expect("style").style
     ));
 }
+
+fn set_chain_state(doc: &mut Document, node: NodeId, state: State, on: bool) {
+    let mut at = Some(node);
+    while let Some(n) = at {
+        doc.set_state(n, state, on);
+        at = doc.parent(n);
+    }
+}
+
+#[test]
+fn active_and_hover_chains_restyle_like_a_full_cascade() {
+    for extra in [
+        "",
+        ".entry:active { background-color: rgb(11, 22, 33) }",
+        ".entry:active > button { color: rgb(22, 33, 44) }",
+        ".entry:hover .label { opacity: 0.7 }",
+        ":not(:active) .label { font-weight: 600 }",
+        ":is(.entry:active .label) { width: 12px }",
+        "body:active { color: rgb(33, 44, 55) }",
+        ":root:active { font-size: 20px } .label { margin-left: 1rem }",
+        ".entry:active + .entry { margin-top: 5px }",
+        ".entry:hover ~ .entry { margin-bottom: 4px }",
+        ".entry:active::after { content: \"a\"; color: rgb(1, 2, 3) }",
+        ".entry:hover::before { content: \"h\"; color: rgb(4, 5, 6) }",
+    ] {
+        let s = stylist(&format!("{FOCUS_CSS}{extra}"));
+        let mut p = focus_page(8);
+        let mut prev = s.compute(&p.doc);
+        for (target, state, on) in [
+            (p.buttons[2], State::HOVER, true),
+            (p.buttons[2], State::ACTIVE, true),
+            (p.buttons[2], State::ACTIVE, false),
+            (p.buttons[2], State::HOVER, false),
+            (p.buttons[5], State::HOVER, true),
+            (p.buttons[5], State::ACTIVE, true),
+            (p.buttons[5], State::ACTIVE, false),
+            (p.buttons[5], State::HOVER, false),
+        ] {
+            set_chain_state(&mut p.doc, target, state, on);
+            let next = s.restyle(&p.doc, &prev);
+            same(&next, &s.compute(&p.doc));
+            prev = next;
+        }
+    }
+}
+
+#[test]
+fn active_and_hover_chains_reuse_unrelated_rows_on_a_large_list() {
+    let sheet = "
+        .entry { background-color: transparent }
+        .entry:hover { background-color: rgb(10, 10, 10) }
+        .entry button:active { background-color: rgb(20, 20, 20) }
+        .entry button:hover .label { color: rgb(30, 30, 30) }
+        .search:focus-within { background-color: rgb(40, 40, 40) }
+        .other > div:first-child { min-width: 0 }
+        .other > div:nth-child(2) { min-width: 0 }
+    ";
+    let s = stylist(sheet);
+    let mut p = focus_page(2000);
+    let mut prev = s.compute(&p.doc);
+
+    set_chain_state(&mut p.doc, p.buttons[500], State::HOVER, true);
+    let after_hover = s.restyle(&p.doc, &prev);
+    same(&after_hover, &s.compute(&p.doc));
+    assert!(
+        after_hover.restyled() <= 30,
+        "hover chain restyled {} nodes",
+        after_hover.restyled()
+    );
+    for untouched in [p.entries[0], p.entries[1000], p.entries[1999]] {
+        assert!(Rc::ptr_eq(
+            &prev.styles[untouched].as_ref().expect("style").style,
+            &after_hover.styles[untouched].as_ref().expect("style").style
+        ));
+    }
+    prev = after_hover;
+
+    set_chain_state(&mut p.doc, p.buttons[500], State::ACTIVE, true);
+    let after_active = s.restyle(&p.doc, &prev);
+    same(&after_active, &s.compute(&p.doc));
+    assert!(
+        after_active.restyled() <= 30,
+        "active chain restyled {} nodes",
+        after_active.restyled()
+    );
+    for untouched in [p.entries[0], p.entries[1000], p.entries[1999]] {
+        assert!(Rc::ptr_eq(
+            &prev.styles[untouched].as_ref().expect("style").style,
+            &after_active.styles[untouched]
+                .as_ref()
+                .expect("style")
+                .style
+        ));
+    }
+}
+
+#[test]
+fn uppercase_mutated_tag_still_matches_tag_rules() {
+    let mut doc = Document::new();
+    let d = doc.append(doc.root(), Element::new("div"));
+    doc.element_mut(d).expect("el").tag = "DIV".into();
+    let s = stylist("div { opacity: 0.4 }");
+    let res = s.compute(&doc);
+    assert!((res.style(d).expect("style").opacity - 0.4).abs() < 1e-4);
+}
+
+#[test]
+fn class_and_attr_selection_change_restyles_only_touched_rows_in_large_list() {
+    let sheet = "
+        .entry { background-color: transparent }
+        .entry.selected { background-color: rgb(20, 30, 40) }
+        .entry.selected .label { color: rgb(10, 80, 160) }
+        .entry button[aria-current=\"true\"] { font-weight: 700 }
+        .card + .card { margin-top: 4px }
+    ";
+    let s = stylist(sheet);
+    let mut p = focus_page(2000);
+    p.doc
+        .set_classes(p.entries[10], &["entry".into(), "selected".into()]);
+    p.doc.set_attr(p.buttons[11], "aria-current", Some("true"));
+    let prev = s.compute(&p.doc);
+
+    p.doc.set_classes(p.entries[10], &["entry".into()]);
+    p.doc.set_attr(p.buttons[11], "aria-current", None);
+    p.doc
+        .set_classes(p.entries[11], &["entry".into(), "selected".into()]);
+    p.doc.set_attr(p.buttons[12], "aria-current", Some("true"));
+
+    let next = s.restyle(&p.doc, &prev);
+    assert!(!next.was_full_cascade());
+    same(&next, &s.compute(&p.doc));
+    assert!(
+        next.restyled() <= 40,
+        "selection mutation restyled {} nodes",
+        next.restyled()
+    );
+    for untouched in [p.entries[0], p.entries[500], p.entries[1999]] {
+        assert!(Rc::ptr_eq(
+            &prev.styles[untouched].as_ref().expect("style").style,
+            &next.styles[untouched].as_ref().expect("style").style
+        ));
+    }
+}
+
+#[test]
+fn sibling_combinators_restyle_on_class_and_attr_mutations() {
+    for extra in [
+        ".entry.flag + .entry { margin-top: 6px } .entry.flag + .entry .label { color: rgb(9, 8, 7) }",
+        ".entry.flag + .entry + .entry { margin-left: 9px }",
+        ".entry[data-flag] ~ .entry { opacity: 0.6 }",
+    ] {
+        let s = stylist(&format!("{FOCUS_CSS}{extra}"));
+        let mut p = focus_page(8);
+        let mut prev = s.compute(&p.doc);
+
+        p.doc
+            .set_classes(p.entries[2], &["entry".into(), "flag".into()]);
+        p.doc.set_attr(p.entries[2], "data-flag", Some("1"));
+        let next = s.restyle(&p.doc, &prev);
+        assert!(!next.was_full_cascade());
+        same(&next, &s.compute(&p.doc));
+        prev = next;
+
+        p.doc.set_classes(p.entries[2], &["entry".into()]);
+        p.doc.set_attr(p.entries[2], "data-flag", None);
+        let next = s.restyle(&p.doc, &prev);
+        assert!(!next.was_full_cascade());
+        same(&next, &s.compute(&p.doc));
+    }
+}
+
+#[test]
+fn inline_style_and_text_empty_mutations_restyle_accurately() {
+    let s = stylist(
+        ".entry { color: rgb(1, 2, 3) } .label:empty { opacity: 0.2 } .label { margin-left: 1rem }",
+    );
+    let mut p = focus_page(20);
+    let mut prev = s.compute(&p.doc);
+
+    p.doc
+        .set_inline_style(p.entries[3], Some("color: rgb(90, 80, 70)"));
+    let next = s.restyle(&p.doc, &prev);
+    assert!(!next.was_full_cascade());
+    same(&next, &s.compute(&p.doc));
+    assert!(Rc::ptr_eq(
+        &prev.styles[p.entries[10]].as_ref().expect("style").style,
+        &next.styles[p.entries[10]].as_ref().expect("style").style
+    ));
+    prev = next;
+
+    let label = p.doc.children(p.buttons[4])[0];
+    let text_node = p.doc.children(label)[0];
+    p.doc.set_text(text_node, "");
+    let next = s.restyle(&p.doc, &prev);
+    assert!(!next.was_full_cascade());
+    same(&next, &s.compute(&p.doc));
+    prev = next;
+
+    p.doc
+        .set_inline_style(p.doc.root(), Some("font-size: 24px"));
+    let next = s.restyle(&p.doc, &prev);
+    assert!(next.was_full_cascade());
+    same(&next, &s.compute(&p.doc));
+
+    let no_empty = stylist(".entry { color: rgb(1, 2, 3) }");
+    let prev2 = no_empty.compute(&p.doc);
+    p.doc.set_text(text_node, "back");
+    let next2 = no_empty.restyle(&p.doc, &prev2);
+    assert!(!next2.was_full_cascade());
+    assert_eq!(next2.restyled(), 0);
+    same(&next2, &no_empty.compute(&p.doc));
+}
+
+#[test]
+fn localized_tree_edits_and_slot_growth_restyle_only_mutated_container() {
+    let sheet = "
+        .entry { background-color: transparent }
+        .toast > div:first-child { margin-top: 2px }
+        .toast > div:last-child { margin-bottom: 4px }
+        .chip::before { content: \"*\" }
+    ";
+    let s = stylist(sheet);
+    let mut p = focus_page(500);
+    let toast = p.doc.parent(p.toast_button).expect("toast");
+    let mut prev = s.compute(&p.doc);
+
+    p.doc.remove(p.timer).expect("remove timer");
+    let a = p.doc.append(toast, Element::new("div").class("chip"));
+    let b = p.doc.append(toast, Element::new("div").class("chip"));
+    let c = p.doc.append(toast, Element::new("span").class("extra"));
+    p.doc.append_text(c, "new");
+    let next = s.restyle(&p.doc, &prev);
+    assert!(!next.was_full_cascade());
+    same(&next, &s.compute(&p.doc));
+    assert!(
+        next.restyled() <= 20,
+        "detail swap restyled {} nodes",
+        next.restyled()
+    );
+    assert!(Rc::ptr_eq(
+        &prev.styles[p.entries[100]].as_ref().expect("style").style,
+        &next.styles[p.entries[100]].as_ref().expect("style").style
+    ));
+    prev = next;
+
+    p.doc.move_before(b, toast, Some(a)).expect("move_before");
+    let next = s.restyle(&p.doc, &prev);
+    assert!(!next.was_full_cascade());
+    same(&next, &s.compute(&p.doc));
+    prev = next;
+
+    let mut order: Vec<NodeId> = p.doc.children(toast).to_vec();
+    order.reverse();
+    p.doc.reorder_children(toast, &order).expect("reorder");
+    let next = s.restyle(&p.doc, &prev);
+    assert!(!next.was_full_cascade());
+    same(&next, &s.compute(&p.doc));
+    prev = next;
+
+    p.doc.remove(a).expect("remove chip");
+    let next = s.restyle(&p.doc, &prev);
+    assert!(!next.was_full_cascade());
+    same(&next, &s.compute(&p.doc));
+}
+
+#[test]
+fn removing_focused_node_updates_focus_within_ancestors() {
+    let s = stylist(
+        ".toast:focus-within { background-color: rgb(1, 2, 3) } .toast:focus-within .timer { opacity: 0.4 }",
+    );
+    let mut p = focus_page(10);
+    p.doc.set_state(p.toast_button, State::FOCUS, true);
+    let prev = s.compute(&p.doc);
+    let toast = p.doc.parent(p.toast_button).expect("toast");
+    assert!((prev.style(p.timer).expect("style").opacity - 0.4).abs() < 1e-4);
+
+    p.doc.remove(p.toast_button).expect("remove focused");
+    let next = s.restyle(&p.doc, &prev);
+    assert!(!next.was_full_cascade());
+    same(&next, &s.compute(&p.doc));
+    assert!((next.style(p.timer).expect("style").opacity - 1.0).abs() < 1e-4);
+    let _ = toast;
+}
+
+#[test]
+fn element_mut_tag_change_invalidates_sibling_of_type_rules() {
+    let s = stylist("span:first-of-type { opacity: 0.3 } div:nth-of-type(2) { margin-left: 7px }");
+    let mut doc = Document::new();
+    let wrap = doc.append(doc.root(), Element::new("section"));
+    let a = doc.append(wrap, Element::new("div"));
+    let b = doc.append(wrap, Element::new("span"));
+    let c = doc.append(wrap, Element::new("div"));
+    let prev = s.compute(&doc);
+
+    doc.element_mut(a).expect("el").tag = "span".into();
+    let next = s.restyle(&doc, &prev);
+    assert!(!next.was_full_cascade());
+    same(&next, &s.compute(&doc));
+    let _ = (b, c);
+}
+
+#[test]
+fn change_log_overflow_and_cloned_document_fall_back_to_full_cascade() {
+    let s = stylist(".entry { color: rgb(1, 2, 3) } .entry.on { color: rgb(9, 8, 7) }");
+    let mut p = focus_page(5);
+    let prev = s.compute(&p.doc);
+
+    let mut cloned = p.doc.clone();
+    cloned.set_classes(p.entries[0], &["entry".into(), "on".into()]);
+    let cloned_res = s.restyle(&cloned, &prev);
+    assert!(cloned_res.was_full_cascade());
+    same(&cloned_res, &s.compute(&cloned));
+
+    for i in 0..4200 {
+        let on = i % 2 == 0;
+        let classes = if on {
+            vec!["entry".into(), "on".into()]
+        } else {
+            vec!["entry".into()]
+        };
+        p.doc.set_classes(p.entries[0], &classes);
+    }
+    let overflowed = s.restyle(&p.doc, &prev);
+    assert!(overflowed.was_full_cascade());
+    same(&overflowed, &s.compute(&p.doc));
+
+    p.doc
+        .set_classes(p.entries[1], &["entry".into(), "on".into()]);
+    let recovered = s.restyle(&p.doc, &overflowed);
+    assert!(!recovered.was_full_cascade());
+    same(&recovered, &s.compute(&p.doc));
+}
+
+#[test]
+fn incremental_restyle_parity_with_pseudos_cv_nodes_and_slot_growth() {
+    let sheet = "
+        .entry { content-visibility: auto; contain-intrinsic-size: auto 36px; background-color: transparent }
+        .entry.selected { background-color: rgb(15, 25, 35) }
+        .entry.selected::after { content: \"*\"; color: rgb(200, 10, 10) }
+        .entry.shown { content-visibility: visible }
+        .entry[data-flag=\"1\"] .label { color: rgb(5, 90, 180) }
+        .entry:focus-within { border-left-width: 3px }
+    ";
+    let s = stylist(&format!("{FOCUS_CSS}{sheet}"));
+    let mut p = focus_page(400);
+    let prev = s.compute(&p.doc);
+
+    p.doc
+        .set_classes(p.entries[10], &["entry".into(), "selected".into()]);
+    p.doc.set_attr(p.entries[10], "data-flag", Some("1"));
+    p.doc.set_inline_style(p.buttons[11], Some("opacity: 0.75"));
+    let r1 = s.restyle(&p.doc, &prev);
+    assert!(!r1.was_full_cascade());
+    assert!(r1.restyled() < 30, "restyled {}", r1.restyled());
+    same(&r1, &s.compute(&p.doc));
+    assert!(Rc::ptr_eq(
+        &prev.styles[p.entries[200]].as_ref().expect("style").style,
+        &r1.styles[p.entries[200]].as_ref().expect("style").style
+    ));
+
+    let list = p.doc.parent(p.entries[0]).expect("list");
+    let removed_row = p.entries[20];
+    p.doc.remove(removed_row).expect("remove");
+    let added = p
+        .doc
+        .append(list, Element::new("div").class("entry selected"));
+    let added_btn = p.doc.append(added, Element::new("button"));
+    let added_lbl = p.doc.append(added_btn, Element::new("span").class("label"));
+    p.doc.append_text(added_lbl, "New");
+    let extra = p.doc.append(list, Element::new("div").class("entry"));
+    let extra_btn = p.doc.append(extra, Element::new("button"));
+    let extra_lbl = p.doc.append(extra_btn, Element::new("span").class("label"));
+    p.doc.append_text(extra_lbl, "Extra");
+    let r2 = s.restyle(&p.doc, &r1);
+    assert!(!r2.was_full_cascade());
+    same(&r2, &s.compute(&p.doc));
+
+    p.doc
+        .set_classes(p.entries[50], &["entry".into(), "shown".into()]);
+    let r3 = s.restyle(&p.doc, &r2);
+    assert!(!r3.was_full_cascade());
+    same(&r3, &s.compute(&p.doc));
+
+    move_focus(&mut p.doc, None, Some(added_btn));
+    let r4 = s.restyle(&p.doc, &r3);
+    assert!(!r4.was_full_cascade());
+    same(&r4, &s.compute(&p.doc));
+}

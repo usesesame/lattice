@@ -7,14 +7,18 @@ use latticeui::secret::Secret;
 use latticeui::style::cascade::Stylist;
 use latticeui::svg::{Graphic, Paint, Shape, ViewBox};
 use latticeui::text::SystemText;
-use latticeui::ui::{Context, El, Program, Runtime, el};
+use latticeui::ui::{Child, Context, El, Program, Runtime, el, memo};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub struct Login {
     title: String,
+    title_lower: String,
     site: String,
     username: String,
+    username_lower: String,
     initials: String,
     folder: Option<&'static str>,
     needs_work: bool,
@@ -22,6 +26,7 @@ pub struct Login {
     used: u32,
     changed: u32,
     score: u8,
+    rev: u64,
 }
 
 type Seed = (
@@ -147,33 +152,38 @@ const LONG_SECOND: [&str; 20] = [
 const FOLDERS: [&str; 3] = ["Money", "Work", "Home"];
 pub const LONG_LIST: usize = 2000;
 
-fn seeded() -> Vec<Login> {
+fn seeded() -> Vec<Rc<Login>> {
     SEEDS
         .iter()
         .enumerate()
         .map(
-            |(i, (title, site, username, initials, folder, needs_work, favourite))| Login {
-                title: title.to_string(),
-                site: site.to_string(),
-                username: username.to_string(),
-                initials: initials.to_string(),
-                folder: *folder,
-                needs_work: *needs_work,
-                favourite: *favourite,
-                used: ((i * 5 + 3) % 7) as u32,
-                changed: ((i * 3 + 1) % 7) as u32,
-                score: if *needs_work {
-                    20 + i as u8
-                } else {
-                    70 + i as u8
-                },
+            |(i, (title, site, username, initials, folder, needs_work, favourite))| {
+                Rc::new(Login {
+                    title: title.to_string(),
+                    title_lower: title.to_lowercase(),
+                    site: site.to_string(),
+                    username: username.to_string(),
+                    username_lower: username.to_lowercase(),
+                    initials: initials.to_string(),
+                    folder: *folder,
+                    needs_work: *needs_work,
+                    favourite: *favourite,
+                    used: ((i * 5 + 3) % 7) as u32,
+                    changed: ((i * 3 + 1) % 7) as u32,
+                    score: if *needs_work {
+                        20 + i as u8
+                    } else {
+                        70 + i as u8
+                    },
+                    rev: 0,
+                })
             },
         )
         .collect()
 }
 
-fn long_list() -> Vec<Login> {
-    (0..LONG_LIST)
+fn fictional_list(count: usize) -> Vec<Rc<Login>> {
+    (0..count)
         .map(|i| {
             let first = LONG_FIRST[i % 20];
             let second = LONG_SECOND[(i / 20) % 20];
@@ -188,10 +198,16 @@ fn long_list() -> Vec<Login> {
                 .iter()
                 .filter_map(|w| w.chars().next())
                 .collect();
-            Login {
-                title: format!("{first} {second} {round}"),
+            let title = format!("{first} {second} {round}");
+            let title_lower = title.to_lowercase();
+            let username = format!("user{i:04}");
+            let username_lower = username.clone();
+            Rc::new(Login {
+                title,
+                title_lower,
                 site: format!("{slug}{round}.example"),
-                username: format!("user{i:04}"),
+                username,
+                username_lower,
                 initials,
                 folder: (i % 3 == 0).then_some(FOLDERS[i % 9 / 3]),
                 needs_work: i % 11 == 0,
@@ -199,9 +215,14 @@ fn long_list() -> Vec<Login> {
                 used: ((i * 7919) % 2003) as u32,
                 changed: ((i * 104729) % 2011) as u32,
                 score: ((i * 37) % 100) as u8,
-            }
+                rev: 0,
+            })
         })
         .collect()
+}
+
+fn long_list() -> Vec<Rc<Login>> {
+    fictional_list(LONG_LIST)
 }
 
 const NAVIGATION: [(&str, &[(&str, &str)]); 3] = [
@@ -385,6 +406,100 @@ fn demo_password(login: &Login) -> Secret {
     s
 }
 
+fn build_entry_row(login: &Login, i: usize, selected: bool) -> El<Msg> {
+    let mut small = el("small").child(
+        el("span")
+            .class("entry-subtitle")
+            .child(el("bdi").text(login.site.as_str())),
+    );
+    if let Some(folder) = login.folder {
+        small = small.child(
+            el("span")
+                .class("entry-folder")
+                .child(el("bdi").text(folder)),
+        );
+    }
+    let mut main = el("button")
+        .attr("type", "button")
+        .class("entry-row-main")
+        .attr_if("aria-current", "true", selected)
+        .on_click(Msg::Select(i))
+        .child(
+            el("span").class("entry-avatar").child(
+                el("span")
+                    .class("website-icon-content")
+                    .text(login.initials.as_str()),
+            ),
+        )
+        .child(
+            el("span")
+                .class("entry-title")
+                .child(el("strong").child(el("bdi").text(login.title.as_str())))
+                .child(small),
+        );
+    if login.needs_work {
+        main = main.child(
+            el("span")
+                .class("entry-warning")
+                .attr("role", "img")
+                .attr("aria-label", "Needs attention")
+                .child(
+                    el("span")
+                        .class("entry-warning-label")
+                        .attr("aria-hidden", "true")
+                        .text("Needs attention"),
+                ),
+        );
+    }
+    let favourite = if login.favourite {
+        format!("Remove {} from favourites", login.title)
+    } else {
+        format!("Add {} to favourites", login.title)
+    };
+    el("div")
+        .key(&login.title)
+        .class("entry-row")
+        .class_if("selected", selected)
+        .attr("role", "listitem")
+        .child(
+            el("input")
+                .class("entry-select-box")
+                .attr("type", "checkbox")
+                .attr("disabled", "")
+                .attr("aria-label", &format!("Select {}", login.title)),
+        )
+        .child(main)
+        .child(
+            el("button")
+                .attr("type", "button")
+                .class("entry-favourite")
+                .class_if("active", login.favourite)
+                .attr("aria-label", &favourite)
+                .attr(
+                    "title",
+                    if login.favourite {
+                        "Remove from favourites"
+                    } else {
+                        "Add to favourites"
+                    },
+                )
+                .attr(
+                    "aria-pressed",
+                    if login.favourite { "true" } else { "false" },
+                )
+                .on_click(Msg::ToggleFavourite(i))
+                .child(icon(
+                    if login.favourite {
+                        "star-filled"
+                    } else {
+                        "star"
+                    },
+                    16,
+                    1.8,
+                )),
+        )
+}
+
 pub struct Preview {
     unlocked: bool,
     password: Secret,
@@ -398,7 +513,9 @@ pub struct Preview {
     flagged: bool,
     clear_open: bool,
     diagnostics_open: bool,
-    logins: Vec<Login>,
+    logins: Vec<Rc<Login>>,
+    shown_cache: Vec<usize>,
+    findings_count: usize,
     pub dark: bool,
     pub wide: bool,
 }
@@ -417,7 +534,9 @@ impl Preview {
     }
 
     pub fn with_logins(dark: bool, long: bool) -> Preview {
-        Preview {
+        let logins = if long { long_list() } else { seeded() };
+        let findings_count = logins.iter().filter(|l| l.needs_work).count();
+        let mut p = Preview {
             unlocked: false,
             password: Secret::new(),
             error: None,
@@ -430,10 +549,78 @@ impl Preview {
             flagged: false,
             clear_open: false,
             diagnostics_open: false,
-            logins: if long { long_list() } else { seeded() },
+            logins,
+            shown_cache: Vec::new(),
+            findings_count,
             dark,
             wide: true,
+        };
+        p.refresh_shown();
+        p
+    }
+
+    pub fn with_count(dark: bool, wide: bool, count: usize) -> Preview {
+        let logins = fictional_list(count);
+        let findings_count = logins.iter().filter(|l| l.needs_work).count();
+        let mut p = Preview {
+            unlocked: true,
+            password: Secret::new(),
+            error: None,
+            view: "vault",
+            query: String::new(),
+            selected: None,
+            detail: false,
+            sort: 0,
+            sort_open: false,
+            flagged: false,
+            clear_open: false,
+            diagnostics_open: false,
+            logins,
+            shown_cache: Vec::new(),
+            findings_count,
+            dark,
+            wide,
+        };
+        p.refresh_shown();
+        if let Some(first) = p.shown_cache.first().copied() {
+            p.selected = Some(first);
+            p.detail = true;
         }
+        p
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.logins.len()
+    }
+
+    pub fn selected_index(&self) -> Option<usize> {
+        self.selected
+    }
+
+    pub fn selected_title(&self) -> Option<&str> {
+        self.selected
+            .and_then(|i| self.logins.get(i))
+            .map(|l| l.title.as_str())
+    }
+
+    pub fn entry_title(&self, index: usize) -> Option<&str> {
+        self.logins.get(index).map(|l| l.title.as_str())
+    }
+
+    pub fn detail_open(&self) -> bool {
+        self.detail
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    pub fn shown_indices(&self) -> Vec<usize> {
+        self.shown_cache.clone()
+    }
+
+    pub fn shown_count(&self) -> usize {
+        self.shown_cache.len()
     }
 
     pub fn scene(dark: bool, wide: bool, name: &str) -> Preview {
@@ -451,7 +638,12 @@ impl Preview {
             "sort-open" => p.sort_open = true,
             _ => {}
         }
+        p.refresh_shown();
         p
+    }
+
+    fn refresh_shown(&mut self) {
+        self.shown_cache = self.shown();
     }
 
     fn shown(&self) -> Vec<usize> {
@@ -461,16 +653,15 @@ impl Preview {
             .filter(|i| {
                 let l = &self.logins[*i];
                 q.is_empty()
-                    || l.title.to_lowercase().contains(&q)
+                    || l.title_lower.contains(&q)
                     || l.site.contains(&q)
-                    || l.username.to_lowercase().contains(&q)
+                    || l.username_lower.contains(&q)
             })
             .collect();
         let by_title = |a: &usize, b: &usize| {
             self.logins[*a]
-                .title
-                .to_lowercase()
-                .cmp(&self.logins[*b].title.to_lowercase())
+                .title_lower
+                .cmp(&self.logins[*b].title_lower)
         };
         match self.sort {
             1 => shown.sort_by(|a, b| {
@@ -497,7 +688,7 @@ impl Preview {
     }
 
     fn findings(&self) -> usize {
-        self.logins.iter().filter(|l| l.needs_work).count()
+        self.findings_count
     }
 
     fn chrome(&self) -> El<Msg> {
@@ -691,100 +882,12 @@ impl Preview {
             )
     }
 
-    fn entry_row(&self, i: usize) -> El<Msg> {
-        let login = &self.logins[i];
+    fn entry_row(&self, i: usize) -> Child<Msg> {
+        let login = Rc::clone(&self.logins[i]);
         let selected = self.selected == Some(i);
-        let mut small = el("small").child(
-            el("span")
-                .class("entry-subtitle")
-                .child(el("bdi").text(login.site.as_str())),
-        );
-        if let Some(folder) = login.folder {
-            small = small.child(
-                el("span")
-                    .class("entry-folder")
-                    .child(el("bdi").text(folder)),
-            );
-        }
-        let mut main = el("button")
-            .attr("type", "button")
-            .class("entry-row-main")
-            .attr_if("aria-current", "true", selected)
-            .on_click(Msg::Select(i))
-            .child(
-                el("span").class("entry-avatar").child(
-                    el("span")
-                        .class("website-icon-content")
-                        .text(login.initials.as_str()),
-                ),
-            )
-            .child(
-                el("span")
-                    .class("entry-title")
-                    .child(el("strong").child(el("bdi").text(login.title.as_str())))
-                    .child(small),
-            );
-        if login.needs_work {
-            main = main.child(
-                el("span")
-                    .class("entry-warning")
-                    .attr("role", "img")
-                    .attr("aria-label", "Needs attention")
-                    .child(
-                        el("span")
-                            .class("entry-warning-label")
-                            .attr("aria-hidden", "true")
-                            .text("Needs attention"),
-                    ),
-            );
-        }
-        let favourite = if login.favourite {
-            format!("Remove {} from favourites", login.title)
-        } else {
-            format!("Add {} to favourites", login.title)
-        };
-        el("div")
-            .key(&login.title)
-            .class("entry-row")
-            .class_if("selected", selected)
-            .attr("role", "listitem")
-            .child(
-                el("input")
-                    .class("entry-select-box")
-                    .attr("type", "checkbox")
-                    .attr("disabled", "")
-                    .attr("aria-label", &format!("Select {}", login.title)),
-            )
-            .child(main)
-            .child(
-                el("button")
-                    .attr("type", "button")
-                    .class("entry-favourite")
-                    .class_if("active", login.favourite)
-                    .attr("aria-label", &favourite)
-                    .attr(
-                        "title",
-                        if login.favourite {
-                            "Remove from favourites"
-                        } else {
-                            "Add to favourites"
-                        },
-                    )
-                    .attr(
-                        "aria-pressed",
-                        if login.favourite { "true" } else { "false" },
-                    )
-                    .on_click(Msg::ToggleFavourite(i))
-                    .child(icon(
-                        if login.favourite {
-                            "star-filled"
-                        } else {
-                            "star"
-                        },
-                        16,
-                        1.8,
-                    )),
-            )
+        let dep = (i, selected, login.rev);
+        let key = login.title.clone();
+        memo(key, dep, move || build_entry_row(&login, i, selected))
     }
 
     fn login_card(&self) -> Vec<El<Msg>> {
@@ -1044,7 +1147,7 @@ impl Preview {
     }
 
     fn vault(&self) -> El<Msg> {
-        let shown = self.shown();
+        let shown = &self.shown_cache;
         let count = match shown.len() {
             1 => "1 item".to_string(),
             n => format!("{n} items"),
@@ -1093,7 +1196,7 @@ impl Preview {
                 .class("entry-list")
                 .attr("role", "list")
                 .attr("aria-label", "Saved items")
-                .children(shown.into_iter().map(|i| self.entry_row(i)))
+                .children(shown.iter().map(|&i| self.entry_row(i)))
         };
         let pane = if self.detail { "detail" } else { "list" };
         let mut layout = el("div").class(&format!("vault-layout pane-{pane}"));
@@ -1626,12 +1729,17 @@ impl Program for Preview {
                 self.query.clear();
                 self.selected = None;
                 self.detail = false;
+                self.refresh_shown();
                 cx.focus(PASSWORD_ID);
             }
             Msg::Navigate(view) => self.view = view,
-            Msg::Search(query) => self.query = query,
+            Msg::Search(query) => {
+                self.query = query;
+                self.refresh_shown();
+            }
             Msg::ClearSearch => {
                 self.query.clear();
+                self.refresh_shown();
                 cx.focus(SEARCH_ID);
             }
             Msg::Select(i) => {
@@ -1643,15 +1751,19 @@ impl Program for Preview {
             Msg::Sort(i) => {
                 self.sort = i.min(SORT_MODES.len() - 1);
                 self.sort_open = false;
+                self.refresh_shown();
             }
             Msg::ToggleFavourite(i) => {
-                if let Some(login) = self.logins.get_mut(i) {
+                if let Some(slot) = self.logins.get_mut(i) {
+                    let login = Rc::make_mut(slot);
                     login.favourite = !login.favourite;
+                    login.rev += 1;
                 }
             }
             Msg::ShowFlagged => {
                 self.flagged = true;
                 self.view = "vault";
+                self.refresh_shown();
             }
             Msg::OpenLogin(i) => {
                 self.selected = Some(i.min(last));
@@ -1697,6 +1809,7 @@ fn fetch_font(design: &Path, url: &str) -> Option<Vec<u8>> {
 pub struct Loaded {
     pub sheet: Stylesheet,
     pub text: SystemText,
+    pub font_warnings: Vec<String>,
     pub warnings: Vec<String>,
 }
 
@@ -1713,12 +1826,14 @@ pub fn load(checkout: &Path) -> Result<Loaded, String> {
     let sheet = Stylesheet::parse(&css);
     let design = checkout.join("design");
     let mut text = SystemText::new();
-    let mut warnings =
+    let font_warnings =
         text.load_font_faces(&sheet.font_faces, |source| fetch_font(&design, &source.url));
+    let mut warnings = font_warnings.clone();
     warnings.extend(sheet.warnings.iter().cloned());
     Ok(Loaded {
         sheet,
         text,
+        font_warnings,
         warnings,
     })
 }

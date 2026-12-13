@@ -452,27 +452,22 @@ fn walk_back(
     (gone, came)
 }
 
-fn merge(mut rects: Vec<Rect>, viewport: (f32, f32)) -> Damage {
+fn merge(rects: Vec<Rect>, viewport: (f32, f32)) -> Damage {
     let screen = viewport.0 * viewport.1;
-    if rects.len() > 64 {
-        rects = vec![rects.into_iter().reduce(union).expect("not empty")];
-    }
-    loop {
-        let mut joined = false;
-        'outer: for i in 0..rects.len() {
-            for j in i + 1..rects.len() {
-                if intersect(grow(rects[i], 1.0), rects[j]).is_some() {
-                    rects[i] = union(rects[i], rects[j]);
-                    rects.swap_remove(j);
-                    joined = true;
-                    break 'outer;
-                }
-            }
+    let mut merged: Vec<Rect> = Vec::new();
+    for mut r in rects {
+        while let Some(i) = merged
+            .iter()
+            .position(|m| intersect(grow(*m, 1.0), r).is_some())
+        {
+            r = union(merged.swap_remove(i), r);
         }
-        if !joined {
-            break;
+        merged.push(r);
+        if merged.len() > 64 {
+            merged = vec![merged.into_iter().reduce(union).expect("not empty")];
         }
     }
+    let mut rects = merged;
     while rects.len() > MAX_RECTS {
         let mut best = (0, 1, f32::INFINITY);
         for i in 0..rects.len() {

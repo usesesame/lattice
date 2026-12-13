@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - uses: dtolnay/rust-toolchain@f8be11a05b1d4f3fcebe6410cc16743212b999b0
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Clippy default
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Clippy bench-metrics
+        run: cargo clippy --locked --all-targets --features bench-metrics -- -D warnings
+
+      - name: Release tests default
+        run: cargo test --locked --release --no-fail-fast
+
+      - name: Release tests bench-metrics
+        run: cargo test --locked --release --features bench-metrics --no-fail-fast

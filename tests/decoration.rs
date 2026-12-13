@@ -200,10 +200,10 @@ fn decorations_reach_inline_text_with_the_decorating_colour_but_skip_atomic_and_
 #[test]
 fn the_shorthand_sets_lines_colour_and_thickness_and_rejects_other_styles() {
     let (f, ids) = frame(
-        ".a { text-decoration: underline overline 2px rgb(200, 30, 30) } .b { text-decoration: underline; text-decoration: wavy underline } .c { text-decoration: underline; text-decoration-style: dotted } .d { text-decoration: underline solid; text-decoration-thickness: from-font }",
+        ".a { text-decoration: underline overline 2px rgb(200, 30, 30) } .b { text-decoration: underline; text-decoration: wavy underline } .c { text-decoration: underline; text-decoration-style: dotted } .d { text-decoration: underline solid; text-decoration-thickness: from-font } .e { text-decoration: overline; text-decoration: wavy underline } .f { text-decoration: overline; text-decoration: underline underline }",
         |d| {
             let body = d.append(d.root(), Element::new("body"));
-            ["a", "b", "c", "d"]
+            ["a", "b", "c", "d", "e", "f"]
                 .iter()
                 .map(|c| d.append(body, Element::new("p").class(c)))
                 .collect()
@@ -217,6 +217,8 @@ fn the_shorthand_sets_lines_colour_and_thickness_and_rejects_other_styles() {
     assert_eq!(style(ids[1]).decoration_line, UNDERLINE);
     assert_eq!(style(ids[2]).decoration_line, UNDERLINE);
     assert_eq!(style(ids[3]).decoration_thickness, Thickness::FromFont);
+    assert_eq!(style(ids[4]).decoration_line, OVERLINE);
+    assert_eq!(style(ids[5]).decoration_line, OVERLINE);
     assert!(
         f.warnings.iter().any(|w| w.contains("text-decoration")),
         "{:?}",
@@ -331,4 +333,128 @@ fn an_underline_on_hover_damages_only_the_text_it_decorates() {
         })
     );
     assert!(v.draw(&mut canvas).is_empty());
+}
+
+#[test]
+fn line_through_sits_at_a_fixed_share_of_the_font_size() {
+    for size in [13.0, 40.0, 56.0] {
+        let f = paragraph(
+            &format!("p {{ font-size: {size}px; text-decoration: line-through }}"),
+            "Contoso",
+        );
+        let (r, _) = decorations(&f)[0];
+        let base = baseline(&f);
+        assert_eq!(
+            r.y,
+            (base - 0.2695 * size - r.height / 2.0).round(),
+            "{size}"
+        );
+    }
+}
+
+#[test]
+fn an_overline_is_drawn_under_the_text() {
+    let f = paragraph(
+        "p { font-size: 24px; text-decoration: overline }",
+        "Contoso",
+    );
+    let order: Vec<&str> = f
+        .display_list
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Decoration { .. } => Some("line"),
+            Item::Glyphs { .. } => Some("text"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["line", "text"]);
+}
+
+#[test]
+fn skipped_ink_leaves_a_pixel_of_space_on_each_side() {
+    let size = "p { font-size: 24px; color: black }";
+    let plain = paragraph(size, "gypq");
+    let lined = paragraph(
+        &format!("{size} p {{ text-decoration: underline rgb(255, 0, 0) }}"),
+        "gypq",
+    );
+    let (r, _) = decorations(&lined)[0];
+    let mut a = Canvas::new(400, 120, 1.0, Rgba::WHITE);
+    a.draw(&plain.display_list);
+    let mut b = Canvas::new(400, 120, 1.0, Rgba::WHITE);
+    b.draw(&lined.display_list);
+    let first = r.x.ceil() as usize;
+    let last = (r.x + r.width).floor() as usize;
+    let rows = r.y as usize..(r.y + r.height) as usize;
+    let inked: Vec<bool> = (first..last)
+        .map(|x| rows.clone().any(|y| a.pixel(x, y) != [255, 255, 255, 255]))
+        .collect();
+    let mut edges = 0;
+    for (i, w) in inked.windows(2).enumerate() {
+        let x = first + i;
+        let outside = match (w[0], w[1]) {
+            (false, true) => x,
+            (true, false) => x + 1,
+            _ => continue,
+        };
+        edges += 1;
+        for y in rows.clone() {
+            assert!(b.pixel(outside, y)[1] > 128, "{outside} {y}");
+        }
+    }
+    assert!(edges >= 4, "{inked:?}");
+}
+
+#[test]
+fn a_new_decoration_colour_damages_the_line() {
+    let mut doc = Document::new();
+    let body = doc.append(doc.root(), Element::new("body"));
+    let p = doc.append(body, Element::new("p"));
+    doc.append_text(p, "Download");
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 400.0,
+        height: 200.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(&format!(
+        "{BASE} p {{ font-size: 13px; text-decoration: underline }} p:hover {{ text-decoration-color: rgb(200, 0, 0) }}"
+    )));
+    let mut v = View::new(doc, stylist, mono());
+    v.update().expect("layout");
+    let mut canvas = Canvas::new(400, 200, 1.0, Rgba::WHITE);
+    v.draw(&mut canvas);
+    v.doc.set_state(p, State::HOVER, true);
+    v.update().expect("layout");
+    let line = decorations(v.frame().expect("frame"))[0].0;
+    let damage = v.draw(&mut canvas);
+    assert!(
+        damage.iter().any(|d| {
+            (d.y as f32) <= line.y && ((d.y + d.height) as f32) >= line.y + line.height
+        }),
+        "{damage:?}"
+    );
+}
+
+#[test]
+fn an_underline_stops_at_the_ellipsis() {
+    let (f, ids) = frame(
+        "div { width: 80px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 16px; text-decoration: underline }",
+        |d| {
+            let body = d.append(d.root(), Element::new("body"));
+            let div = d.append(body, Element::new("div"));
+            d.append_text(div, "Contoso notes that run past the edge");
+            vec![div]
+        },
+    );
+    let boxed = f.layout.get(ids[0]).expect("div").border_box;
+    let found = decorations(&f);
+    assert!(!found.is_empty());
+    for (r, _) in found {
+        assert!(
+            r.x + r.width <= boxed.x + boxed.width + 0.01,
+            "{r:?} {boxed:?}"
+        );
+        assert!(r.width > 40.0, "{r:?}");
+    }
 }

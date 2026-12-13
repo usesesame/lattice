@@ -248,8 +248,12 @@ fn focus_changes_restyle_like_a_full_cascade() {
         "",
         ".entry:focus-within + .entry { margin-top: 3px }",
         ":is(.toast:focus-within .timer) { width: 9px }",
+        ":is(.list:focus-within .label) { opacity: 0.25 }",
         ":root:focus-within { font-size: 20px }",
+        ":root:focus-within { font-size: 20px } .entry { font-size: 13px } .label { margin-left: 1rem }",
+        ".entry:focus-within { color: rgb(10, 20, 30) }",
         ".list:focus-within .label { font-weight: 700 }",
+        "body:focus-within { color: rgb(10, 20, 30) }",
     ] {
         let s = stylist(&format!("{FOCUS_CSS}{extra}"));
         let mut p = focus_page(8);

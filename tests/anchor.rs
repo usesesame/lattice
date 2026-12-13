@@ -104,9 +104,11 @@ fn an_excluded_row_is_never_the_anchor() {
     p.v.doc
         .set_inline_style(p.rows[20], Some("overflow-anchor: none"));
     p.v.update().expect("layout");
-    resize(&mut p, 21, 150.0);
-    assert_eq!(p.v.scroll_offset(p.list), (0.0, 1000.0));
-    assert_eq!(top_in_port(&p.v, p.list, p.rows[25]), 350.0);
+    p.v.doc
+        .set_inline_style(p.rows[20], Some("overflow-anchor: none; height: 150px"));
+    p.v.update().expect("layout");
+    assert_eq!(p.v.scroll_offset(p.list), (0.0, 1100.0));
+    assert_eq!(top_in_port(&p.v, p.list, p.rows[25]), 250.0);
 }
 
 #[test]
@@ -250,4 +252,128 @@ fn revealing_a_skipped_row_moves_like_webkitgtk_with_or_without_anchoring() {
         seen.push((v.scroll_offset(list), top_in_port(&v, list, buttons[60])));
     }
     assert_eq!(seen[0], seen[1]);
+}
+
+#[test]
+fn content_added_at_the_top_of_an_unscrolled_list_stays_in_view() {
+    let mut p = page("s", 60);
+    let first = p.v.doc.children(p.list)[0];
+    let added =
+        p.v.doc
+            .insert_before(p.list, Element::new("div"), Some(first))
+            .expect("insert");
+    p.v.update().expect("layout");
+    assert_eq!(p.v.scroll_offset(p.list), (0.0, 0.0));
+    assert_eq!(top_in_port(&p.v, p.list, added), 0.0);
+}
+
+#[test]
+fn an_absolutely_positioned_box_is_never_the_anchor() {
+    let mut doc = Document::new();
+    let list = doc.append(doc.root(), Element::new("div").class("s rel"));
+    let pinned = doc.append(list, Element::new("div").class("pin"));
+    let rows: Vec<NodeId> = (0..60)
+        .map(|_| doc.append(list, Element::new("div")))
+        .collect();
+    let css = format!(
+        "{CSS} .rel {{ position: relative }} .s > .pin {{ position: absolute; top: 1010px; height: 20px; width: 20px }}"
+    );
+    let mut p = Page {
+        v: view(doc, &css, 600.0),
+        list,
+        rows,
+    };
+    assert!(p.v.scroll_to(p.list, 0.0, 1000.0));
+    p.v.update().expect("layout");
+    resize(&mut p, 10, 150.0);
+    assert_eq!(p.v.scroll_offset(p.list), (0.0, 1100.0));
+    assert_eq!(top_in_port(&p.v, p.list, p.rows[25]), 250.0);
+    assert!(p.v.frame().expect("frame").layout.get(pinned).is_some());
+}
+
+fn nested(class: &str) -> (Page, Vec<NodeId>) {
+    let mut doc = Document::new();
+    let list = doc.append(doc.root(), Element::new("div").class(class));
+    let mut rows = Vec::new();
+    let mut parts = Vec::new();
+    for _ in 0..60 {
+        let r = doc.append(list, Element::new("div").class("row"));
+        parts.push(doc.append(r, Element::new("div").class("a")));
+        parts.push(doc.append(r, Element::new("div").class("b")));
+        rows.push(r);
+    }
+    let css = format!("{CSS} .row > div {{ height: 25px }}");
+    (
+        Page {
+            v: view(doc, &css, 600.0),
+            list,
+            rows,
+        },
+        parts,
+    )
+}
+
+#[test]
+fn a_change_inside_a_fully_shown_anchor_moves_nothing() {
+    let (mut p, parts) = nested("s");
+    assert!(p.v.scroll_to(p.list, 0.0, 1000.0));
+    p.v.update().expect("layout");
+    p.v.doc
+        .insert_before(p.rows[20], Element::new("div"), Some(parts[40]))
+        .expect("insert");
+    p.v.update().expect("layout");
+    assert_eq!(p.v.scroll_offset(p.list), (0.0, 1000.0));
+}
+
+#[test]
+fn a_partly_shown_row_hands_the_anchor_to_its_first_shown_child() {
+    let (mut p, parts) = nested("s");
+    assert!(p.v.scroll_to(p.list, 0.0, 1010.0));
+    p.v.update().expect("layout");
+    p.v.doc
+        .insert_before(p.rows[20], Element::new("div"), Some(parts[40]))
+        .expect("insert");
+    p.v.update().expect("layout");
+    assert_eq!(p.v.scroll_offset(p.list), (0.0, 1035.0));
+    assert_eq!(top_in_port(&p.v, p.list, parts[40]), -10.0);
+}
+
+#[test]
+fn scrolling_a_nested_scroller_leaves_the_outer_offset_alone() {
+    let mut doc = Document::new();
+    let list = doc.append(doc.root(), Element::new("div").class("s"));
+    let mut rows = Vec::new();
+    for i in 0..60 {
+        if i == 20 {
+            let inner = doc.append(list, Element::new("div").class("inner"));
+            for _ in 0..10 {
+                doc.append(inner, Element::new("div").class("item"));
+            }
+            rows.push(inner);
+        } else {
+            rows.push(doc.append(list, Element::new("div")));
+        }
+    }
+    let css =
+        format!("{CSS} .s > .inner {{ height: 100px; overflow-y: auto }} .item {{ height: 30px }}");
+    let mut v = view(doc, &css, 600.0);
+    assert!(v.scroll_to(list, 0.0, 1010.0));
+    v.update().expect("layout");
+    assert!(v.scroll_to(rows[20], 0.0, 30.0));
+    v.update().expect("layout");
+    assert_eq!(v.scroll_offset(rows[20]), (0.0, 30.0));
+    assert_eq!(v.scroll_offset(list), (0.0, 1010.0));
+}
+
+#[test]
+fn scroll_padding_moves_the_anchor_below_the_padded_edge() {
+    let mut p = page("s pad", 60);
+    p.v.doc
+        .set_inline_style(p.list, Some("scroll-padding-top: 60px"));
+    p.v.update().expect("layout");
+    assert!(p.v.scroll_to(p.list, 0.0, 1000.0));
+    p.v.update().expect("layout");
+    resize(&mut p, 20, 150.0);
+    assert_eq!(p.v.scroll_offset(p.list), (0.0, 1100.0));
+    assert_eq!(top_in_port(&p.v, p.list, p.rows[21]), 50.0);
 }

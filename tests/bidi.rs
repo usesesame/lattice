@@ -200,3 +200,92 @@ fn pre_wrap_lines_reach_over_their_hanging_spaces_and_align_by_their_content() {
     };
     assert!(wide > space, "{wide}");
 }
+
+#[test]
+fn plaintext_isolates_take_their_direction_from_their_first_strong_letter() {
+    let plain = ComputedStyle::default();
+    let mut out = Vec::new();
+    for bidi in [UnicodeBidi::Plaintext, UnicodeBidi::Isolate] {
+        let wrapper = span(bidi);
+        let input = InlineInput {
+            root: &plain,
+            items: vec![
+                InlineItem::Text {
+                    node: 1,
+                    text: "User ",
+                    style: &plain,
+                },
+                InlineItem::Open {
+                    node: 2,
+                    style: &wrapper,
+                },
+                InlineItem::Text {
+                    node: 3,
+                    text: HEBREW,
+                    style: &wrapper,
+                },
+                InlineItem::Text {
+                    node: 4,
+                    text: " Contoso",
+                    style: &wrapper,
+                },
+                InlineItem::Close,
+            ],
+        };
+        let o = SystemText::new().inline(&input, None);
+        out.push((xs(&o, 2), xs(&o, 3)));
+    }
+    let (hebrew, latin) = out[0];
+    assert!(hebrew.0 >= latin.1 - 0.01, "{hebrew:?} {latin:?}");
+    let (hebrew, latin) = out[1];
+    assert!(latin.0 >= hebrew.1 - 0.01, "{hebrew:?} {latin:?}");
+}
+
+fn flow_start(root: &ComputedStyle, t: &mut SystemText) -> f32 {
+    let plain = ComputedStyle::default();
+    let input = InlineInput {
+        root,
+        items: vec![
+            InlineItem::Text {
+                node: 0,
+                text: HEBREW,
+                style: &plain,
+            },
+            InlineItem::Text {
+                node: 1,
+                text: " Contoso",
+                style: &plain,
+            },
+        ],
+    };
+    let o = t.inline(&input, Some(300.0));
+    o.pieces
+        .iter()
+        .filter_map(|p| p.rect)
+        .map(|r| r.x)
+        .fold(f32::INFINITY, f32::min)
+}
+
+#[test]
+fn a_flow_is_left_to_right_unless_its_block_is_plaintext() {
+    let mut t = SystemText::new();
+    let normal = ComputedStyle::default();
+    let plaintext = span(UnicodeBidi::Plaintext);
+    assert!(flow_start(&plaintext, &mut t) > 100.0);
+    assert!(flow_start(&normal, &mut t).abs() < 0.05);
+    assert!(flow_start(&plaintext, &mut t) > 100.0);
+}
+
+#[test]
+fn shaped_text_with_another_bidi_mode_is_not_served_from_the_cache() {
+    let mut t = SystemText::new();
+    let text = format!("{HEBREW} {HEBREW} Sesame 2026");
+    let start = |t: &mut SystemText, style: &ComputedStyle| {
+        t.shape(&text, style, 300.0).expect("shaped").lines[0].x
+    };
+    let plaintext = span(UnicodeBidi::Plaintext);
+    let normal = ComputedStyle::default();
+    assert!(start(&mut t, &plaintext) > 100.0);
+    assert!(start(&mut t, &normal).abs() < 0.05);
+    assert!(start(&mut t, &plaintext) > 100.0);
+}

@@ -34,6 +34,8 @@ cargo run --locked --release --example window
 
 ## Testing and checks
 
+On Debian or Ubuntu, install `pkg-config`, `libfontconfig1-dev`, `libxkbcommon0`, `xkb-data`, and `fonts-dejavu-core` before building and running tests.
+
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings

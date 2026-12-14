@@ -1117,6 +1117,13 @@ impl<P: Program, M: TextMeasure> platform::App for Runtime<P, M> {
         self.view.draw(canvas)
     }
 
+    fn prepare(
+        &mut self,
+        surface: crate::raster::SurfaceInfo,
+    ) -> Option<crate::view::PreparedFrame<'_>> {
+        Some(self.view.prepare(surface))
+    }
+
     fn clipboard(&mut self) -> Vec<ClipboardRequest> {
         self.take_clipboard()
     }

@@ -70,6 +70,13 @@ impl App for Window {
         }
         areas
     }
+
+    fn prepare(
+        &mut self,
+        surface: latticeui::raster::SurfaceInfo,
+    ) -> Option<latticeui::view::PreparedFrame<'_>> {
+        self.runtime.prepare(surface)
+    }
 }
 
 fn fail(message: String) -> ! {

@@ -6,8 +6,11 @@ mod preview_bench_core;
 mod sesame;
 
 use preview_bench_core::{
-    BenchConfig, BenchSession, format_report, load_verified_assets, run_suite, summarize_ms,
+    BenchConfig, BenchSession, BenchTarget, format_report, load_verified_assets, run_suite,
+    run_target_report, summarize_ms,
 };
+#[cfg(feature = "gpu")]
+use preview_bench_core::{format_compare_report, run_compare_suite};
 use sesame::Preview;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -404,4 +407,110 @@ fn sesame_toggle_favourite_rebuilds_only_one_row() {
     assert_eq!(counts.tracked_elements_built, 1);
     assert_eq!(counts.tracked_elements_reused, 40);
     assert_eq!(counts.tracked_elements_mutated, 1);
+}
+
+#[test]
+fn rejects_invalid_scale_and_target_config() {
+    let dir = TempDir::new("scale-cfg");
+    for bad_scale in [0.0, -1.0, 0.1, 5.0, f32::NAN, f32::INFINITY] {
+        let mut cfg = BenchConfig::with_assets(dir.path().to_path_buf());
+        cfg.scale = bad_scale;
+        assert!(cfg.validate().is_err(), "scale {bad_scale} should fail");
+    }
+
+    let mut huge = BenchConfig::with_assets(dir.path().to_path_buf());
+    huge.width = 4096;
+    huge.height = 4096;
+    huge.scale = 2.0;
+    assert!(huge.validate().is_err());
+
+    assert_eq!(BenchTarget::parse("cpu"), Ok(BenchTarget::Cpu));
+    assert_eq!(BenchTarget::parse(" GPU "), Ok(BenchTarget::Gpu));
+    assert_eq!(BenchTarget::parse("Compare"), Ok(BenchTarget::Compare));
+    assert!(BenchTarget::parse("opengl").is_err());
+    assert!(BenchTarget::parse("").is_err());
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_and_compare_benchmark_suites_enforce_warmups_scale_and_output_hygiene() {
+    let fixture = TempDir::new("gpu-compare");
+    write_valid_fixture(fixture.path());
+
+    for scale in [1.0_f32, 2.0_f32] {
+        let mut cfg = BenchConfig::with_assets(fixture.path().to_path_buf());
+        cfg.sizes = vec![40];
+        cfg.warmups = 1;
+        cfg.samples = 2;
+        cfg.scroll_step = 120.0;
+        cfg.scale = scale;
+        cfg.target = BenchTarget::Compare;
+
+        let report = run_compare_suite(&cfg).expect("compare suite succeeds");
+        assert_eq!(report.scale, scale);
+        assert_eq!(report.sizes.len(), 1);
+        let pair = &report.sizes[0];
+        assert_eq!(pair.cpu.entry_count, 40);
+        assert_eq!(pair.gpu.entry_count, 40);
+        assert_eq!(pair.cpu.search_match_count, pair.gpu.search_match_count);
+        assert!(!pair.gpu.adapter_name.is_empty());
+        assert_eq!(pair.cpu.actions.len(), 4);
+        assert_eq!(pair.gpu.actions.len(), 4);
+
+        for (cpu_action, gpu_action) in pair.cpu.actions.iter().zip(pair.gpu.actions.iter()) {
+            assert_eq!(cpu_action.name, gpu_action.name);
+            assert_eq!(cpu_action.total.count, 2);
+            assert_eq!(gpu_action.total.count, 2);
+            assert!(gpu_action.frames_rendered_last >= 1);
+            assert!(gpu_action.total_with_readback.median_ms >= gpu_action.total.median_ms);
+            assert!(gpu_action.total_with_readback.p95_ms >= gpu_action.total.p95_ms);
+            #[cfg(feature = "bench-metrics")]
+            {
+                assert!(gpu_action.last_render_counts.display_items > 0);
+                if gpu_action.name == "select_change" {
+                    assert_eq!(gpu_action.last_render_counts.full_cascades, 0);
+                }
+                if gpu_action.name == "scroll_fixed" {
+                    assert_eq!(gpu_action.last_render_counts.layout_passes, 0);
+                }
+            }
+        }
+
+        let formatted = format_compare_report(&report);
+        assert!(formatted.contains("target: compare"));
+        assert!(formatted.contains(&format!("scale {scale:.1}")));
+        assert!(formatted.contains(&pair.gpu.adapter_name));
+        assert!(formatted.contains("GPU+readback"));
+        assert!(
+            formatted.contains("neither includes Wayland upload/swapchain present or compositing")
+        );
+        assert!(!formatted.contains("demo-"));
+        assert!(!formatted.contains("correct-horse"));
+    }
+
+    let mut gpu_only = BenchConfig::with_assets(fixture.path().to_path_buf());
+    gpu_only.sizes = vec![40];
+    gpu_only.warmups = 1;
+    gpu_only.samples = 1;
+    gpu_only.scroll_step = 120.0;
+    gpu_only.target = BenchTarget::Gpu;
+    let gpu_text = run_target_report(&gpu_only).expect("gpu-only report");
+    assert!(gpu_text.contains("target: gpu"));
+    assert!(gpu_text.contains("gpu_encode_submit"));
+}
+
+#[cfg(not(feature = "gpu"))]
+#[test]
+fn gpu_target_returns_error_without_gpu_feature() {
+    let fixture = TempDir::new("cpu-only-gpu-err");
+    write_valid_fixture(fixture.path());
+    for target in [BenchTarget::Gpu, BenchTarget::Compare] {
+        let mut cfg = BenchConfig::with_assets(fixture.path().to_path_buf());
+        cfg.sizes = vec![40];
+        cfg.warmups = 1;
+        cfg.samples = 1;
+        cfg.target = target;
+        let err = run_target_report(&cfg).expect_err("gpu target must fail without gpu feature");
+        assert!(err.contains("gpu"));
+    }
 }

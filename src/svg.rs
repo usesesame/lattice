@@ -975,17 +975,24 @@ pub(crate) fn prepare(shape: &Shape, ink: Ink, device: Matrix) -> Option<Prepare
     })
 }
 
-pub(crate) fn inks(drawing: &Drawing) -> impl Iterator<Item = (&Shape, Ink, Rgba)> {
+pub(crate) fn indexed_inks(drawing: &Drawing) -> impl Iterator<Item = (usize, &Shape, Ink, Rgba)> {
     drawing
         .graphic
         .shapes
         .iter()
         .zip(&drawing.paints)
-        .flat_map(|(shape, paint)| {
-            let fill = paint.fill.map(|c| (shape, Ink::Fill, c));
-            let stroke = paint.stroke.map(|s| (shape, Ink::Stroke(s), s.color));
+        .enumerate()
+        .flat_map(|(shape_index, (shape, paint))| {
+            let fill = paint.fill.map(|c| (shape_index, shape, Ink::Fill, c));
+            let stroke = paint
+                .stroke
+                .map(|s| (shape_index, shape, Ink::Stroke(s), s.color));
             fill.into_iter().chain(stroke)
         })
+}
+
+pub(crate) fn inks(drawing: &Drawing) -> impl Iterator<Item = (&Shape, Ink, Rgba)> {
+    indexed_inks(drawing).map(|(_, shape, kind, color)| (shape, kind, color))
 }
 
 pub fn local_ink(drawing: &Drawing) -> Option<Rect> {

@@ -26,7 +26,7 @@ Never send real passwords, vault data, tokens, or personal data. Use fictional d
 
 In scope:
 
-- Leakage of `Secret` or masked password field values into logs, debug output, accessibility trees, IME surrounding text, change logs, or layout caches.
+- Leakage of `Secret` or masked password field values into logs, debug output, accessibility trees, IME surrounding text, change logs, layout caches, or GPU buffers, uniforms, mask atlas keys, and object labels.
 - Memory safety violations, panics, or unbounded resource consumption triggered by untrusted CSS, HTML, SVG, font files, or input events.
 - Wayland clipboard or transfer bugs that expose secret payloads with the wrong hint or outside the requested transfer.
 

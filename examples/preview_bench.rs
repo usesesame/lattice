@@ -6,7 +6,11 @@ mod preview_bench_core;
 mod sesame;
 
 use preview_bench_core::{
-    BenchConfig, format_header, format_size_report, load_verified_assets, run_size,
+    BenchConfig, BenchTarget, format_header, format_size_report, load_verified_assets, run_size,
+};
+#[cfg(feature = "gpu")]
+use preview_bench_core::{
+    format_compare_size_report, format_gpu_size_report, run_compare_size, run_gpu_size,
 };
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -22,6 +26,8 @@ fn parse_args() -> Result<BenchConfig, String> {
     let mut warmups: Option<usize> = None;
     let mut samples: Option<usize> = None;
     let mut scroll_step: Option<f32> = None;
+    let mut scale: Option<f32> = None;
+    let mut target: Option<BenchTarget> = None;
     let mut dark = false;
 
     let mut args = std::env::args().skip(1);
@@ -78,6 +84,22 @@ fn parse_args() -> Result<BenchConfig, String> {
                         .map_err(|e| format!("invalid --scroll-step {value:?}: {e}"))?,
                 );
             }
+            "--scale" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--scale requires a number".to_string())?;
+                scale = Some(
+                    value
+                        .parse::<f32>()
+                        .map_err(|e| format!("invalid --scale {value:?}: {e}"))?,
+                );
+            }
+            "--target" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--target requires cpu, gpu, or compare".to_string())?;
+                target = Some(BenchTarget::parse(&value)?);
+            }
             "--dark" => dark = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -99,6 +121,12 @@ fn parse_args() -> Result<BenchConfig, String> {
     if let Some(step) = scroll_step {
         config.scroll_step = step;
     }
+    if let Some(sc) = scale {
+        config.scale = sc;
+    }
+    if let Some(t) = target {
+        config.target = t;
+    }
     config.dark = dark;
     config.validate()?;
     Ok(config)
@@ -106,12 +134,32 @@ fn parse_args() -> Result<BenchConfig, String> {
 
 fn main() {
     let config = parse_args().unwrap_or_else(|e| fail(e));
+    #[cfg(not(feature = "gpu"))]
+    if config.target != BenchTarget::Cpu {
+        fail("GPU benchmark target requires the `gpu` Cargo feature".into());
+    }
     let (_, assets) = load_verified_assets(&config.assets_dir).unwrap_or_else(|e| fail(e));
     print!("{}", format_header(&config, &assets));
     let _ = std::io::stdout().flush();
     for &entry_count in &config.sizes {
-        let size = run_size(&config, entry_count).unwrap_or_else(|e| fail(e));
-        print!("{}", format_size_report(&size));
+        match config.target {
+            BenchTarget::Cpu => {
+                let size = run_size(&config, entry_count).unwrap_or_else(|e| fail(e));
+                print!("{}", format_size_report(&size));
+            }
+            #[cfg(feature = "gpu")]
+            BenchTarget::Gpu => {
+                let size = run_gpu_size(&config, entry_count).unwrap_or_else(|e| fail(e));
+                print!("{}", format_gpu_size_report(&size));
+            }
+            #[cfg(feature = "gpu")]
+            BenchTarget::Compare => {
+                let pair = run_compare_size(&config, entry_count).unwrap_or_else(|e| fail(e));
+                print!("{}", format_compare_size_report(&pair));
+            }
+            #[cfg(not(feature = "gpu"))]
+            BenchTarget::Gpu | BenchTarget::Compare => unreachable!(),
+        }
         let _ = std::io::stdout().flush();
     }
 }

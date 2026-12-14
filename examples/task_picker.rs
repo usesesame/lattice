@@ -318,6 +318,13 @@ impl App for PickerApp {
     fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {
         self.runtime.draw(canvas)
     }
+
+    fn prepare(
+        &mut self,
+        surface: latticeui::raster::SurfaceInfo,
+    ) -> Option<latticeui::view::PreparedFrame<'_>> {
+        self.runtime.prepare(surface)
+    }
 }
 
 fn main() {

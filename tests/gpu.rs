@@ -1,0 +1,1294 @@
+#![cfg(feature = "gpu")]
+
+use latticeui::css::sheet::{MediaEnv, Stylesheet};
+use latticeui::dom::{Document, Element};
+use latticeui::gpu::{
+    GpuError, GpuFormat, GpuFrame, GpuRenderer, MAX_BUFFER_PIXELS, MAX_GRADIENT_STOPS_PER_ITEM,
+    prepare_scene,
+};
+use latticeui::layout::{FixedAdvance, Rect};
+use latticeui::paint::{DisplayList, GradientStop, Item, Radii};
+use latticeui::raster::{Canvas, SurfaceInfo};
+use latticeui::secret::Secret;
+use latticeui::style::cascade::Stylist;
+use latticeui::style::value::Rgba;
+use latticeui::transform::Matrix;
+use latticeui::view::{PreparedFrame, View};
+
+fn list(items: Vec<Item>) -> DisplayList {
+    DisplayList {
+        items,
+        hits: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
+fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+fn render_cpu_bgra(dl: &DisplayList, surface: SurfaceInfo) -> Vec<u8> {
+    let mut canvas = Canvas::new(
+        surface.width,
+        surface.height,
+        surface.scale,
+        surface.background,
+    );
+    canvas.draw(dl);
+    let mut out = Vec::new();
+    canvas.write_argb8888(&mut out);
+    out
+}
+
+fn assert_parity(
+    renderer: &mut GpuRenderer,
+    dl: &DisplayList,
+    surface: SurfaceInfo,
+    max_channel_delta: u8,
+    label: &str,
+) -> GpuFrame {
+    let cpu = render_cpu_bgra(dl, surface);
+    let frame = renderer
+        .render_offscreen(dl, surface)
+        .unwrap_or_else(|e| panic!("{label}: gpu render failed: {e}"));
+    let gpu = frame.premul_bgra();
+    assert_eq!(gpu.len(), cpu.len(), "{label}: buffer length mismatch");
+    let mut worst = 0u8;
+    let mut worst_at = (0usize, 0usize, 0usize, 0u8, 0u8);
+    let w = surface.width;
+    for (i, (&g, &c)) in gpu.iter().zip(&cpu).enumerate() {
+        let d = g.abs_diff(c);
+        if d > worst {
+            worst = d;
+            let px = i / 4;
+            worst_at = (px % w, px / w, i % 4, g, c);
+        }
+    }
+    assert!(
+        worst <= max_channel_delta,
+        "{label}: max channel delta {worst} > {max_channel_delta} at pixel ({}, {}) ch {}: gpu={} cpu={}",
+        worst_at.0,
+        worst_at.1,
+        worst_at.2,
+        worst_at.3,
+        worst_at.4
+    );
+    frame
+}
+
+#[test]
+fn non_srgb_unorm_formats_match_cpu_premultiplied_blending() {
+    assert!(!GpuFormat::Rgba8Unorm.is_srgb());
+    assert!(!GpuFormat::Bgra8Unorm.is_srgb());
+
+    let dl = list(vec![
+        Item::Fill {
+            rect: rect(4.0, 4.0, 56.0, 40.0),
+            radii: Radii([6.0; 4]),
+            color: Rgba::new(0.8, 0.2, 0.1, 0.5),
+        },
+        Item::Fill {
+            rect: rect(20.0, 12.0, 40.0, 32.0),
+            radii: Radii([8.0, 2.0, 8.0, 2.0]),
+            color: Rgba::new(0.1, 0.45, 0.9, 0.55),
+        },
+        Item::Fill {
+            rect: rect(12.0, 20.0, 36.0, 18.0),
+            radii: Radii::default(),
+            color: Rgba::new(0.2, 0.85, 0.3, 0.35),
+        },
+    ]);
+
+    for format in [GpuFormat::Rgba8Unorm, GpuFormat::Bgra8Unorm] {
+        let mut renderer = GpuRenderer::new_headless(format).expect("headless GPU adapter");
+        assert_eq!(renderer.format(), format);
+        for bg in [
+            Rgba::WHITE,
+            Rgba::TRANSPARENT,
+            Rgba::new(0.9, 0.9, 0.92, 0.5),
+        ] {
+            let surface = SurfaceInfo::new(64, 48, 1.0, bg);
+            let frame = assert_parity(&mut renderer, &dl, surface, 2, "unorm blending");
+            let mut canvas = Canvas::new(64, 48, 1.0, bg);
+            canvas.draw(&dl);
+            let gpu_px = frame.pixel(28, 26);
+            let cpu_px = canvas.pixel(28, 26);
+            for ch in 0..4 {
+                assert!(
+                    gpu_px[ch].abs_diff(cpu_px[ch]) <= 3,
+                    "format {format:?} bg {bg:?} ch {ch}: gpu={gpu_px:?} cpu={cpu_px:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fill_and_transforms_match_cpu_at_1x_and_2x() {
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let angle = 23.0_f64.to_radians();
+    let (s, c) = angle.sin_cos();
+    let rotate_around = |cx: f64, cy: f64| {
+        Matrix([1.0, 0.0, 0.0, 1.0, cx, cy])
+            .compose(Matrix([c, s, -s, c, 0.0, 0.0]))
+            .compose(Matrix([1.0, 0.0, 0.0, 1.0, -cx, -cy]))
+    };
+    let dl = list(vec![
+        Item::Fill {
+            rect: rect(4.0, 4.0, 28.0, 20.0),
+            radii: Radii::default(),
+            color: Rgba::new(0.15, 0.35, 0.75, 1.0),
+        },
+        Item::Fill {
+            rect: rect(38.25, 5.5, 34.5, 22.0),
+            radii: Radii([6.0, 10.0, 4.0, 8.0]),
+            color: Rgba::new(0.85, 0.25, 0.3, 0.85),
+        },
+        Item::Fill {
+            rect: rect(80.0, 6.0, 36.0, 24.0),
+            radii: Radii([18.0, 2.0, 18.0, 2.0]),
+            color: Rgba::new(0.2, 0.7, 0.45, 0.9),
+        },
+        Item::SetTransform(rotate_around(36.0, 56.0)),
+        Item::Fill {
+            rect: rect(18.0, 44.0, 36.0, 24.0),
+            radii: Radii([5.0; 4]),
+            color: Rgba::new(0.7, 0.3, 0.8, 0.9),
+        },
+        Item::SetTransform(Matrix([1.25, 0.2, 0.15, 0.85, 62.0, 34.0])),
+        Item::Fill {
+            rect: rect(4.0, 4.0, 32.0, 20.0),
+            radii: Radii([4.0, 0.0, 6.0, 2.0]),
+            color: Rgba::new(0.95, 0.6, 0.1, 0.75),
+        },
+        Item::SetTransform(Matrix([1.5, 0.0, 0.0, 0.75, 10.0, 68.0])),
+        Item::Fill {
+            rect: rect(2.0, 2.0, 24.0, 14.0),
+            radii: Radii::default(),
+            color: Rgba::new(0.1, 0.55, 0.55, 0.8),
+        },
+    ]);
+
+    for (w, h, scale) in [(128, 96, 1.0), (256, 192, 2.0)] {
+        let surface = SurfaceInfo::new(w, h, scale, Rgba::WHITE);
+        assert_parity(&mut renderer, &dl, surface, 2, "fill and transforms");
+    }
+}
+
+#[test]
+fn linear_gradients_including_100_stops_match_cpu() {
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Rgba8Unorm).expect("headless GPU adapter");
+    let stops_100: Vec<GradientStop> = (0..100)
+        .map(|i| {
+            let t = i as f32 / 99.0;
+            GradientStop {
+                color: Rgba::new(
+                    t,
+                    (1.0 - t) * 0.8,
+                    (t * std::f32::consts::TAU).sin().abs(),
+                    0.4 + 0.6 * t,
+                ),
+                at: t,
+            }
+        })
+        .collect();
+    let dl = list(vec![
+        Item::LinearGradient {
+            rect: rect(4.0, 4.0, 56.0, 28.0),
+            radii: Radii([6.0; 4]),
+            angle_deg: 90.0,
+            stops: vec![
+                GradientStop {
+                    color: Rgba::new(1.0, 0.0, 0.0, 1.0),
+                    at: 0.0,
+                },
+                GradientStop {
+                    color: Rgba::new(0.0, 0.0, 1.0, 0.0),
+                    at: 1.0,
+                },
+            ],
+        },
+        Item::LinearGradient {
+            rect: rect(66.0, 4.0, 58.0, 28.0),
+            radii: Radii([4.0, 12.0, 4.0, 12.0]),
+            angle_deg: 135.0,
+            stops: vec![
+                GradientStop {
+                    color: Rgba::new(0.1, 0.2, 0.8, 1.0),
+                    at: 0.1,
+                },
+                GradientStop {
+                    color: Rgba::new(0.9, 0.8, 0.1, 0.8),
+                    at: 0.5,
+                },
+                GradientStop {
+                    color: Rgba::new(0.9, 0.2, 0.4, 0.9),
+                    at: 0.5,
+                },
+                GradientStop {
+                    color: Rgba::new(0.1, 0.8, 0.4, 1.0),
+                    at: 0.9,
+                },
+            ],
+        },
+        Item::LinearGradient {
+            rect: rect(4.0, 40.0, 120.0, 32.0),
+            radii: Radii([8.0; 4]),
+            angle_deg: 217.0,
+            stops: stops_100,
+        },
+    ]);
+
+    let surface = SurfaceInfo::new(128, 80, 1.0, Rgba::WHITE);
+    let scene = renderer.prepare_scene(&dl, surface).expect("prepare scene");
+    assert_eq!(scene.stop_count(), 106);
+    assert_parity(&mut renderer, &dl, surface, 2, "linear gradients");
+}
+
+#[test]
+fn borders_with_four_colors_and_rounded_rings_match_cpu() {
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let red = Rgba::new(0.9, 0.15, 0.15, 1.0);
+    let green = Rgba::new(0.15, 0.75, 0.25, 0.85);
+    let blue = Rgba::new(0.15, 0.25, 0.9, 1.0);
+    let gold = Rgba::new(0.9, 0.7, 0.1, 0.75);
+    let angle = 15.0_f64.to_radians();
+    let (s, c) = angle.sin_cos();
+    let rot = Matrix([1.0, 0.0, 0.0, 1.0, 96.0, 56.0])
+        .compose(Matrix([c, s, -s, c, 0.0, 0.0]))
+        .compose(Matrix([1.0, 0.0, 0.0, 1.0, -96.0, -56.0]));
+
+    let dl = list(vec![
+        Item::Border {
+            rect: rect(6.0, 6.0, 48.0, 30.0),
+            radii: Radii([8.0; 4]),
+            widths: [3.0, 3.0, 3.0, 3.0],
+            colors: [blue; 4],
+        },
+        Item::Border {
+            rect: rect(62.0, 6.0, 56.0, 32.0),
+            radii: Radii([10.0, 6.0, 12.0, 4.0]),
+            widths: [4.0, 6.0, 2.0, 5.0],
+            colors: [red, green, blue, gold],
+        },
+        Item::Border {
+            rect: rect(6.0, 46.0, 48.0, 26.0),
+            radii: Radii([4.0; 4]),
+            widths: [3.0, 0.0, 2.0, 5.0],
+            colors: [red, green, blue, gold],
+        },
+        Item::SetTransform(rot),
+        Item::Border {
+            rect: rect(72.0, 44.0, 48.0, 24.0),
+            radii: Radii([6.0; 4]),
+            widths: [2.5, 2.5, 2.5, 2.5],
+            colors: [red, green, blue, gold],
+        },
+    ]);
+
+    assert_parity(
+        &mut renderer,
+        &dl,
+        SurfaceInfo::new(128, 84, 1.0, Rgba::WHITE),
+        2,
+        "borders",
+    );
+}
+
+#[test]
+fn outer_and_inset_shadows_match_cpu() {
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Rgba8Unorm).expect("headless GPU adapter");
+    let outer_box = rect(14.0, 14.0, 36.0, 24.0);
+    let sharp_box = rect(70.0, 14.0, 34.0, 24.0);
+    let inset_box = rect(14.0, 52.0, 42.0, 26.0);
+    let inset_sharp = rect(70.0, 52.0, 42.0, 26.0);
+    let dl = list(vec![
+        Item::Shadow {
+            rect: rect(17.0, 18.0, 36.0, 24.0),
+            radii: Radii([6.0; 4]),
+            blur: 10.0,
+            color: Rgba::new(0.05, 0.08, 0.15, 0.45),
+            inset: false,
+            clip: outer_box,
+            clip_radii: Radii([6.0; 4]),
+        },
+        Item::Shadow {
+            rect: rect(73.0, 17.0, 34.0, 24.0),
+            radii: Radii([4.0; 4]),
+            blur: 0.0,
+            color: Rgba::new(0.1, 0.2, 0.3, 0.5),
+            inset: false,
+            clip: sharp_box,
+            clip_radii: Radii([4.0; 4]),
+        },
+        Item::Shadow {
+            rect: rect(17.0, 55.0, 36.0, 20.0),
+            radii: Radii([6.0; 4]),
+            blur: 8.0,
+            color: Rgba::new(0.1, 0.15, 0.25, 0.6),
+            inset: true,
+            clip: inset_box,
+            clip_radii: Radii([8.0; 4]),
+        },
+        Item::Shadow {
+            rect: rect(73.0, 55.0, 36.0, 20.0),
+            radii: Radii([4.0; 4]),
+            blur: 0.0,
+            color: Rgba::new(0.4, 0.1, 0.1, 0.55),
+            inset: true,
+            clip: inset_sharp,
+            clip_radii: Radii([6.0; 4]),
+        },
+    ]);
+
+    assert_parity(
+        &mut renderer,
+        &dl,
+        SurfaceInfo::new(128, 92, 1.0, Rgba::WHITE),
+        2,
+        "shadows",
+    );
+}
+
+#[test]
+fn scissor_and_analytic_rounded_and_transformed_clips_match_cpu() {
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let angle = 18.0_f64.to_radians();
+    let (s, c) = angle.sin_cos();
+    let rot = Matrix([1.0, 0.0, 0.0, 1.0, 96.0, 44.0])
+        .compose(Matrix([c, s, -s, c, 0.0, 0.0]))
+        .compose(Matrix([1.0, 0.0, 0.0, 1.0, -96.0, -44.0]));
+
+    let dl = list(vec![
+        Item::PushClip {
+            rect: rect(4.0, 4.0, 50.0, 40.0),
+            radii: Radii::default(),
+        },
+        Item::Fill {
+            rect: rect(0.0, 0.0, 64.0, 50.0),
+            radii: Radii::default(),
+            color: Rgba::new(0.2, 0.5, 0.85, 0.8),
+        },
+        Item::PushClip {
+            rect: rect(10.0, 10.0, 38.0, 28.0),
+            radii: Radii([10.0; 4]),
+        },
+        Item::PushClip {
+            rect: rect(16.0, 14.0, 28.0, 24.0),
+            radii: Radii([8.0; 4]),
+        },
+        Item::Fill {
+            rect: rect(4.0, 4.0, 54.0, 44.0),
+            radii: Radii::default(),
+            color: Rgba::new(0.9, 0.25, 0.2, 0.85),
+        },
+        Item::PopClip,
+        Item::PopClip,
+        Item::PopClip,
+        Item::PopClip,
+        Item::PopClip,
+        Item::SetTransform(rot),
+        Item::PushClip {
+            rect: rect(72.0, 20.0, 48.0, 48.0),
+            radii: Radii([12.0; 4]),
+        },
+        Item::SetTransform(Matrix::ID),
+        Item::Fill {
+            rect: rect(64.0, 12.0, 64.0, 64.0),
+            radii: Radii::default(),
+            color: Rgba::new(0.15, 0.75, 0.35, 0.9),
+        },
+        Item::PopClip,
+        Item::PushClip {
+            rect: rect(10.0, 60.0, 0.0, 20.0),
+            radii: Radii::default(),
+        },
+        Item::Fill {
+            rect: rect(0.0, 50.0, 60.0, 40.0),
+            radii: Radii::default(),
+            color: Rgba::new(1.0, 0.0, 0.0, 1.0),
+        },
+        Item::PopClip,
+        Item::SetTransform(Matrix([1.4, 0.0, 0.0, 0.75, 4.0, 52.0])),
+        Item::PushClip {
+            rect: rect(6.0, 6.0, 28.0, 32.0),
+            radii: Radii([8.0; 4]),
+        },
+        Item::SetTransform(Matrix::ID),
+        Item::Fill {
+            rect: rect(0.0, 48.0, 64.0, 42.0),
+            radii: Radii::default(),
+            color: Rgba::new(0.65, 0.2, 0.75, 0.85),
+        },
+        Item::PopClip,
+    ]);
+
+    let surface = SurfaceInfo::new(136, 90, 1.0, Rgba::WHITE);
+    let axis_only = list(vec![
+        Item::PushClip {
+            rect: rect(8.0, 8.0, 20.0, 20.0),
+            radii: Radii::default(),
+        },
+        Item::Fill {
+            rect: rect(0.0, 0.0, 40.0, 40.0),
+            radii: Radii::default(),
+            color: Rgba::BLACK,
+        },
+        Item::PopClip,
+    ]);
+    let axis_scene = renderer
+        .prepare_scene(&axis_only, surface)
+        .expect("axis clip scene");
+    assert_eq!(axis_scene.clip_count(), 0);
+
+    assert_parity(&mut renderer, &dl, surface, 2, "clips");
+}
+
+#[test]
+fn hostile_surface_and_css_inputs_never_panic_or_emit_validation_errors() {
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Rgba8Unorm).expect("headless GPU adapter");
+    let empty = list(Vec::new());
+    let max_dim = renderer.max_texture_dimension_2d() as usize;
+
+    for bad_surface in [
+        SurfaceInfo::new(0, 16, 1.0, Rgba::WHITE),
+        SurfaceInfo::new(16, 0, 1.0, Rgba::WHITE),
+        SurfaceInfo::new(0, 0, 1.0, Rgba::WHITE),
+        SurfaceInfo::new(8192, 4097, 1.0, Rgba::WHITE),
+        SurfaceInfo::new(max_dim + 1, 1, 1.0, Rgba::WHITE),
+        SurfaceInfo::new(16, 16, 0.0, Rgba::WHITE),
+        SurfaceInfo::new(16, 16, -2.0, Rgba::WHITE),
+        SurfaceInfo::new(16, 16, f32::NAN, Rgba::WHITE),
+        SurfaceInfo::new(16, 16, f32::INFINITY, Rgba::WHITE),
+        SurfaceInfo::new(16, 16, 1.0, Rgba::new(f32::NAN, 0.0, 0.0, 1.0)),
+    ] {
+        assert!(
+            matches!(
+                renderer.render_offscreen(&empty, bad_surface),
+                Err(GpuError::InvalidSurface(_))
+            ),
+            "expected InvalidSurface for {bad_surface:?}"
+        );
+    }
+    const {
+        assert!(8192u64 * 4097u64 > MAX_BUFFER_PIXELS);
+    }
+
+    let oversized_scene = prepare_scene(
+        &empty,
+        SurfaceInfo::new(max_dim + 1, 1, 1.0, Rgba::WHITE),
+        u32::MAX,
+    )
+    .expect("standalone prepare_scene with larger synthetic limit");
+    assert!(matches!(
+        renderer.render_prepared(&oversized_scene),
+        Err(GpuError::InvalidSurface(_))
+    ));
+
+    let mut hostile_items = vec![
+        Item::Fill {
+            rect: rect(f32::NAN, 0.0, 20.0, 20.0),
+            radii: Radii::default(),
+            color: Rgba::BLACK,
+        },
+        Item::Fill {
+            rect: rect(f32::INFINITY, f32::NEG_INFINITY, 20.0, 20.0),
+            radii: Radii([-10.0; 4]),
+            color: Rgba::BLACK,
+        },
+        Item::Fill {
+            rect: rect(4.0, 4.0, 20.0, 20.0),
+            radii: Radii([-25.0, -1.0, 9999.0, 4.0]),
+            color: Rgba::new(0.2, 0.4, 0.6, 0.8),
+        },
+        Item::Fill {
+            rect: rect(4.0, 4.0, -10.0, -5.0),
+            radii: Radii::default(),
+            color: Rgba::BLACK,
+        },
+        Item::LinearGradient {
+            rect: rect(2.0, 2.0, 40.0, 20.0),
+            radii: Radii([-5.0; 4]),
+            angle_deg: f32::NAN,
+            stops: Vec::new(),
+        },
+        Item::LinearGradient {
+            rect: rect(2.0, 2.0, 40.0, 20.0),
+            radii: Radii([4.0; 4]),
+            angle_deg: 90.0,
+            stops: (0..1500)
+                .map(|i| GradientStop {
+                    color: Rgba::new(0.1, 0.2, 0.9, 0.5),
+                    at: i as f32 / 1499.0,
+                })
+                .collect(),
+        },
+        Item::Border {
+            rect: rect(2.0, 2.0, 30.0, 30.0),
+            radii: Radii([-4.0; 4]),
+            widths: [-5.0, 2.0, f32::NAN, 1.0],
+            colors: [Rgba::BLACK; 4],
+        },
+        Item::Border {
+            rect: rect(2.0, 2.0, 30.0, 30.0),
+            radii: Radii([-4.0; 4]),
+            widths: [-5.0, 2.0, 3.0, 1.0],
+            colors: [Rgba::BLACK; 4],
+        },
+        Item::Shadow {
+            rect: rect(10.0, 10.0, 20.0, 20.0),
+            radii: Radii([-3.0; 4]),
+            blur: 100_000.0,
+            color: Rgba::new(0.0, 0.0, 0.0, 0.5),
+            inset: false,
+            clip: rect(10.0, 10.0, 20.0, 20.0),
+            clip_radii: Radii::default(),
+        },
+        Item::Shadow {
+            rect: rect(10.0, 10.0, 20.0, 20.0),
+            radii: Radii::default(),
+            blur: f32::INFINITY,
+            color: Rgba::BLACK,
+            inset: false,
+            clip: rect(10.0, 10.0, 20.0, 20.0),
+            clip_radii: Radii::default(),
+        },
+        Item::Shadow {
+            rect: rect(10.0, 10.0, 20.0, 20.0),
+            radii: Radii::default(),
+            blur: -12.0,
+            color: Rgba::new(0.1, 0.2, 0.3, 0.5),
+            inset: true,
+            clip: rect(10.0, 10.0, 20.0, 20.0),
+            clip_radii: Radii::default(),
+        },
+        Item::SetTransform(Matrix([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])),
+        Item::Fill {
+            rect: rect(0.0, 0.0, 40.0, 40.0),
+            radii: Radii::default(),
+            color: Rgba::BLACK,
+        },
+        Item::SetTransform(Matrix([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0])),
+        Item::Fill {
+            rect: rect(0.0, 0.0, 40.0, 40.0),
+            radii: Radii::default(),
+            color: Rgba::BLACK,
+        },
+        Item::SetTransform(Matrix::ID),
+    ];
+    for i in 0..80 {
+        hostile_items.push(Item::PushClip {
+            rect: rect(1.0 + i as f32 * 0.1, 1.0, 40.0, 40.0),
+            radii: Radii([4.0; 4]),
+        });
+    }
+    hostile_items.push(Item::Fill {
+        rect: rect(0.0, 0.0, 64.0, 64.0),
+        radii: Radii::default(),
+        color: Rgba::new(0.3, 0.6, 0.2, 0.7),
+    });
+    for _ in 0..90 {
+        hostile_items.push(Item::PopClip);
+    }
+
+    let hostile = list(hostile_items);
+    let surface = SurfaceInfo::new(64, 64, 1.0, Rgba::WHITE);
+    let scene = prepare_scene(&hostile, surface, 8192).expect("hostile prepare_scene");
+    assert!(scene.stop_count() <= MAX_GRADIENT_STOPS_PER_ITEM);
+    let frame = renderer
+        .render_offscreen(&hostile, surface)
+        .expect("hostile scene must render with zero validation errors");
+    assert_eq!(frame.bytes.len(), 64 * 64 * 4);
+}
+
+#[test]
+fn masked_password_secret_never_enters_gpu_buffers() {
+    let secret_text = "FictionalVaultPass9988";
+    let mut doc = Document::new();
+    let input = doc.append(
+        doc.root(),
+        Element::new("input")
+            .attr("type", "password")
+            .secret_value(&Secret::from(secret_text)),
+    );
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 240.0,
+        height: 80.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(
+        "input { width: 200px; height: 32px; background: #fff; border: 1px solid #888; border-radius: 6px; color: #111 }",
+    ));
+    let mut view = View::new(doc, stylist, FixedAdvance);
+    view.update().expect("initial layout");
+    assert!(view.focus(Some(input), true));
+
+    let surface = SurfaceInfo::new(240, 80, 1.0, Rgba::WHITE);
+    let PreparedFrame::Ready { display_list, .. } = view.prepare(surface) else {
+        panic!("expected Ready frame");
+    };
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Rgba8Unorm).expect("headless GPU adapter");
+    let scene = renderer
+        .prepare_scene(display_list, surface)
+        .expect("prepare password scene");
+    let (prim_bytes, stop_bytes, clip_bytes) = scene.encode_buffers();
+
+    for needle in [secret_text.as_bytes(), b"Fictional", b"VaultPass", b"9988"] {
+        assert!(!prim_bytes.windows(needle.len()).any(|w| w == needle));
+        assert!(!stop_bytes.windows(needle.len()).any(|w| w == needle));
+        assert!(!clip_bytes.windows(needle.len()).any(|w| w == needle));
+    }
+    let debug_items = format!("{:?}", display_list.items);
+    assert!(!debug_items.contains("Fictional"));
+    assert!(!debug_items.contains("VaultPass"));
+
+    let frame = renderer
+        .render_prepared(&scene)
+        .expect("render password scene");
+    assert_eq!(frame.bytes.len(), 240 * 80 * 4);
+}
+
+#[test]
+fn transformed_gradients_shadows_odd_widths_and_buffer_growth_match_cpu() {
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let angle = 20.0_f64.to_radians();
+    let (s, c) = angle.sin_cos();
+    let rot = |cx: f64, cy: f64| {
+        Matrix([1.0, 0.0, 0.0, 1.0, cx, cy])
+            .compose(Matrix([c, s, -s, c, 0.0, 0.0]))
+            .compose(Matrix([1.0, 0.0, 0.0, 1.0, -cx, -cy]))
+    };
+
+    let transformed_dl = list(vec![
+        Item::SetTransform(rot(36.0, 32.0)),
+        Item::LinearGradient {
+            rect: rect(12.0, 14.0, 48.0, 36.0),
+            radii: Radii([6.0; 4]),
+            angle_deg: 60.0,
+            stops: vec![
+                GradientStop {
+                    color: Rgba::new(0.9, 0.2, 0.1, 0.9),
+                    at: 0.0,
+                },
+                GradientStop {
+                    color: Rgba::new(0.1, 0.3, 0.9, 0.7),
+                    at: 1.0,
+                },
+            ],
+        },
+        Item::SetTransform(rot(92.0, 34.0)),
+        Item::Shadow {
+            rect: rect(74.0, 20.0, 36.0, 26.0),
+            radii: Radii([5.0; 4]),
+            blur: 8.0,
+            color: Rgba::new(0.05, 0.1, 0.2, 0.55),
+            inset: false,
+            clip: rect(72.0, 18.0, 36.0, 26.0),
+            clip_radii: Radii([5.0; 4]),
+        },
+    ]);
+
+    for (w, h) in [(1, 1), (17, 13), (63, 47), (137, 73)] {
+        assert_parity(
+            &mut renderer,
+            &transformed_dl,
+            SurfaceInfo::new(w, h, 1.0, Rgba::WHITE),
+            2,
+            "transformed gradient/shadow and odd width",
+        );
+    }
+
+    let mut many_items = Vec::new();
+    for i in 0..90 {
+        let x = (i % 15) as f32 * 8.0 + 2.0;
+        let y = (i / 15) as f32 * 10.0 + 2.0;
+        many_items.push(Item::PushClip {
+            rect: rect(x, y, 7.0, 8.0),
+            radii: Radii([2.0; 4]),
+        });
+        many_items.push(Item::Fill {
+            rect: rect(x - 1.0, y - 1.0, 9.0, 10.0),
+            radii: Radii::default(),
+            color: Rgba::new(0.1 + (i % 5) as f32 * 0.18, 0.35, 0.75, 0.85),
+        });
+        many_items.push(Item::PopClip);
+    }
+    let many_dl = list(many_items);
+    let surface = SurfaceInfo::new(128, 72, 1.0, Rgba::WHITE);
+    let scene = renderer
+        .prepare_scene(&many_dl, surface)
+        .expect("many scene");
+    assert_eq!(scene.primitive_count(), 90);
+    assert_eq!(scene.clip_count(), 90);
+    assert_parity(&mut renderer, &many_dl, surface, 2, "storage buffer growth");
+}
+
+#[test]
+fn glyphs_and_transformed_text_match_cpu_and_skip_oversized_ppem() {
+    use latticeui::text::SystemText;
+
+    let css = "
+    html, body { margin: 0; font-family: sans-serif }
+    .plain { padding: 8px; font-size: 16px; color: #1b2230 }
+    .bold { padding: 4px 8px; font-size: 18px; font-weight: 700; font-style: italic; color: #8c2230 }
+    .tilted { display: inline-block; margin-left: 16px; font-size: 15px; color: #1d5b42; transform: rotate(12deg) }
+    .giant { font-size: 2600px; color: #000 }
+    ";
+    let mut doc = Document::new();
+    let plain = doc.append(doc.root(), Element::new("div").class("plain"));
+    doc.append_text(plain, "Lattice GPU atlas 12345");
+    let bold = doc.append(doc.root(), Element::new("div").class("bold"));
+    doc.append_text(bold, "Bold italic gjpqy");
+    let tilted = doc.append(doc.root(), Element::new("div").class("tilted"));
+    doc.append_text(tilted, "Rotated text");
+    let giant = doc.append(doc.root(), Element::new("div").class("giant"));
+    doc.append_text(giant, "A");
+
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 260.0,
+        height: 120.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(css));
+    let mut text = SystemText::new();
+    let frame = latticeui::render(&doc, &stylist, (260.0, 120.0), &mut text).expect("render");
+
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    for (w, h, scale) in [(260, 120, 1.0), (520, 240, 2.0)] {
+        assert_parity(
+            &mut renderer,
+            &frame.display_list,
+            SurfaceInfo::new(w, h, scale, Rgba::WHITE),
+            2,
+            "glyph atlas parity",
+        );
+    }
+    assert!(renderer.atlas_entry_count() > 0);
+}
+
+#[test]
+fn text_decorations_with_ink_skipping_match_cpu() {
+    use latticeui::text::SystemText;
+
+    let css = "
+    html, body { margin: 0; font-family: sans-serif; padding: 10px }
+    .u { font-size: 18px; color: #163a70; text-decoration: underline }
+    .o { font-size: 16px; color: #2b5a34; text-decoration: overline; margin-top: 8px }
+    .s { font-size: 16px; color: #7a2323; text-decoration: line-through; margin-top: 8px }
+    ";
+    let mut doc = Document::new();
+    let u = doc.append(doc.root(), Element::new("div").class("u"));
+    doc.append_text(u, "Skipping gjpqy ink gaps");
+    let o = doc.append(doc.root(), Element::new("div").class("o"));
+    doc.append_text(o, "Overline sample");
+    let s = doc.append(doc.root(), Element::new("div").class("s"));
+    doc.append_text(s, "Strikethrough sample");
+
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 280.0,
+        height: 120.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(css));
+    let mut text = SystemText::new();
+    let frame = latticeui::render(&doc, &stylist, (280.0, 120.0), &mut text).expect("render");
+
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Rgba8Unorm).expect("headless GPU adapter");
+    assert_parity(
+        &mut renderer,
+        &frame.display_list,
+        SurfaceInfo::new(280, 120, 1.0, Rgba::WHITE),
+        2,
+        "text decorations",
+    );
+}
+
+#[test]
+fn svg_graphics_filled_stroked_and_transformed_match_cpu() {
+    use latticeui::svg::{Graphic, ViewBox};
+    use std::sync::Arc;
+
+    let fill_icon = Arc::new(
+        Graphic::new(ViewBox::new(0.0, 0.0, 24.0, 24.0).expect("vb"))
+            .path("M4 4 L20 12 L4 20 Z")
+            .expect("path")
+            .circle(18.0, 6.0, 3.0)
+            .expect("circle"),
+    );
+    let stroke_icon = Arc::new(
+        Graphic::new(ViewBox::new(0.0, 0.0, 24.0, 24.0).expect("vb"))
+            .path("M4 12 L10 18 L20 6")
+            .expect("stroke path"),
+    );
+    let css = "
+    html, body { margin: 0; display: flex; gap: 16px; padding: 12px }
+    .filled { width: 24px; height: 24px; color: #2b5b84; fill: currentColor; stroke: none }
+    .stroked { width: 24px; height: 24px; color: #b23a48; fill: none; stroke: currentColor; stroke-width: 2.5px; stroke-linecap: round; stroke-linejoin: round }
+    .spun { width: 24px; height: 24px; color: #2f7d4b; fill: currentColor; stroke: none; transform: rotate(28deg) }
+    ";
+    let mut doc = Document::new();
+    let mut a = Element::new("span").class("filled");
+    a.graphic = Some(fill_icon.clone());
+    doc.append(doc.root(), a);
+    let mut b = Element::new("span").class("stroked");
+    b.graphic = Some(stroke_icon);
+    doc.append(doc.root(), b);
+    let mut c = Element::new("span").class("spun");
+    c.graphic = Some(fill_icon);
+    doc.append(doc.root(), c);
+
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 140.0,
+        height: 64.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(css));
+    let frame =
+        latticeui::render(&doc, &stylist, (140.0, 64.0), &mut FixedAdvance).expect("render");
+
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    for (w, h, scale) in [(140, 64, 1.0), (210, 96, 1.5), (280, 128, 2.0)] {
+        assert_parity(
+            &mut renderer,
+            &frame.display_list,
+            SurfaceInfo::new(w, h, scale, Rgba::WHITE),
+            2,
+            "svg graphic parity",
+        );
+    }
+}
+
+#[test]
+fn svg_shared_graphic_with_differing_paints_uses_true_shape_index() {
+    use latticeui::svg::{Drawing, Graphic, ShapePaint, ViewBox};
+    use std::sync::Arc;
+
+    let shared = Arc::new(
+        Graphic::new(ViewBox::new(0.0, 0.0, 24.0, 24.0).expect("vb"))
+            .path("M2 2 L22 2 L2 22 Z")
+            .expect("upper triangle")
+            .path("M22 22 L2 22 L22 2 Z")
+            .expect("lower triangle"),
+    );
+    let dl = list(vec![
+        Item::Graphic(Box::new(Drawing {
+            graphic: shared.clone(),
+            map: Matrix([1.0, 0.0, 0.0, 1.0, 4.0, 4.0]),
+            paints: vec![
+                ShapePaint {
+                    fill: Some(Rgba::new(0.85, 0.15, 0.2, 1.0)),
+                    stroke: None,
+                },
+                ShapePaint {
+                    fill: None,
+                    stroke: None,
+                },
+            ],
+        })),
+        Item::Graphic(Box::new(Drawing {
+            graphic: shared,
+            map: Matrix([1.0, 0.0, 0.0, 1.0, 36.0, 4.0]),
+            paints: vec![
+                ShapePaint {
+                    fill: None,
+                    stroke: None,
+                },
+                ShapePaint {
+                    fill: Some(Rgba::new(0.15, 0.35, 0.85, 1.0)),
+                    stroke: None,
+                },
+            ],
+        })),
+    ]);
+
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    assert_parity(
+        &mut renderer,
+        &dl,
+        SurfaceInfo::new(68, 32, 1.0, Rgba::WHITE),
+        2,
+        "shared svg graphic differing paints",
+    );
+    assert_eq!(renderer.atlas_entry_count(), 2);
+}
+
+#[test]
+fn mask_atlas_overflow_flushes_evicts_and_preserves_every_mask() {
+    use latticeui::gpu::{MAX_ATLAS_BYTES, MAX_LAYER_VRAM_BYTES};
+    use latticeui::svg::{Drawing, Graphic, ShapePaint, ViewBox};
+    use std::sync::Arc;
+
+    let mut items = Vec::new();
+    for i in 0..48 {
+        let col = (i % 8) as f64;
+        let row = (i / 8) as f64;
+        let r = 8.0 + i as f32 * 0.07;
+        let g = Arc::new(
+            Graphic::new(ViewBox::new(0.0, 0.0, 24.0, 24.0).expect("vb"))
+                .circle(12.0, 12.0, r)
+                .expect("circle")
+                .rect(1.0 + (i as f32 * 0.1), 1.0, 14.0, 14.0, 1.0)
+                .expect("rect"),
+        );
+        let drawing = Drawing {
+            graphic: g,
+            map: Matrix([1.0, 0.0, 0.0, 1.0, col * 24.0, row * 24.0]),
+            paints: vec![
+                ShapePaint {
+                    fill: Some(Rgba::new(0.15 + (i % 5) as f32 * 0.16, 0.35, 0.75, 0.9)),
+                    stroke: None,
+                },
+                ShapePaint {
+                    fill: Some(Rgba::new(0.85, 0.25, 0.2, 0.8)),
+                    stroke: None,
+                },
+            ],
+        };
+        items.push(Item::Graphic(Box::new(drawing)));
+    }
+    let dl = list(items);
+    let surface = SurfaceInfo::new(192, 144, 1.0, Rgba::WHITE);
+
+    let mut renderer = GpuRenderer::with_limits(GpuFormat::Rgba8Unorm, 128, MAX_LAYER_VRAM_BYTES)
+        .expect("small atlas renderer");
+    assert_eq!(renderer.atlas_size(), 128);
+    assert!(renderer.atlas_vram_bytes() <= MAX_ATLAS_BYTES);
+    assert_parity(&mut renderer, &dl, surface, 2, "mid-frame atlas eviction");
+    assert!(
+        renderer.atlas_evictions() >= 1,
+        "expected atlas eviction on overflow, got {}",
+        renderer.atlas_evictions()
+    );
+}
+
+#[test]
+fn offscreen_layers_nested_clipped_zero_opacity_and_caps_match_cpu() {
+    use latticeui::gpu::{MAX_LAYER_DEPTH, MAX_LAYER_VRAM_BYTES};
+
+    let angle = 18.0_f64.to_radians();
+    let (s, c) = angle.sin_cos();
+    let rot = Matrix([1.0, 0.0, 0.0, 1.0, 64.0, 48.0])
+        .compose(Matrix([c, s, -s, c, 0.0, 0.0]))
+        .compose(Matrix([1.0, 0.0, 0.0, 1.0, -64.0, -48.0]));
+
+    let dl = list(vec![
+        Item::Fill {
+            rect: rect(4.0, 4.0, 120.0, 84.0),
+            radii: Radii([6.0; 4]),
+            color: Rgba::new(0.92, 0.94, 0.96, 1.0),
+        },
+        Item::PushClip {
+            rect: rect(10.0, 10.0, 108.0, 72.0),
+            radii: Radii([12.0; 4]),
+        },
+        Item::PushLayer { opacity: 0.5 },
+        Item::Fill {
+            rect: rect(12.0, 12.0, 56.0, 46.0),
+            radii: Radii([6.0; 4]),
+            color: Rgba::new(0.85, 0.15, 0.2, 1.0),
+        },
+        Item::Fill {
+            rect: rect(36.0, 24.0, 56.0, 46.0),
+            radii: Radii([6.0; 4]),
+            color: Rgba::new(0.15, 0.35, 0.85, 1.0),
+        },
+        Item::PushLayer { opacity: 0.6 },
+        Item::Fill {
+            rect: rect(24.0, 18.0, 72.0, 52.0),
+            radii: Radii([8.0; 4]),
+            color: Rgba::new(0.15, 0.75, 0.35, 0.85),
+        },
+        Item::PopLayer,
+        Item::PopLayer,
+        Item::PushLayer { opacity: 0.55 },
+        Item::SetTransform(rot),
+        Item::Fill {
+            rect: rect(40.0, 28.0, 48.0, 36.0),
+            radii: Radii([6.0; 4]),
+            color: Rgba::new(0.75, 0.25, 0.65, 0.9),
+        },
+        Item::SetTransform(Matrix::ID),
+        Item::PopLayer,
+        Item::PushLayer { opacity: 0.0 },
+        Item::Fill {
+            rect: rect(0.0, 0.0, 128.0, 96.0),
+            radii: Radii::default(),
+            color: Rgba::new(1.0, 0.0, 0.0, 1.0),
+        },
+        Item::PopLayer,
+        Item::PopClip,
+    ]);
+
+    let surface = SurfaceInfo::new(128, 96, 1.0, Rgba::WHITE);
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    assert_parity(&mut renderer, &dl, surface, 2, "nested offscreen layers");
+    assert!(renderer.layer_pool_vram_bytes() <= renderer.layer_pool_cap_bytes());
+
+    let mut deep_items = Vec::new();
+    for _ in 0..20 {
+        deep_items.push(Item::PushLayer { opacity: 0.9 });
+    }
+    deep_items.push(Item::Fill {
+        rect: rect(8.0, 8.0, 40.0, 40.0),
+        radii: Radii([4.0; 4]),
+        color: Rgba::new(0.2, 0.4, 0.8, 1.0),
+    });
+    for _ in 0..20 {
+        deep_items.push(Item::PopLayer);
+    }
+    let deep_dl = list(deep_items);
+
+    let mut depth_capped =
+        GpuRenderer::with_limits(GpuFormat::Rgba8Unorm, 256, MAX_LAYER_VRAM_BYTES)
+            .expect("depth capped layer renderer");
+    let depth_frame = depth_capped
+        .render_offscreen(&deep_dl, surface)
+        .expect("deep layers must respect MAX_LAYER_DEPTH");
+    assert_eq!(depth_frame.bytes.len(), 128 * 96 * 4);
+    let max_depth_bytes = MAX_LAYER_DEPTH as u64 * 42 * 42 * 4;
+    let min_depth_bytes = MAX_LAYER_DEPTH as u64 * 40 * 40 * 4;
+    assert!(
+        depth_capped.layer_pool_vram_bytes() <= max_depth_bytes
+            && depth_capped.layer_pool_vram_bytes() >= min_depth_bytes,
+        "expected exactly MAX_LAYER_DEPTH allocations ({min_depth_bytes}..={max_depth_bytes} bytes), got {}",
+        depth_capped.layer_pool_vram_bytes()
+    );
+
+    let mut capped = GpuRenderer::with_limits(GpuFormat::Rgba8Unorm, 256, 16 * 1024)
+        .expect("capped layer renderer");
+    let frame = capped
+        .render_offscreen(&deep_dl, surface)
+        .expect("deep capped layers must not fail validation");
+    assert_eq!(frame.bytes.len(), 128 * 96 * 4);
+    assert!(capped.layer_pool_vram_bytes() <= 16 * 1024);
+}
+
+#[test]
+fn masked_password_with_system_text_emits_only_bullets_to_gpu_atlas() {
+    use latticeui::text::SystemText;
+
+    let secret_text = "S3cr3tAtlasToken7744";
+    let mut doc = Document::new();
+    let input = doc.append(
+        doc.root(),
+        Element::new("input")
+            .attr("type", "password")
+            .secret_value(&Secret::from(secret_text)),
+    );
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 240.0,
+        height: 64.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(
+        "input { width: 200px; height: 32px; padding: 4px 8px; background: #fff; border: 1px solid #888; border-radius: 6px; color: #111; font-size: 14px }",
+    ));
+    let mut view = View::new(doc, stylist, SystemText::new());
+    view.update().expect("layout");
+    assert!(view.focus(Some(input), true));
+    let surface = SurfaceInfo::new(240, 64, 1.0, Rgba::WHITE);
+    let PreparedFrame::Ready { display_list, .. } = view.prepare(surface) else {
+        panic!("expected Ready");
+    };
+    let mut glyph_ids: Vec<u32> = display_list
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Glyphs { runs, .. } => Some(runs),
+            _ => None,
+        })
+        .flatten()
+        .flat_map(|r| r.glyphs.iter().map(|g| g.id))
+        .collect();
+    assert_eq!(glyph_ids.len(), secret_text.chars().count());
+    glyph_ids.sort_unstable();
+    glyph_ids.dedup();
+    assert_eq!(glyph_ids.len(), 1);
+
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    assert_parity(
+        &mut renderer,
+        display_list,
+        surface,
+        2,
+        "masked password with real glyphs",
+    );
+    assert!(renderer.atlas_entry_count() > 0 && renderer.atlas_entry_count() <= 4);
+}
+
+#[test]
+fn real_card_and_task_picker_screens_match_cpu_in_light_dark_and_hidpi() {
+    use latticeui::dom::State;
+    use latticeui::svg::{Graphic, ViewBox};
+    use latticeui::text::SystemText;
+    use std::sync::Arc;
+
+    let card_css = r#"
+    :root {
+      --bg: #f6f3ee; --surface: #ffffff; --line: #e4ddd2; --text: #2b2620; --accent: #3b6e5a;
+      --space-2: 8px; --space-3: 12px; --space-6: 24px; --radius: 10px;
+      background-color: var(--bg); color: var(--text); font-size: 14px;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg: #171512; --surface: #221f1b; --line: #36312a; --text: #ece6dc; --accent: #7fb59c; }
+    }
+    .shell { display: grid; grid-template-columns: 140px minmax(0, 1fr); height: 100% }
+    .side { border-right: 1px solid var(--line); padding: 12px; display: flex; flex-direction: column; gap: 8px }
+    .nav { height: 26px; border-radius: 6px; padding: 4px 8px }
+    .nav.active { background-color: color-mix(in srgb, var(--accent) 16%, transparent) }
+    .search { height: 28px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text) }
+    .main { height: 220px; padding: 14px; display: flex; flex-direction: column; gap: 10px; overflow: auto }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-content: start }
+    .card { background-color: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+      padding: 10px; box-shadow: 0 1px 2px rgba(0, 0, 0, .08), 0 6px 16px rgba(0, 0, 0, .06);
+      display: flex; flex-direction: column; gap: 8px }
+    .card:hover { border-color: var(--accent) }
+    .row { display: flex; align-items: center; gap: 8px }
+    .badge { width: 24px; height: 24px; border-radius: 50%;
+      background-image: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 40%, white)) }
+    .icon { width: 16px; height: 16px; color: var(--accent); fill: currentColor; stroke: none }
+    .muted { opacity: 0.65; font-size: 12px; text-decoration: underline }
+    "#;
+    let icon = Arc::new(
+        Graphic::new(ViewBox::new(0.0, 0.0, 16.0, 16.0).expect("vb"))
+            .path("M3 8 L7 12 L13 4")
+            .expect("check"),
+    );
+
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    for dark in [false, true] {
+        let mut doc = Document::new();
+        let shell = doc.append(doc.root(), Element::new("div").class("shell"));
+        let side = doc.append(shell, Element::new("nav").class("side"));
+        doc.append(
+            side,
+            Element::new("input")
+                .class("search")
+                .attr("value", "Filter tasks"),
+        );
+        for (i, label) in ["All tasks", "Active", "Archived"].iter().enumerate() {
+            let nav = doc.append(
+                side,
+                Element::new("div").class(if i == 1 { "nav active" } else { "nav" }),
+            );
+            doc.append_text(nav, label);
+        }
+        let main = doc.append(shell, Element::new("main").class("main"));
+        let grid = doc.append(main, Element::new("div").class("grid"));
+        for i in 0..6 {
+            let card = doc.append(grid, Element::new("article").class("card"));
+            if i == 0 {
+                doc.set_state(card, State::HOVER, true);
+            }
+            let row = doc.append(card, Element::new("div").class("row"));
+            doc.append(row, Element::new("div").class("badge"));
+            let mut ic = Element::new("span").class("icon");
+            ic.graphic = Some(icon.clone());
+            doc.append(row, ic);
+            let title = doc.append(row, Element::new("span"));
+            doc.append_text(title, &format!("Task #{i}"));
+            let muted = doc.append(card, Element::new("div").class("muted"));
+            doc.append_text(muted, "Review gjpqy detail");
+        }
+        let mut stylist = Stylist::new(MediaEnv {
+            width: 480.0,
+            height: 280.0,
+            dark,
+            ..MediaEnv::default()
+        });
+        stylist.add_stylesheet(Stylesheet::parse(card_css));
+        let mut view = View::new(doc, stylist, SystemText::new());
+        view.update().expect("layout");
+        assert!(view.scroll_to(main, 0.0, 24.0));
+        for (w, h, scale) in [(480, 280, 1.0), (960, 560, 2.0)] {
+            let surface = SurfaceInfo::new(w, h, scale, Rgba::WHITE);
+            let PreparedFrame::Ready { display_list, .. } = view.prepare(surface) else {
+                panic!("expected Ready");
+            };
+            assert_parity(
+                &mut renderer,
+                display_list,
+                surface,
+                2,
+                if dark {
+                    "real screen dark"
+                } else {
+                    "real screen light"
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn gpu_profiled_offscreen_matches_regular_readback_and_handles_no_readback() {
+    use latticeui::svg::{Drawing, Graphic, ShapePaint, ViewBox};
+    use std::sync::Arc;
+
+    let icon = Arc::new(
+        Graphic::new(ViewBox::new(0.0, 0.0, 24.0, 24.0).expect("vb"))
+            .path("M4 4 L20 12 L4 20 Z")
+            .expect("path"),
+    );
+    let dl = list(vec![
+        Item::Fill {
+            rect: rect(8.0, 10.0, 96.0, 64.0),
+            radii: Radii([10.0; 4]),
+            color: Rgba::new(0.2, 0.45, 0.78, 0.85),
+        },
+        Item::Border {
+            rect: rect(8.0, 10.0, 96.0, 64.0),
+            radii: Radii([10.0; 4]),
+            widths: [2.0; 4],
+            colors: [Rgba::new(0.1, 0.2, 0.35, 1.0); 4],
+        },
+        Item::Graphic(Box::new(Drawing {
+            graphic: icon,
+            map: Matrix([1.0, 0.0, 0.0, 1.0, 16.0, 16.0]),
+            paints: vec![ShapePaint {
+                fill: Some(Rgba::new(0.95, 0.95, 0.95, 1.0)),
+                stroke: None,
+            }],
+        })),
+    ]);
+    let surface = SurfaceInfo::new(128, 96, 1.0, Rgba::WHITE);
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let baseline = renderer
+        .render_offscreen(&dl, surface)
+        .expect("baseline offscreen");
+    let (with_readback, _) = renderer
+        .render_offscreen_profiled(&dl, surface, true)
+        .expect("profiled with readback");
+    let with_readback = with_readback.expect("frame present when include_readback is true");
+    assert_eq!(with_readback, baseline);
+
+    let mut fresh = GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("fresh GPU adapter");
+    assert_eq!(fresh.atlas_entry_count(), 0);
+    let (without_readback, timings_without) = fresh
+        .render_offscreen_profiled(&dl, surface, false)
+        .expect("profiled without readback");
+    assert!(without_readback.is_none());
+    assert_eq!(timings_without.readback, std::time::Duration::ZERO);
+    assert!(fresh.atlas_entry_count() > 0);
+}

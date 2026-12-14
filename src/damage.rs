@@ -1,6 +1,7 @@
 use crate::layout::Rect;
 use crate::paint::{DisplayList, Item, Radii};
-use crate::raster::Canvas;
+use crate::raster::{InkMetrics, SurfaceInfo};
+use crate::transform::Matrix;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 const MAX_RECTS: usize = 16;
@@ -212,8 +213,7 @@ fn grow(r: Rect, by: f32) -> Rect {
     }
 }
 
-fn reach(item: &Item, canvas: &mut Canvas) -> Option<Rect> {
-    let m = canvas.matrix;
+fn reach(item: &Item, scale: f32, m: Matrix, metrics: &mut InkMetrics<'_>) -> Option<Rect> {
     m.inverse()?;
     match item {
         Item::SetTransform(_) => None,
@@ -236,9 +236,9 @@ fn reach(item: &Item, canvas: &mut Canvas) -> Option<Rect> {
         })),
         Item::Glyphs { x, y, runs, .. } => runs
             .iter()
-            .filter_map(|run| canvas.glyph_ink(*x, *y, run))
+            .filter_map(|run| metrics.glyph_ink(scale, m, *x, *y, run))
             .reduce(union),
-        Item::Graphic(d) => canvas.graphic_ink(d),
+        Item::Graphic(d) => metrics.graphic_ink(scale, m, d),
 
         Item::PopClip | Item::PushLayer { .. } | Item::PopLayer => None,
     }
@@ -285,43 +285,40 @@ fn mix(a: u64, b: u64) -> u64 {
     h.finish()
 }
 
-pub fn area_of(canvas: &Canvas) -> (f32, f32) {
-    let s = if canvas.scale.is_finite() && canvas.scale > 0.0 {
-        canvas.scale
-    } else {
-        1.0
-    };
-    (canvas.width as f32 / s, canvas.height as f32 / s)
+pub fn area_of(surface: SurfaceInfo) -> (f32, f32) {
+    surface.logical_size()
 }
 
-pub fn summarize(list: &DisplayList, canvas: &mut Canvas) -> Summary {
-    let viewport = area_of(canvas);
+pub fn summarize(
+    list: &DisplayList,
+    surface: SurfaceInfo,
+    metrics: &mut InkMetrics<'_>,
+) -> Summary {
+    let viewport = area_of(surface);
     let screen = Rect {
         x: 0.0,
         y: 0.0,
         width: viewport.0,
         height: viewport.1,
     };
+    let mut matrix = Matrix::ID;
     let mut context: Vec<u64> = vec![0];
     let mut clips: Vec<Option<Rect>> = vec![Some(screen)];
     let mut layers: Vec<usize> = Vec::new();
     let mut entries: Vec<Entry> = Vec::with_capacity(list.items.len());
     for item in &list.items {
         if let Item::SetTransform(m) = item {
-            canvas.matrix = *m;
+            matrix = *m;
             continue;
         }
         let clip = clips.last().copied().flatten();
-        let visible = match reach(item, canvas) {
+        let visible = match reach(item, surface.scale, matrix, metrics) {
             Some(r) if finite(r) => clip.and_then(|c| intersect(c, r)),
             Some(_) => clip,
             None => None,
         };
         let at = entries.len();
-        let own = mix(
-            hash_item(item),
-            hash_item(&Item::SetTransform(canvas.matrix)),
-        );
+        let own = mix(hash_item(item), hash_item(&Item::SetTransform(matrix)));
         let around = *context.last().unwrap_or(&0);
         let paints = !matches!(item, Item::PushClip { .. });
         let painted = visible.filter(|_| paints);
@@ -358,7 +355,6 @@ pub fn summarize(list: &DisplayList, canvas: &mut Canvas) -> Summary {
             }
         }
     }
-    canvas.matrix = crate::transform::Matrix::ID;
     Summary { entries }
 }
 

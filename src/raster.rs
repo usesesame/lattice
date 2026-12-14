@@ -37,6 +37,216 @@ pub struct PixelRect {
     pub height: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceInfo {
+    pub width: usize,
+    pub height: usize,
+    pub scale: f32,
+    pub background: Rgba,
+}
+
+impl SurfaceInfo {
+    pub fn new(width: usize, height: usize, scale: f32, background: Rgba) -> SurfaceInfo {
+        SurfaceInfo {
+            width,
+            height,
+            scale,
+            background,
+        }
+    }
+
+    pub fn logical_size(&self) -> (f32, f32) {
+        let s = if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        };
+        (self.width as f32 / s, self.height as f32 / s)
+    }
+
+    pub fn full(&self) -> PixelRect {
+        PixelRect {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    pub fn to_pixels(&self, r: Rect) -> Option<PixelRect> {
+        let s = self.scale;
+        let pad = 0.0;
+        if ![r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite()) {
+            return Some(self.full());
+        }
+        let x0 = (r.x * s - pad).floor().max(0.0);
+        let y0 = (r.y * s - pad).floor().max(0.0);
+        let x1 = ((r.x + r.width) * s + pad).ceil().min(self.width as f32);
+        let y1 = ((r.y + r.height) * s + pad).ceil().min(self.height as f32);
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            return Some(self.full());
+        }
+        (x1 > x0 && y1 > y0).then_some(PixelRect {
+            x: x0 as usize,
+            y: y0 as usize,
+            width: (x1 - x0) as usize,
+            height: (y1 - y0) as usize,
+        })
+    }
+}
+
+fn graphic_ink_bounds(scale: f32, matrix: Matrix, d: &crate::svg::Drawing) -> Option<Rect> {
+    if !(scale.is_finite() && scale > 0.0) {
+        return None;
+    }
+    let device = InkMetrics::graphic_device(scale, matrix, d);
+    let mut ink: Option<(f32, f32, f32, f32)> = None;
+    for (shape, kind, _) in crate::svg::inks(d) {
+        let Some(r) = crate::svg::prepare(shape, kind, device).and_then(|p| p.bounds()) else {
+            continue;
+        };
+        ink = Some(ink.map_or(r, |i| {
+            (i.0.min(r.0), i.1.min(r.1), i.2.max(r.2), i.3.max(r.3))
+        }));
+    }
+    ink.map(|(x0, y0, x1, y1)| Rect {
+        x: x0 / scale,
+        y: y0 / scale,
+        width: (x1 - x0) / scale,
+        height: (y1 - y0) / scale,
+    })
+}
+
+pub struct InkMetrics<'a> {
+    glyphs: &'a mut GlyphCache,
+}
+
+impl<'a> InkMetrics<'a> {
+    pub fn new(glyphs: &'a mut GlyphCache) -> InkMetrics<'a> {
+        InkMetrics { glyphs }
+    }
+
+    pub(crate) fn graphic_device(scale: f32, matrix: Matrix, d: &crate::svg::Drawing) -> Matrix {
+        let s = scale as f64;
+        matrix
+            .device(scale)
+            .compose(Matrix([s, 0., 0., s, 0., 0.]))
+            .compose(d.map)
+    }
+
+    pub fn graphic_ink(&self, scale: f32, matrix: Matrix, d: &crate::svg::Drawing) -> Option<Rect> {
+        graphic_ink_bounds(scale, matrix, d)
+    }
+
+    pub(crate) fn place_glyph(
+        &mut self,
+        scale: f32,
+        matrix: Matrix,
+        ox: f32,
+        oy: f32,
+        run: &GlyphRun,
+        g: &crate::text::PlacedGlyph,
+    ) -> Option<(f32, f32, std::rc::Rc<crate::glyph::GlyphMask>)> {
+        let gx = (ox + g.x) * scale;
+        let gy = (oy + g.y) * scale;
+        if !gx.is_finite() || !gy.is_finite() || gx.abs() > 1.0e7 || gy.abs() > 1.0e7 {
+            return None;
+        }
+        if matrix != Matrix::ID {
+            let mut m = matrix.device(scale);
+            m.inverse()?;
+            let (x, y) = m.point(gx, gy);
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            m.0[4] = (x - x.floor()) as f64;
+            m.0[5] = (y - y.floor()) as f64;
+            let mask = crate::glyph::transformed(run, g.id, run.size * scale, m)?;
+            return Some((
+                x.floor() + mask.left as f32,
+                y.floor() + mask.top as f32,
+                mask,
+            ));
+        }
+        let base_x = gx.floor();
+        let step = ((gx - base_x) * SUBPIXEL_STEPS)
+            .floor()
+            .clamp(0.0, SUBPIXEL_STEPS - 1.0) as u8;
+        let base_y = gy.round();
+        let mask = self.glyphs.mask(run, g.id, run.size * scale, step)?;
+        Some((base_x + mask.left as f32, base_y + mask.top as f32, mask))
+    }
+
+    pub fn glyph_ink(
+        &mut self,
+        scale: f32,
+        matrix: Matrix,
+        ox: f32,
+        oy: f32,
+        run: &GlyphRun,
+    ) -> Option<Rect> {
+        if !(scale.is_finite() && scale > 0.0) {
+            return None;
+        }
+        let mut ink: Option<(f32, f32, f32, f32)> = None;
+        for g in &run.glyphs {
+            let Some((x0, y0, mask)) = self.place_glyph(scale, matrix, ox, oy, run, g) else {
+                continue;
+            };
+            let r = (x0, y0, x0 + mask.width as f32, y0 + mask.height as f32);
+            ink = Some(ink.map_or(r, |i| {
+                (i.0.min(r.0), i.1.min(r.1), i.2.max(r.2), i.3.max(r.3))
+            }));
+        }
+        ink.map(|(x0, y0, x1, y1)| Rect {
+            x: x0 / scale,
+            y: y0 / scale,
+            width: (x1 - x0) / scale,
+            height: (y1 - y0) / scale,
+        })
+    }
+
+    pub(crate) fn ink_gaps(
+        &mut self,
+        scale: f32,
+        matrix: Matrix,
+        rect: Rect,
+        (ox, oy, runs): &(f32, f32, Vec<GlyphRun>),
+    ) -> Vec<(f32, f32)> {
+        if !(scale.is_finite() && scale > 0.0) {
+            return Vec::new();
+        }
+        let top = (rect.y * scale).round();
+        let bottom = ((rect.y + rect.height) * scale).round();
+        let mut gaps = Vec::new();
+        for run in runs {
+            for g in &run.glyphs {
+                let Some((x0, y0, mask)) = self.place_glyph(scale, matrix, *ox, *oy, run, g) else {
+                    continue;
+                };
+                let first = (top - y0).max(0.0) as usize;
+                let last = ((bottom - y0).max(0.0) as usize).min(mask.height);
+                let mut cols: Option<(usize, usize)> = None;
+                for row in first..last {
+                    let line = &mask.coverage[row * mask.width..(row + 1) * mask.width];
+                    for (col, c) in line.iter().enumerate() {
+                        if *c > 0 {
+                            cols = Some(cols.map_or((col, col), |(a, b)| (a.min(col), b.max(col))));
+                        }
+                    }
+                }
+                if let Some((a, b)) = cols {
+                    gaps.push((
+                        (x0 + a as f32 - scale) / scale,
+                        (x0 + b as f32 + 1.0 + scale) / scale,
+                    ));
+                }
+            }
+        }
+        gaps
+    }
+}
+
 struct Layer {
     below: Vec<Px>,
     x0: usize,
@@ -284,6 +494,14 @@ impl Canvas {
         self.stamp
     }
 
+    pub fn surface_info(&self) -> SurfaceInfo {
+        SurfaceInfo::new(self.width, self.height, self.scale, self.background)
+    }
+
+    pub fn ink_metrics(&mut self) -> InkMetrics<'_> {
+        InkMetrics::new(&mut self.glyphs)
+    }
+
     pub fn ensure(&mut self, width: usize, height: usize, scale: f32, background: Rgba) {
         if self.width != width
             || self.height != height
@@ -295,33 +513,11 @@ impl Canvas {
     }
 
     pub fn to_pixels(&self, r: Rect) -> Option<PixelRect> {
-        let s = self.scale;
-        let pad = 0.0;
-        if ![r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite()) {
-            return Some(self.full());
-        }
-        let x0 = (r.x * s - pad).floor().max(0.0);
-        let y0 = (r.y * s - pad).floor().max(0.0);
-        let x1 = ((r.x + r.width) * s + pad).ceil().min(self.width as f32);
-        let y1 = ((r.y + r.height) * s + pad).ceil().min(self.height as f32);
-        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
-            return Some(self.full());
-        }
-        (x1 > x0 && y1 > y0).then_some(PixelRect {
-            x: x0 as usize,
-            y: y0 as usize,
-            width: (x1 - x0) as usize,
-            height: (y1 - y0) as usize,
-        })
+        self.surface_info().to_pixels(r)
     }
 
     pub fn full(&self) -> PixelRect {
-        PixelRect {
-            x: 0,
-            y: 0,
-            width: self.width,
-            height: self.height,
-        }
+        self.surface_info().full()
     }
 
     pub fn redraw(&mut self, list: &DisplayList, areas: &[PixelRect]) {
@@ -999,34 +1195,11 @@ impl Canvas {
     }
 
     fn graphic_device(&self, d: &crate::svg::Drawing) -> Matrix {
-        let s = self.scale as f64;
-        self.matrix
-            .device(self.scale)
-            .compose(Matrix([s, 0., 0., s, 0., 0.]))
-            .compose(d.map)
+        InkMetrics::graphic_device(self.scale, self.matrix, d)
     }
 
     pub fn graphic_ink(&self, d: &crate::svg::Drawing) -> Option<Rect> {
-        let s = self.scale;
-        if !(s.is_finite() && s > 0.0) {
-            return None;
-        }
-        let device = self.graphic_device(d);
-        let mut ink: Option<(f32, f32, f32, f32)> = None;
-        for (shape, kind, _) in crate::svg::inks(d) {
-            let Some(r) = crate::svg::prepare(shape, kind, device).and_then(|p| p.bounds()) else {
-                continue;
-            };
-            ink = Some(ink.map_or(r, |i| {
-                (i.0.min(r.0), i.1.min(r.1), i.2.max(r.2), i.3.max(r.3))
-            }));
-        }
-        ink.map(|(x0, y0, x1, y1)| Rect {
-            x: x0 / s,
-            y: y0 / s,
-            width: (x1 - x0) / s,
-            height: (y1 - y0) / s,
-        })
+        graphic_ink_bounds(self.scale, self.matrix, d)
     }
 
     fn draw_graphic(&mut self, d: &crate::svg::Drawing) {
@@ -1061,26 +1234,9 @@ impl Canvas {
     }
 
     pub fn glyph_ink(&mut self, ox: f32, oy: f32, run: &GlyphRun) -> Option<Rect> {
-        let s = self.scale;
-        if !(s.is_finite() && s > 0.0) {
-            return None;
-        }
-        let mut ink: Option<(f32, f32, f32, f32)> = None;
-        for g in &run.glyphs {
-            let Some((x0, y0, mask)) = self.place_glyph(ox, oy, run, g) else {
-                continue;
-            };
-            let r = (x0, y0, x0 + mask.width as f32, y0 + mask.height as f32);
-            ink = Some(ink.map_or(r, |i| {
-                (i.0.min(r.0), i.1.min(r.1), i.2.max(r.2), i.3.max(r.3))
-            }));
-        }
-        ink.map(|(x0, y0, x1, y1)| Rect {
-            x: x0 / s,
-            y: y0 / s,
-            width: (x1 - x0) / s,
-            height: (y1 - y0) / s,
-        })
+        let scale = self.scale;
+        let matrix = self.matrix;
+        InkMetrics::new(&mut self.glyphs).glyph_ink(scale, matrix, ox, oy, run)
     }
 
     fn place_glyph(
@@ -1090,71 +1246,15 @@ impl Canvas {
         run: &GlyphRun,
         g: &crate::text::PlacedGlyph,
     ) -> Option<(f32, f32, std::rc::Rc<crate::glyph::GlyphMask>)> {
-        let s = self.scale;
-        let gx = (ox + g.x) * s;
-        let gy = (oy + g.y) * s;
-        if !gx.is_finite() || !gy.is_finite() || gx.abs() > 1.0e7 || gy.abs() > 1.0e7 {
-            return None;
-        }
-        if self.matrix != Matrix::ID {
-            let mut m = self.matrix.device(s);
-            m.inverse()?;
-            let (x, y) = m.point(gx, gy);
-            if !x.is_finite() || !y.is_finite() {
-                return None;
-            }
-            m.0[4] = (x - x.floor()) as f64;
-            m.0[5] = (y - y.floor()) as f64;
-            let mask = crate::glyph::transformed(run, g.id, run.size * s, m)?;
-            return Some((
-                x.floor() + mask.left as f32,
-                y.floor() + mask.top as f32,
-                mask,
-            ));
-        }
-        let base_x = gx.floor();
-        let step = ((gx - base_x) * SUBPIXEL_STEPS)
-            .floor()
-            .clamp(0.0, SUBPIXEL_STEPS - 1.0) as u8;
-        let base_y = gy.round();
-        let mask = self.glyphs.mask(run, g.id, run.size * s, step)?;
-        Some((base_x + mask.left as f32, base_y + mask.top as f32, mask))
+        let scale = self.scale;
+        let matrix = self.matrix;
+        InkMetrics::new(&mut self.glyphs).place_glyph(scale, matrix, ox, oy, run, g)
     }
 
-    fn ink_gaps(
-        &mut self,
-        rect: Rect,
-        (ox, oy, runs): &(f32, f32, Vec<GlyphRun>),
-    ) -> Vec<(f32, f32)> {
-        let s = self.scale;
-        if !(s.is_finite() && s > 0.0) {
-            return Vec::new();
-        }
-        let top = (rect.y * s).round();
-        let bottom = ((rect.y + rect.height) * s).round();
-        let mut gaps = Vec::new();
-        for run in runs {
-            for g in &run.glyphs {
-                let Some((x0, y0, mask)) = self.place_glyph(*ox, *oy, run, g) else {
-                    continue;
-                };
-                let first = (top - y0).max(0.0) as usize;
-                let last = ((bottom - y0).max(0.0) as usize).min(mask.height);
-                let mut cols: Option<(usize, usize)> = None;
-                for row in first..last {
-                    let line = &mask.coverage[row * mask.width..(row + 1) * mask.width];
-                    for (col, c) in line.iter().enumerate() {
-                        if *c > 0 {
-                            cols = Some(cols.map_or((col, col), |(a, b)| (a.min(col), b.max(col))));
-                        }
-                    }
-                }
-                if let Some((a, b)) = cols {
-                    gaps.push(((x0 + a as f32 - s) / s, (x0 + b as f32 + 1.0 + s) / s));
-                }
-            }
-        }
-        gaps
+    fn ink_gaps(&mut self, rect: Rect, ink: &(f32, f32, Vec<GlyphRun>)) -> Vec<(f32, f32)> {
+        let scale = self.scale;
+        let matrix = self.matrix;
+        InkMetrics::new(&mut self.glyphs).ink_gaps(scale, matrix, rect, ink)
     }
 
     fn draw_run(&mut self, ox: f32, oy: f32, color: Rgba, run: &GlyphRun) {

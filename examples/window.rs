@@ -58,6 +58,13 @@ impl App for Timed {
         }
         areas
     }
+
+    fn prepare(
+        &mut self,
+        surface: latticeui::raster::SurfaceInfo,
+    ) -> Option<latticeui::view::PreparedFrame<'_>> {
+        self.runtime.prepare(surface)
+    }
 }
 
 fn main() {

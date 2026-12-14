@@ -158,6 +158,8 @@ pub struct ComputedStyle {
     pub underline_offset: Option<f32>,
     pub decorations: Vec<Decoration>,
     pub contain_intrinsic: [Option<IntrinsicSize>; 2],
+    pub container_type: ContainerType,
+    pub container_name: Vec<String>,
     pub content: Option<String>,
     pub cursor: String,
     pub pointer_events: bool,
@@ -229,6 +231,8 @@ impl Default for ComputedStyle {
             underline_offset: None,
             decorations: Vec::new(),
             contain_intrinsic: [None, None],
+            container_type: ContainerType::Normal,
+            container_name: Vec::new(),
             content: None,
             cursor: "auto".into(),
             pointer_events: true,
@@ -270,11 +274,18 @@ impl ComputedStyle {
             && self.content_visibility == other.content_visibility
             && self.unicode_bidi == other.unicode_bidi
             && self.contain_intrinsic == other.contain_intrinsic
+            && self.container_type == other.container_type
+            && self.container_name == other.container_name
             && self.content == other.content
     }
 
     pub fn finish(&mut self) {
         self.layout.display = self.display.layout_display();
+        self.layout.contain = if self.container_type != ContainerType::Normal {
+            taffy::Contain::LAYOUT
+        } else {
+            taffy::Contain::NONE
+        };
         let widths = std::array::from_fn::<f32, 4, _>(|i| {
             if self.border_styles[i].draws() {
                 self.border_widths[i]
@@ -348,6 +359,14 @@ pub enum UnicodeBidi {
     Plaintext,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ContainerType {
+    #[default]
+    Normal,
+    InlineSize,
+    Size,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IntrinsicSize {
     pub remembered: bool,
@@ -407,7 +426,6 @@ pub const UNRENDERED: &[&str] = &[
     "accent-color",
     "color-scheme",
     "object-fit",
-    "container-type",
     "will-change",
     "list-style",
     "text-rendering",
@@ -535,6 +553,8 @@ pub fn transfer_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyl
         "text-underline-offset" => (underline_offset),
         "contain-intrinsic-width" => (contain_intrinsic[0]),
         "contain-intrinsic-height" => (contain_intrinsic[1]),
+        "container-type" => (container_type),
+        "container-name" => (container_name),
         "content" => (content),
         "cursor" => (cursor),
         "pointer-events" => (pointer_events),
@@ -1381,6 +1401,15 @@ pub fn set_longhand(name: &str, toks: &[Tok], s: &mut ComputedStyle, ctx: &LenCt
             .map(|v| s.overflow_anchor = v)),
         "contain-intrinsic-width" => set(intrinsic_size(toks).map(|v| s.contain_intrinsic[0] = v)),
         "contain-intrinsic-height" => set(intrinsic_size(toks).map(|v| s.contain_intrinsic[1] = v)),
+        "container-type" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "normal" => Some(ContainerType::Normal),
+                "inline-size" => Some(ContainerType::InlineSize),
+                "size" => Some(ContainerType::Size),
+                _ => None,
+            })
+            .map(|v| s.container_type = v)),
+        "container-name" => set(parse_container_names(toks).map(|v| s.container_name = v)),
         "content" => set(content_value(toks).map(|v| s.content = v)),
         "cursor" => set(ident(toks).map(|v| s.cursor = v)),
         "pointer-events" => set(ident(toks)
@@ -1778,6 +1807,7 @@ pub fn longhands_of(name: &str) -> Vec<&'static str> {
         }
         "gap" => vec!["row-gap", "column-gap"],
         "contain-intrinsic-size" => vec!["contain-intrinsic-width", "contain-intrinsic-height"],
+        "container" => vec!["container-name", "container-type"],
         "flex" => vec!["flex-grow", "flex-shrink", "flex-basis"],
         "flex-flow" => vec!["flex-direction", "flex-wrap"],
         "place-items" => vec!["align-items", "justify-items"],
@@ -1934,6 +1964,13 @@ pub fn expand(name: &str, toks: &[Tok]) -> Option<Option<Expansion>> {
                 _ => None,
             }
         }
+        "container" => grid_lines(toks, 2).and_then(|parts| {
+            if parts.iter().any(|p| css_wide(p).is_some()) {
+                return None;
+            }
+            let ctype = parts.get(1).cloned().unwrap_or_else(|| kw("normal"));
+            zip(vec![parts[0].clone(), ctype])
+        }),
         "flex" => {
             let w = words(toks);
             let num = |t: &Tok| matches!(t, Tok::Number(_));
@@ -2099,6 +2136,313 @@ pub fn expand(name: &str, toks: &[Tok]) -> Option<Option<Expansion>> {
     })
 }
 
+pub const MAX_CONTAINER_NAMES: usize = 32;
+
+pub fn is_valid_container_name(name: &str) -> bool {
+    !name.is_empty()
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "none"
+                | "and"
+                | "not"
+                | "or"
+                | "initial"
+                | "inherit"
+                | "unset"
+                | "revert"
+                | "revert-layer"
+                | "default"
+        )
+}
+
+fn parse_container_names(toks: &[Tok]) -> Option<Vec<String>> {
+    let w = words(toks);
+    if w.is_empty() || w.len() > MAX_CONTAINER_NAMES {
+        return None;
+    }
+    if let [Tok::Ident(i)] = w.as_slice()
+        && i.eq_ignore_ascii_case("none")
+    {
+        return Some(Vec::new());
+    }
+    let mut names = Vec::with_capacity(w.len());
+    for t in w {
+        let Tok::Ident(name) = t else {
+            return None;
+        };
+        if !is_valid_container_name(name) {
+            return None;
+        }
+        names.push(name.clone());
+    }
+    Some(names)
+}
+
+pub(crate) fn invalid_transform(name: &str, value: &[Tok]) -> bool {
+    fn invalid(tokens: &[Tok]) -> bool {
+        tokens.iter().any(|t| match t {
+            Tok::Ident(s) => super::value::math_constant(s).is_some_and(|n| !n.is_finite()),
+            Tok::Func(name, _) if name == "var" => false,
+            Tok::Func(name, args) => {
+                matches!(
+                    name.as_str(),
+                    "matrix3d"
+                        | "translate3d"
+                        | "translatez"
+                        | "scale3d"
+                        | "scalez"
+                        | "rotate3d"
+                        | "rotatex"
+                        | "rotatey"
+                        | "rotatez"
+                        | "perspective"
+                ) || invalid(args)
+            }
+            Tok::Paren(args) => invalid(args),
+            _ => false,
+        })
+    }
+    matches!(
+        name,
+        "translate" | "rotate" | "scale" | "transform-style" | "transform-box" | "perspective"
+    ) || (matches!(name, "transform" | "transform-origin") && invalid(value))
+}
+
+pub(crate) fn css_wide(toks: &[Tok]) -> Option<String> {
+    match words(toks).as_slice() {
+        [Tok::Ident(k)] => {
+            let k = k.to_ascii_lowercase();
+            matches!(
+                k.as_str(),
+                "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+            )
+            .then_some(k)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn is_math(toks: &[Tok]) -> bool {
+    matches!(words(toks).as_slice(), [Tok::Func(name, _)] if matches!(name.to_ascii_lowercase().as_str(), "calc" | "min" | "max" | "clamp"))
+}
+
+pub(crate) fn font_size_of(raw: &[Tok], parent_ctx: &LenCtx) -> Option<f32> {
+    let value = super::value::absolutize(raw, parent_ctx);
+    if is_math(raw) && matches!(words(&value).as_slice(), [Tok::Number(_)]) {
+        return None;
+    }
+    font_size_px(&value, parent_ctx.font_size, parent_ctx.root_font_size).or_else(|| {
+        match words(&value).as_slice() {
+            [Tok::Dim(v, _) | Tok::Percent(v)] if is_math(raw) && *v < 0.0 => Some(0.0),
+            [Tok::Func(name, inner)] if is_math(raw) => {
+                CalcExpr::parse(name, inner).map(|e| e.eval(parent_ctx.font_size).max(0.0))
+            }
+            _ => None,
+        }
+    })
+}
+
+pub(crate) fn set_value(long: &str, raw: &[Tok], style: &mut ComputedStyle, ctx: &LenCtx) -> bool {
+    let value = super::value::absolutize(raw, ctx);
+    if !is_math(raw) {
+        return set_longhand(long, &value, style, ctx);
+    }
+    let Some(range) = math_range(long) else {
+        return set_longhand(long, &value, style, ctx);
+    };
+    let fixed = match words(&value).as_slice() {
+        [Tok::Dim(v, u)] if range.kinds.contains(&MathKind::Length) => {
+            Tok::Dim(v.clamp(range.min, range.max), u.clone())
+        }
+        [Tok::Percent(v)] if range.kinds.contains(&MathKind::Length) => {
+            Tok::Percent(v.max(range.min.min(0.0)))
+        }
+        [Tok::Number(v)] if range.kinds.contains(&MathKind::Number) => {
+            Tok::Number(v.clamp(f64::from(range.min), f64::from(range.max)))
+        }
+        [Tok::Number(v)] if range.kinds.contains(&MathKind::Integer) => Tok::Number(
+            (v + 0.5)
+                .floor()
+                .clamp(f64::from(range.min), f64::from(range.max)),
+        ),
+        [Tok::Number(_)] => return false,
+        _ => return set_longhand(long, &value, style, ctx),
+    };
+    set_longhand(long, &[fixed], style, ctx)
+}
+
+#[derive(Clone)]
+pub(crate) enum FontPlan {
+    Invalid,
+    Wide(String),
+    Set {
+        size: f32,
+        parts: Vec<(&'static str, Vec<Tok>)>,
+    },
+}
+
+pub(crate) fn plan_font(
+    value: Option<&[Tok]>,
+    parent_ctx: &LenCtx,
+    is_root: bool,
+    scratch: &mut ComputedStyle,
+) -> FontPlan {
+    let Some(value) = value else {
+        return FontPlan::Wide("unset".into());
+    };
+    if let Some(k) = css_wide(value) {
+        return FontPlan::Wide(k);
+    }
+    let Some(parts) = expand("font", value).flatten() else {
+        return FontPlan::Invalid;
+    };
+    if parts.iter().any(|(_, t)| css_wide(t).is_some()) {
+        return FontPlan::Invalid;
+    }
+    let Some(size) = parts
+        .iter()
+        .find(|(n, _)| *n == "font-size")
+        .and_then(|(_, t)| font_size_of(t, parent_ctx))
+    else {
+        return FontPlan::Invalid;
+    };
+    let ctx = LenCtx {
+        font_size: size,
+        root_font_size: if is_root {
+            size
+        } else {
+            parent_ctx.root_font_size
+        },
+        ..*parent_ctx
+    };
+    let rest: Vec<(&'static str, Vec<Tok>)> = parts
+        .into_iter()
+        .filter(|(n, _)| *n != "font-size")
+        .collect();
+    if rest.iter().all(|(n, t)| set_value(n, t, scratch, &ctx)) {
+        FontPlan::Set { size, parts: rest }
+    } else {
+        FontPlan::Invalid
+    }
+}
+
+fn valid_var_syntax(toks: &[Tok], depth: usize) -> bool {
+    if depth > super::value::MAX_VALUE_NESTING {
+        return false;
+    }
+    for t in toks {
+        match t {
+            Tok::Func(name, inner) if name == "var" => {
+                let (head, tail) = match inner.iter().position(|x| matches!(x, Tok::Comma)) {
+                    Some(i) => (&inner[..i], Some(&inner[i + 1..])),
+                    None => (inner.as_slice(), None),
+                };
+                if !matches!(words(head).as_slice(), [Tok::Ident(n)] if n.starts_with("--")) {
+                    return false;
+                }
+                if let Some(fallback) = tail
+                    && !valid_var_syntax(fallback, depth + 1)
+                {
+                    return false;
+                }
+            }
+            Tok::Func(_, inner) | Tok::Paren(inner) | Tok::Square(inner)
+                if !valid_var_syntax(inner, depth + 1) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn strip_important(toks: &[Tok]) -> Vec<Tok> {
+    let mut out = crate::css::token::trim(toks.to_vec());
+    let w: Vec<usize> = out
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !matches!(t, Tok::Ws))
+        .map(|(i, _)| i)
+        .collect();
+    if w.len() >= 2 {
+        let (a, b) = (w[w.len() - 2], w[w.len() - 1]);
+        if matches!(out[a], Tok::Delim('!'))
+            && matches!(&out[b], Tok::Ident(i) if i.eq_ignore_ascii_case("important"))
+        {
+            out.truncate(a);
+            out = crate::css::token::trim(out);
+        }
+    }
+    out
+}
+
+pub fn supports_declaration(name: &str, raw_value: &[Tok]) -> bool {
+    let value = strip_important(raw_value);
+    if name.starts_with("--") {
+        return true;
+    }
+    if value.is_empty() {
+        return false;
+    }
+    let lowered = name.to_ascii_lowercase();
+    if invalid_transform(&lowered, &value) {
+        return false;
+    }
+    let canonical = logical_alias(&lowered).unwrap_or(lowered.as_str());
+    if UNRENDERED.contains(&canonical) {
+        return false;
+    }
+    let initial = ComputedStyle::default();
+    let mut scratch = ComputedStyle::default();
+    let shorthand = longhands_of(canonical);
+    let known = !shorthand.is_empty() || transfer_longhand(canonical, &mut scratch, &initial);
+    if !known {
+        return false;
+    }
+    if css_wide(&value).is_some() {
+        return true;
+    }
+    if super::value::has_var(&value) {
+        return valid_var_syntax(&value, 0);
+    }
+    let ctx = LenCtx::default();
+    if canonical == "font-size" {
+        return font_size_of(&value, &ctx).is_some();
+    }
+    if canonical == "font" {
+        return !matches!(
+            plan_font(Some(&value), &ctx, false, &mut scratch),
+            FontPlan::Invalid
+        );
+    }
+    if !shorthand.is_empty() {
+        let v = super::value::absolutize(&value, &ctx);
+        let Some(pairs) = expand(canonical, &v).flatten() else {
+            return false;
+        };
+        for (long, toks) in pairs {
+            if UNRENDERED.contains(&long) {
+                return false;
+            }
+            if long == "font-size" {
+                if font_size_of(&toks, &ctx).is_none() {
+                    return false;
+                }
+                continue;
+            }
+            if css_wide(&toks).is_some() {
+                return false;
+            }
+            if !set_longhand(long, &toks, &mut scratch, &ctx) {
+                return false;
+            }
+        }
+        return true;
+    }
+    set_value(canonical, &value, &mut scratch, &ctx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2123,6 +2467,7 @@ mod tests {
             "border",
             "border-radius",
             "gap",
+            "container",
             "flex",
             "flex-flow",
             "place-items",

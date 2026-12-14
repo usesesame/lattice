@@ -1,7 +1,7 @@
-use super::calc::CalcExpr;
 use super::computed::{
-    ComputedStyle, INHERITED, MathKind, expand, font_size_px, logical_alias, longhands_of,
-    math_range, set_longhand, transfer_longhand,
+    ComputedStyle, ContainerType, FontPlan, INHERITED, css_wide, expand, font_size_of,
+    invalid_transform, is_math, logical_alias, longhands_of, plan_font, set_longhand, set_value,
+    transfer_longhand,
 };
 use super::value::{
     CustomProps, LenCtx, absolutize, has_var, resolve_custom_props, substitute_vars,
@@ -9,7 +9,10 @@ use super::value::{
 use crate::css::selector::{
     Combinator, Compound, MatchCache, Pseudo, PseudoElement, Selector, Specificity,
 };
-use crate::css::sheet::{Declaration, MediaEnv, Stylesheet, parse_declarations};
+use crate::css::sheet::{
+    ContainerQuery, ContainerSize, Declaration, LayerSegment, MediaEnv, Stylesheet,
+    parse_declarations,
+};
 use crate::css::token::{Tok, words};
 use crate::dom::{ChangeKind, Document, NodeId, State};
 use crate::motion::value::Prop;
@@ -100,6 +103,7 @@ pub struct StyleResult {
     pub styles: Vec<Option<Styled>>,
     pub warnings: BTreeSet<String>,
     pub dark: bool,
+    env: MediaEnv,
     pub first_pseudo: NodeId,
     pub pseudos: Vec<PseudoBox>,
     pseudo_index: HashMap<NodeId, [Option<NodeId>; 2]>,
@@ -110,6 +114,8 @@ pub struct StyleResult {
     changed_nodes: Rc<Vec<NodeId>>,
     removed_nodes: Rc<Vec<NodeId>>,
     cv_nodes: Rc<Vec<NodeId>>,
+    container_nodes: Rc<Vec<NodeId>>,
+    container_sizes: Rc<HashMap<NodeId, ContainerSize>>,
     generations: Rc<Vec<Option<u64>>>,
     focused_ancestors: Vec<NodeId>,
     states: Rc<Vec<State>>,
@@ -140,6 +146,7 @@ impl StyleResult {
             styles,
             warnings: self.warnings.clone(),
             dark: self.dark,
+            env: self.env,
             first_pseudo: self.first_pseudo,
             pseudos: self.pseudos.clone(),
             pseudo_index: self.pseudo_index.clone(),
@@ -150,6 +157,8 @@ impl StyleResult {
             changed_nodes: Rc::new(Vec::new()),
             removed_nodes: Rc::new(Vec::new()),
             cv_nodes: self.cv_nodes.clone(),
+            container_nodes: self.container_nodes.clone(),
+            container_sizes: self.container_sizes.clone(),
             generations: self.generations.clone(),
             focused_ancestors: self.focused_ancestors.clone(),
             states: self.states.clone(),
@@ -184,6 +193,14 @@ impl StyleResult {
 
     pub(crate) fn cv_nodes(&self) -> &[NodeId] {
         &self.cv_nodes
+    }
+
+    pub(crate) fn container_nodes(&self) -> &[NodeId] {
+        &self.container_nodes
+    }
+
+    pub(crate) fn container_sizes(&self) -> &HashMap<NodeId, ContainerSize> {
+        &self.container_sizes
     }
 
     pub fn restyled(&self) -> usize {
@@ -225,6 +242,23 @@ struct RuleIndex {
     generated: Vec<Entry>,
 }
 
+fn index_compound(sel: &Selector, depth: usize) -> Option<&Compound> {
+    let (key, _) = sel.parts.first()?;
+    if key.id.is_some() || !key.classes.is_empty() || key.tag.is_some() || depth >= 8 {
+        return Some(key);
+    }
+    for p in &key.pseudos {
+        if let Pseudo::Is(list) = p
+            && list.len() == 1
+            && let Some(inner) = index_compound(&list[0], depth + 1)
+            && (inner.id.is_some() || !inner.classes.is_empty() || inner.tag.is_some())
+        {
+            return Some(inner);
+        }
+    }
+    Some(key)
+}
+
 impl RuleIndex {
     fn add(&mut self, si: usize, sheet: &Stylesheet) {
         for (ri, rule) in sheet.rules.iter().enumerate() {
@@ -240,7 +274,7 @@ impl RuleIndex {
                     }
                     continue;
                 }
-                let Some((key, _)) = sel.parts.first() else {
+                let Some(key) = index_compound(sel, 0) else {
                     continue;
                 };
                 let bucket = if let Some(id) = &key.id {
@@ -458,6 +492,7 @@ pub struct Stylist {
     sheets: Vec<Stylesheet>,
     index: RuleIndex,
     reach: StateReach,
+    has_container_queries: bool,
     generation: u64,
     pub env: MediaEnv,
 }
@@ -475,43 +510,158 @@ enum Origin {
     Author,
 }
 
-struct Candidate<'a> {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ScopedSeg {
+    Named(String),
+    Anon(usize, u64),
+}
+
+#[derive(Default)]
+struct LayerNode {
+    order: Vec<ScopedSeg>,
+    children: HashMap<ScopedSeg, LayerNode>,
+}
+
+impl LayerNode {
+    fn insert(&mut self, path: &[ScopedSeg]) {
+        let Some((first, rest)) = path.split_first() else {
+            return;
+        };
+        if !self.children.contains_key(first) {
+            self.order.push(first.clone());
+            self.children.insert(first.clone(), LayerNode::default());
+        }
+        if let Some(child) = self.children.get_mut(first) {
+            child.insert(rest);
+        }
+    }
+
+    fn assign_postorder(
+        &self,
+        prefix: &mut Vec<ScopedSeg>,
+        next_rank: &mut u32,
+        out: &mut HashMap<Vec<ScopedSeg>, u32>,
+    ) {
+        for seg in &self.order {
+            prefix.push(seg.clone());
+            if let Some(child) = self.children.get(seg) {
+                child.assign_postorder(prefix, next_rank, out);
+            }
+            out.insert(prefix.clone(), *next_rank);
+            *next_rank = next_rank.saturating_add(1);
+            prefix.pop();
+        }
+    }
+}
+
+struct LayerRanks {
+    agent: HashMap<Vec<ScopedSeg>, u32>,
+    author: HashMap<Vec<ScopedSeg>, u32>,
+}
+
+impl LayerRanks {
+    fn build(sheets: &[Stylesheet], env: &MediaEnv) -> LayerRanks {
+        let mut agent_tree = LayerNode::default();
+        let mut author_tree = LayerNode::default();
+        for (si, sheet) in sheets.iter().enumerate() {
+            let tree = if si == 0 {
+                &mut agent_tree
+            } else {
+                &mut author_tree
+            };
+            for ev in &sheet.layer_events {
+                if ev.conditions.iter().all(|c| c.matches(env)) {
+                    let scoped: Vec<ScopedSeg> = ev
+                        .path
+                        .iter()
+                        .map(|seg| match seg {
+                            LayerSegment::Named(n) => ScopedSeg::Named(n.clone()),
+                            LayerSegment::Anon(id) => ScopedSeg::Anon(si, *id),
+                        })
+                        .collect();
+                    tree.insert(&scoped);
+                }
+            }
+        }
+        let mut agent = HashMap::new();
+        let mut author = HashMap::new();
+        let mut prefix = Vec::new();
+        let mut rank = 0u32;
+        agent_tree.assign_postorder(&mut prefix, &mut rank, &mut agent);
+        rank = 0;
+        author_tree.assign_postorder(&mut prefix, &mut rank, &mut author);
+        LayerRanks { agent, author }
+    }
+
+    fn rank(&self, si: usize, path: &[LayerSegment]) -> Option<u32> {
+        let scoped: Vec<ScopedSeg> = path
+            .iter()
+            .map(|seg| match seg {
+                LayerSegment::Named(n) => ScopedSeg::Named(n.clone()),
+                LayerSegment::Anon(id) => ScopedSeg::Anon(si, *id),
+            })
+            .collect();
+        let map = if si == 0 { &self.agent } else { &self.author };
+        map.get(&scoped).copied()
+    }
+}
+
+fn cascade_tier(
+    origin: Origin,
     important: bool,
     inline: bool,
-    origin: Origin,
+    rank: Option<u32>,
+) -> (u8, bool, u32) {
+    let band = match (important, origin) {
+        (false, Origin::Agent) => 0,
+        (false, Origin::Presentation) => 1,
+        (false, Origin::Author) => 2,
+        (true, Origin::Author | Origin::Presentation) => 3,
+        (true, Origin::Agent) => 4,
+    };
+    let layer_key = if !important {
+        rank.unwrap_or(u32::MAX)
+    } else {
+        rank.map_or(0, |r| u32::MAX - r)
+    };
+    (band, inline, layer_key)
+}
+
+struct Candidate<'a> {
+    tier: (u8, bool, u32),
+    important: bool,
     specificity: Specificity,
     order: (usize, usize, usize),
     decl: &'a Declaration,
 }
 
-fn invalid_transform(name: &str, value: &[Tok]) -> bool {
-    fn invalid(tokens: &[Tok]) -> bool {
-        tokens.iter().any(|t| match t {
-            Tok::Ident(s) => super::value::math_constant(s).is_some_and(|n| !n.is_finite()),
-            Tok::Func(name, _) if name == "var" => false,
-            Tok::Func(name, args) => {
-                matches!(
-                    name.as_str(),
-                    "matrix3d"
-                        | "translate3d"
-                        | "translatez"
-                        | "scale3d"
-                        | "scalez"
-                        | "rotate3d"
-                        | "rotatex"
-                        | "rotatey"
-                        | "rotatez"
-                        | "perspective"
-                ) || invalid(args)
+fn same_container_size(a: ContainerSize, b: ContainerSize) -> bool {
+    (a.width - b.width).abs() <= 1e-3 && (a.height - b.height).abs() <= 1e-3
+}
+
+fn matches_containers(
+    doc: &Document,
+    start: Option<NodeId>,
+    queries: &[ContainerQuery],
+    result: &StyleResult,
+    containers: &HashMap<NodeId, ContainerSize>,
+    root_font: f32,
+    env: &MediaEnv,
+) -> bool {
+    queries.iter().all(|q| {
+        let mut cur = start;
+        while let Some(anc) = cur {
+            if let Some(style) = result.style(anc)
+                && q.matches_container_meta(style)
+            {
+                return containers
+                    .get(&anc)
+                    .is_some_and(|&size| q.evaluate(size, style.font_size, root_font, env));
             }
-            Tok::Paren(args) => invalid(args),
-            _ => false,
-        })
-    }
-    matches!(
-        name,
-        "translate" | "rotate" | "scale" | "transform-style" | "transform-box" | "perspective"
-    ) || (matches!(name, "transform" | "transform-origin") && invalid(value))
+            cur = doc.parent(anc);
+        }
+        false
+    })
 }
 
 impl Stylist {
@@ -520,11 +670,16 @@ impl Stylist {
             sheets: Vec::new(),
             index: RuleIndex::default(),
             reach: StateReach::default(),
+            has_container_queries: false,
             generation: 0,
             env,
         };
         stylist.add_stylesheet(Stylesheet::parse(UA_STYLESHEET));
         stylist
+    }
+
+    pub fn has_container_queries(&self) -> bool {
+        self.has_container_queries
     }
 
     pub fn add_stylesheet(&mut self, mut sheet: Stylesheet) {
@@ -538,6 +693,13 @@ impl Stylist {
                 }
                 true
             });
+        }
+        if sheet
+            .rules
+            .iter()
+            .any(|r| !r.container_conditions.is_empty())
+        {
+            self.has_container_queries = true;
         }
         self.index.add(self.sheets.len(), &sheet);
         for sel in sheet.rules.iter().flat_map(|r| &r.selectors) {
@@ -654,11 +816,15 @@ impl Stylist {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn matched_rules(
         &self,
         doc: &Document,
         node: NodeId,
         active: &[Vec<bool>],
+        result: &StyleResult,
+        containers: &HashMap<NodeId, ContainerSize>,
+        root_font: f32,
         matcher: &mut MatchCache,
     ) -> Vec<(u32, u32, Specificity)> {
         let mut matched: Vec<(u32, u32, Specificity)> = Vec::new();
@@ -667,8 +833,21 @@ impl Stylist {
                 if !active[e.sheet as usize][e.rule as usize] {
                     continue;
                 }
-                let sel = &self.sheets[e.sheet as usize].rules[e.rule as usize].selectors
-                    [e.selector as usize];
+                let rule = &self.sheets[e.sheet as usize].rules[e.rule as usize];
+                if !rule.container_conditions.is_empty()
+                    && !matches_containers(
+                        doc,
+                        doc.parent(node),
+                        &rule.container_conditions,
+                        result,
+                        containers,
+                        root_font,
+                        &self.env,
+                    )
+                {
+                    continue;
+                }
+                let sel = &rule.selectors[e.selector as usize];
                 if sel.matches_cached(doc, node, matcher) {
                     matched.push((e.sheet, e.rule, sel.specificity()));
                 }
@@ -703,12 +882,68 @@ impl Stylist {
     }
 
     pub fn compute(&self, doc: &Document) -> StyleResult {
-        self.cascade(doc, None)
+        self.cascade(doc, None, Rc::new(HashMap::new()))
+    }
+
+    pub(crate) fn restyle_containers(
+        &self,
+        doc: &Document,
+        prev: &StyleResult,
+        next_sizes: HashMap<NodeId, ContainerSize>,
+    ) -> Option<StyleResult> {
+        let mut changed_containers: Vec<NodeId> = Vec::new();
+        for (&node, &size) in &next_sizes {
+            let differs = prev
+                .container_sizes
+                .get(&node)
+                .is_none_or(|&old| !same_container_size(old, size));
+            if differs {
+                changed_containers.push(node);
+            }
+        }
+        for &node in prev.container_sizes.keys() {
+            if !next_sizes.contains_key(&node) {
+                changed_containers.push(node);
+            }
+        }
+        if changed_containers.is_empty() {
+            return None;
+        }
+        let mut dirty_trees: HashSet<NodeId> = HashSet::new();
+        let mut pseudo_owners: Vec<NodeId> = Vec::new();
+        for &c in &changed_containers {
+            if !doc.is_live(c) {
+                continue;
+            }
+            pseudo_owners.push(c);
+            for &child in doc.children(c) {
+                dirty_trees.insert(child);
+            }
+        }
+        if dirty_trees.contains(&doc.root()) || dirty_trees.len() > (doc.len() / 4).max(64) {
+            return Some(self.cascade(
+                doc,
+                Some(prev.focused_ancestors.clone()),
+                Rc::new(next_sizes),
+            ));
+        }
+        Some(self.restyle_incremental(
+            doc,
+            prev,
+            HashSet::new(),
+            dirty_trees,
+            Vec::new(),
+            Vec::new(),
+            prev.focused_ancestors.clone(),
+            false,
+            Some(next_sizes),
+            &pseudo_owners,
+        ))
     }
 
     pub fn restyle(&self, doc: &Document, prev: &StyleResult) -> StyleResult {
         if prev.doc_id != doc.doc_id()
-            || prev.dark != self.env.dark
+            || prev.env != self.env
             || prev.doc_revision > doc.revision()
             || prev.doc_revision < doc.log_base_rev()
         {
@@ -897,7 +1132,12 @@ impl Stylist {
         if dirty_trees.contains(&doc.root())
             || dirty_nodes.len() + dirty_trees.len() > (doc.len() / 4).max(64)
         {
-            return self.cascade(doc, Some(current_focus));
+            let mut kept_sizes = (*prev.container_sizes).clone();
+            kept_sizes.retain(|&n, _| {
+                doc.is_live(n)
+                    && prev.generations.get(n).copied().flatten() == doc.live_generation(n)
+            });
+            return self.cascade(doc, Some(current_focus), Rc::new(kept_sizes));
         }
         self.restyle_incremental(
             doc,
@@ -908,6 +1148,8 @@ impl Stylist {
             state_nodes,
             current_focus,
             structural_change,
+            None,
+            &[],
         )
     }
 
@@ -922,6 +1164,8 @@ impl Stylist {
         state_nodes: Vec<NodeId>,
         current_focus: Vec<NodeId>,
         structural_change: bool,
+        override_containers: Option<HashMap<NodeId, ContainerSize>>,
+        extra_pseudo_owners: &[NodeId],
     ) -> StyleResult {
         let mut base_styles = prev.styles[..prev.first_pseudo.min(prev.styles.len())].to_vec();
         if base_styles.len() < doc.len() {
@@ -931,6 +1175,7 @@ impl Stylist {
             styles: base_styles,
             warnings: prev.warnings.clone(),
             dark: self.env.dark,
+            env: self.env,
             doc_id: doc.doc_id(),
             doc_revision: doc.revision(),
             serial: next_style_serial(),
@@ -939,18 +1184,24 @@ impl Stylist {
             ..StyleResult::default()
         };
         let mut cv_changed = false;
+        let mut containers_changed = false;
+        let mut container_sizes_dirty = override_containers.is_some();
+        let mut next_containers =
+            override_containers.unwrap_or_else(|| (*prev.container_sizes).clone());
         let removed_set: HashSet<NodeId> = removed_nodes.iter().copied().collect();
         for &r in &removed_nodes {
             if r < prev.first_pseudo
-                && prev
-                    .styles
-                    .get(r)
-                    .and_then(|s| s.as_ref())
-                    .is_some_and(|s| {
-                        s.style.content_visibility != super::computed::ContentVisibility::Visible
-                    })
+                && let Some(s) = prev.styles.get(r).and_then(|s| s.as_ref())
             {
-                cv_changed = true;
+                if s.style.content_visibility != super::computed::ContentVisibility::Visible {
+                    cv_changed = true;
+                }
+                if s.style.container_type != ContainerType::Normal {
+                    containers_changed = true;
+                }
+            }
+            if next_containers.remove(&r).is_some() {
+                container_sizes_dirty = true;
             }
             if r < result.styles.len() {
                 result.styles[r] = None;
@@ -967,6 +1218,7 @@ impl Stylist {
                     .collect()
             })
             .collect();
+        let layers = LayerRanks::build(&self.sheets, &self.env);
         let root_style = Rc::new(ComputedStyle::default());
         let root_custom = Rc::new(CustomProps::new());
         let mut root_font = result.style(doc.root()).map_or(16.0, |s| s.font_size);
@@ -1012,13 +1264,19 @@ impl Stylist {
                 if !visited.insert(node) {
                     continue;
                 }
-                let force_children = force_children || dirty_trees.contains(&node);
+                let same_gen =
+                    prev.generations.get(node).copied().flatten() == doc.live_generation(node);
+                if !same_gen && next_containers.remove(&node).is_some() {
+                    container_sizes_dirty = true;
+                }
                 changed_nodes.push(node);
                 result.restyled += 1;
                 let styled = self.style_node(
                     doc,
                     node,
                     &active,
+                    &layers,
+                    &next_containers,
                     &mut result,
                     Caches {
                         shared: &mut shared,
@@ -1033,15 +1291,13 @@ impl Stylist {
                 if node == doc.root() {
                     root_font = styled.style.font_size;
                 }
-                let same_gen =
-                    prev.generations.get(node).copied().flatten() == doc.live_generation(node);
                 let before = if same_gen {
                     prev.styles.get(node).and_then(|s| s.as_ref())
                 } else {
                     None
                 };
                 if node == doc.root() && before.is_none_or(|b| b.style.font_size != root_font) {
-                    return self.cascade(doc, Some(current_focus));
+                    return self.cascade(doc, Some(current_focus), Rc::new(next_containers));
                 }
                 let was_cv = node != doc.root()
                     && before.is_some_and(|b| {
@@ -1054,6 +1310,24 @@ impl Stylist {
                 if was_cv != is_cv {
                     cv_changed = true;
                 }
+                let was_container =
+                    before.is_some_and(|b| b.style.container_type != ContainerType::Normal);
+                let is_container = doc.element(node).is_some()
+                    && styled.style.container_type != ContainerType::Normal;
+                if was_container != is_container {
+                    containers_changed = true;
+                }
+                if !is_container && next_containers.remove(&node).is_some() {
+                    container_sizes_dirty = true;
+                }
+                let container_meta_changed = before.is_none_or(|b| {
+                    b.style.container_type != styled.style.container_type
+                        || b.style.container_name != styled.style.container_name
+                        || (styled.style.container_type != ContainerType::Normal
+                            && b.style.font_size != styled.style.font_size)
+                });
+                let force_children =
+                    force_children || dirty_trees.contains(&node) || container_meta_changed;
                 let push_children =
                     force_children || !before.is_some_and(|b| same_styled(b, &styled));
                 result.styles[node] = Some(styled);
@@ -1065,14 +1339,23 @@ impl Stylist {
             }
         }
 
+        let mut pseudo_nodes: Vec<NodeId> = changed_nodes.clone();
+        let mut pseudo_visited = visited.clone();
+        for &owner in extra_pseudo_owners {
+            if doc.is_live(owner) && pseudo_visited.insert(owner) {
+                pseudo_nodes.push(owner);
+            }
+        }
         self.generate_incremental(
             doc,
             prev,
-            &changed_nodes,
-            &visited,
+            &pseudo_nodes,
+            &pseudo_visited,
             &removed_set,
             structural_change,
             &active,
+            &layers,
+            &next_containers,
             &mut result,
             root_font,
             &mut matcher,
@@ -1132,6 +1415,38 @@ impl Stylist {
         } else {
             prev.cv_nodes.clone()
         };
+        result.container_nodes = if containers_changed {
+            let mut cn: Vec<NodeId> = prev
+                .container_nodes
+                .iter()
+                .copied()
+                .filter(|&n| {
+                    !removed_set.contains(&n)
+                        && !visited.contains(&n)
+                        && doc.is_live(n)
+                        && doc.element(n).is_some()
+                })
+                .collect();
+            for &n in &changed_nodes {
+                if doc.element(n).is_some()
+                    && result
+                        .style(n)
+                        .is_some_and(|s| s.container_type != ContainerType::Normal)
+                {
+                    cn.push(n);
+                }
+            }
+            cn.sort_unstable();
+            cn.dedup();
+            Rc::new(cn)
+        } else {
+            prev.container_nodes.clone()
+        };
+        result.container_sizes = if container_sizes_dirty {
+            Rc::new(next_containers)
+        } else {
+            prev.container_sizes.clone()
+        };
         result.changed_nodes = Rc::new(changed_nodes);
         result.removed_nodes = Rc::new(removed_nodes);
         result.states = Rc::new(states);
@@ -1140,11 +1455,17 @@ impl Stylist {
         result
     }
 
-    fn cascade(&self, doc: &Document, focus_chain: Option<Vec<NodeId>>) -> StyleResult {
+    fn cascade(
+        &self,
+        doc: &Document,
+        focus_chain: Option<Vec<NodeId>>,
+        containers: Rc<HashMap<NodeId, ContainerSize>>,
+    ) -> StyleResult {
         let mut result = StyleResult {
             styles: vec![None; doc.len()],
             warnings: self.sheet_warnings().cloned().collect(),
             dark: self.env.dark,
+            env: self.env,
             doc_id: doc.doc_id(),
             doc_revision: doc.revision(),
             serial: next_style_serial(),
@@ -1175,6 +1496,7 @@ impl Stylist {
                     .collect()
             })
             .collect();
+        let layers = LayerRanks::build(&self.sheets, &self.env);
         let root_style = Rc::new(ComputedStyle::default());
         let root_custom = Rc::new(CustomProps::new());
         let mut root_font = 16.0;
@@ -1184,6 +1506,7 @@ impl Stylist {
         let mut text_styles: HashMap<usize, Rc<ComputedStyle>> = HashMap::new();
         let mut matcher = MatchCache::default();
         let mut cv_nodes: Vec<NodeId> = Vec::new();
+        let mut container_nodes: Vec<NodeId> = Vec::new();
         let order = doc.descendants(doc.root());
         for &node in &order {
             result.restyled += 1;
@@ -1191,6 +1514,8 @@ impl Stylist {
                 doc,
                 node,
                 &active,
+                &layers,
+                &containers,
                 &mut result,
                 Caches {
                     shared: &mut shared,
@@ -1211,23 +1536,39 @@ impl Stylist {
             {
                 cv_nodes.push(node);
             }
+            if doc.element(node).is_some() && styled.style.container_type != ContainerType::Normal {
+                container_nodes.push(node);
+            }
             result.styles[node] = Some(styled);
         }
-        self.generate((doc, &order), &active, &mut result, root_font, &mut matcher);
+        self.generate(
+            (doc, &order),
+            &active,
+            &layers,
+            &containers,
+            &mut result,
+            root_font,
+            &mut matcher,
+        );
         result.changed_nodes = Rc::new(Vec::new());
         result.removed_nodes = Rc::new(Vec::new());
         result.cv_nodes = Rc::new(cv_nodes);
+        result.container_nodes = Rc::new(container_nodes);
+        result.container_sizes = containers;
         result.states = Rc::new((0..doc.len()).map(|n| doc.state(n)).collect());
         result.generations = Rc::new((0..doc.len()).map(|n| doc.live_generation(n)).collect());
         result.focused_ancestors = focus_chain.unwrap_or_else(|| focused_ancestors(doc));
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn style_node(
         &self,
         doc: &Document,
         node: NodeId,
         active: &[Vec<bool>],
+        layers: &LayerRanks,
+        containers: &HashMap<NodeId, ContainerSize>,
         result: &mut StyleResult,
         caches: Caches<'_>,
         root_font: f32,
@@ -1255,7 +1596,15 @@ impl Stylist {
                 custom: parent_custom,
             };
         }
-        let matched = self.matched_rules(doc, node, active, caches.matcher);
+        let matched = self.matched_rules(
+            doc,
+            node,
+            active,
+            result,
+            containers,
+            root_font,
+            caches.matcher,
+        );
         let has_inline = doc
             .element(node)
             .is_some_and(|e| e.inline_style.is_some() || e.tag == "svg");
@@ -1273,6 +1622,7 @@ impl Stylist {
             doc,
             node,
             &matched,
+            layers,
             Parent {
                 style: &parent_style,
                 custom: &parent_custom,
@@ -1308,6 +1658,8 @@ impl Stylist {
         doc: &Document,
         node: NodeId,
         active: &[Vec<bool>],
+        layers: &LayerRanks,
+        containers: &HashMap<NodeId, ContainerSize>,
         result: &mut StyleResult,
         root_font: f32,
         matcher: &mut MatchCache,
@@ -1339,8 +1691,21 @@ impl Stylist {
                 .iter()
                 .filter(|e| active[e.sheet as usize][e.rule as usize])
                 .filter_map(|e| {
-                    let sel = &self.sheets[e.sheet as usize].rules[e.rule as usize].selectors
-                        [e.selector as usize];
+                    let rule = &self.sheets[e.sheet as usize].rules[e.rule as usize];
+                    if !rule.container_conditions.is_empty()
+                        && !matches_containers(
+                            doc,
+                            Some(node),
+                            &rule.container_conditions,
+                            result,
+                            containers,
+                            root_font,
+                            &self.env,
+                        )
+                    {
+                        return None;
+                    }
+                    let sel = &rule.selectors[e.selector as usize];
                     (sel.pseudo_element == Some(want) && sel.matches_cached(doc, node, matcher))
                         .then(|| (e.sheet, e.rule, sel.specificity()))
                 })
@@ -1354,6 +1719,7 @@ impl Stylist {
                 doc,
                 node,
                 &matched,
+                layers,
                 Parent {
                     style: &owner.style,
                     custom: &owner.custom,
@@ -1387,10 +1753,13 @@ impl Stylist {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn generate(
         &self,
         (doc, order): (&Document, &[NodeId]),
         active: &[Vec<bool>],
+        layers: &LayerRanks,
+        containers: &HashMap<NodeId, ContainerSize>,
         result: &mut StyleResult,
         root_font: f32,
         matcher: &mut MatchCache,
@@ -1407,6 +1776,8 @@ impl Stylist {
                 doc,
                 node,
                 active,
+                layers,
+                containers,
                 result,
                 root_font,
                 matcher,
@@ -1428,6 +1799,8 @@ impl Stylist {
         removed_set: &HashSet<NodeId>,
         structural_change: bool,
         active: &[Vec<bool>],
+        layers: &LayerRanks,
+        containers: &HashMap<NodeId, ContainerSize>,
         result: &mut StyleResult,
         root_font: f32,
         matcher: &mut MatchCache,
@@ -1444,6 +1817,8 @@ impl Stylist {
                 doc,
                 node,
                 active,
+                layers,
+                containers,
                 result,
                 root_font,
                 matcher,
@@ -1521,6 +1896,7 @@ impl Stylist {
         doc: &Document,
         node: NodeId,
         matched: &[(u32, u32, Specificity)],
+        layers: &LayerRanks,
         parent: Parent<'_>,
         scratch: Scratch<'_>,
     ) -> Styled {
@@ -1538,15 +1914,19 @@ impl Stylist {
         let mut candidates: Vec<Candidate> = Vec::new();
         for &(si, ri, specificity) in matched {
             let rule = &self.sheets[si as usize].rules[ri as usize];
+            let origin = if si == 0 {
+                Origin::Agent
+            } else {
+                Origin::Author
+            };
+            let rank = rule
+                .layer
+                .as_deref()
+                .and_then(|path| layers.rank(si as usize, path));
             for (di, decl) in rule.declarations.iter().enumerate() {
                 candidates.push(Candidate {
+                    tier: cascade_tier(origin, decl.important, false, rank),
                     important: decl.important,
-                    inline: false,
-                    origin: if si == 0 {
-                        Origin::Agent
-                    } else {
-                        Origin::Author
-                    },
                     specificity,
                     order: (si as usize, ri as usize, di),
                     decl,
@@ -1560,9 +1940,8 @@ impl Stylist {
         };
         for (di, decl) in presented.iter().enumerate() {
             candidates.push(Candidate {
+                tier: cascade_tier(Origin::Presentation, false, false, None),
                 important: false,
-                inline: false,
-                origin: Origin::Presentation,
                 specificity: Specificity::default(),
                 order: (0, 0, di),
                 decl,
@@ -1578,32 +1957,45 @@ impl Stylist {
         warnings.extend(inline_warnings);
         for (di, decl) in inline_decls.iter().enumerate() {
             candidates.push(Candidate {
+                tier: cascade_tier(Origin::Author, decl.important, true, None),
                 important: decl.important,
-                inline: true,
-                origin: Origin::Author,
                 specificity: Specificity::default(),
                 order: (usize::MAX, 0, di),
                 decl,
             });
         }
         candidates.sort_by(|a, b| {
-            (a.important, a.inline, a.origin, a.specificity, a.order).cmp(&(
-                b.important,
-                b.inline,
-                b.origin,
-                b.specificity,
-                b.order,
-            ))
+            (a.tier, a.specificity, a.order).cmp(&(b.tier, b.specificity, b.order))
         });
 
         let mut custom = (**parent_custom).clone();
         let mut custom_changed = false;
+        let has_custom_revert_layer = candidates.iter().any(|c| {
+            c.decl.name.starts_with("--")
+                && matches!(
+                    words(&c.decl.value).as_slice(),
+                    [Tok::Ident(k)] if k.eq_ignore_ascii_case("revert-layer")
+                )
+        });
+        let mut custom_tier: Option<(u8, bool, u32)> = None;
+        let mut custom_snapshot: Option<CustomProps> = None;
         for c in &candidates {
             if c.decl.name.starts_with("--") {
+                if has_custom_revert_layer && custom_tier != Some(c.tier) {
+                    custom_snapshot = Some(custom.clone());
+                    custom_tier = Some(c.tier);
+                }
                 custom_changed = true;
                 match words(&c.decl.value).as_slice() {
                     [Tok::Ident(k)] if k.eq_ignore_ascii_case("initial") => {
                         custom.remove(&c.decl.name);
+                    }
+                    [Tok::Ident(k)] if k.eq_ignore_ascii_case("revert-layer") => {
+                        let snap = custom_snapshot.as_ref().unwrap_or(parent_custom);
+                        match snap.get(&c.decl.name) {
+                            Some(v) => custom.insert(c.decl.name.clone(), v.clone()),
+                            None => custom.remove(&c.decl.name),
+                        };
                     }
                     [Tok::Ident(k)]
                         if matches!(
@@ -1634,6 +2026,7 @@ impl Stylist {
         let mut style = inherit_from(parent);
         let mut resolved: Vec<(String, Option<Vec<Tok>>)> = Vec::new();
         let mut weights: Vec<bool> = Vec::new();
+        let mut tiers: Vec<(u8, bool, u32)> = Vec::new();
         for c in &candidates {
             if c.decl.name.starts_with("--") {
                 continue;
@@ -1651,6 +2044,7 @@ impl Stylist {
             }
             resolved.push((name, value));
             weights.push(c.important);
+            tiers.push(c.tier);
         }
 
         let parent_ctx = LenCtx {
@@ -1663,11 +2057,18 @@ impl Stylist {
         let is_root = node == doc.root() && !generated;
         let mut font_plans: Vec<Option<FontPlan>> = vec![None; resolved.len()];
         let mut font_size = parent.font_size;
+        let mut before_tier_font = font_size;
+        let mut prev_font_tier: Option<(u8, bool, u32)> = None;
         for (i, (name, value)) in resolved.iter().enumerate() {
+            if prev_font_tier != Some(tiers[i]) {
+                before_tier_font = font_size;
+                prev_font_tier = Some(tiers[i]);
+            }
             let size = match name.as_str() {
                 "font-size" => match value {
                     None => Some(parent.font_size),
                     Some(t) => match css_wide(t).as_deref() {
+                        Some("revert-layer") => Some(before_tier_font),
                         Some(k) => Some(wide_font_size(k, parent)),
                         None => font_size_of(t, &parent_ctx),
                     },
@@ -1676,6 +2077,7 @@ impl Stylist {
                     let plan = plan_font(value.as_deref(), &parent_ctx, is_root, backup);
                     let size = match &plan {
                         FontPlan::Invalid => None,
+                        FontPlan::Wide(k) if k == "revert-layer" => Some(before_tier_font),
                         FontPlan::Wide(k) => Some(wide_font_size(k, parent)),
                         FontPlan::Set { size, .. } => Some(*size),
                     };
@@ -1702,7 +2104,19 @@ impl Stylist {
             ..parent_ctx
         };
 
+        let has_revert_layer = resolved.iter().any(|(_, v)| {
+            v.as_deref()
+                .and_then(css_wide)
+                .is_some_and(|k| k == "revert-layer")
+        });
+        let mut cur_tier: Option<(u8, bool, u32)> = None;
+        let mut tier_snapshot: Option<ComputedStyle> = None;
+
         for (i, (name, value)) in resolved.into_iter().enumerate() {
+            if has_revert_layer && cur_tier != Some(tiers[i]) {
+                tier_snapshot = Some(style.clone());
+                cur_tier = Some(tiers[i]);
+            }
             if name == "font-size" {
                 continue;
             }
@@ -1710,12 +2124,21 @@ impl Stylist {
                 match plan {
                     FontPlan::Invalid => {}
                     FontPlan::Wide(k) => {
+                        let snap = if k == "revert-layer" {
+                            tier_snapshot.as_ref().unwrap_or(initial)
+                        } else if k == "initial" {
+                            initial
+                        } else {
+                            parent
+                        };
                         for long in longhands_of("font") {
                             if long == "font-size" {
                                 continue;
                             }
-                            let src = if k == "initial" { initial } else { parent };
-                            transfer_longhand(long, &mut style, src);
+                            transfer_longhand(long, &mut style, snap);
+                            if k == "revert-layer" {
+                                restore_prop_bits(&mut style, snap, long);
+                            }
                         }
                     }
                     FontPlan::Set { parts, .. } => {
@@ -1785,6 +2208,13 @@ impl Stylist {
                     reset(&mut style, parent, warnings);
                     for t in &targets {
                         own(&mut style, t, false);
+                    }
+                }
+                (Some("revert-layer"), _) => {
+                    let snap = tier_snapshot.as_ref().unwrap_or(initial);
+                    reset(&mut style, snap, warnings);
+                    for t in &targets {
+                        restore_prop_bits(&mut style, snap, t);
                     }
                 }
                 (Some("unset" | "revert"), _) | (_, None) => {
@@ -1876,13 +2306,11 @@ impl Stylist {
     }
 }
 
-fn css_wide(toks: &[Tok]) -> Option<String> {
-    match words(toks).as_slice() {
-        [Tok::Ident(k)] => {
-            let k = k.to_ascii_lowercase();
-            matches!(k.as_str(), "initial" | "inherit" | "unset" | "revert").then_some(k)
-        }
-        _ => None,
+fn restore_prop_bits(style: &mut ComputedStyle, snap: &ComputedStyle, long: &str) {
+    if let Some(p) = Prop::from_name(long) {
+        let bit = p.bit();
+        style.own = (style.own & !bit) | (snap.own & bit);
+        style.important = (style.important & !bit) | (snap.important & bit);
     }
 }
 
@@ -1891,110 +2319,6 @@ fn wide_font_size(keyword: &str, parent: &ComputedStyle) -> f32 {
         ComputedStyle::default().font_size
     } else {
         parent.font_size
-    }
-}
-
-#[derive(Clone)]
-enum FontPlan {
-    Invalid,
-    Wide(String),
-    Set {
-        size: f32,
-        parts: Vec<(&'static str, Vec<Tok>)>,
-    },
-}
-
-fn is_math(toks: &[Tok]) -> bool {
-    matches!(words(toks).as_slice(), [Tok::Func(name, _)] if matches!(name.to_ascii_lowercase().as_str(), "calc" | "min" | "max" | "clamp"))
-}
-
-fn font_size_of(raw: &[Tok], parent_ctx: &LenCtx) -> Option<f32> {
-    let value = absolutize(raw, parent_ctx);
-    if is_math(raw) && matches!(words(&value).as_slice(), [Tok::Number(_)]) {
-        return None;
-    }
-    font_size_px(&value, parent_ctx.font_size, parent_ctx.root_font_size).or_else(|| {
-        match words(&value).as_slice() {
-            [Tok::Dim(v, _) | Tok::Percent(v)] if is_math(raw) && *v < 0.0 => Some(0.0),
-            [Tok::Func(name, inner)] if is_math(raw) => {
-                CalcExpr::parse(name, inner).map(|e| e.eval(parent_ctx.font_size).max(0.0))
-            }
-            _ => None,
-        }
-    })
-}
-
-fn set_value(long: &str, raw: &[Tok], style: &mut ComputedStyle, ctx: &LenCtx) -> bool {
-    let value = absolutize(raw, ctx);
-    if !is_math(raw) {
-        return set_longhand(long, &value, style, ctx);
-    }
-    let Some(range) = math_range(long) else {
-        return set_longhand(long, &value, style, ctx);
-    };
-    let fixed = match words(&value).as_slice() {
-        [Tok::Dim(v, u)] if range.kinds.contains(&MathKind::Length) => {
-            Tok::Dim(v.clamp(range.min, range.max), u.clone())
-        }
-        [Tok::Percent(v)] if range.kinds.contains(&MathKind::Length) => {
-            Tok::Percent(v.max(range.min.min(0.0)))
-        }
-        [Tok::Number(v)] if range.kinds.contains(&MathKind::Number) => {
-            Tok::Number(v.clamp(f64::from(range.min), f64::from(range.max)))
-        }
-        [Tok::Number(v)] if range.kinds.contains(&MathKind::Integer) => Tok::Number(
-            (v + 0.5)
-                .floor()
-                .clamp(f64::from(range.min), f64::from(range.max)),
-        ),
-        [Tok::Number(_)] => return false,
-        _ => return set_longhand(long, &value, style, ctx),
-    };
-    set_longhand(long, &[fixed], style, ctx)
-}
-
-fn plan_font(
-    value: Option<&[Tok]>,
-    parent_ctx: &LenCtx,
-    is_root: bool,
-    scratch: &mut ComputedStyle,
-) -> FontPlan {
-    let Some(value) = value else {
-        return FontPlan::Wide("unset".into());
-    };
-    if let Some(k) = css_wide(value) {
-        return FontPlan::Wide(k);
-    }
-    let Some(parts) = expand("font", value).flatten() else {
-        return FontPlan::Invalid;
-    };
-    if parts.iter().any(|(_, t)| css_wide(t).is_some()) {
-        return FontPlan::Invalid;
-    }
-    let Some(size) = parts
-        .iter()
-        .find(|(n, _)| *n == "font-size")
-        .and_then(|(_, t)| font_size_of(t, parent_ctx))
-    else {
-        return FontPlan::Invalid;
-    };
-    let ctx = LenCtx {
-        font_size: size,
-        root_font_size: if is_root {
-            size
-        } else {
-            parent_ctx.root_font_size
-        },
-        ..*parent_ctx
-    };
-    let rest: Vec<(&'static str, Vec<Tok>)> = parts
-        .into_iter()
-        .filter(|(n, _)| *n != "font-size")
-        .collect();
-    if rest.iter().all(|(n, t)| set_value(n, t, scratch, &ctx)) {
-        FontPlan::Set { size, parts: rest }
-    } else {
-        FontPlan::Invalid
     }
 }
 

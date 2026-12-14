@@ -20,6 +20,14 @@ pub enum Tok {
 }
 
 pub fn tokenize(input: &mut Parser<'_>) -> Vec<Tok> {
+    tokenize_inner(input, false).unwrap_or_default()
+}
+
+pub fn tokenize_declaration(input: &mut Parser<'_>) -> Option<Vec<Tok>> {
+    tokenize_inner(input, true)
+}
+
+fn tokenize_inner(input: &mut Parser<'_>, reject_curly: bool) -> Option<Vec<Tok>> {
     let mut out = Vec::new();
     while let Ok(token) = input.next_including_whitespace() {
         let token = token.clone();
@@ -57,6 +65,9 @@ pub fn tokenize(input: &mut Parser<'_>) -> Vec<Tok> {
             Token::ParenthesisBlock => Tok::Paren(nested(input)),
             Token::SquareBracketBlock => Tok::Square(nested(input)),
             Token::CurlyBracketBlock => {
+                if reject_curly {
+                    return None;
+                }
                 nested(input);
                 continue;
             }
@@ -79,7 +90,7 @@ pub fn tokenize(input: &mut Parser<'_>) -> Vec<Tok> {
         };
         out.push(tok);
     }
-    trim(out)
+    Some(trim(out))
 }
 
 fn nested(input: &mut Parser<'_>) -> Vec<Tok> {

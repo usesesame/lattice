@@ -1292,3 +1292,100 @@ fn gpu_profiled_offscreen_matches_regular_readback_and_handles_no_readback() {
     assert_eq!(timings_without.readback, std::time::Duration::ZERO);
     assert!(fresh.atlas_entry_count() > 0);
 }
+
+#[test]
+fn container_queries_and_modern_css_match_cpu_canvas_on_gpu() {
+    let css = "
+        @layer base, theme;
+        @layer base {
+            .shell {
+                width: 100%;
+                height: 100%;
+                padding: 12px;
+                box-sizing: border-box;
+                container: frame / inline-size;
+                background-color: #f4f6f8;
+                .grid {
+                    display: flex;
+                    flex-direction: row;
+                    gap: 8px;
+                    .tile {
+                        width: 90px;
+                        height: 44px;
+                        border-radius: 6px;
+                        background-color: #2c62b8;
+                    }
+                }
+            }
+        }
+        @layer theme {
+            @supports (container-type: inline-size) and (display: flex) {
+                @container frame (max-width: 240px) {
+                    .shell {
+                        .grid {
+                            flex-direction: column;
+                            .tile {
+                                width: 140px;
+                                background-color: #c84232;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    ";
+    let mut doc = Document::new();
+    let shell = doc.append(doc.root(), Element::new("div").class("shell"));
+    let grid = doc.append(shell, Element::new("div").class("grid"));
+    doc.append(grid, Element::new("div").class("tile"));
+    doc.append(grid, Element::new("div").class("tile"));
+
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 320.0,
+        height: 180.0,
+        ..MediaEnv::default()
+    });
+    let sheet = Stylesheet::parse(css);
+    assert!(sheet.warnings.is_empty(), "{:?}", sheet.warnings);
+    stylist.add_stylesheet(sheet);
+
+    let mut view = View::new(doc, stylist, FixedAdvance);
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+
+    let wide_surface = SurfaceInfo::new(320, 180, 1.0, Rgba::WHITE);
+    let (wide_gpu, wide_cpu) = match view.prepare(wide_surface) {
+        PreparedFrame::Ready { display_list, .. } => (
+            assert_parity(&mut renderer, display_list, wide_surface, 2, "cq wide"),
+            render_cpu_bgra(display_list, wide_surface),
+        ),
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    let wide_fresh =
+        latticeui::render(&view.doc, &view.stylist, (320.0, 180.0), &mut FixedAdvance).expect("ok");
+    let wide_fresh_cpu = render_cpu_bgra(&wide_fresh.display_list, wide_surface);
+    assert_eq!(wide_cpu, wide_fresh_cpu);
+
+    let mut actions = Vec::new();
+    view.handle(
+        &latticeui::platform::Event::Resized {
+            width: 220.0,
+            height: 180.0,
+            scale: 1.0,
+        },
+        &mut actions,
+    );
+    let narrow_surface = SurfaceInfo::new(220, 180, 1.0, Rgba::WHITE);
+    let (narrow_gpu, narrow_cpu) = match view.prepare(narrow_surface) {
+        PreparedFrame::Ready { display_list, .. } => (
+            assert_parity(&mut renderer, display_list, narrow_surface, 2, "cq narrow"),
+            render_cpu_bgra(display_list, narrow_surface),
+        ),
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    let narrow_fresh =
+        latticeui::render(&view.doc, &view.stylist, (220.0, 180.0), &mut FixedAdvance).expect("ok");
+    let narrow_fresh_cpu = render_cpu_bgra(&narrow_fresh.display_list, narrow_surface);
+    assert_eq!(narrow_cpu, narrow_fresh_cpu);
+    assert_ne!(wide_gpu.pixel(24, 24), narrow_gpu.pixel(24, 24));
+}

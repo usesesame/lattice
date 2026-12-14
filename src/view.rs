@@ -630,14 +630,15 @@ impl<M: TextMeasure> View<M> {
         {
             self.render_metrics.passes += 1;
         }
-        let base = self.base_styles();
+        let mut base = self.base_styles();
+        let initial_base_serial = base.serial();
         #[cfg(feature = "bench-metrics")]
         let motion_started = Instant::now();
         let out = self
             .motion
             .update(&self.doc, &base, &self.stylist, self.now, self.drawing);
         let styles = if out.overrides.is_empty() {
-            base
+            base.clone()
         } else {
             crate::motion::apply(&self.doc, &base, &out.overrides)
         };
@@ -707,9 +708,12 @@ impl<M: TextMeasure> View<M> {
             );
         }
         #[cfg(feature = "bench-metrics")]
-        let next = crate::render_styled_measured(
+        let next = crate::render_view_frame(
             self.frame.take(),
             &self.doc,
+            &self.stylist,
+            &mut base,
+            &out.overrides,
             styles,
             self.viewport,
             &mut self.measure,
@@ -718,15 +722,26 @@ impl<M: TextMeasure> View<M> {
             &mut self.render_metrics,
         )?;
         #[cfg(not(feature = "bench-metrics"))]
-        let next = crate::render_styled(
+        let next = crate::render_view_frame(
             self.frame.take(),
             &self.doc,
+            &self.stylist,
+            &mut base,
+            &out.overrides,
             styles,
             self.viewport,
             &mut self.measure,
             &mut offsets,
             &mut live,
         )?;
+        if base.serial() != initial_base_serial {
+            let key = (
+                self.doc.doc_id(),
+                self.stylist.env,
+                self.stylist.generation(),
+            );
+            self.base = Some((key, self.doc.revision(), base));
+        }
         self.frame = Some(next);
         self.track_bars();
         self.plan_wake(&out.needs);

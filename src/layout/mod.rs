@@ -134,6 +134,7 @@ pub struct LayoutResult {
     pub scrollers: Vec<crate::scroll::Scroller>,
     pub(crate) graphics: HashMap<NodeId, std::sync::Arc<crate::svg::Graphic>>,
     pub(crate) skipped: HashMap<NodeId, Size<f32>>,
+    pub(crate) contained: HashSet<NodeId>,
     pub(crate) flow_runs: HashMap<NodeId, Vec<crate::text::GlyphRun>>,
     pub(crate) fragments: HashMap<NodeId, Vec<Rect>>,
     pub(crate) exact_widths: Vec<f32>,
@@ -361,6 +362,7 @@ struct Builder<'a> {
     map: HashMap<NodeId, taffy::NodeId>,
     texts: HashMap<NodeId, String>,
     fields: HashSet<NodeId>,
+    contained: HashSet<NodeId>,
     icons: HashMap<NodeId, IconLeaf>,
     children: HashMap<NodeId, Vec<NodeId>>,
     dom_of: Vec<NodeId>,
@@ -664,6 +666,21 @@ impl Builder<'_> {
         leaf: bool,
     ) -> taffy::NodeId {
         let id = self.nodes.push(style, children, leaf.then_some(node));
+        if !leaf
+            && self.styles.pseudo(node).is_none()
+            && let Some(s) = self.styles.style(node)
+            && s.container_type != crate::style::computed::ContainerType::Normal
+        {
+            self.nodes.set_containment(
+                id,
+                s.container_type,
+                [
+                    s.contain_intrinsic[0].map(|i| i.px),
+                    s.contain_intrinsic[1].map(|i| i.px),
+                ],
+            );
+            self.contained.insert(node);
+        }
         self.dom_of.push(node);
         self.anon.push(false);
         self.map.insert(node, id);
@@ -1074,6 +1091,7 @@ struct SubtreeResult {
     containing: HashMap<NodeId, Option<NodeId>>,
     order: Vec<NodeId>,
     transformed: HashMap<NodeId, bool>,
+    contained: HashSet<NodeId>,
     graphics: HashMap<NodeId, std::sync::Arc<crate::svg::Graphic>>,
     flow_runs: HashMap<NodeId, Vec<crate::text::GlyphRun>>,
     fragments: HashMap<NodeId, Vec<Rect>>,
@@ -1262,6 +1280,7 @@ pub fn layout_skipping(
         map: HashMap::new(),
         texts: HashMap::new(),
         fields: HashSet::new(),
+        contained: HashSet::new(),
         icons: HashMap::new(),
         children: HashMap::new(),
         dom_of: Vec::new(),
@@ -1283,6 +1302,7 @@ pub fn layout_skipping(
         intrinsic,
         texts,
         fields,
+        contained,
         icons,
         children,
         dom_of,
@@ -1353,6 +1373,7 @@ pub fn layout_skipping(
         world: vec![crate::transform::Matrix::ID; total],
         graphics,
         skipped: skipped.clone(),
+        contained,
         flow_runs: HashMap::new(),
         fragments: HashMap::new(),
         exact_widths: vec![0.0; total],
@@ -1574,6 +1595,7 @@ fn layout_subtree(
         map: HashMap::new(),
         texts: HashMap::new(),
         fields: HashSet::new(),
+        contained: HashSet::new(),
         icons: HashMap::new(),
         children: HashMap::new(),
         dom_of: Vec::new(),
@@ -1597,6 +1619,7 @@ fn layout_subtree(
         intrinsic,
         texts,
         fields,
+        contained,
         icons,
         children,
         dom_of,
@@ -1658,6 +1681,7 @@ fn layout_subtree(
 
     let mut result = SubtreeResult {
         transformed,
+        contained,
         graphics,
         too_deep,
         ..SubtreeResult::default()
@@ -2003,6 +2027,7 @@ pub(crate) fn patch_skips(
         layout.shift[d] = (0.0, 0.0);
         layout.transformed[d] = false;
         layout.world[d] = crate::transform::Matrix::ID;
+        layout.contained.remove(&d);
         layout.graphics.remove(&d);
         layout.flow_runs.remove(&d);
         layout.fragments.remove(&d);
@@ -2010,6 +2035,7 @@ pub(crate) fn patch_skips(
         layout.exact_dy[d] = 0.0;
     }
     for &(row, _) in &newly_hidden {
+        layout.contained.remove(&row);
         if let Some(b) = layout.boxes[row].as_mut() {
             b.children.clear();
         }
@@ -2054,8 +2080,18 @@ pub(crate) fn patch_skips(
         if let Some(w) = sub.exact_widths.get(&row).copied() {
             layout.exact_widths[row] = w;
         }
+        if sub.contained.contains(&row) {
+            layout.contained.insert(row);
+        } else {
+            layout.contained.remove(&row);
+        }
         let desc_order: Vec<NodeId> = sub.order.into_iter().skip(1).collect();
         for &d in &desc_order {
+            if sub.contained.contains(&d) {
+                layout.contained.insert(d);
+            } else {
+                layout.contained.remove(&d);
+            }
             if let Some(mut db) = sub.boxes.remove(&d) {
                 db.border_box.x += dx;
                 db.border_box.y += dy;

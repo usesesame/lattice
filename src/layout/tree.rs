@@ -1,5 +1,6 @@
 use super::inline::InlineOutput;
 use crate::style::calc::CalcExpr;
+use crate::style::computed::ContainerType;
 use crate::style::value::MAX_PX;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -40,6 +41,8 @@ pub trait Measure {
 pub struct Node {
     pub style: Style,
     pub transformed: bool,
+    pub container_type: ContainerType,
+    pub contain_intrinsic: [Option<f32>; 2],
     pub children: Vec<NodeId>,
     pub leaf: Option<usize>,
     pub hoisted: Vec<NodeId>,
@@ -88,6 +91,8 @@ impl Nodes {
         self.nodes.push(Node {
             style,
             transformed: false,
+            container_type: ContainerType::Normal,
+            contain_intrinsic: [None, None],
             children,
             leaf,
             hoisted: Vec::new(),
@@ -98,6 +103,17 @@ impl Nodes {
             detail: DetailedLayoutInfo::None,
         });
         NodeId::from(self.nodes.len() - 1)
+    }
+
+    pub fn set_containment(
+        &mut self,
+        id: NodeId,
+        container_type: ContainerType,
+        contain_intrinsic: [Option<f32>; 2],
+    ) {
+        let n = &mut self.nodes[usize::from(id)];
+        n.container_type = container_type;
+        n.contain_intrinsic = contain_intrinsic;
     }
 
     pub fn style_mut(&mut self, id: NodeId) -> &mut Style {
@@ -357,10 +373,86 @@ impl<M: Measure> Tree<M> {
             self.node_mut(id).final_layout = Layout::with_order(0);
             return compute_hidden_layout(self, id);
         }
-        compute_cached_layout(self, id, inputs, |tree, id, inputs| {
+        compute_cached_layout(self, id, inputs, |tree, id, mut inputs| {
             let display = tree.node(id).style.display;
+            let container_type = tree.node(id).container_type;
+            let ci = tree.node(id).contain_intrinsic;
+            let iw = ci[0].unwrap_or(0.0);
+            let ih = ci[1].unwrap_or(0.0);
+            let mut forced_size: Option<Size<Option<f32>>> = None;
+            if display != Display::None && container_type != ContainerType::Normal {
+                let calcs = tree.calcs.clone();
+                let resolve = |h: CalcHandle, basis: f32| eval(&calcs, h, basis);
+                let style = &tree.nodes[usize::from(id)].style;
+                match container_type {
+                    ContainerType::Size => {
+                        let contained =
+                            compute_leaf_layout(inputs, style, resolve, |known, _| Size {
+                                width: known.width.unwrap_or(iw),
+                                height: known.height.unwrap_or(ih),
+                            })
+                            .size
+                            .map(bound_extent);
+                        if inputs.run_mode == RunMode::ComputeSize {
+                            return LayoutOutput::from_outer_size(contained);
+                        }
+                        inputs.known_dimensions = Size {
+                            width: Some(contained.width),
+                            height: Some(contained.height),
+                        };
+                        inputs.known_dimensions_are_definite = Size {
+                            width: true,
+                            height: true,
+                        };
+                        inputs.available_space = Size {
+                            width: AvailableSpace::Definite(contained.width),
+                            height: AvailableSpace::Definite(contained.height),
+                        };
+                        forced_size = Some(Size {
+                            width: Some(contained.width),
+                            height: Some(contained.height),
+                        });
+                    }
+                    ContainerType::InlineSize => {
+                        let probe = LayoutInput {
+                            run_mode: RunMode::ComputeSize,
+                            axis: RequestedAxis::Horizontal,
+                            ..inputs
+                        };
+                        let contained_w = bound_extent(
+                            compute_leaf_layout(probe, style, resolve, |known, _| Size {
+                                width: known.width.unwrap_or(iw),
+                                height: known.height.unwrap_or(0.0),
+                            })
+                            .size
+                            .width,
+                        );
+                        if inputs.run_mode == RunMode::ComputeSize
+                            && inputs.axis == RequestedAxis::Horizontal
+                        {
+                            return LayoutOutput::from_outer_size(Size {
+                                width: contained_w,
+                                height: 0.0,
+                            });
+                        }
+                        inputs.known_dimensions.width = Some(contained_w);
+                        inputs.known_dimensions_are_definite.width = true;
+                        inputs.available_space.width = AvailableSpace::Definite(contained_w);
+                        forced_size = Some(Size {
+                            width: Some(contained_w),
+                            height: None,
+                        });
+                    }
+                    ContainerType::Normal => {}
+                }
+            }
             let has_children = !tree.node(id).children.is_empty();
             let flow = tree.node(id).flow.clone();
+            let block_ctx = if container_type != ContainerType::Normal {
+                None
+            } else {
+                block_ctx
+            };
             let mut output =
                 match (display, has_children) {
                     (Display::None, _) => compute_hidden_layout(tree, id),
@@ -400,6 +492,14 @@ impl<M: Measure> Tree<M> {
                 };
             if inputs.run_mode == RunMode::PerformLayout {
                 compute_oof_layout(tree, id, &mut output);
+            }
+            if let Some(forced) = forced_size {
+                if let Some(w) = forced.width {
+                    output.size.width = w;
+                }
+                if let Some(h) = forced.height {
+                    output.size.height = h;
+                }
             }
             output.size = output.size.map(bound_extent);
             output

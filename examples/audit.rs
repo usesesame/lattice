@@ -36,7 +36,7 @@ fn main() {
                     latticeui::css::token::trim(d.value.clone()).as_slice()
                     && matches!(
                         k.to_ascii_lowercase().as_str(),
-                        "inherit" | "initial" | "unset" | "revert"
+                        "inherit" | "initial" | "unset" | "revert" | "revert-layer"
                     )
                 {
                     continue;

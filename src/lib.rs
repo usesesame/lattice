@@ -220,17 +220,8 @@ fn collect_container_sizes(
 ) -> std::collections::HashMap<dom::NodeId, css::sheet::ContainerSize> {
     let mut sizes = std::collections::HashMap::with_capacity(styles.container_nodes().len());
     for &node in styles.container_nodes() {
-        if layout.contained.contains(&node)
-            && let Some(b) = layout.get(node)
-        {
-            let c = b.content_box();
-            sizes.insert(
-                node,
-                css::sheet::ContainerSize {
-                    width: c.width,
-                    height: c.height,
-                },
-            );
+        if let Some(&(width, height)) = layout.contained.get(&node) {
+            sizes.insert(node, css::sheet::ContainerSize { width, height });
         }
     }
     sizes
@@ -251,12 +242,11 @@ fn same_container_sizes(
 fn same_layout_between(prev: &StyleResult, next: &StyleResult) -> bool {
     if prev.serial() == next.serial() {
         true
-    } else if prev.styles.len() != next.styles.len() {
+    } else if prev.styles.len() != next.styles.len() || prev.pseudos != next.pseudos {
         false
     } else if prev.doc_id() == next.doc_id()
         && next.parent_serial() == Some(prev.serial())
         && next.removed_nodes().is_empty()
-        && prev.pseudos == next.pseudos
     {
         next.changed_nodes().iter().all(|&n| {
             match (
@@ -470,6 +460,14 @@ fn finish(
             let layout_unchanged = same_layout_between(&styles, &next_styles);
             styles = next_styles;
             if layout_unchanged {
+                if let Some(orig) = &saved_offsets {
+                    *offsets = orig.clone();
+                }
+                if let Some(orig) = &saved_anchors {
+                    anchors = orig.clone();
+                }
+                scroll::apply(&mut layout, &styles, offsets);
+                scroll::hold(doc, &styles, &mut layout, offsets, &mut anchors);
                 break;
             }
             if let Some(orig) = &saved_offsets {

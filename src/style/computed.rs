@@ -1189,7 +1189,9 @@ pub fn set_longhand(name: &str, toks: &[Tok], s: &mut ComputedStyle, ctx: &LenCt
         "background-color" => set(parse_color(toks, s.color).map(|v| s.background_color = v)),
         "background-image" => set(match single(toks) {
             Some(Tok::Ident(i)) if i.eq_ignore_ascii_case("none") => Some(Vec::new()),
-            Some(Tok::Func(f, _)) if f.ends_with("-gradient") => Some(toks.to_vec()),
+            Some(Tok::Func(_, _)) if crate::paint::is_valid_linear_gradient(toks) => {
+                Some(toks.to_vec())
+            }
             _ => None,
         }
         .map(|v| s.background_image = v)),
@@ -2073,7 +2075,7 @@ pub fn expand(name: &str, toks: &[Tok]) -> Option<Option<Expansion>> {
                 zip(vec![kw("transparent"), kw("none")])
             }
             [t] if color_token(t, Rgba::BLACK).is_some() => zip(vec![tok_list(t), kw("none")]),
-            [Tok::Func(f, _)] if f.ends_with("-gradient") => {
+            [Tok::Func(_, _)] if crate::paint::is_valid_linear_gradient(toks) => {
                 zip(vec![kw("transparent"), toks.to_vec()])
             }
             _ => None,

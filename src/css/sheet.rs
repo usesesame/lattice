@@ -191,12 +191,13 @@ impl CmpOp {
     }
 
     fn compare(self, actual: f32, limit: f32) -> bool {
+        const EPS: f32 = 1e-3;
         match self {
-            CmpOp::Lt => actual < limit,
-            CmpOp::Le => actual <= limit,
-            CmpOp::Gt => actual > limit,
-            CmpOp::Ge => actual >= limit,
-            CmpOp::Eq => (actual - limit).abs() <= 1e-3,
+            CmpOp::Lt => actual < limit - EPS,
+            CmpOp::Le => actual <= limit + EPS,
+            CmpOp::Gt => actual > limit + EPS,
+            CmpOp::Ge => actual >= limit - EPS,
+            CmpOp::Eq => (actual - limit).abs() <= EPS,
         }
     }
 }
@@ -239,14 +240,14 @@ impl ContainerFeature {
                 let low_v = low_len.resolve(container_font, root_font, env);
                 let high_v = high_len.resolve(container_font, root_font, env);
                 let low_ok = if low_inc {
-                    actual >= low_v
+                    CmpOp::Ge.compare(actual, low_v)
                 } else {
-                    actual > low_v
+                    CmpOp::Gt.compare(actual, low_v)
                 };
                 let high_ok = if high_inc {
-                    actual <= high_v
+                    CmpOp::Le.compare(actual, high_v)
                 } else {
-                    actual < high_v
+                    CmpOp::Lt.compare(actual, high_v)
                 };
                 low_ok && high_ok
             }
@@ -265,6 +266,10 @@ impl ContainerFeature {
                     ..
                 }
         )
+    }
+
+    fn has_unknown(&self) -> bool {
+        matches!(self, ContainerFeature::Unknown)
     }
 }
 
@@ -324,17 +329,32 @@ impl ContainerCondition {
             ContainerCondition::Unknown => false,
         }
     }
+
+    fn has_unknown(&self) -> bool {
+        match self {
+            ContainerCondition::Feature(f) => f.has_unknown(),
+            ContainerCondition::Not(inner) => inner.has_unknown(),
+            ContainerCondition::And(items) | ContainerCondition::Or(items) => {
+                items.iter().any(ContainerCondition::has_unknown)
+            }
+            ContainerCondition::Unknown => true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct ContainerQuery {
+pub struct ContainerQueryArm {
     pub name: Option<String>,
     pub condition: ContainerCondition,
     pub needs_block_size: bool,
+    pub has_unknown: bool,
 }
 
-impl ContainerQuery {
+impl ContainerQueryArm {
     pub fn matches_container_meta(&self, style: &crate::style::computed::ComputedStyle) -> bool {
+        if self.has_unknown {
+            return false;
+        }
         let axis_ok = if self.needs_block_size {
             style.container_type == crate::style::computed::ContainerType::Size
         } else {
@@ -365,6 +385,11 @@ impl ContainerQuery {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct ContainerQuery {
+    pub arms: Vec<ContainerQueryArm>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct StyleRule {
     pub selectors: Vec<Selector>,
     pub declarations: Vec<Declaration>,
@@ -383,6 +408,8 @@ pub struct Keyframe {
 pub struct Keyframes {
     pub name: String,
     pub frames: Vec<Keyframe>,
+    pub conditions: Vec<MediaList>,
+    pub layer: Option<LayerPath>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -649,6 +676,13 @@ impl<'i> QualifiedRuleParser<'i> for BlockParser<'_> {
             while input.next().is_ok() {}
             return Ok(Item::Ignored);
         }
+        if self.ctx.at_depth + self.ctx.style_depth >= MAX_AT_RULE_DEPTH {
+            self.sheet
+                .warnings
+                .push("dropped rule: block nesting exceeds maximum depth".into());
+            while input.next().is_ok() {}
+            return Ok(Item::Ignored);
+        }
         match prelude {
             Ok(selectors) => {
                 self.emitted_any = true;
@@ -757,7 +791,7 @@ impl<'i> AtRuleParser<'i> for BlockParser<'_> {
         input: &mut Parser<'i>,
     ) -> Result<Item, ParseError<()>> {
         self.flush_pending();
-        if self.ctx.at_depth >= MAX_AT_RULE_DEPTH {
+        if self.ctx.at_depth + self.ctx.style_depth >= MAX_AT_RULE_DEPTH {
             self.sheet
                 .warnings
                 .push("dropped rule: at-rule nesting exceeds maximum depth".into());
@@ -860,7 +894,12 @@ impl<'i> AtRuleParser<'i> for BlockParser<'_> {
                     return Ok(Item::Ignored);
                 }
                 let frames = parse_keyframes(input, &mut self.sheet.warnings);
-                self.sheet.keyframes.push(Keyframes { name, frames });
+                self.sheet.keyframes.push(Keyframes {
+                    name,
+                    frames,
+                    conditions: self.ctx.conditions.clone(),
+                    layer: (!self.ctx.layer.is_empty()).then(|| self.ctx.layer.clone()),
+                });
                 Ok(Item::Done)
             }
             AtPrelude::FontFace => {
@@ -899,7 +938,11 @@ impl<'i> DeclarationParser<'i> for BlockParser<'_> {
         input: &mut Parser<'i>,
         _start: &ParserState,
     ) -> Result<Item, ParseError<()>> {
-        let Some(value) = tokenize_declaration(input) else {
+        let Some(value) = (if name.starts_with("--") {
+            Some(tokenize(input))
+        } else {
+            tokenize_declaration(input)
+        }) else {
             return Err(input.new_error_for_next_token());
         };
         if let Some(decl) = finish_declaration(name, value, &mut self.sheet.warnings) {
@@ -974,7 +1017,12 @@ fn parse_layer_name(toks: &[Tok]) -> Option<Vec<String>> {
             let Tok::Ident(name) = tok else {
                 return None;
             };
-            if name.is_empty() {
+            if name.is_empty()
+                || matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+                )
+            {
                 return None;
             }
             segs.push(name.clone());
@@ -1270,7 +1318,7 @@ fn parse_container_in_parens(tok: &Tok, depth: usize) -> Result<ContainerConditi
     }
 }
 
-fn parse_container_query(toks: &[Tok]) -> Result<ContainerQuery, CondErr> {
+fn parse_container_query_arm(toks: &[Tok]) -> Result<ContainerQueryArm, CondErr> {
     let w = words(toks);
     if w.is_empty() {
         return Err(CondErr::Invalid);
@@ -1286,11 +1334,25 @@ fn parse_container_query(toks: &[Tok]) -> Result<ContainerQuery, CondErr> {
     };
     let condition = parse_container_cond(rest, 0)?;
     let needs_block_size = condition.needs_block_size();
-    Ok(ContainerQuery {
+    let has_unknown = condition.has_unknown();
+    Ok(ContainerQueryArm {
         name,
         condition,
         needs_block_size,
+        has_unknown,
     })
+}
+
+fn parse_container_query(toks: &[Tok]) -> Result<ContainerQuery, CondErr> {
+    let parts = split_commas(toks);
+    if parts.is_empty() || parts.len() > selector::MAX_SELECTORS_PER_RULE {
+        return Err(CondErr::Invalid);
+    }
+    let mut arms = Vec::with_capacity(parts.len());
+    for part in &parts {
+        arms.push(parse_container_query_arm(part)?);
+    }
+    Ok(ContainerQuery { arms })
 }
 
 struct Decls<'w> {

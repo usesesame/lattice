@@ -714,9 +714,10 @@ use taffy::style::{
 impl CoreStyle for &Node {
     type CustomIdent = String;
     fn is_containing_block(&self) -> ContainingBlockClaims {
+        let contained = self.style.contain.contains(Contain::LAYOUT);
         ContainingBlockClaims {
-            absolute: self.transformed || self.style.position.is_positioned(),
-            fixed: self.transformed,
+            absolute: self.transformed || contained || self.style.position.is_positioned(),
+            fixed: self.transformed || contained,
         }
     }
     fn box_generation_mode(&self) -> BoxGenerationMode {

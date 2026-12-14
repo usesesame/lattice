@@ -246,6 +246,20 @@ pub fn resolve_radii(corners: &[Corner; 4], rect: Rect) -> Radii {
     Radii(r.map(|v| (v * f).max(0.0)))
 }
 
+pub(crate) fn is_valid_linear_gradient(toks: &[Tok]) -> bool {
+    parse_linear_gradient(
+        toks,
+        Rgba::BLACK,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        },
+    )
+    .is_some()
+}
+
 fn parse_linear_gradient(
     toks: &[Tok],
     current: Rgba,
@@ -259,6 +273,9 @@ fn parse_linear_gradient(
         return None;
     }
     let mut parts = split_commas(&args);
+    if parts.is_empty() {
+        return None;
+    }
     let mut angle = 180.0;
     let first = words(&parts[0]).into_iter().cloned().collect::<Vec<_>>();
     let direction = match first.as_slice() {

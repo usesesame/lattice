@@ -354,6 +354,15 @@ fn css_nesting_explicit_implicit_combinators_specificity_and_source_order() {
             }
             color: green;
         }
+        .media-end {
+            color: red;
+            @media (min-width: 100px) {
+                color: blue;
+            }
+        }
+        .host {
+            > .target & { color: teal; }
+        }
         .card2 {
             .sib { color: black; }
             .sib { + .adj { color: cyan; } }
@@ -372,12 +381,18 @@ fn css_nesting_explicit_implicit_combinators_specificity_and_source_order() {
 
         let order = d.append(d.root(), Element::new("div").class("order"));
         let morder = d.append(d.root(), Element::new("div").class("media-order"));
+        let mend = d.append(d.root(), Element::new("div").class("media-end"));
+        let host_outer = d.append(d.root(), Element::new("div").class("host"));
+        let host_mid = d.append(host_outer, Element::new("div").class("target"));
+        let host_inner = d.append(host_mid, Element::new("div").class("host"));
 
         let card2 = d.append(d.root(), Element::new("div").class("card2"));
         let _sib = d.append(card2, Element::new("div").class("sib"));
         let adj = d.append(card2, Element::new("div").class("adj"));
 
-        vec![card, direct, desc, title, order, morder, adj]
+        vec![
+            card, direct, desc, title, order, morder, adj, mend, host_inner,
+        ]
     });
     assert!(warnings.is_empty(), "{warnings:?}");
     let card = res.style(ids[0]).expect("card");
@@ -399,6 +414,8 @@ fn css_nesting_explicit_implicit_combinators_specificity_and_source_order() {
     assert_eq!(res.style(ids[4]).map(|s| s.color), Some(rgb("green")));
     assert_eq!(res.style(ids[5]).map(|s| s.color), Some(rgb("green")));
     assert_eq!(res.style(ids[6]).map(|s| s.color), Some(rgb("cyan")));
+    assert_eq!(res.style(ids[7]).map(|s| s.color), Some(rgb("blue")));
+    assert_eq!(res.style(ids[8]).map(|s| s.color), Some(rgb("teal")));
 }
 
 #[test]
@@ -1154,4 +1171,308 @@ fn container_pass_cap_terminates_cleanly_and_malformed_modern_css_never_panics()
             let _ = latticeui::render(&doc, &st, (320.0, 200.0), &mut FixedAdvance);
         }
     }
+}
+
+#[test]
+fn revert_layer_important_excludes_entire_current_layer_and_keyframes_respect_layers() {
+    let css = "
+        @layer base, theme;
+        @layer base {
+            .x {
+                color: green;
+                --accent: green;
+                font-size: 20px;
+                padding: 10px 12px 14px 16px;
+            }
+            @keyframes fade {
+                from { opacity: 0; }
+                to { opacity: 0.25; }
+            }
+        }
+        @layer theme {
+            @keyframes fade {
+                from { opacity: 0; }
+                to { opacity: 1; }
+            }
+            .x {
+                color: red;
+                color: revert-layer !important;
+                --accent: red;
+                --accent: revert-layer !important;
+                font-size: 32px;
+                font-size: revert-layer !important;
+                padding: 2px 4px 6px 8px;
+                padding-left: revert-layer !important;
+            }
+        }
+        @layer base {
+            @keyframes fade {
+                from { opacity: 0; }
+                to { opacity: 0.5; }
+            }
+        }
+        @layer inherit { .bad { color: red; } }
+        @layer initial { .bad { color: red; } }
+        @layer unset { .bad { color: red; } }
+        @layer revert { .bad { color: red; } }
+        @layer revert-layer { .bad { color: red; } }
+        .x { background-color: var(--accent); }
+    ";
+    let sheet = Stylesheet::parse(css);
+    assert!(
+        sheet
+            .warnings
+            .iter()
+            .filter(|w| w.contains("invalid @layer name"))
+            .count()
+            >= 5,
+        "{:?}",
+        sheet.warnings
+    );
+    let mut stylist = Stylist::new(MediaEnv::default());
+    stylist.add_stylesheet(sheet);
+    let kf = stylist.keyframes("fade").expect("fade keyframes");
+    let to_frame = kf.frames.last().expect("to frame");
+    assert_eq!(
+        latticeui::css::token::serialize(&to_frame.declarations[0].value),
+        "1"
+    );
+
+    let mut doc = Document::new();
+    let x = doc.append(doc.root(), Element::new("div").class("x"));
+    let bad = doc.append(doc.root(), Element::new("div").class("bad"));
+    let res = stylist.compute(&doc);
+    let xs = res.style(x).expect("x");
+    assert_eq!(xs.color, rgb("green"));
+    assert_eq!(xs.background_color, rgb("green"));
+    assert_eq!(xs.font_size, 20.0);
+    assert_eq!(xs.layout.padding.top, LengthPercentage::length(2.0));
+    assert_eq!(xs.layout.padding.left, LengthPercentage::length(16.0));
+    assert_ne!(res.style(bad).expect("bad").color, rgb("red"));
+}
+
+#[test]
+fn modern_css_parser_edge_cases_and_supports_gradients() {
+    let custom_curly = Stylesheet::parse(".a { --theme: { color: red; }; color: blue; }");
+    assert_eq!(custom_curly.rules.len(), 1);
+    assert!(
+        custom_curly.rules[0]
+            .declarations
+            .iter()
+            .any(|d| d.name == "--theme")
+    );
+    assert!(
+        custom_curly.rules[0]
+            .declarations
+            .iter()
+            .any(|d| d.name == "color")
+    );
+
+    let mut combined = String::new();
+    for _ in 0..63 {
+        combined.push_str("@media all { ");
+    }
+    combined.push_str(".x { ");
+    for _ in 0..11 {
+        combined.push_str("& { ");
+    }
+    combined.push_str("@media print { color: red; }");
+    for _ in 0..75 {
+        combined.push_str(" }");
+    }
+    let sheet = Stylesheet::parse(&combined);
+    assert!(!sheet.warnings.is_empty());
+    assert!(sheet.rules.iter().all(|r| r.declarations.is_empty()));
+
+    let supports_css = "
+        @supports (background-image: linear-gradient(to right, red, blue)) { .lin { color: green; } }
+        @supports (background: linear-gradient(red, blue)) { .lin-sh { color: green; } }
+        @supports (background-image: radial-gradient(red, blue)) { .rad { color: red; } }
+        @supports (background: radial-gradient(red, blue)) { .rad-sh { color: red; } }
+        @supports (background-image: linear-gradient(red)) { .one-stop { color: red; } }
+    ";
+    let (res, ids, _) = style_doc(supports_css, |d| {
+        vec![
+            d.append(d.root(), Element::new("div").class("lin")),
+            d.append(d.root(), Element::new("div").class("lin-sh")),
+            d.append(d.root(), Element::new("div").class("rad")),
+            d.append(d.root(), Element::new("div").class("rad-sh")),
+            d.append(d.root(), Element::new("div").class("one-stop")),
+        ]
+    });
+    assert_eq!(res.style(ids[0]).expect("lin").color, rgb("green"));
+    assert_eq!(res.style(ids[1]).expect("lin-sh").color, rgb("green"));
+    assert_ne!(res.style(ids[2]).expect("rad").color, rgb("red"));
+    assert_ne!(res.style(ids[3]).expect("rad-sh").color, rgb("red"));
+    assert_ne!(res.style(ids[4]).expect("one-stop").color, rgb("red"));
+}
+
+#[test]
+fn container_query_arms_unrounded_sizes_comparisons_unknown_features_and_containment_cb() {
+    let css = "
+        .panel { container: panel / size; width: 100.25px; height: 150px; }
+        .near { container: near / inline-size; width: 100.0005px; }
+        .inl { container: inl / inline-size; width: 200px; }
+        .cb { container-type: inline-size; width: 220px; height: 120px; margin-left: 80px; margin-top: 60px; overflow: auto; }
+        .spacer { height: 400px; }
+        .abs { position: absolute; left: 10px; top: 12px; width: 20px; height: 20px; }
+        .fix { position: fixed; left: 5px; top: 7px; width: 20px; height: 20px; }
+        @container card (width > 300px), panel (height > 100px) {
+            .arm-target { color: green; }
+        }
+        @container panel (width > 100.125px) {
+            .subpx { color: blue; }
+        }
+        @container near (width = 100px) {
+            .eq-probe { color: green; }
+        }
+        @container near (width > 100px) {
+            .gt-probe { color: red; }
+        }
+        @container inl (width > 100px) or (future-feature: 1px) {
+            .unknown-or { color: red; }
+        }
+    ";
+    let mut doc = Document::new();
+    let panel = doc.append(doc.root(), Element::new("div").class("panel"));
+    let arm_target = doc.append(panel, Element::new("div").class("arm-target"));
+    let subpx = doc.append(panel, Element::new("div").class("subpx"));
+    let near = doc.append(doc.root(), Element::new("div").class("near"));
+    let eq_probe = doc.append(near, Element::new("div").class("eq-probe"));
+    let gt_probe = doc.append(near, Element::new("div").class("gt-probe"));
+    let inl = doc.append(doc.root(), Element::new("div").class("inl"));
+    let unknown_or = doc.append(inl, Element::new("div").class("unknown-or"));
+    let cb = doc.append(doc.root(), Element::new("div").class("cb"));
+    let abs = doc.append(cb, Element::new("div").class("abs"));
+    let fix = doc.append(cb, Element::new("div").class("fix"));
+    doc.append(cb, Element::new("div").class("spacer"));
+
+    let mut stylist = Stylist::new(MediaEnv::default());
+    let sheet = Stylesheet::parse(css);
+    assert!(sheet.warnings.is_empty(), "{:?}", sheet.warnings);
+    stylist.add_stylesheet(sheet);
+
+    let mut view = View::new(doc, stylist, FixedAdvance);
+    view.update().expect("update");
+    let frame = view.frame().expect("frame");
+    assert_eq!(
+        frame.styles.style(arm_target).expect("arm").color,
+        rgb("green")
+    );
+    assert_eq!(frame.styles.style(subpx).expect("subpx").color, rgb("blue"));
+    assert_eq!(
+        frame.styles.style(eq_probe).expect("eq").color,
+        rgb("green")
+    );
+    assert_ne!(frame.styles.style(gt_probe).expect("gt").color, rgb("red"));
+    assert_ne!(
+        frame.styles.style(unknown_or).expect("unknown").color,
+        rgb("red")
+    );
+
+    let cb_box = frame.layout.get(cb).expect("cb").border_box;
+    let abs_box = frame.layout.get(abs).expect("abs").border_box;
+    let fix_box_before = frame.layout.get(fix).expect("fix").border_box;
+    assert_eq!(abs_box.x, cb_box.x + 10.0);
+    assert_eq!(abs_box.y, cb_box.y + 12.0);
+    assert_eq!(fix_box_before.x, cb_box.x + 5.0);
+    assert_eq!(fix_box_before.y, cb_box.y + 7.0);
+
+    assert!(view.scroll_to(cb, 0.0, 50.0));
+    view.update().expect("after scroll");
+    let fix_box_after = view
+        .frame()
+        .expect("f2")
+        .layout
+        .get(fix)
+        .expect("fix")
+        .border_box;
+    assert_eq!(fix_box_after.y, fix_box_before.y - 50.0);
+}
+
+#[test]
+fn container_restyle_handles_pseudo_owner_swap_transform_scroll_and_motion_wake() {
+    let css = "
+        .swap-box { container-type: inline-size; width: 250px; }
+        .a::before { content: \"X\"; display: block; width: 20px; height: 20px; }
+        @container (width > 200px) {
+            .a::before { content: none; }
+            .b::before { content: \"X\"; display: block; width: 20px; height: 20px; }
+        }
+        .scroll-box { container-type: inline-size; width: 200px; height: 80px; overflow: auto; }
+        .shifted { width: 100px; height: 40px; transform: translateX(10px); }
+        @container (width >= 150px) {
+            .shifted { transform: translateX(150px); }
+        }
+        @keyframes pulse {
+            from { opacity: 0.2; }
+            to { opacity: 1.0; }
+        }
+        .anim-box { container-type: inline-size; width: 260px; }
+        .anim-child { width: 40px; height: 40px; opacity: 1.0; }
+        @container (width > 200px) {
+            .anim-child { animation: pulse 1s linear forwards; }
+        }
+    ";
+    let mut doc = Document::new();
+    let swap = doc.append(doc.root(), Element::new("div").class("swap-box"));
+    let a = doc.append(swap, Element::new("div").class("a"));
+    let b = doc.append(swap, Element::new("div").class("b"));
+    let sc = doc.append(doc.root(), Element::new("div").class("scroll-box"));
+    let shifted = doc.append(sc, Element::new("div").class("shifted"));
+    let ab = doc.append(doc.root(), Element::new("div").class("anim-box"));
+    let ac = doc.append(ab, Element::new("div").class("anim-child"));
+
+    let mut stylist = Stylist::new(MediaEnv::default());
+    let sheet = Stylesheet::parse(css);
+    assert!(sheet.warnings.is_empty(), "{:?}", sheet.warnings);
+    stylist.add_stylesheet(sheet);
+
+    let mut view = View::new(doc, stylist, FixedAdvance);
+    let origin = view.origin();
+    view.update().expect("frame 1");
+    let f1 = view.frame().expect("f1");
+    assert!(f1.styles.pseudo_of(a)[0].is_none());
+    let b_before = f1.styles.pseudo_of(b)[0].expect("b::before");
+    assert!(f1.layout.get(b_before).is_some());
+    assert_eq!(f1.layout.containing_block(b_before), Some(b));
+
+    let scroller = view
+        .scrollers()
+        .iter()
+        .find(|s| s.node == sc)
+        .expect("scroller");
+    assert!(
+        scroller.max.0 >= 49.0,
+        "expected scroller max.x >= 49 for translateX(150px), got {}",
+        scroller.max.0
+    );
+    assert!((f1.layout.matrix(shifted).point(0.0, 0.0).0 - 150.0).abs() < 1e-3);
+
+    assert!(view.wake_time().is_some());
+    view.update().expect("frame 2 starts animation");
+    let op0 = view
+        .frame()
+        .expect("f2")
+        .styles
+        .style(ac)
+        .expect("ac")
+        .opacity;
+    assert!(
+        (op0 - 0.2).abs() < 0.05,
+        "expected animation start ~0.2, got {op0}"
+    );
+    view.tick(origin + std::time::Duration::from_millis(500));
+    view.update().expect("frame 3 advances animation");
+    let op5 = view
+        .frame()
+        .expect("f3")
+        .styles
+        .style(ac)
+        .expect("ac")
+        .opacity;
+    assert!(
+        (op5 - 0.6).abs() < 0.05,
+        "expected animation mid ~0.6, got {op5}"
+    );
 }

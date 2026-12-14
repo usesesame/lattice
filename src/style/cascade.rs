@@ -503,11 +503,18 @@ pub struct KeyframeValues {
     pub easing: Option<crate::motion::timing::Easing>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Origin {
     Agent,
     Presentation,
     Author,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct LayerId {
+    origin: Origin,
+    inline: bool,
+    rank: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -629,6 +636,7 @@ fn cascade_tier(
 
 struct Candidate<'a> {
     tier: (u8, bool, u32),
+    layer_id: LayerId,
     important: bool,
     specificity: Specificity,
     order: (usize, usize, usize),
@@ -649,18 +657,20 @@ fn matches_containers(
     env: &MediaEnv,
 ) -> bool {
     queries.iter().all(|q| {
-        let mut cur = start;
-        while let Some(anc) = cur {
-            if let Some(style) = result.style(anc)
-                && q.matches_container_meta(style)
-            {
-                return containers
-                    .get(&anc)
-                    .is_some_and(|&size| q.evaluate(size, style.font_size, root_font, env));
+        q.arms.iter().any(|arm| {
+            let mut cur = start;
+            while let Some(anc) = cur {
+                if let Some(style) = result.style(anc)
+                    && arm.matches_container_meta(style)
+                {
+                    return containers
+                        .get(&anc)
+                        .is_some_and(|&size| arm.evaluate(size, style.font_size, root_font, env));
+                }
+                cur = doc.parent(anc);
             }
-            cur = doc.parent(anc);
-        }
-        false
+            false
+        })
     })
 }
 
@@ -714,11 +724,26 @@ impl Stylist {
     }
 
     pub fn keyframes(&self, name: &str) -> Option<&crate::css::sheet::Keyframes> {
-        self.sheets
-            .iter()
-            .rev()
-            .flat_map(|s| s.keyframes.iter().rev())
-            .find(|k| k.name == name)
+        let has_layers = self.sheets.iter().any(|s| !s.layer_events.is_empty());
+        let ranks = has_layers.then(|| LayerRanks::build(&self.sheets, &self.env));
+        let mut best: Option<(_, &crate::css::sheet::Keyframes)> = None;
+        for (si, sheet) in self.sheets.iter().enumerate() {
+            let origin_rank = u8::from(si > 0);
+            for (ki, kf) in sheet.keyframes.iter().enumerate() {
+                if kf.name != name || !kf.conditions.iter().all(|c| c.matches(&self.env)) {
+                    continue;
+                }
+                let layer_rank = match (&ranks, kf.layer.as_deref()) {
+                    (Some(r), Some(path)) => r.rank(si, path).unwrap_or(u32::MAX),
+                    _ => u32::MAX,
+                };
+                let key = (origin_rank, layer_rank, si, ki);
+                if best.as_ref().is_none_or(|(b, _)| key > *b) {
+                    best = Some((key, kf));
+                }
+            }
+        }
+        best.map(|(_, kf)| kf)
     }
 
     pub fn keyframe_values(
@@ -1926,6 +1951,11 @@ impl Stylist {
             for (di, decl) in rule.declarations.iter().enumerate() {
                 candidates.push(Candidate {
                     tier: cascade_tier(origin, decl.important, false, rank),
+                    layer_id: LayerId {
+                        origin,
+                        inline: false,
+                        rank,
+                    },
                     important: decl.important,
                     specificity,
                     order: (si as usize, ri as usize, di),
@@ -1941,6 +1971,11 @@ impl Stylist {
         for (di, decl) in presented.iter().enumerate() {
             candidates.push(Candidate {
                 tier: cascade_tier(Origin::Presentation, false, false, None),
+                layer_id: LayerId {
+                    origin: Origin::Presentation,
+                    inline: false,
+                    rank: None,
+                },
                 important: false,
                 specificity: Specificity::default(),
                 order: (0, 0, di),
@@ -1958,6 +1993,11 @@ impl Stylist {
         for (di, decl) in inline_decls.iter().enumerate() {
             candidates.push(Candidate {
                 tier: cascade_tier(Origin::Author, decl.important, true, None),
+                layer_id: LayerId {
+                    origin: Origin::Author,
+                    inline: true,
+                    rank: None,
+                },
                 important: decl.important,
                 specificity: Specificity::default(),
                 order: (usize::MAX, 0, di),
@@ -1977,39 +2017,83 @@ impl Stylist {
                     [Tok::Ident(k)] if k.eq_ignore_ascii_case("revert-layer")
                 )
         });
-        let mut custom_tier: Option<(u8, bool, u32)> = None;
-        let mut custom_snapshot: Option<CustomProps> = None;
-        for c in &candidates {
-            if c.decl.name.starts_with("--") {
-                if has_custom_revert_layer && custom_tier != Some(c.tier) {
-                    custom_snapshot = Some(custom.clone());
-                    custom_tier = Some(c.tier);
+        if has_custom_revert_layer {
+            let mut touched: BTreeSet<&str> = BTreeSet::new();
+            for c in &candidates {
+                if c.decl.name.starts_with("--") {
+                    touched.insert(&c.decl.name);
                 }
+            }
+            for prop in touched {
                 custom_changed = true;
-                match words(&c.decl.value).as_slice() {
-                    [Tok::Ident(k)] if k.eq_ignore_ascii_case("initial") => {
-                        custom.remove(&c.decl.name);
+                let mut excluded: Vec<LayerId> = Vec::new();
+                let mut winner: Option<&Candidate> = None;
+                for c in candidates.iter().rev() {
+                    if c.decl.name != prop || excluded.contains(&c.layer_id) {
+                        continue;
                     }
-                    [Tok::Ident(k)] if k.eq_ignore_ascii_case("revert-layer") => {
-                        let snap = custom_snapshot.as_ref().unwrap_or(parent_custom);
-                        match snap.get(&c.decl.name) {
-                            Some(v) => custom.insert(c.decl.name.clone(), v.clone()),
-                            None => custom.remove(&c.decl.name),
-                        };
+                    if matches!(
+                        words(&c.decl.value).as_slice(),
+                        [Tok::Ident(k)] if k.eq_ignore_ascii_case("revert-layer")
+                    ) {
+                        excluded.push(c.layer_id);
+                        continue;
                     }
-                    [Tok::Ident(k)]
-                        if matches!(
-                            k.to_ascii_lowercase().as_str(),
-                            "inherit" | "unset" | "revert"
-                        ) =>
-                    {
-                        match parent_custom.get(&c.decl.name) {
-                            Some(v) => custom.insert(c.decl.name.clone(), v.clone()),
-                            None => custom.remove(&c.decl.name),
-                        };
-                    }
-                    _ => {
-                        custom.insert(c.decl.name.clone(), c.decl.value.clone());
+                    winner = Some(c);
+                    break;
+                }
+                match winner {
+                    Some(c) => match words(&c.decl.value).as_slice() {
+                        [Tok::Ident(k)] if k.eq_ignore_ascii_case("initial") => {
+                            custom.remove(prop);
+                        }
+                        [Tok::Ident(k)]
+                            if matches!(
+                                k.to_ascii_lowercase().as_str(),
+                                "inherit" | "unset" | "revert"
+                            ) =>
+                        {
+                            match parent_custom.get(prop) {
+                                Some(v) => custom.insert(prop.to_string(), v.clone()),
+                                None => custom.remove(prop),
+                            };
+                        }
+                        _ => {
+                            custom.insert(prop.to_string(), c.decl.value.clone());
+                        }
+                    },
+                    None => match parent_custom.get(prop) {
+                        Some(v) => {
+                            custom.insert(prop.to_string(), v.clone());
+                        }
+                        None => {
+                            custom.remove(prop);
+                        }
+                    },
+                }
+            }
+        } else {
+            for c in &candidates {
+                if c.decl.name.starts_with("--") {
+                    custom_changed = true;
+                    match words(&c.decl.value).as_slice() {
+                        [Tok::Ident(k)] if k.eq_ignore_ascii_case("initial") => {
+                            custom.remove(&c.decl.name);
+                        }
+                        [Tok::Ident(k)]
+                            if matches!(
+                                k.to_ascii_lowercase().as_str(),
+                                "inherit" | "unset" | "revert"
+                            ) =>
+                        {
+                            match parent_custom.get(&c.decl.name) {
+                                Some(v) => custom.insert(c.decl.name.clone(), v.clone()),
+                                None => custom.remove(&c.decl.name),
+                            };
+                        }
+                        _ => {
+                            custom.insert(c.decl.name.clone(), c.decl.value.clone());
+                        }
                     }
                 }
             }
@@ -2026,7 +2110,7 @@ impl Stylist {
         let mut style = inherit_from(parent);
         let mut resolved: Vec<(String, Option<Vec<Tok>>)> = Vec::new();
         let mut weights: Vec<bool> = Vec::new();
-        let mut tiers: Vec<(u8, bool, u32)> = Vec::new();
+        let mut layer_ids: Vec<LayerId> = Vec::new();
         for c in &candidates {
             if c.decl.name.starts_with("--") {
                 continue;
@@ -2044,7 +2128,7 @@ impl Stylist {
             }
             resolved.push((name, value));
             weights.push(c.important);
-            tiers.push(c.tier);
+            layer_ids.push(c.layer_id);
         }
 
         let parent_ctx = LenCtx {
@@ -2056,44 +2140,60 @@ impl Stylist {
         };
         let is_root = node == doc.root() && !generated;
         let mut font_plans: Vec<Option<FontPlan>> = vec![None; resolved.len()];
+        let mut font_entries: Vec<(LayerId, Option<f32>, bool)> = Vec::new();
+        let mut has_font_revert_layer = false;
         let mut font_size = parent.font_size;
-        let mut before_tier_font = font_size;
-        let mut prev_font_tier: Option<(u8, bool, u32)> = None;
         for (i, (name, value)) in resolved.iter().enumerate() {
-            if prev_font_tier != Some(tiers[i]) {
-                before_tier_font = font_size;
-                prev_font_tier = Some(tiers[i]);
-            }
-            let size = match name.as_str() {
+            let (size, is_rl) = match name.as_str() {
                 "font-size" => match value {
-                    None => Some(parent.font_size),
+                    None => (Some(parent.font_size), false),
                     Some(t) => match css_wide(t).as_deref() {
-                        Some("revert-layer") => Some(before_tier_font),
-                        Some(k) => Some(wide_font_size(k, parent)),
-                        None => font_size_of(t, &parent_ctx),
+                        Some("revert-layer") => (None, true),
+                        Some(k) => (Some(wide_font_size(k, parent)), false),
+                        None => (font_size_of(t, &parent_ctx), false),
                     },
                 },
                 "font" => {
                     let plan = plan_font(value.as_deref(), &parent_ctx, is_root, backup);
-                    let size = match &plan {
-                        FontPlan::Invalid => None,
-                        FontPlan::Wide(k) if k == "revert-layer" => Some(before_tier_font),
-                        FontPlan::Wide(k) => Some(wide_font_size(k, parent)),
-                        FontPlan::Set { size, .. } => Some(*size),
+                    let res = match &plan {
+                        FontPlan::Invalid => (None, false),
+                        FontPlan::Wide(k) if k == "revert-layer" => (None, true),
+                        FontPlan::Wide(k) => (Some(wide_font_size(k, parent)), false),
+                        FontPlan::Set { size, .. } => (Some(*size), false),
                     };
                     font_plans[i] = Some(plan);
-                    size
+                    res
                 }
                 _ => continue,
             };
-            match size {
-                Some(v) => font_size = v,
-                None => {
-                    let shown = value
-                        .as_deref()
-                        .map(crate::css::token::serialize)
-                        .unwrap_or_default();
-                    warnings.insert(format!("unsupported value for {name}: {shown}"));
+            if is_rl {
+                has_font_revert_layer = true;
+                font_entries.push((layer_ids[i], None, true));
+            } else if let Some(v) = size {
+                font_size = v;
+                font_entries.push((layer_ids[i], Some(v), false));
+            } else {
+                let shown = value
+                    .as_deref()
+                    .map(crate::css::token::serialize)
+                    .unwrap_or_default();
+                warnings.insert(format!("unsupported value for {name}: {shown}"));
+            }
+        }
+        if has_font_revert_layer {
+            let mut excluded: Vec<LayerId> = Vec::new();
+            font_size = parent.font_size;
+            for &(lid, val, is_rl) in font_entries.iter().rev() {
+                if excluded.contains(&lid) {
+                    continue;
+                }
+                if is_rl {
+                    excluded.push(lid);
+                    continue;
+                }
+                if let Some(v) = val {
+                    font_size = v;
+                    break;
                 }
             }
         }
@@ -2109,40 +2209,62 @@ impl Stylist {
                 .and_then(css_wide)
                 .is_some_and(|k| k == "revert-layer")
         });
-        let mut cur_tier: Option<(u8, bool, u32)> = None;
-        let mut tier_snapshot: Option<ComputedStyle> = None;
+        let mut skipped: HashSet<(usize, String)> = HashSet::new();
+        if has_revert_layer {
+            let mut excluded: HashMap<String, Vec<LayerId>> = HashMap::new();
+            for i in (0..resolved.len()).rev() {
+                let (name, value) = &resolved[i];
+                if name == "font-size" {
+                    continue;
+                }
+                let is_rl = value
+                    .as_deref()
+                    .and_then(css_wide)
+                    .is_some_and(|k| k == "revert-layer");
+                let lid = layer_ids[i];
+                let shorthand = longhands_of(name);
+                let targets: Vec<&str> = if shorthand.is_empty() {
+                    vec![name.as_str()]
+                } else {
+                    shorthand
+                };
+                for t in targets {
+                    if t == "font-size" {
+                        continue;
+                    }
+                    let blocked = excluded.get(t).is_some_and(|ls| ls.contains(&lid));
+                    if blocked || is_rl {
+                        skipped.insert((i, t.to_string()));
+                    }
+                    if is_rl && !blocked {
+                        excluded.entry(t.to_string()).or_default().push(lid);
+                    }
+                }
+            }
+        }
 
         for (i, (name, value)) in resolved.into_iter().enumerate() {
-            if has_revert_layer && cur_tier != Some(tiers[i]) {
-                tier_snapshot = Some(style.clone());
-                cur_tier = Some(tiers[i]);
-            }
             if name == "font-size" {
                 continue;
             }
             if let Some(plan) = font_plans[i].take() {
                 match plan {
                     FontPlan::Invalid => {}
+                    FontPlan::Wide(k) if k == "revert-layer" => {}
                     FontPlan::Wide(k) => {
-                        let snap = if k == "revert-layer" {
-                            tier_snapshot.as_ref().unwrap_or(initial)
-                        } else if k == "initial" {
-                            initial
-                        } else {
-                            parent
-                        };
+                        let snap = if k == "initial" { initial } else { parent };
                         for long in longhands_of("font") {
-                            if long == "font-size" {
+                            if long == "font-size" || skipped.contains(&(i, long.to_string())) {
                                 continue;
                             }
                             transfer_longhand(long, &mut style, snap);
-                            if k == "revert-layer" {
-                                restore_prop_bits(&mut style, snap, long);
-                            }
                         }
                     }
                     FontPlan::Set { parts, .. } => {
                         for (long, toks) in parts {
+                            if skipped.contains(&(i, long.to_string())) {
+                                continue;
+                            }
                             if !set_value(long, &toks, &mut style, &ctx) {
                                 warnings.insert(format!(
                                     "unsupported value for {long}: {}",
@@ -2168,18 +2290,6 @@ impl Stylist {
             } else {
                 shorthand.clone()
             };
-            let reset = |style: &mut ComputedStyle,
-                         src: &ComputedStyle,
-                         warnings: &mut BTreeSet<String>| {
-                for t in &targets {
-                    if *t == "font-size" {
-                        continue;
-                    }
-                    if !transfer_longhand(t, style, src) {
-                        warnings.insert(format!("unsupported property {t}"));
-                    }
-                }
-            };
             let important = weights[i];
             let own = |style: &mut ComputedStyle, long: &str, on: bool| {
                 let Some(p) = Prop::from_name(long) else {
@@ -2199,32 +2309,43 @@ impl Stylist {
             };
             match (keyword.as_deref(), &value) {
                 (Some("initial"), _) => {
-                    reset(&mut style, initial, warnings);
                     for t in &targets {
+                        if *t == "font-size" || skipped.contains(&(i, (*t).to_string())) {
+                            continue;
+                        }
+                        if !transfer_longhand(t, &mut style, initial) {
+                            warnings.insert(format!("unsupported property {t}"));
+                        }
                         own(&mut style, t, true);
                     }
                 }
                 (Some("inherit"), _) => {
-                    reset(&mut style, parent, warnings);
                     for t in &targets {
+                        if *t == "font-size" || skipped.contains(&(i, (*t).to_string())) {
+                            continue;
+                        }
+                        if !transfer_longhand(t, &mut style, parent) {
+                            warnings.insert(format!("unsupported property {t}"));
+                        }
                         own(&mut style, t, false);
                     }
                 }
                 (Some("revert-layer"), _) => {
-                    let snap = tier_snapshot.as_ref().unwrap_or(initial);
-                    reset(&mut style, snap, warnings);
-                    for t in &targets {
-                        restore_prop_bits(&mut style, snap, t);
-                    }
-                }
-                (Some("unset" | "revert"), _) | (_, None) => {
-                    for t in &targets {
-                        own(&mut style, t, false);
-                    }
                     for t in &targets {
                         if *t == "font-size" {
                             continue;
                         }
+                        if !transfer_longhand(t, backup, initial) {
+                            warnings.insert(format!("unsupported property {t}"));
+                        }
+                    }
+                }
+                (Some("unset" | "revert"), _) | (_, None) => {
+                    for t in &targets {
+                        if *t == "font-size" || skipped.contains(&(i, (*t).to_string())) {
+                            continue;
+                        }
+                        own(&mut style, t, false);
                         let src = if INHERITED.contains(t) {
                             parent
                         } else {
@@ -2257,14 +2378,19 @@ impl Stylist {
                         if *long == "font-size" {
                             continue;
                         }
-                        if shorthand_pairs {
+                        let is_skipped = skipped.contains(&(i, (*long).to_string()));
+                        if shorthand_pairs || is_skipped {
                             transfer_longhand(long, backup, &style);
+                        }
+                        if shorthand_pairs && !is_skipped {
                             applied.push(long);
                         }
                         let toks = match words(toks).as_slice() {
                             [Tok::Ident(k)] if k.eq_ignore_ascii_case("initial") => {
-                                transfer_longhand(long, &mut style, initial);
-                                own(&mut style, long, true);
+                                if !is_skipped {
+                                    transfer_longhand(long, &mut style, initial);
+                                    own(&mut style, long, true);
+                                }
                                 continue;
                             }
                             _ => toks,
@@ -2274,6 +2400,9 @@ impl Stylist {
                         } else {
                             set_longhand(long, toks, &mut style, &ctx)
                         };
+                        if is_skipped {
+                            transfer_longhand(long, &mut style, backup);
+                        }
                         if !set {
                             for done in &applied {
                                 transfer_longhand(done, &mut style, backup);
@@ -2289,7 +2418,9 @@ impl Stylist {
                             });
                             break;
                         }
-                        own(&mut style, long, true);
+                        if !is_skipped {
+                            own(&mut style, long, true);
+                        }
                     }
                 }
             }
@@ -2303,14 +2434,6 @@ impl Stylist {
             style: Rc::new(style),
             custom,
         }
-    }
-}
-
-fn restore_prop_bits(style: &mut ComputedStyle, snap: &ComputedStyle, long: &str) {
-    if let Some(p) = Prop::from_name(long) {
-        let bit = p.bit();
-        style.own = (style.own & !bit) | (snap.own & bit);
-        style.important = (style.important & !bit) | (snap.important & bit);
     }
 }
 

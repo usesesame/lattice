@@ -167,20 +167,26 @@ pub fn parse_nested_list(
             return err("empty selector");
         }
         let amp = count_nesting(part, 0);
-        let effective_amp = amp.max(1);
+        let first = part.iter().find(|t| !matches!(t, Tok::Ws));
+        let leading_comb = matches!(first, Some(Tok::Delim('>' | '+' | '~')));
+        let needs_prefix = amp == 0 || leading_comb;
+        let effective_amp = if needs_prefix {
+            amp.saturating_add(1)
+        } else {
+            amp
+        };
         let projected = effective_amp.saturating_mul(parent_cost);
         if projected > MAX_SELECTOR_NODES
             || total_cost.saturating_add(projected) > MAX_RULE_SELECTOR_NODES
         {
             return err("nested selector exceeds complexity limit");
         }
-        let sel = if amp > 0 {
+        let sel = if !needs_prefix {
             parse_one_inner(part, Some(&valid_parent), 0)?
         } else {
-            let first = part.iter().find(|t| !matches!(t, Tok::Ws));
             let mut prefixed = Vec::with_capacity(part.len() + 2);
             prefixed.push(Tok::Delim('&'));
-            if !matches!(first, Some(Tok::Delim('>' | '+' | '~'))) {
+            if !leading_comb {
                 prefixed.push(Tok::Ws);
             }
             prefixed.extend_from_slice(part);

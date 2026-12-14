@@ -229,9 +229,83 @@ pub enum ClipboardRequest {
     Paste,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RendererChoice {
+    #[default]
+    Auto,
+    Gpu,
+    Cpu,
+}
+
+impl RendererChoice {
+    pub fn parse(value: Option<&str>) -> RendererChoice {
+        let Some(raw) = value else {
+            return RendererChoice::Auto;
+        };
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("gpu") {
+            RendererChoice::Gpu
+        } else if trimmed.eq_ignore_ascii_case("cpu") {
+            RendererChoice::Cpu
+        } else {
+            RendererChoice::Auto
+        }
+    }
+
+    pub fn from_env() -> RendererChoice {
+        Self::parse(std::env::var("LATTICE_RENDERER").ok().as_deref())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectedRenderer {
+    Gpu,
+    Cpu,
+}
+
+pub enum PresenterChoice<G, C, E> {
+    Gpu(G),
+    Cpu { presenter: C, fallback: Option<E> },
+}
+
+impl<G, C, E> PresenterChoice<G, C, E> {
+    pub fn selected(&self) -> SelectedRenderer {
+        match self {
+            PresenterChoice::Gpu(_) => SelectedRenderer::Gpu,
+            PresenterChoice::Cpu { .. } => SelectedRenderer::Cpu,
+        }
+    }
+}
+
+pub fn select_presenter<G, C, E>(
+    choice: RendererChoice,
+    try_gpu: impl FnOnce() -> Result<G, E>,
+    make_cpu: impl FnOnce() -> C,
+) -> PresenterChoice<G, C, E> {
+    match choice {
+        RendererChoice::Cpu => PresenterChoice::Cpu {
+            presenter: make_cpu(),
+            fallback: None,
+        },
+        RendererChoice::Auto | RendererChoice::Gpu => match try_gpu() {
+            Ok(gpu) => PresenterChoice::Gpu(gpu),
+            Err(reason) => PresenterChoice::Cpu {
+                presenter: make_cpu(),
+                fallback: Some(reason),
+            },
+        },
+    }
+}
+
 pub trait App {
     fn event(&mut self, event: &Event) -> Reply;
     fn draw(&mut self, canvas: &mut Canvas) -> Vec<crate::raster::PixelRect>;
+    fn prepare(
+        &mut self,
+        _surface: crate::raster::SurfaceInfo,
+    ) -> Option<crate::view::PreparedFrame<'_>> {
+        None
+    }
     fn clipboard(&mut self) -> Vec<ClipboardRequest>;
     fn accessibility(&mut self, title: &str, full: bool) -> accesskit::TreeUpdate;
     fn text_input(&mut self) -> Option<ime::TextInput>;
@@ -269,5 +343,94 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         Err(PlatformError(
             "no window backend for this platform yet".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renderer_choice_parses_env_values_deterministically() {
+        assert_eq!(RendererChoice::parse(None), RendererChoice::Auto);
+        assert_eq!(RendererChoice::parse(Some("")), RendererChoice::Auto);
+        assert_eq!(RendererChoice::parse(Some("auto")), RendererChoice::Auto);
+        assert_eq!(RendererChoice::parse(Some(" AUTO ")), RendererChoice::Auto);
+        assert_eq!(RendererChoice::parse(Some("gpu")), RendererChoice::Gpu);
+        assert_eq!(RendererChoice::parse(Some("  GpU\n")), RendererChoice::Gpu);
+        assert_eq!(RendererChoice::parse(Some("cpu")), RendererChoice::Cpu);
+        assert_eq!(RendererChoice::parse(Some("\tCPU ")), RendererChoice::Cpu);
+        assert_eq!(RendererChoice::parse(Some("vulkan")), RendererChoice::Auto);
+        assert_eq!(RendererChoice::parse(Some("invalid")), RendererChoice::Auto);
+    }
+
+    #[test]
+    fn renderer_selection_skips_gpu_for_cpu_and_falls_back_on_gpu_failure() {
+        let mut gpu_attempts = 0usize;
+        let cpu_only = select_presenter(
+            RendererChoice::Cpu,
+            || {
+                gpu_attempts += 1;
+                Ok::<&str, &str>("gpu")
+            },
+            || "shm",
+        );
+        assert_eq!(gpu_attempts, 0);
+        assert_eq!(cpu_only.selected(), SelectedRenderer::Cpu);
+        assert!(matches!(
+            cpu_only,
+            PresenterChoice::Cpu {
+                presenter: "shm",
+                fallback: None
+            }
+        ));
+
+        let auto_ok = select_presenter(
+            RendererChoice::Auto,
+            || {
+                gpu_attempts += 1;
+                Ok::<&str, &str>("gpu")
+            },
+            || "shm",
+        );
+        assert_eq!(gpu_attempts, 1);
+        assert_eq!(auto_ok.selected(), SelectedRenderer::Gpu);
+        assert!(matches!(auto_ok, PresenterChoice::Gpu("gpu")));
+
+        let auto_fallback = select_presenter(
+            RendererChoice::Auto,
+            || {
+                gpu_attempts += 1;
+                Err::<&str, &str>("no adapter")
+            },
+            || "shm",
+        );
+        assert_eq!(gpu_attempts, 2);
+        assert_eq!(auto_fallback.selected(), SelectedRenderer::Cpu);
+        assert!(matches!(
+            auto_fallback,
+            PresenterChoice::Cpu {
+                presenter: "shm",
+                fallback: Some("no adapter")
+            }
+        ));
+
+        let gpu_fallback = select_presenter(
+            RendererChoice::Gpu,
+            || {
+                gpu_attempts += 1;
+                Err::<&str, &str>("surface failed")
+            },
+            || "shm",
+        );
+        assert_eq!(gpu_attempts, 3);
+        assert_eq!(gpu_fallback.selected(), SelectedRenderer::Cpu);
+        assert!(matches!(
+            gpu_fallback,
+            PresenterChoice::Cpu {
+                presenter: "shm",
+                fallback: Some("surface failed")
+            }
+        ));
     }
 }

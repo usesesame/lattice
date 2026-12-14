@@ -480,8 +480,9 @@ fn unshaped_text_that_changes_only_its_string_is_damaged() {
     };
     let view = (320.0, 220.0);
     let mut canvas = Canvas::new(320, 220, 1.0, Rgba::WHITE);
-    let a = latticeui::damage::summarize(&text("ab"), &mut canvas);
-    let b = latticeui::damage::summarize(&text("ba"), &mut canvas);
+    let surface = canvas.surface_info();
+    let a = latticeui::damage::summarize(&text("ab"), surface, &mut canvas.ink_metrics());
+    let b = latticeui::damage::summarize(&text("ba"), surface, &mut canvas.ink_metrics());
     assert!(!latticeui::damage::diff(&a, &b, view).is_empty());
     assert!(latticeui::damage::diff(&a, &a, view).is_empty());
 }
@@ -541,8 +542,9 @@ fn partial_after(
     let mut canvas = Canvas::new(w, h, 1.0, Rgba::WHITE);
     canvas.redraw(old, &[canvas.full()]);
     let view = (w as f32, h as f32);
-    let before = latticeui::damage::summarize(old, &mut canvas);
-    let after = latticeui::damage::summarize(new, &mut canvas);
+    let surface = canvas.surface_info();
+    let before = latticeui::damage::summarize(old, surface, &mut canvas.ink_metrics());
+    let after = latticeui::damage::summarize(new, surface, &mut canvas.ink_metrics());
     let areas: Vec<PixelRect> = match latticeui::damage::diff(&before, &after, view) {
         latticeui::damage::Damage::Full => vec![canvas.full()],
         latticeui::damage::Damage::Rects(r) => {
@@ -959,14 +961,15 @@ fn empty_clip_pairs_change_neither_pixels_nor_damage() {
         let (pa, pb) = (with_empty_clips(a), with_empty_clips(b));
         assert!(whole(&pa, w, h) == whole(a, w, h));
         assert!(whole(&pb, w, h) == whole(b, w, h));
+        let surface = canvas.surface_info();
         let plain = latticeui::damage::diff(
-            &latticeui::damage::summarize(a, &mut canvas),
-            &latticeui::damage::summarize(b, &mut canvas),
+            &latticeui::damage::summarize(a, surface, &mut canvas.ink_metrics()),
+            &latticeui::damage::summarize(b, surface, &mut canvas.ink_metrics()),
             view,
         );
         let padded = latticeui::damage::diff(
-            &latticeui::damage::summarize(&pa, &mut canvas),
-            &latticeui::damage::summarize(&pb, &mut canvas),
+            &latticeui::damage::summarize(&pa, surface, &mut canvas.ink_metrics()),
+            &latticeui::damage::summarize(&pb, surface, &mut canvas.ink_metrics()),
             view,
         );
         assert_eq!(plain, padded);
@@ -1035,4 +1038,65 @@ fn zero_opacity_and_empty_layers_are_elided_while_preserving_hit_testing() {
     canvas.draw(&frame.display_list);
     assert_eq!(canvas.pixel(20, 20), [255, 255, 255, 255]);
     assert_eq!(canvas.pixel(125, 20), [128, 128, 255, 255]);
+}
+
+#[test]
+fn surface_info_and_ink_metrics_summarize_matches_canvas_without_framebuffer() {
+    let css = "
+    html, body { margin: 0 }
+    .card { width: 180px; padding: 8px; border-radius: 8px; overflow: hidden; background: #eee }
+    .title { font-size: 16px; color: #111; transform: rotate(8deg) }
+    .icon { width: 16px; height: 16px; color: #246 }
+    .badge { opacity: 0.7; width: 32px; height: 12px; background: #369 }
+    ";
+    let graphic = std::sync::Arc::new(
+        latticeui::svg::Graphic::new(
+            latticeui::svg::ViewBox::new(0.0, 0.0, 16.0, 16.0).expect("view box"),
+        )
+        .path("M2 2 L14 8 L2 14 Z")
+        .expect("svg path"),
+    );
+    let mut doc = Document::new();
+    let card = doc.append(doc.root(), Element::new("div").class("card"));
+    let title = doc.append(card, Element::new("div").class("title"));
+    doc.append_text(title, "Metric parity");
+    let mut icon = Element::new("span").class("icon");
+    icon.graphic = Some(graphic);
+    doc.append(card, icon);
+    doc.append(card, Element::new("div").class("badge"));
+
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 240.0,
+        height: 120.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(css));
+    let mut view = View::new(doc, stylist, SystemText::new());
+    view.update().expect("layout");
+    let list_a = list(view.frame().expect("frame").display_list.items.clone());
+
+    view.doc
+        .set_text(view.doc.children(title)[0], "Updated ink");
+    view.update().expect("layout");
+    let list_b = list(view.frame().expect("frame").display_list.items.clone());
+
+    let surface = latticeui::raster::SurfaceInfo::new(360, 180, 1.5, Rgba::WHITE);
+    let mut glyphs = latticeui::glyph::GlyphCache::default();
+    let mut standalone = latticeui::raster::InkMetrics::new(&mut glyphs);
+    let sum_a_standalone = latticeui::damage::summarize(&list_a, surface, &mut standalone);
+    let sum_b_standalone = latticeui::damage::summarize(&list_b, surface, &mut standalone);
+
+    let mut canvas = Canvas::new(360, 180, 1.5, Rgba::WHITE);
+    assert_eq!(canvas.surface_info(), surface);
+    let sum_a_canvas = latticeui::damage::summarize(&list_a, surface, &mut canvas.ink_metrics());
+    let sum_b_canvas = latticeui::damage::summarize(&list_b, surface, &mut canvas.ink_metrics());
+
+    assert_eq!(sum_a_standalone, sum_a_canvas);
+    assert_eq!(sum_b_standalone, sum_b_canvas);
+    let area = latticeui::damage::area_of(surface);
+    assert_eq!(
+        latticeui::damage::diff(&sum_a_standalone, &sum_b_standalone, area),
+        latticeui::damage::diff(&sum_a_canvas, &sum_b_canvas, area)
+    );
+    assert!(!latticeui::damage::diff(&sum_a_standalone, &sum_b_standalone, area).is_empty());
 }

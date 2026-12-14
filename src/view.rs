@@ -8,7 +8,7 @@ use crate::motion::blink::{Blink, BlinkSettings, Next};
 use crate::motion::{Engine, Need, wake_after};
 use crate::platform::ime::{self, CursorRect, ImeEvent, MAX_IME_TEXT, Preedit, Purpose, TextInput};
 use crate::platform::{Button, ClipboardRequest, Cursor, Event, Key, KeyEvent, Modifiers, Reply};
-use crate::raster::{Canvas, PixelRect};
+use crate::raster::{Canvas, PixelRect, SurfaceInfo};
 use crate::scroll::{BarFade, Offsets, Scroller, bar_width};
 use crate::secret::Secret;
 use crate::style::cascade::{StyleResult, Stylist};
@@ -82,6 +82,44 @@ struct FrameKey {
     bars: Vec<(NodeRef, u32)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SurfaceKey {
+    width: usize,
+    height: usize,
+    scale: u32,
+    background: [u32; 4],
+}
+
+impl SurfaceKey {
+    fn of(surface: SurfaceInfo) -> SurfaceKey {
+        SurfaceKey {
+            width: surface.width,
+            height: surface.height,
+            scale: surface.scale.to_bits(),
+            background: [
+                surface.background.r.to_bits(),
+                surface.background.g.to_bits(),
+                surface.background.b.to_bits(),
+                surface.background.a.to_bits(),
+            ],
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum PreparedFrame<'a> {
+    Empty,
+    Unchanged {
+        display_list: &'a crate::paint::DisplayList,
+        frame_serial: u64,
+    },
+    Ready {
+        display_list: &'a crate::paint::DisplayList,
+        frame_serial: u64,
+        surface: SurfaceInfo,
+    },
+}
+
 pub struct View<M: TextMeasure> {
     pub doc: Document,
     pub stylist: Stylist,
@@ -100,6 +138,7 @@ pub struct View<M: TextMeasure> {
     active: Vec<NodeRef>,
     drawn: Option<(Summary, u64)>,
     drawn_serial: Option<(u64, u64)>,
+    prepared: Option<(u64, SurfaceKey)>,
     last_frame_key: Option<FrameKey>,
     motion_idle: bool,
     fields: HashMap<NodeRef, Field>,
@@ -151,6 +190,7 @@ impl<M: TextMeasure> View<M> {
             active: Vec::new(),
             drawn: None,
             drawn_serial: None,
+            prepared: None,
             last_frame_key: None,
             motion_idle: false,
             fields: HashMap::new(),
@@ -1061,9 +1101,7 @@ impl<M: TextMeasure> View<M> {
         }
     }
 
-    pub fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {
-        #[cfg(feature = "bench-metrics")]
-        let draw_started = Instant::now();
+    pub fn prepare(&mut self, surface: SurfaceInfo) -> PreparedFrame<'_> {
         #[cfg(feature = "bench-metrics")]
         {
             self.render_metrics = crate::metrics::RenderMetrics::default();
@@ -1074,20 +1112,49 @@ impl<M: TextMeasure> View<M> {
         if let Err(e) = updated {
             eprintln!("lattice: layout failed: {}", e.0);
         }
+        if self.frame.is_none() {
+            return PreparedFrame::Empty;
+        }
+        let key = SurfaceKey::of(surface);
+        let frame = self.frame.as_ref().expect("frame present");
+        if self.prepared == Some((self.frame_serial, key)) {
+            return PreparedFrame::Unchanged {
+                display_list: &frame.display_list,
+                frame_serial: self.frame_serial,
+            };
+        }
+        self.prepared = Some((self.frame_serial, key));
+        let frame = self.frame.as_ref().expect("frame present");
+        PreparedFrame::Ready {
+            display_list: &frame.display_list,
+            frame_serial: self.frame_serial,
+            surface,
+        }
+    }
+
+    pub fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {
+        #[cfg(feature = "bench-metrics")]
+        let draw_started = Instant::now();
+        let surface = canvas.surface_info();
+        let frame_serial = match self.prepare(surface) {
+            PreparedFrame::Empty => {
+                #[cfg(feature = "bench-metrics")]
+                {
+                    let render_metrics = std::mem::take(&mut self.render_metrics);
+                    self.last_draw = crate::metrics::DrawMetrics {
+                        total: draw_started.elapsed(),
+                        render: render_metrics,
+                        ..Default::default()
+                    };
+                }
+                return Vec::new();
+            }
+            PreparedFrame::Unchanged { frame_serial, .. }
+            | PreparedFrame::Ready { frame_serial, .. } => frame_serial,
+        };
         #[cfg(feature = "bench-metrics")]
         let render_metrics = std::mem::take(&mut self.render_metrics);
-        let Some(frame) = &self.frame else {
-            #[cfg(feature = "bench-metrics")]
-            {
-                self.last_draw = crate::metrics::DrawMetrics {
-                    total: draw_started.elapsed(),
-                    render: render_metrics,
-                    ..Default::default()
-                };
-            }
-            return Vec::new();
-        };
-        if self.drawn_serial == Some((self.frame_serial, canvas.stamp())) {
+        if self.drawn_serial == Some((frame_serial, canvas.stamp())) {
             #[cfg(feature = "bench-metrics")]
             {
                 self.last_draw = crate::metrics::DrawMetrics {
@@ -1098,10 +1165,13 @@ impl<M: TextMeasure> View<M> {
             }
             return Vec::new();
         }
+        let Some(frame) = &self.frame else {
+            return Vec::new();
+        };
         #[cfg(feature = "bench-metrics")]
         let damage_started = Instant::now();
-        let area = crate::damage::area_of(canvas);
-        let summary = summarize(&frame.display_list, canvas);
+        let area = crate::damage::area_of(surface);
+        let summary = summarize(&frame.display_list, surface, &mut canvas.ink_metrics());
         let damage = match &self.drawn {
             Some((old, stamp)) if *stamp == canvas.stamp() => diff(old, &summary, area),
             _ => Damage::Full,
@@ -1123,7 +1193,7 @@ impl<M: TextMeasure> View<M> {
         #[cfg(feature = "bench-metrics")]
         let raster_time = raster_started.elapsed();
         self.drawn = Some((summary, canvas.stamp()));
-        self.drawn_serial = Some((self.frame_serial, canvas.stamp()));
+        self.drawn_serial = Some((frame_serial, canvas.stamp()));
         #[cfg(feature = "bench-metrics")]
         {
             let damage_pixels = areas.iter().map(|a| a.width * a.height).sum();

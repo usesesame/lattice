@@ -29,6 +29,8 @@ Optional flags:
 - `--warmups 2` sets the warmup iterations excluded from reported statistics.
 - `--samples 5` sets the measured samples per action and size.
 - `--scroll-step 180` sets the vertical wheel distance in CSS pixels.
+- `--scale 1.0` sets the display scale factor within `0.25..=4.0`, such as `2.0` for 2x HiDPI.
+- `--target cpu` selects `cpu`, `gpu`, or `compare` for paired CPU versus GPU medians and p95.
 - `--dark` runs the dark theme instead of the default light theme.
 
 ## What is measured
@@ -40,4 +42,4 @@ Every action drives the normal `Runtime::dispatch` and `Runtime::draw` event pat
 - `search_clear`: presses `Escape` while `#vault-search` is focused and verifies that the query clears, all entries return in program state and DOM, the panel heading updates and draw damage is nonempty.
 - `scroll_fixed`: sends a fixed vertical scroll event over `.entry-list` and verifies the actual vertical offset increase and nonempty draw damage.
 
-Timings cover event dispatch through completed CPU rasterization into `Canvas`. They do not include Wayland buffer upload, compositor compositing or presentation on screen.
+CPU timings cover event dispatch through completed CPU rasterization into `Canvas`. GPU timings cover event dispatch, `View::prepare`, headless GPU command encode and submit, and GPU completion wait, with CPU staging readback reported separately. Neither target includes Wayland upload, swapchain present, compositor compositing, or presentation on screen.

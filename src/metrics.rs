@@ -60,7 +60,9 @@ impl RenderMetrics {
         self.layout_reused += other.layout_reused;
         self.visibility_passes += other.visibility_passes;
         self.paint += other.paint;
-        self.display_items = other.display_items;
+        if other.passes > 0 {
+            self.display_items = other.display_items;
+        }
     }
 }
 

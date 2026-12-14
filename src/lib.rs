@@ -4,6 +4,8 @@ mod decoration;
 pub mod dom;
 pub mod field;
 pub mod glyph;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod layout;
 #[cfg(feature = "bench-metrics")]
 pub mod metrics;

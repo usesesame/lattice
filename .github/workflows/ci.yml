@@ -26,7 +26,8 @@ jobs:
             libfontconfig1-dev \
             libxkbcommon0 \
             xkb-data \
-            fonts-dejavu-core
+            fonts-dejavu-core \
+            mesa-vulkan-drivers
 
       - uses: dtolnay/rust-toolchain@f8be11a05b1d4f3fcebe6410cc16743212b999b0
         with:
@@ -41,11 +42,17 @@ jobs:
       - name: Clippy default
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Clippy no-default-features
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+
       - name: Clippy bench-metrics
         run: cargo clippy --locked --all-targets --features bench-metrics -- -D warnings
 
       - name: Release tests default
         run: cargo test --locked --release --no-fail-fast
+
+      - name: Release tests no-default-features
+        run: cargo test --locked --release --no-default-features --no-fail-fast
 
       - name: Release tests bench-metrics
         run: cargo test --locked --release --features bench-metrics --no-fail-fast

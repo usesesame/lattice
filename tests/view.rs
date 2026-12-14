@@ -936,3 +936,138 @@ fn zero_damage_draw_skips_rerender_and_every_invalidation_rerenders() {
     assert!(!v.draw(&mut fresh_canvas).is_empty());
     assert!(v.draw(&mut fresh_canvas).is_empty());
 }
+
+#[test]
+fn view_prepare_tracks_frame_serial_surface_changes_and_canvas_parity() {
+    use latticeui::raster::{Canvas, SurfaceInfo};
+    use latticeui::style::value::Rgba;
+    use latticeui::view::PreparedFrame;
+
+    let mut doc = Document::new();
+    let box_node = doc.append(doc.root(), Element::new("div").class("card"));
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 200.0,
+        height: 120.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(
+        ".card { width: 80px; height: 40px; background: #369 } .card:hover { background: #396 } .card.alt { background: #933 }",
+    ));
+    let mut view = View::new(doc, stylist, FixedAdvance);
+    let s1 = SurfaceInfo::new(200, 120, 1.0, Rgba::WHITE);
+
+    let first_serial = match view.prepare(s1) {
+        PreparedFrame::Ready {
+            display_list,
+            frame_serial,
+            surface,
+        } => {
+            assert!(!display_list.items.is_empty());
+            assert_eq!(surface, s1);
+            frame_serial
+        }
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    assert!(matches!(
+        view.prepare(s1),
+        PreparedFrame::Unchanged { frame_serial, .. } if frame_serial == first_serial
+    ));
+
+    let s2 = SurfaceInfo::new(240, 120, 1.0, Rgba::WHITE);
+    assert!(matches!(
+        view.prepare(s2),
+        PreparedFrame::Ready { frame_serial, surface, .. }
+            if frame_serial == first_serial && surface == s2
+    ));
+    assert!(matches!(
+        view.prepare(s2),
+        PreparedFrame::Unchanged { frame_serial, .. } if frame_serial == first_serial
+    ));
+
+    let s2_tall = SurfaceInfo::new(240, 150, 1.0, Rgba::WHITE);
+    assert!(matches!(
+        view.prepare(s2_tall),
+        PreparedFrame::Ready { frame_serial, surface, .. }
+            if frame_serial == first_serial && surface == s2_tall
+    ));
+
+    let s3 = SurfaceInfo::new(240, 150, 2.0, Rgba::WHITE);
+    assert!(matches!(
+        view.prepare(s3),
+        PreparedFrame::Ready { surface, .. } if surface == s3
+    ));
+
+    let s4 = SurfaceInfo::new(240, 150, 2.0, Rgba::BLACK);
+    assert!(matches!(
+        view.prepare(s4),
+        PreparedFrame::Ready { surface, .. } if surface == s4
+    ));
+
+    let mut actions = Vec::new();
+    view.handle(&Event::PointerMoved { x: 10.0, y: 10.0 }, &mut actions);
+    let hover_serial = match view.prepare(s4) {
+        PreparedFrame::Ready { frame_serial, .. } => {
+            assert!(frame_serial > first_serial);
+            frame_serial
+        }
+        other => panic!("expected Ready after hover state change, got {other:?}"),
+    };
+    assert!(matches!(
+        view.prepare(s4),
+        PreparedFrame::Unchanged { frame_serial, .. } if frame_serial == hover_serial
+    ));
+
+    view.doc
+        .set_classes(box_node, &["card".into(), "alt".into()]);
+    let next_serial = match view.prepare(s4) {
+        PreparedFrame::Ready { frame_serial, .. } => {
+            assert!(frame_serial > hover_serial);
+            frame_serial
+        }
+        other => panic!("expected Ready after DOM change, got {other:?}"),
+    };
+    assert!(matches!(
+        view.prepare(s4),
+        PreparedFrame::Unchanged { frame_serial, .. } if frame_serial == next_serial
+    ));
+
+    let mut canvas_a = Canvas::new(240, 150, 2.0, Rgba::BLACK);
+    assert_eq!(view.draw(&mut canvas_a), vec![canvas_a.full()]);
+    assert!(view.draw(&mut canvas_a).is_empty());
+
+    canvas_a.reset(240, 150, 2.0, Rgba::BLACK);
+    assert_eq!(view.draw(&mut canvas_a), vec![canvas_a.full()]);
+    assert!(view.draw(&mut canvas_a).is_empty());
+
+    let mut canvas_b = Canvas::new(240, 150, 2.0, Rgba::BLACK);
+    assert_eq!(view.draw(&mut canvas_b), vec![canvas_b.full()]);
+    assert!(view.draw(&mut canvas_b).is_empty());
+}
+
+#[cfg(feature = "bench-metrics")]
+#[test]
+fn view_prepare_resets_render_metrics_between_calls() {
+    use latticeui::raster::SurfaceInfo;
+    use latticeui::style::value::Rgba;
+    use latticeui::view::PreparedFrame;
+
+    let mut doc = Document::new();
+    doc.append(doc.root(), Element::new("div").class("card"));
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 200.0,
+        height: 120.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(
+        ".card { width: 80px; height: 40px; background: #369 }",
+    ));
+    let mut view = View::new(doc, stylist, FixedAdvance);
+    let surface = SurfaceInfo::new(200, 120, 1.0, Rgba::WHITE);
+
+    assert!(matches!(view.prepare(surface), PreparedFrame::Ready { .. }));
+    assert!(matches!(
+        view.prepare(surface),
+        PreparedFrame::Unchanged { .. }
+    ));
+    assert_eq!(view.take_render_metrics().passes, 0);
+}

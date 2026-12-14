@@ -6,7 +6,8 @@ use super::transfer::{
 };
 use super::xkb::{Keyboard, MAX_KEYMAP_BYTES};
 use super::{
-    App, Button, ClipboardRequest, Cursor, Event, KeyEvent, PlatformError, Reply, WindowOptions,
+    App, Button, ClipboardRequest, Cursor, Event, KeyEvent, PlatformError, PresenterChoice,
+    RendererChoice, Reply, WindowOptions, select_presenter,
 };
 use crate::raster::{Canvas, PixelRect};
 use crate::secret::Secret;
@@ -103,9 +104,379 @@ struct Repeat {
 const WHEEL_STEP_PX: f32 = 48.0;
 const MAX_WHEEL_STEPS: i32 = 20;
 
+#[derive(Clone, Copy)]
+struct FrameTarget {
+    logical_size: (i32, i32),
+    buffer_width: i32,
+    buffer_height: i32,
+    scale: f32,
+    fractional: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentOutcome {
+    Presented {
+        committed: bool,
+    },
+    Skipped,
+    #[cfg(any(feature = "gpu", test))]
+    Deferred,
+    Starved,
+    #[cfg(any(feature = "gpu", test))]
+    FallbackToCpu,
+}
+
+trait Presenter {
+    fn present(
+        &mut self,
+        target: FrameTarget,
+        surface: &wl_surface::WlSurface,
+        viewport: Option<&wp_viewport::WpViewport>,
+        qh: &QueueHandle<State>,
+        app: &mut dyn App,
+    ) -> Result<PresentOutcome, PlatformError>;
+
+    fn release_buffer(&mut self, _buffer: &wl_buffer::WlBuffer) -> bool {
+        false
+    }
+}
+
+#[cfg(any(feature = "gpu", test))]
+enum GpuPrepareStep<'a> {
+    Skip,
+    Fallback,
+    Render(&'a crate::paint::DisplayList),
+}
+
+#[cfg(any(feature = "gpu", test))]
+fn prepare_for_gpu<'a>(
+    app: &'a mut dyn App,
+    surface_info: crate::raster::SurfaceInfo,
+    retry_unchanged: bool,
+) -> GpuPrepareStep<'a> {
+    let Some(prepared) = app.prepare(surface_info) else {
+        return GpuPrepareStep::Fallback;
+    };
+    match prepared {
+        crate::view::PreparedFrame::Empty => GpuPrepareStep::Skip,
+        crate::view::PreparedFrame::Unchanged { display_list, .. } if retry_unchanged => {
+            GpuPrepareStep::Render(display_list)
+        }
+        crate::view::PreparedFrame::Unchanged { .. } => GpuPrepareStep::Skip,
+        crate::view::PreparedFrame::Ready { display_list, .. } => {
+            GpuPrepareStep::Render(display_list)
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+struct GpuPresenter {
+    gpu: crate::gpu::surface::WaylandGpuSurface,
+    deferred: bool,
+}
+
+#[cfg(feature = "gpu")]
+impl GpuPresenter {
+    fn new(
+        conn: &Connection,
+        surface: &wl_surface::WlSurface,
+        initial_size: (i32, i32),
+    ) -> Result<GpuPresenter, crate::gpu::GpuError> {
+        let display_ptr = conn.backend().display_ptr().cast::<std::ffi::c_void>();
+        let surface_ptr = surface.id().as_ptr().cast::<std::ffi::c_void>();
+        let gpu = unsafe {
+            crate::gpu::surface::WaylandGpuSurface::new(
+                display_ptr,
+                surface_ptr,
+                initial_size.0.max(1) as u32,
+                initial_size.1.max(1) as u32,
+            )?
+        };
+        Ok(GpuPresenter {
+            gpu,
+            deferred: false,
+        })
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl Presenter for GpuPresenter {
+    fn present(
+        &mut self,
+        target: FrameTarget,
+        surface: &wl_surface::WlSurface,
+        viewport: Option<&wp_viewport::WpViewport>,
+        qh: &QueueHandle<State>,
+        app: &mut dyn App,
+    ) -> Result<PresentOutcome, PlatformError> {
+        let surface_info = crate::raster::SurfaceInfo::new(
+            target.buffer_width.max(1) as usize,
+            target.buffer_height.max(1) as usize,
+            target.scale,
+            Rgba::WHITE,
+        );
+        let display_list = match prepare_for_gpu(app, surface_info, self.deferred) {
+            GpuPrepareStep::Skip => {
+                self.deferred = false;
+                return Ok(PresentOutcome::Skipped);
+            }
+            GpuPrepareStep::Fallback => {
+                self.deferred = false;
+                return Ok(PresentOutcome::FallbackToCpu);
+            }
+            GpuPrepareStep::Render(list) => list,
+        };
+        let before_present = || {
+            match (viewport, target.fractional) {
+                (Some(vp), true) => {
+                    surface.set_buffer_scale(1);
+                    vp.set_destination(target.logical_size.0, target.logical_size.1);
+                }
+                _ => surface.set_buffer_scale((target.buffer_width / target.logical_size.0).max(1)),
+            }
+            surface.frame(qh, ());
+        };
+        match self
+            .gpu
+            .render_and_present(display_list, surface_info, before_present)
+        {
+            crate::gpu::surface::SurfacePresentResult::Presented => {
+                self.deferred = false;
+                Ok(PresentOutcome::Presented { committed: true })
+            }
+            crate::gpu::surface::SurfacePresentResult::Skipped => {
+                self.deferred = true;
+                Ok(PresentOutcome::Deferred)
+            }
+            crate::gpu::surface::SurfacePresentResult::FallbackToCpu(err) => {
+                self.deferred = false;
+                eprintln!("lattice: gpu presentation failed ({err}), switching to wl_shm");
+                Ok(PresentOutcome::FallbackToCpu)
+            }
+        }
+    }
+}
+
+fn present_with_fallback<P, F>(
+    active: &mut P,
+    fallback: &mut Option<F>,
+    mut present: impl FnMut(&mut P) -> Result<PresentOutcome, PlatformError>,
+    make_cpu: impl FnOnce(F) -> P,
+) -> Result<PresentOutcome, PlatformError> {
+    let outcome = present(active)?;
+    #[cfg(any(feature = "gpu", test))]
+    if outcome == PresentOutcome::FallbackToCpu {
+        let Some(resource) = fallback.take() else {
+            return Err(PlatformError(
+                "GPU presentation failed and no wl_shm fallback is available".into(),
+            ));
+        };
+        *active = make_cpu(resource);
+        return present(active);
+    }
+    #[cfg(not(any(feature = "gpu", test)))]
+    let _ = (fallback, make_cpu);
+    Ok(outcome)
+}
+
+struct PresenterHost {
+    active: Box<dyn Presenter>,
+    fallback_shm: Option<wl_shm::WlShm>,
+}
+
+impl PresenterHost {
+    fn present(
+        &mut self,
+        target: FrameTarget,
+        surface: &wl_surface::WlSurface,
+        viewport: Option<&wp_viewport::WpViewport>,
+        qh: &QueueHandle<State>,
+        app: &mut dyn App,
+    ) -> Result<PresentOutcome, PlatformError> {
+        present_with_fallback(
+            &mut self.active,
+            &mut self.fallback_shm,
+            |p| p.present(target, surface, viewport, qh, app),
+            |shm| Box::new(ShmPresenter::new(shm)) as Box<dyn Presenter>,
+        )
+    }
+
+    fn release_buffer(&mut self, buffer: &wl_buffer::WlBuffer) -> bool {
+        self.active.release_buffer(buffer)
+    }
+}
+
+struct ShmPresenter {
+    shm: wl_shm::WlShm,
+    slots: Vec<Slot>,
+    retired: Vec<Slot>,
+    canvas: Canvas,
+    bytes: Vec<u8>,
+}
+
+impl ShmPresenter {
+    fn new(shm: wl_shm::WlShm) -> ShmPresenter {
+        ShmPresenter {
+            shm,
+            slots: Vec::new(),
+            retired: Vec::new(),
+            canvas: Canvas::new(1, 1, 1.0, Rgba::WHITE),
+            bytes: Vec::new(),
+        }
+    }
+
+    fn slot_for(
+        &mut self,
+        width: i32,
+        height: i32,
+        qh: &QueueHandle<State>,
+    ) -> Result<Option<usize>, PlatformError> {
+        let (keep, old): (Vec<Slot>, Vec<Slot>) = std::mem::take(&mut self.slots)
+            .into_iter()
+            .partition(|s| s.width == width && s.height == height);
+        self.slots = keep;
+        for slot in old {
+            if slot.busy {
+                self.retired.push(slot);
+            } else {
+                slot.buffer.destroy();
+            }
+        }
+        if let Some(i) = self.slots.iter().position(|s| !s.busy) {
+            return Ok(Some(i));
+        }
+        if self.slots.len() >= MAX_SLOTS || self.retired.len() >= MAX_RETIRED {
+            return Ok(None);
+        }
+        let stride = width
+            .checked_mul(4)
+            .ok_or_else(|| err("buffer", "too wide"))?;
+        let bytes = stride
+            .checked_mul(height)
+            .ok_or_else(|| err("buffer", "too large"))?;
+        let fd = rustix::fs::memfd_create(
+            "lattice-frame",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )
+        .map_err(|e| err("memfd_create", e))?;
+        let file = File::from(fd);
+        file.set_len(bytes as u64)
+            .map_err(|e| err("buffer size", e))?;
+        rustix::fs::fcntl_add_seals(&file, SealFlags::SHRINK | SealFlags::SEAL)
+            .map_err(|e| err("buffer seal", e))?;
+        let pool = self.shm.create_pool(file.as_fd(), bytes, qh, ());
+        let buffer = pool.create_buffer(0, width, height, stride, wl_shm::Format::Argb8888, qh, ());
+        pool.destroy();
+        self.slots.push(Slot {
+            buffer,
+            file,
+            width,
+            height,
+            busy: false,
+            stale: None,
+        });
+        Ok(Some(self.slots.len() - 1))
+    }
+}
+
+impl Drop for ShmPresenter {
+    fn drop(&mut self) {
+        for slot in self.slots.drain(..).chain(self.retired.drain(..)) {
+            slot.buffer.destroy();
+        }
+    }
+}
+
+impl Presenter for ShmPresenter {
+    fn present(
+        &mut self,
+        target: FrameTarget,
+        surface: &wl_surface::WlSurface,
+        viewport: Option<&wp_viewport::WpViewport>,
+        qh: &QueueHandle<State>,
+        app: &mut dyn App,
+    ) -> Result<PresentOutcome, PlatformError> {
+        let Some(index) = self.slot_for(target.buffer_width, target.buffer_height, qh)? else {
+            return Ok(PresentOutcome::Starved);
+        };
+        self.canvas.ensure(
+            target.buffer_width as usize,
+            target.buffer_height as usize,
+            target.scale,
+            Rgba::WHITE,
+        );
+        let areas = app.draw(&mut self.canvas);
+        if areas.is_empty() {
+            return Ok(PresentOutcome::Skipped);
+        }
+        let mut stale: Vec<Option<Vec<PixelRect>>> =
+            self.slots.iter_mut().map(|s| s.stale.take()).collect();
+        let upload = plan_upload(&mut stale, index, &areas);
+        for (slot, st) in self.slots.iter_mut().zip(stale) {
+            slot.stale = st;
+        }
+        let slot = &mut self.slots[index];
+        match upload {
+            Some(stale) => {
+                let stride = target.buffer_width as usize * 4;
+                for a in stale {
+                    let a = widen(a, self.canvas.width);
+                    self.canvas.write_area_argb8888(a, &mut self.bytes);
+                    let row = a.width.min(self.canvas.width.saturating_sub(a.x)) * 4;
+                    if row == 0 {
+                        continue;
+                    }
+                    if row == stride {
+                        slot.file
+                            .write_all_at(&self.bytes, (a.y * stride) as u64)
+                            .map_err(|e| err("buffer write", e))?;
+                        continue;
+                    }
+                    for (i, chunk) in self.bytes.chunks(row).enumerate() {
+                        let at = (a.y + i) * stride + a.x * 4;
+                        slot.file
+                            .write_all_at(chunk, at as u64)
+                            .map_err(|e| err("buffer write", e))?;
+                    }
+                }
+            }
+            None => {
+                self.canvas.write_argb8888(&mut self.bytes);
+                slot.file
+                    .write_all_at(&self.bytes, 0)
+                    .map_err(|e| err("buffer write", e))?;
+            }
+        }
+        slot.busy = true;
+        surface.attach(Some(&slot.buffer), 0, 0);
+        match (viewport, target.fractional) {
+            (Some(vp), true) => {
+                surface.set_buffer_scale(1);
+                vp.set_destination(target.logical_size.0, target.logical_size.1);
+            }
+            _ => surface.set_buffer_scale((target.buffer_width / target.logical_size.0).max(1)),
+        }
+        for a in &areas {
+            surface.damage_buffer(a.x as i32, a.y as i32, a.width as i32, a.height as i32);
+        }
+        Ok(PresentOutcome::Presented { committed: false })
+    }
+
+    fn release_buffer(&mut self, buffer: &wl_buffer::WlBuffer) -> bool {
+        if let Some(slot) = self.slots.iter_mut().find(|s| &s.buffer == buffer) {
+            slot.busy = false;
+            true
+        } else if let Some(i) = self.retired.iter().position(|s| &s.buffer == buffer) {
+            self.retired.swap_remove(i).buffer.destroy();
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct State {
     qh: QueueHandle<State>,
-    shm: wl_shm::WlShm,
     surface: wl_surface::WlSurface,
     viewport: Option<wp_viewport::WpViewport>,
     cursor_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
@@ -121,8 +492,7 @@ struct State {
     pending_size: Option<(i32, i32)>,
     fractional_scale: Option<f64>,
     integer_scale: i32,
-    slots: Vec<Slot>,
-    retired: Vec<Slot>,
+    released_buffers: Vec<wl_buffer::WlBuffer>,
     frame_pending: bool,
     starved: bool,
     dirty: bool,
@@ -402,145 +772,64 @@ impl State {
         }
     }
 
-    fn slot_for(&mut self, width: i32, height: i32) -> Result<Option<usize>, PlatformError> {
-        let (keep, old): (Vec<Slot>, Vec<Slot>) = std::mem::take(&mut self.slots)
-            .into_iter()
-            .partition(|s| s.width == width && s.height == height);
-        self.slots = keep;
-        for slot in old {
-            if slot.busy {
-                self.retired.push(slot);
-            } else {
-                slot.buffer.destroy();
-            }
-        }
-        if let Some(i) = self.slots.iter().position(|s| !s.busy) {
-            return Ok(Some(i));
-        }
-        if self.slots.len() >= MAX_SLOTS || self.retired.len() >= MAX_RETIRED {
-            return Ok(None);
-        }
-        let stride = width
-            .checked_mul(4)
-            .ok_or_else(|| err("buffer", "too wide"))?;
-        let bytes = stride
-            .checked_mul(height)
-            .ok_or_else(|| err("buffer", "too large"))?;
-        let fd = rustix::fs::memfd_create(
-            "lattice-frame",
-            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-        )
-        .map_err(|e| err("memfd_create", e))?;
-        let file = File::from(fd);
-        file.set_len(bytes as u64)
-            .map_err(|e| err("buffer size", e))?;
-        rustix::fs::fcntl_add_seals(&file, SealFlags::SHRINK | SealFlags::SEAL)
-            .map_err(|e| err("buffer seal", e))?;
-        let pool = self.shm.create_pool(file.as_fd(), bytes, &self.qh, ());
-        let buffer = pool.create_buffer(
-            0,
-            width,
-            height,
-            stride,
-            wl_shm::Format::Argb8888,
-            &self.qh,
-            (),
-        );
-        pool.destroy();
-        self.slots.push(Slot {
-            buffer,
-            file,
-            width,
-            height,
-            busy: false,
-            stale: None,
-        });
-        Ok(Some(self.slots.len() - 1))
-    }
-
-    fn draw(
-        &mut self,
-        app: &mut dyn App,
-        canvas: &mut Canvas,
-        bytes: &mut Vec<u8>,
-    ) -> Result<(), PlatformError> {
+    fn frame_target(&self) -> FrameTarget {
         let fractional = self.fractional_scale.filter(|_| self.viewport.is_some());
-        let (bw, bh, scale) = match fractional {
+        let (buffer_width, buffer_height, scale) = match fractional {
             Some(s) => buffer_size(self.size, s),
             None => {
                 let s = integer_buffer_scale(self.size, self.integer_scale);
                 (self.size.0 * s, self.size.1 * s, s as f32)
             }
         };
-        let Some(index) = self.slot_for(bw, bh)? else {
-            self.starved = true;
-            return Ok(());
-        };
-        self.starved = false;
-        canvas.ensure(bw as usize, bh as usize, scale, Rgba::WHITE);
-        let areas = app.draw(canvas);
-        if areas.is_empty() {
-            self.dirty = false;
-            if due(app.wake(), Instant::now()) {
+        FrameTarget {
+            logical_size: self.size,
+            buffer_width,
+            buffer_height,
+            scale,
+            fractional: fractional.is_some(),
+        }
+    }
+
+    fn draw(
+        &mut self,
+        app: &mut dyn App,
+        presenter: &mut PresenterHost,
+    ) -> Result<(), PlatformError> {
+        let target = self.frame_target();
+        match presenter.present(target, &self.surface, self.viewport.as_ref(), &self.qh, app)? {
+            PresentOutcome::Starved => {
+                self.starved = true;
+            }
+            PresentOutcome::Skipped => {
+                self.starved = false;
+                self.dirty = false;
+                if due(app.wake(), Instant::now()) {
+                    self.request_frame();
+                    self.surface.commit();
+                }
+            }
+            #[cfg(any(feature = "gpu", test))]
+            PresentOutcome::Deferred => {
+                self.starved = false;
+                self.dirty = true;
                 self.request_frame();
                 self.surface.commit();
             }
-            return Ok(());
-        }
-        let mut stale: Vec<Option<Vec<PixelRect>>> =
-            self.slots.iter_mut().map(|s| s.stale.take()).collect();
-        let upload = plan_upload(&mut stale, index, &areas);
-        for (slot, st) in self.slots.iter_mut().zip(stale) {
-            slot.stale = st;
-        }
-        let slot = &mut self.slots[index];
-        match upload {
-            Some(stale) => {
-                let stride = bw as usize * 4;
-                for a in stale {
-                    let a = widen(a, canvas.width);
-                    canvas.write_area_argb8888(a, bytes);
-                    let row = a.width.min(canvas.width.saturating_sub(a.x)) * 4;
-                    if row == 0 {
-                        continue;
-                    }
-                    if row == stride {
-                        slot.file
-                            .write_all_at(bytes, (a.y * stride) as u64)
-                            .map_err(|e| err("buffer write", e))?;
-                        continue;
-                    }
-                    for (i, chunk) in bytes.chunks(row).enumerate() {
-                        let at = (a.y + i) * stride + a.x * 4;
-                        slot.file
-                            .write_all_at(chunk, at as u64)
-                            .map_err(|e| err("buffer write", e))?;
-                    }
+            PresentOutcome::Presented { committed } => {
+                self.starved = false;
+                if committed {
+                    self.frame_pending = true;
+                } else {
+                    self.request_frame();
+                    self.surface.commit();
                 }
+                self.dirty = false;
             }
-            None => {
-                canvas.write_argb8888(bytes);
-                slot.file
-                    .write_all_at(bytes, 0)
-                    .map_err(|e| err("buffer write", e))?;
+            #[cfg(any(feature = "gpu", test))]
+            PresentOutcome::FallbackToCpu => {
+                self.starved = false;
             }
         }
-        slot.busy = true;
-        self.surface.attach(Some(&slot.buffer), 0, 0);
-        match (&self.viewport, fractional) {
-            (Some(vp), Some(_)) => {
-                self.surface.set_buffer_scale(1);
-                vp.set_destination(self.size.0, self.size.1);
-            }
-            _ => self.surface.set_buffer_scale((bw / self.size.0).max(1)),
-        }
-        for a in &areas {
-            self.surface
-                .damage_buffer(a.x as i32, a.y as i32, a.width as i32, a.height as i32);
-        }
-        self.request_frame();
-        self.surface.commit();
-        self.dirty = false;
         Ok(())
     }
 
@@ -660,7 +949,6 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
 
     let mut state = State {
         qh: qh.clone(),
-        shm,
         surface,
         viewport,
         cursor_manager,
@@ -676,8 +964,7 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         pending_size: None,
         fractional_scale: None,
         integer_scale: 1,
-        slots: Vec::new(),
-        retired: Vec::new(),
+        released_buffers: Vec::new(),
         frame_pending: false,
         starved: false,
         settings: super::settings::Watcher::start(),
@@ -700,10 +987,46 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
     if seat.is_none() {
         eprintln!("lattice: no wl_seat, so the window takes no input");
     }
-    let mut canvas = Canvas::new(1, 1, 1.0, Rgba::WHITE);
-    let mut bytes = Vec::new();
+    let choice = RendererChoice::from_env();
+    let shm_for_fallback = shm.clone();
+    let mut presenter = match select_presenter(
+        choice,
+        || {
+            #[cfg(feature = "gpu")]
+            {
+                GpuPresenter::new(&conn, &state.surface, fallback)
+                    .map(|gpu| Box::new(gpu) as Box<dyn Presenter>)
+                    .map_err(|e| e.to_string())
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                Err::<Box<dyn Presenter>, String>("built without the gpu feature".into())
+            }
+        },
+        || Box::new(ShmPresenter::new(shm)) as Box<dyn Presenter>,
+    ) {
+        PresenterChoice::Gpu(active) => PresenterHost {
+            active,
+            fallback_shm: Some(shm_for_fallback),
+        },
+        PresenterChoice::Cpu {
+            presenter: active,
+            fallback,
+        } => {
+            if choice == RendererChoice::Gpu
+                && let Some(reason) = fallback
+            {
+                eprintln!("lattice: {reason}, falling back to wl_shm");
+            }
+            PresenterHost {
+                active,
+                fallback_shm: None,
+            }
+        }
+    };
 
-    let result = event_loop(&conn, &mut queue, &mut state, app, &mut canvas, &mut bytes);
+    let result = event_loop(&conn, &mut queue, &mut state, app, &mut presenter);
+    drop(presenter);
     if let Some(t) = state.text_input.take() {
         t.destroy();
     }
@@ -737,12 +1060,16 @@ fn event_loop(
     queue: &mut wayland_client::EventQueue<State>,
     state: &mut State,
     app: &mut dyn App,
-    canvas: &mut Canvas,
-    bytes: &mut Vec<u8>,
+    presenter: &mut PresenterHost,
 ) -> Result<(), PlatformError> {
     let dispatch = |e: DispatchError| err("wayland dispatch", e);
     loop {
         queue.dispatch_pending(state).map_err(dispatch)?;
+        for buffer in std::mem::take(&mut state.released_buffers) {
+            if presenter.release_buffer(&buffer) {
+                state.starved = false;
+            }
+        }
         if let Some(r) = state.repeat.as_mut()
             && Instant::now() >= r.next
         {
@@ -795,7 +1122,7 @@ fn event_loop(
         }
         state.dirty |= reply.redraw;
         if state.should_draw(app.wake(), Instant::now()) {
-            state.draw(app, canvas, bytes)?;
+            state.draw(app, presenter)?;
         }
         if let Some(a) = state.access.as_mut() {
             a.sync(app);
@@ -1021,12 +1348,7 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         if let wl_buffer::Event::Release = event {
-            state.starved = false;
-            if let Some(slot) = state.slots.iter_mut().find(|s| &s.buffer == buffer) {
-                slot.busy = false;
-            } else if let Some(i) = state.retired.iter().position(|s| &s.buffer == buffer) {
-                state.retired.swap_remove(i).buffer.destroy();
-            }
+            state.released_buffers.push(buffer.clone());
         }
     }
 }
@@ -1573,5 +1895,176 @@ mod tests {
             p.should_draw(true, Some(now), now),
             "a real change still tries"
         );
+    }
+
+    struct CpuOnlyApp;
+
+    impl App for CpuOnlyApp {
+        fn event(&mut self, _event: &Event) -> Reply {
+            Reply::default()
+        }
+
+        fn draw(&mut self, _canvas: &mut Canvas) -> Vec<PixelRect> {
+            Vec::new()
+        }
+
+        fn clipboard(&mut self) -> Vec<ClipboardRequest> {
+            Vec::new()
+        }
+
+        fn accessibility(&mut self, _title: &str, _full: bool) -> accesskit::TreeUpdate {
+            accesskit::TreeUpdate {
+                nodes: Vec::new(),
+                tree: None,
+                tree_id: accesskit::TreeId::ROOT,
+                focus: accesskit::NodeId(0),
+            }
+        }
+
+        fn text_input(&mut self) -> Option<crate::platform::ime::TextInput> {
+            None
+        }
+
+        fn tick(&mut self, _now: Instant) {}
+
+        fn wake(&mut self) -> Option<Instant> {
+            None
+        }
+    }
+
+    struct StaticProgram;
+
+    impl crate::ui::Program for StaticProgram {
+        type Msg = ();
+
+        fn view(&self) -> crate::ui::El<Self::Msg> {
+            crate::ui::el("div").style("width: 40px; height: 20px; background: #369")
+        }
+
+        fn update(&mut self, _msg: Self::Msg, _cx: &mut crate::ui::Context) {}
+    }
+
+    #[test]
+    fn gpu_prepare_skips_unchanged_frames_and_falls_back_for_cpu_only_apps() {
+        let surface = crate::raster::SurfaceInfo::new(100, 80, 1.0, Rgba::WHITE);
+        let mut cpu_only = CpuOnlyApp;
+        assert!(matches!(
+            prepare_for_gpu(&mut cpu_only, surface, false),
+            GpuPrepareStep::Fallback
+        ));
+
+        let stylist = crate::style::cascade::Stylist::new(crate::css::sheet::MediaEnv {
+            width: 100.0,
+            height: 80.0,
+            ..Default::default()
+        });
+        let mut runtime =
+            crate::ui::Runtime::new(StaticProgram, stylist, crate::layout::FixedAdvance);
+        assert!(matches!(
+            prepare_for_gpu(&mut runtime, surface, false),
+            GpuPrepareStep::Render(list) if !list.items.is_empty()
+        ));
+        assert!(matches!(
+            prepare_for_gpu(&mut runtime, surface, false),
+            GpuPrepareStep::Skip
+        ));
+    }
+
+    #[test]
+    fn gpu_deferred_frame_retries_unchanged_display_list_until_presented() {
+        let surface = crate::raster::SurfaceInfo::new(100, 80, 1.0, Rgba::WHITE);
+        let stylist = crate::style::cascade::Stylist::new(crate::css::sheet::MediaEnv {
+            width: 100.0,
+            height: 80.0,
+            ..Default::default()
+        });
+        let mut runtime =
+            crate::ui::Runtime::new(StaticProgram, stylist, crate::layout::FixedAdvance);
+
+        let mut deferred = false;
+        let first_len = match prepare_for_gpu(&mut runtime, surface, deferred) {
+            GpuPrepareStep::Render(list) => list.items.len(),
+            _ => panic!("expected initial Render"),
+        };
+        assert!(first_len > 0);
+        deferred = true;
+
+        let retry_len = match prepare_for_gpu(&mut runtime, surface, deferred) {
+            GpuPrepareStep::Render(list) => list.items.len(),
+            _ => panic!("expected retry Render while deferred"),
+        };
+        assert_eq!(retry_len, first_len);
+        let mut mode = 0u8;
+        let mut fallback = Some("shm");
+        let outcome = present_with_fallback(
+            &mut mode,
+            &mut fallback,
+            |_| Ok(PresentOutcome::Deferred),
+            |_| unreachable!(),
+        )
+        .expect("deferred passes through");
+        assert_eq!(outcome, PresentOutcome::Deferred);
+        assert_eq!(fallback, Some("shm"));
+        deferred = false;
+
+        assert!(matches!(
+            prepare_for_gpu(&mut runtime, surface, deferred),
+            GpuPrepareStep::Skip
+        ));
+    }
+
+    #[test]
+    fn runtime_gpu_fallback_replaces_presenter_and_renders_via_cpu() {
+        #[derive(PartialEq, Eq, Debug)]
+        enum Mode {
+            Gpu,
+            Cpu,
+        }
+        let mut active = Mode::Gpu;
+        let mut fallback = Some("shm");
+        let mut cpu_presents = 0usize;
+
+        let first = present_with_fallback(
+            &mut active,
+            &mut fallback,
+            |mode| match mode {
+                Mode::Gpu => Ok(PresentOutcome::FallbackToCpu),
+                Mode::Cpu => {
+                    cpu_presents += 1;
+                    Ok(PresentOutcome::Presented { committed: false })
+                }
+            },
+            |shm| {
+                assert_eq!(shm, "shm");
+                Mode::Cpu
+            },
+        )
+        .expect("fallback succeeds");
+        assert_eq!(first, PresentOutcome::Presented { committed: false });
+        assert_eq!(active, Mode::Cpu);
+        assert_eq!(fallback, None);
+        assert_eq!(cpu_presents, 1);
+
+        let second = present_with_fallback(
+            &mut active,
+            &mut fallback,
+            |mode| {
+                assert_eq!(*mode, Mode::Cpu);
+                cpu_presents += 1;
+                Ok(PresentOutcome::Presented { committed: false })
+            },
+            |_| unreachable!(),
+        )
+        .expect("stays on cpu");
+        assert_eq!(second, PresentOutcome::Presented { committed: false });
+        assert_eq!(cpu_presents, 2);
+
+        let exhausted = present_with_fallback(
+            &mut active,
+            &mut fallback,
+            |_| Ok(PresentOutcome::FallbackToCpu),
+            |_| unreachable!(),
+        );
+        assert!(exhausted.is_err());
     }
 }

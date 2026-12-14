@@ -134,6 +134,7 @@ pub struct LayoutResult {
     pub scrollers: Vec<crate::scroll::Scroller>,
     pub(crate) graphics: HashMap<NodeId, std::sync::Arc<crate::svg::Graphic>>,
     pub(crate) skipped: HashMap<NodeId, Size<f32>>,
+    pub(crate) contained: HashMap<NodeId, (f32, f32)>,
     pub(crate) flow_runs: HashMap<NodeId, Vec<crate::text::GlyphRun>>,
     pub(crate) fragments: HashMap<NodeId, Vec<Rect>>,
     pub(crate) exact_widths: Vec<f32>,
@@ -195,7 +196,7 @@ impl LayoutResult {
             .is_some_and(|s| s.layout.position == taffy::Position::Fixed)
             && !self
                 .containing_block(node)
-                .is_some_and(|p| self.transformed[p])
+                .is_some_and(|p| self.transformed[p] || self.contained.contains_key(&p))
     }
     pub(crate) fn update_matrices(&mut self, styles: &StyleResult) {
         for &node in &self.order {
@@ -361,6 +362,7 @@ struct Builder<'a> {
     map: HashMap<NodeId, taffy::NodeId>,
     texts: HashMap<NodeId, String>,
     fields: HashSet<NodeId>,
+    contained: HashSet<NodeId>,
     icons: HashMap<NodeId, IconLeaf>,
     children: HashMap<NodeId, Vec<NodeId>>,
     dom_of: Vec<NodeId>,
@@ -664,6 +666,21 @@ impl Builder<'_> {
         leaf: bool,
     ) -> taffy::NodeId {
         let id = self.nodes.push(style, children, leaf.then_some(node));
+        if !leaf
+            && self.styles.pseudo(node).is_none()
+            && let Some(s) = self.styles.style(node)
+            && s.container_type != crate::style::computed::ContainerType::Normal
+        {
+            self.nodes.set_containment(
+                id,
+                s.container_type,
+                [
+                    s.contain_intrinsic[0].map(|i| i.px),
+                    s.contain_intrinsic[1].map(|i| i.px),
+                ],
+            );
+            self.contained.insert(node);
+        }
         self.dom_of.push(node);
         self.anon.push(false);
         self.map.insert(node, id);
@@ -1074,6 +1091,7 @@ struct SubtreeResult {
     containing: HashMap<NodeId, Option<NodeId>>,
     order: Vec<NodeId>,
     transformed: HashMap<NodeId, bool>,
+    contained: HashMap<NodeId, (f32, f32)>,
     graphics: HashMap<NodeId, std::sync::Arc<crate::svg::Graphic>>,
     flow_runs: HashMap<NodeId, Vec<crate::text::GlyphRun>>,
     fragments: HashMap<NodeId, Vec<Rect>>,
@@ -1262,6 +1280,7 @@ pub fn layout_skipping(
         map: HashMap::new(),
         texts: HashMap::new(),
         fields: HashSet::new(),
+        contained: HashSet::new(),
         icons: HashMap::new(),
         children: HashMap::new(),
         dom_of: Vec::new(),
@@ -1283,6 +1302,7 @@ pub fn layout_skipping(
         intrinsic,
         texts,
         fields,
+        contained,
         icons,
         children,
         dom_of,
@@ -1353,6 +1373,7 @@ pub fn layout_skipping(
         world: vec![crate::transform::Matrix::ID; total],
         graphics,
         skipped: skipped.clone(),
+        contained: HashMap::new(),
         flow_runs: HashMap::new(),
         fragments: HashMap::new(),
         exact_widths: vec![0.0; total],
@@ -1380,9 +1401,19 @@ pub fn layout_skipping(
         let exact_y = exact_oy + u.location.y;
         if !anon[i] {
             result.exact_dy[node] = exact_y - y;
-            result.exact_widths[node] =
+            let exact_w =
                 (u.size.width - u.border.left - u.border.right - u.padding.left - u.padding.right)
                     .max(0.0);
+            result.exact_widths[node] = exact_w;
+            if contained.contains(&node) {
+                let exact_h = (u.size.height
+                    - u.border.top
+                    - u.border.bottom
+                    - u.padding.top
+                    - u.padding.bottom)
+                    .max(0.0);
+                result.contained.insert(node, (exact_w, exact_h));
+            }
             result.containing[node] = cb;
             result.order.push(node);
             result.boxes[node] = Some(LayoutBox {
@@ -1574,6 +1605,7 @@ fn layout_subtree(
         map: HashMap::new(),
         texts: HashMap::new(),
         fields: HashSet::new(),
+        contained: HashSet::new(),
         icons: HashMap::new(),
         children: HashMap::new(),
         dom_of: Vec::new(),
@@ -1597,6 +1629,7 @@ fn layout_subtree(
         intrinsic,
         texts,
         fields,
+        contained,
         icons,
         children,
         dom_of,
@@ -1658,6 +1691,7 @@ fn layout_subtree(
 
     let mut result = SubtreeResult {
         transformed,
+        contained: HashMap::new(),
         graphics,
         too_deep,
         ..SubtreeResult::default()
@@ -1679,11 +1713,19 @@ fn layout_subtree(
         let exact_y = exact_oy + u.location.y;
         if !anon[i] {
             result.exact_dy.insert(node, exact_y - y);
-            result.exact_widths.insert(
-                node,
+            let exact_w =
                 (u.size.width - u.border.left - u.border.right - u.padding.left - u.padding.right)
-                    .max(0.0),
-            );
+                    .max(0.0);
+            result.exact_widths.insert(node, exact_w);
+            if contained.contains(&node) {
+                let exact_h = (u.size.height
+                    - u.border.top
+                    - u.border.bottom
+                    - u.padding.top
+                    - u.padding.bottom)
+                    .max(0.0);
+                result.contained.insert(node, (exact_w, exact_h));
+            }
             result.containing.insert(node, cb);
             result.order.push(node);
             result.boxes.insert(
@@ -2003,6 +2045,7 @@ pub(crate) fn patch_skips(
         layout.shift[d] = (0.0, 0.0);
         layout.transformed[d] = false;
         layout.world[d] = crate::transform::Matrix::ID;
+        layout.contained.remove(&d);
         layout.graphics.remove(&d);
         layout.flow_runs.remove(&d);
         layout.fragments.remove(&d);
@@ -2010,6 +2053,7 @@ pub(crate) fn patch_skips(
         layout.exact_dy[d] = 0.0;
     }
     for &(row, _) in &newly_hidden {
+        layout.contained.remove(&row);
         if let Some(b) = layout.boxes[row].as_mut() {
             b.children.clear();
         }
@@ -2054,8 +2098,18 @@ pub(crate) fn patch_skips(
         if let Some(w) = sub.exact_widths.get(&row).copied() {
             layout.exact_widths[row] = w;
         }
+        if let Some(&sz) = sub.contained.get(&row) {
+            layout.contained.insert(row, sz);
+        } else {
+            layout.contained.remove(&row);
+        }
         let desc_order: Vec<NodeId> = sub.order.into_iter().skip(1).collect();
         for &d in &desc_order {
+            if let Some(&sz) = sub.contained.get(&d) {
+                layout.contained.insert(d, sz);
+            } else {
+                layout.contained.remove(&d);
+            }
             if let Some(mut db) = sub.boxes.remove(&d) {
                 db.border_box.x += dx;
                 db.border_box.y += dy;

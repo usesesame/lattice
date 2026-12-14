@@ -31,6 +31,8 @@ use layout::{LayoutError, LayoutResult, TextMeasure};
 use paint::DisplayList;
 use style::cascade::{StyleResult, Stylist};
 
+pub const MAX_CONTAINER_PASSES: usize = 8;
+
 pub struct Frame {
     pub styles: StyleResult,
     pub layout: LayoutResult,
@@ -75,6 +77,11 @@ pub fn render_scrolled(
         (measure, generation),
         offsets,
         &mut std::collections::HashMap::new(),
+        Some(ContainerPass {
+            stylist,
+            base: None,
+            overrides: None,
+        }),
         #[cfg(feature = "bench-metrics")]
         None,
     )
@@ -125,7 +132,7 @@ pub fn render_live(
     offsets: &mut scroll::Offsets,
     live: &mut std::collections::HashMap<dom::NodeId, field::Live>,
 ) -> Result<Frame, LayoutError> {
-    render_styled(
+    render_styled_inner(
         previous,
         doc,
         stylist.compute(doc),
@@ -133,6 +140,13 @@ pub fn render_live(
         measure,
         offsets,
         live,
+        Some(ContainerPass {
+            stylist,
+            base: None,
+            overrides: None,
+        }),
+        #[cfg(feature = "bench-metrics")]
+        None,
     )
 }
 
@@ -153,22 +167,28 @@ pub fn render_styled(
         measure,
         offsets,
         live,
+        None,
         #[cfg(feature = "bench-metrics")]
         None,
     )
 }
 
-#[cfg(feature = "bench-metrics")]
+type MotionOverrides =
+    std::collections::HashMap<dom::NodeId, Vec<(motion::value::Prop, motion::value::Value)>>;
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_styled_measured(
+pub(crate) fn render_view_frame(
     previous: Option<Frame>,
     doc: &Document,
+    stylist: &Stylist,
+    base: &mut StyleResult,
+    overrides: &MotionOverrides,
     styles: StyleResult,
     viewport: (f32, f32),
     measure: &mut dyn TextMeasure,
     offsets: &mut scroll::Offsets,
     live: &mut std::collections::HashMap<dom::NodeId, field::Live>,
-    metrics: &mut metrics::RenderMetrics,
+    #[cfg(feature = "bench-metrics")] metrics: &mut metrics::RenderMetrics,
 ) -> Result<Frame, LayoutError> {
     render_styled_inner(
         previous,
@@ -178,8 +198,91 @@ pub(crate) fn render_styled_measured(
         measure,
         offsets,
         live,
+        Some(ContainerPass {
+            stylist,
+            base: Some(base),
+            overrides: (!overrides.is_empty()).then_some(overrides),
+        }),
+        #[cfg(feature = "bench-metrics")]
         Some(metrics),
     )
+}
+
+struct ContainerPass<'a> {
+    stylist: &'a Stylist,
+    base: Option<&'a mut StyleResult>,
+    overrides: Option<&'a MotionOverrides>,
+}
+
+fn collect_container_sizes(
+    styles: &StyleResult,
+    layout: &LayoutResult,
+) -> std::collections::HashMap<dom::NodeId, css::sheet::ContainerSize> {
+    let mut sizes = std::collections::HashMap::with_capacity(styles.container_nodes().len());
+    for &node in styles.container_nodes() {
+        if let Some(&(width, height)) = layout.contained.get(&node) {
+            sizes.insert(node, css::sheet::ContainerSize { width, height });
+        }
+    }
+    sizes
+}
+
+fn same_container_sizes(
+    a: &std::collections::HashMap<dom::NodeId, css::sheet::ContainerSize>,
+    b: &std::collections::HashMap<dom::NodeId, css::sheet::ContainerSize>,
+) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(k, va)| {
+            b.get(k).is_some_and(|vb| {
+                (va.width - vb.width).abs() <= 1e-3 && (va.height - vb.height).abs() <= 1e-3
+            })
+        })
+}
+
+fn same_layout_between(prev: &StyleResult, next: &StyleResult) -> bool {
+    if prev.serial() == next.serial() {
+        true
+    } else if prev.styles.len() != next.styles.len() || prev.pseudos != next.pseudos {
+        false
+    } else if prev.doc_id() == next.doc_id()
+        && next.parent_serial() == Some(prev.serial())
+        && next.removed_nodes().is_empty()
+    {
+        next.changed_nodes().iter().all(|&n| {
+            match (
+                prev.styles.get(n).and_then(|s| s.as_ref()),
+                next.styles.get(n).and_then(|s| s.as_ref()),
+            ) {
+                (Some(a), Some(b)) => {
+                    std::rc::Rc::ptr_eq(&a.style, &b.style) || a.style.same_layout(&b.style)
+                }
+                (None, None) => true,
+                _ => false,
+            }
+        }) && (next.first_pseudo..next.styles.len()).all(|n| {
+            match (
+                prev.styles.get(n).and_then(|s| s.as_ref()),
+                next.styles.get(n).and_then(|s| s.as_ref()),
+            ) {
+                (Some(a), Some(b)) => {
+                    std::rc::Rc::ptr_eq(&a.style, &b.style) || a.style.same_layout(&b.style)
+                }
+                (None, None) => true,
+                _ => false,
+            }
+        })
+    } else {
+        prev.styles
+            .iter()
+            .zip(&next.styles)
+            .all(|(a, b)| match (a, b) {
+                (Some(a), Some(b)) => {
+                    std::rc::Rc::ptr_eq(&a.style, &b.style) || a.style.same_layout(&b.style)
+                }
+                (None, None) => true,
+                _ => false,
+            })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -191,6 +294,7 @@ fn render_styled_inner(
     measure: &mut dyn TextMeasure,
     offsets: &mut scroll::Offsets,
     live: &mut std::collections::HashMap<dom::NodeId, field::Live>,
+    container: Option<ContainerPass<'_>>,
     #[cfg(feature = "bench-metrics")] metrics: Option<&mut metrics::RenderMetrics>,
 ) -> Result<Frame, LayoutError> {
     let generation = measure.generation();
@@ -203,56 +307,12 @@ fn render_styled_inner(
             (measure, generation),
             offsets,
             live,
+            container,
             #[cfg(feature = "bench-metrics")]
             metrics,
         );
     };
-    let same_styles = if previous.styles.serial() == styles.serial() {
-        true
-    } else if previous.styles.styles.len() != styles.styles.len() {
-        false
-    } else if previous.styles.doc_id() == styles.doc_id()
-        && styles.parent_serial() == Some(previous.styles.serial())
-        && styles.removed_nodes().is_empty()
-        && previous.styles.pseudos == styles.pseudos
-    {
-        styles.changed_nodes().iter().all(|&n| {
-            match (
-                previous.styles.styles.get(n).and_then(|s| s.as_ref()),
-                styles.styles.get(n).and_then(|s| s.as_ref()),
-            ) {
-                (Some(a), Some(b)) => {
-                    std::rc::Rc::ptr_eq(&a.style, &b.style) || a.style.same_layout(&b.style)
-                }
-                (None, None) => true,
-                _ => false,
-            }
-        }) && (styles.first_pseudo..styles.styles.len()).all(|n| {
-            match (
-                previous.styles.styles.get(n).and_then(|s| s.as_ref()),
-                styles.styles.get(n).and_then(|s| s.as_ref()),
-            ) {
-                (Some(a), Some(b)) => {
-                    std::rc::Rc::ptr_eq(&a.style, &b.style) || a.style.same_layout(&b.style)
-                }
-                (None, None) => true,
-                _ => false,
-            }
-        })
-    } else {
-        previous
-            .styles
-            .styles
-            .iter()
-            .zip(&styles.styles)
-            .all(|(a, b)| match (a, b) {
-                (Some(a), Some(b)) => {
-                    std::rc::Rc::ptr_eq(&a.style, &b.style) || a.style.same_layout(&b.style)
-                }
-                (None, None) => true,
-                _ => false,
-            })
-    };
+    let same_styles = same_layout_between(&previous.styles, &styles);
     let reusable = previous.viewport == viewport
         && previous.content_version == doc.content_version()
         && previous.measure_generation == generation
@@ -267,6 +327,7 @@ fn render_styled_inner(
         (measure, generation),
         offsets,
         live,
+        container,
         #[cfg(feature = "bench-metrics")]
         metrics,
     )
@@ -275,7 +336,7 @@ fn render_styled_inner(
 #[allow(clippy::too_many_arguments)]
 fn finish(
     doc: &Document,
-    styles: StyleResult,
+    mut styles: StyleResult,
     (kept, mut visibility, mut anchors): (
         Option<LayoutResult>,
         visibility::Visibility,
@@ -285,6 +346,7 @@ fn finish(
     (measure, measure_generation): (&mut dyn TextMeasure, u64),
     offsets: &mut scroll::Offsets,
     live: &mut std::collections::HashMap<dom::NodeId, field::Live>,
+    container: Option<ContainerPass<'_>>,
     #[cfg(feature = "bench-metrics")] mut metrics: Option<&mut metrics::RenderMetrics>,
 ) -> Result<Frame, LayoutError> {
     #[cfg(feature = "bench-metrics")]
@@ -293,7 +355,12 @@ fn finish(
     let mut layout_passes = 0usize;
     #[cfg(feature = "bench-metrics")]
     let mut visibility_passes = 0usize;
-    let gated = !styles.cv_nodes().is_empty();
+    let has_cq = container
+        .as_ref()
+        .is_some_and(|c| c.stylist.has_container_queries());
+    let saved_offsets = has_cq.then(|| offsets.clone());
+    let saved_anchors = has_cq.then(|| anchors.clone());
+    let mut gated = !styles.cv_nodes().is_empty();
     if !gated {
         visibility = visibility::Visibility::default();
     }
@@ -359,6 +426,102 @@ fn finish(
         scroll::apply(&mut layout, &styles, offsets);
         scroll::hold(doc, &styles, &mut layout, offsets, &mut anchors);
         relevance_pending = pass == visibility::MAX_PASSES;
+    }
+    if let Some(mut cp) = container
+        && cp.stylist.has_container_queries()
+    {
+        let mut container_pass = 0usize;
+        loop {
+            let next_sizes = collect_container_sizes(&styles, &layout);
+            if same_container_sizes(styles.container_sizes(), &next_sizes) {
+                break;
+            }
+            if container_pass >= MAX_CONTAINER_PASSES {
+                styles.warnings.insert(format!(
+                    "container query layout exceeded {MAX_CONTAINER_PASSES} passes"
+                ));
+                break;
+            }
+            container_pass += 1;
+            let next_base = match cp.base.as_deref() {
+                Some(base) => cp.stylist.restyle_containers(doc, base, next_sizes),
+                None => cp.stylist.restyle_containers(doc, &styles, next_sizes),
+            };
+            let Some(next_base) = next_base else {
+                break;
+            };
+            let next_styles = match cp.overrides {
+                Some(overrides) => motion::apply(doc, &next_base, overrides),
+                None => next_base.clone(),
+            };
+            if let Some(base_slot) = cp.base.as_deref_mut() {
+                *base_slot = next_base;
+            }
+            let layout_unchanged = same_layout_between(&styles, &next_styles);
+            styles = next_styles;
+            if layout_unchanged {
+                if let Some(orig) = &saved_offsets {
+                    *offsets = orig.clone();
+                }
+                if let Some(orig) = &saved_anchors {
+                    anchors = orig.clone();
+                }
+                scroll::apply(&mut layout, &styles, offsets);
+                scroll::hold(doc, &styles, &mut layout, offsets, &mut anchors);
+                break;
+            }
+            if let Some(orig) = &saved_offsets {
+                *offsets = orig.clone();
+            }
+            if let Some(orig) = &saved_anchors {
+                anchors = orig.clone();
+            }
+            gated = !styles.cv_nodes().is_empty();
+            if !gated {
+                visibility = visibility::Visibility::default();
+            }
+            skips = if gated {
+                visibility.skips(doc, &styles)
+            } else {
+                std::collections::HashMap::new()
+            };
+            #[cfg(feature = "bench-metrics")]
+            {
+                layout_passes += 1;
+            }
+            layout = layout::layout_skipping(doc, &styles, viewport, measure, &skips)?;
+            layout_reused = false;
+            scroll::apply(&mut layout, &styles, offsets);
+            scroll::hold(doc, &styles, &mut layout, offsets, &mut anchors);
+            relevance_pending = false;
+            for pass in 1..=visibility::MAX_PASSES {
+                if !gated {
+                    break;
+                }
+                #[cfg(feature = "bench-metrics")]
+                {
+                    visibility_passes += 1;
+                }
+                visibility.observe(doc, &styles, &layout, viewport, &skips);
+                let next = visibility.skips(doc, &styles);
+                if next == skips {
+                    break;
+                }
+                if layout::patch_skips(&mut layout, doc, &styles, measure, &skips, &next)? {
+                    skips = next;
+                } else {
+                    skips = next;
+                    #[cfg(feature = "bench-metrics")]
+                    {
+                        layout_passes += 1;
+                    }
+                    layout = layout::layout_skipping(doc, &styles, viewport, measure, &skips)?;
+                }
+                scroll::apply(&mut layout, &styles, offsets);
+                scroll::hold(doc, &styles, &mut layout, offsets, &mut anchors);
+                relevance_pending = pass == visibility::MAX_PASSES;
+            }
+        }
     }
     let relevance_pending = visibility.settle(relevance_pending);
     #[cfg(feature = "bench-metrics")]

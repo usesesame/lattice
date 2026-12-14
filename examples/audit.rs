@@ -32,20 +32,30 @@ fn main() {
                 if d.name.starts_with("--") {
                     continue;
                 }
+                let name = logical_alias(&d.name).unwrap_or(&d.name).to_string();
+                let known = name == "font-size"
+                    || !longhands_of(&name).is_empty()
+                    || transfer_longhand(
+                        &name,
+                        &mut ComputedStyle::default(),
+                        &ComputedStyle::default(),
+                    );
                 if let [latticeui::css::token::Tok::Ident(k)] =
                     latticeui::css::token::trim(d.value.clone()).as_slice()
                     && matches!(
                         k.to_ascii_lowercase().as_str(),
-                        "inherit" | "initial" | "unset" | "revert"
+                        "inherit" | "initial" | "unset" | "revert" | "revert-layer"
                     )
                 {
+                    if !known {
+                        *unknown.entry(name).or_default() += 1;
+                    }
                     continue;
                 }
                 if has_var(&d.value) {
                     with_var += 1;
                     continue;
                 }
-                let name = logical_alias(&d.name).unwrap_or(&d.name).to_string();
                 let v = absolutize(&d.value, &LenCtx::default());
                 let pairs: Vec<(String, Vec<_>)> = if longhands_of(&name).is_empty() {
                     vec![(name.clone(), v)]

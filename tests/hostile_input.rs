@@ -411,3 +411,37 @@ fn chained_custom_properties_with_deep_math_stay_fast_and_shallow() {
     assert_eq!(r[0][2], 800.0);
     assert_eq!(r[1][2], 5.0);
 }
+
+#[test]
+fn hostile_modern_css_nesting_and_conditions_stay_bounded() {
+    let mut nested = String::new();
+    for i in 0..30 {
+        nested.push_str(&format!(".a{i}, .b{i} {{ "));
+    }
+    nested.push_str("color: red;");
+    for _ in 0..30 {
+        nested.push_str(" }");
+    }
+    render(&nested);
+
+    let deep_supports = format!(
+        "@supports {}(display: block){} {{ .a {{ color: red }} }}",
+        "(".repeat(200),
+        ")".repeat(200)
+    );
+    render(&deep_supports);
+
+    let deep_container = format!(
+        "@container {}(min-width: 1px){} {{ .a {{ color: red }} }}",
+        "(".repeat(200),
+        ")".repeat(200)
+    );
+    render(&deep_container);
+
+    let deep_layers = format!(
+        "{} .a {{ color: red }} {}",
+        "@layer a { ".repeat(200),
+        " }".repeat(200)
+    );
+    render(&deep_layers);
+}

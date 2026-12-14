@@ -90,18 +90,152 @@ pub struct Selector {
 #[derive(Debug, PartialEq)]
 pub struct SelectorError(pub String);
 
+pub const MAX_SELECTOR_DEPTH: usize = 32;
+pub const MAX_SELECTORS_PER_RULE: usize = 128;
+pub const MAX_SELECTOR_NODES: usize = 256;
+pub const MAX_RULE_SELECTOR_NODES: usize = 512;
+
 fn err<T>(msg: impl Into<String>) -> Result<T, SelectorError> {
     Err(SelectorError(msg.into()))
 }
 
-pub fn parse_list(toks: &[Tok]) -> Result<Vec<Selector>, SelectorError> {
-    split_commas(toks)
-        .iter()
-        .map(|part| parse_one(part))
-        .collect()
+fn count_nesting(toks: &[Tok], depth: usize) -> usize {
+    if depth > MAX_SELECTOR_DEPTH {
+        return MAX_SELECTOR_NODES + 1;
+    }
+    let mut total = 0usize;
+    for t in toks {
+        match t {
+            Tok::Delim('&') => total = total.saturating_add(1),
+            Tok::Func(_, inner) | Tok::Paren(inner) | Tok::Square(inner) => {
+                total = total.saturating_add(count_nesting(inner, depth + 1));
+            }
+            _ => {}
+        }
+    }
+    total
 }
 
-fn parse_one(toks: &[Tok]) -> Result<Selector, SelectorError> {
+fn selector_cost_bounded(sel: &Selector, depth: usize) -> usize {
+    if depth > MAX_SELECTOR_DEPTH {
+        return MAX_RULE_SELECTOR_NODES + 1;
+    }
+    sel.parts
+        .iter()
+        .map(|(c, _)| {
+            1usize.saturating_add(
+                c.pseudos
+                    .iter()
+                    .map(|p| match p {
+                        Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) => l
+                            .iter()
+                            .map(|s| selector_cost_bounded(s, depth + 1))
+                            .fold(0usize, usize::saturating_add),
+                        _ => 0,
+                    })
+                    .fold(0usize, usize::saturating_add),
+            )
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
+pub fn parse_list(toks: &[Tok]) -> Result<Vec<Selector>, SelectorError> {
+    parse_list_inner(toks, None, 0)
+}
+
+pub fn parse_nested_list(
+    toks: &[Tok],
+    parent: &[Selector],
+) -> Result<Vec<Selector>, SelectorError> {
+    let parts = split_commas(toks);
+    if parts.len() > MAX_SELECTORS_PER_RULE {
+        return err("nested selector exceeds complexity limit");
+    }
+    let valid_parent: Vec<Selector> = parent
+        .iter()
+        .filter(|s| s.pseudo_element.is_none())
+        .cloned()
+        .collect();
+    let parent_cost: usize = valid_parent
+        .iter()
+        .map(Selector::cost)
+        .fold(0usize, usize::saturating_add);
+    let mut out = Vec::with_capacity(parts.len());
+    let mut total_cost = 0usize;
+    for part in &parts {
+        if part.is_empty() {
+            return err("empty selector");
+        }
+        let amp = count_nesting(part, 0);
+        let first = part.iter().find(|t| !matches!(t, Tok::Ws));
+        let leading_comb = matches!(first, Some(Tok::Delim('>' | '+' | '~')));
+        let needs_prefix = amp == 0 || leading_comb;
+        let effective_amp = if needs_prefix {
+            amp.saturating_add(1)
+        } else {
+            amp
+        };
+        let projected = effective_amp.saturating_mul(parent_cost);
+        if projected > MAX_SELECTOR_NODES
+            || total_cost.saturating_add(projected) > MAX_RULE_SELECTOR_NODES
+        {
+            return err("nested selector exceeds complexity limit");
+        }
+        let sel = if !needs_prefix {
+            parse_one_inner(part, Some(&valid_parent), 0)?
+        } else {
+            let mut prefixed = Vec::with_capacity(part.len() + 2);
+            prefixed.push(Tok::Delim('&'));
+            if !leading_comb {
+                prefixed.push(Tok::Ws);
+            }
+            prefixed.extend_from_slice(part);
+            parse_one_inner(&prefixed, Some(&valid_parent), 0)?
+        };
+        let cost = sel.cost();
+        if cost > MAX_SELECTOR_NODES || total_cost.saturating_add(cost) > MAX_RULE_SELECTOR_NODES {
+            return err("nested selector exceeds complexity limit");
+        }
+        total_cost += cost;
+        out.push(sel);
+    }
+    Ok(out)
+}
+
+fn parse_list_inner(
+    toks: &[Tok],
+    parent: Option<&[Selector]>,
+    depth: usize,
+) -> Result<Vec<Selector>, SelectorError> {
+    if depth > MAX_SELECTOR_DEPTH {
+        return err("selector nesting exceeds maximum depth");
+    }
+    let parts = split_commas(toks);
+    if parts.len() > MAX_SELECTORS_PER_RULE {
+        return err("selector list exceeds complexity limit");
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    let mut total_cost = 0usize;
+    for part in &parts {
+        let sel = parse_one_inner(part, parent, depth)?;
+        let cost = sel.cost();
+        if cost > MAX_SELECTOR_NODES || total_cost.saturating_add(cost) > MAX_RULE_SELECTOR_NODES {
+            return err("selector exceeds complexity limit");
+        }
+        total_cost += cost;
+        out.push(sel);
+    }
+    Ok(out)
+}
+
+fn parse_one_inner(
+    toks: &[Tok],
+    parent: Option<&[Selector]>,
+    depth: usize,
+) -> Result<Selector, SelectorError> {
+    if depth > MAX_SELECTOR_DEPTH {
+        return err("selector nesting exceeds maximum depth");
+    }
     if toks.is_empty() {
         return err("empty selector");
     }
@@ -154,6 +288,19 @@ fn parse_one(toks: &[Tok]) -> Result<Selector, SelectorError> {
                     return err("universal selector must come first in a compound");
                 }
             }
+            Tok::Delim('&') => match parent {
+                Some(list) => current.pseudos.push(Pseudo::Is(list.to_vec())),
+                None => current.pseudos.push(Pseudo::Where(vec![Selector {
+                    parts: vec![(
+                        Compound {
+                            pseudos: vec![Pseudo::Root],
+                            ..Compound::default()
+                        },
+                        None,
+                    )],
+                    pseudo_element: None,
+                }])),
+            },
             Tok::Delim('.') => match toks.get(i + 1) {
                 Some(Tok::Ident(name)) => {
                     current.classes.push(name.clone());
@@ -193,7 +340,9 @@ fn parse_one(toks: &[Tok]) -> Result<Selector, SelectorError> {
                         }
                     }
                     Some(Tok::Func(name, args)) => {
-                        current.pseudos.push(functional_pseudo(name, args)?)
+                        current
+                            .pseudos
+                            .push(functional_pseudo(name, args, parent, depth + 1)?)
                     }
                     _ => return err("pseudo-class without a name"),
                 }
@@ -245,11 +394,16 @@ fn simple_pseudo(name: &str) -> Result<Pseudo, SelectorError> {
     })
 }
 
-fn functional_pseudo(name: &str, args: &[Tok]) -> Result<Pseudo, SelectorError> {
+fn functional_pseudo(
+    name: &str,
+    args: &[Tok],
+    parent: Option<&[Selector]>,
+    depth: usize,
+) -> Result<Pseudo, SelectorError> {
     Ok(match name {
-        "not" => Pseudo::Not(parse_list(args)?),
-        "is" => Pseudo::Is(parse_list(args)?),
-        "where" => Pseudo::Where(parse_list(args)?),
+        "not" => Pseudo::Not(parse_list_inner(args, parent, depth)?),
+        "is" => Pseudo::Is(parse_list_inner(args, parent, depth)?),
+        "where" => Pseudo::Where(parse_list_inner(args, parent, depth)?),
         "nth-child" => {
             let (a, b) = parse_nth(args)?;
             Pseudo::NthChild(a, b)
@@ -457,6 +611,10 @@ impl MatchCache {
 }
 
 impl Selector {
+    pub fn cost(&self) -> usize {
+        selector_cost_bounded(self, 0)
+    }
+
     pub fn specificity(&self) -> Specificity {
         let mut s = self
             .parts

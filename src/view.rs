@@ -630,14 +630,15 @@ impl<M: TextMeasure> View<M> {
         {
             self.render_metrics.passes += 1;
         }
-        let base = self.base_styles();
+        let mut base = self.base_styles();
+        let initial_base_serial = base.serial();
         #[cfg(feature = "bench-metrics")]
         let motion_started = Instant::now();
         let out = self
             .motion
             .update(&self.doc, &base, &self.stylist, self.now, self.drawing);
         let styles = if out.overrides.is_empty() {
-            base
+            base.clone()
         } else {
             crate::motion::apply(&self.doc, &base, &out.overrides)
         };
@@ -707,9 +708,12 @@ impl<M: TextMeasure> View<M> {
             );
         }
         #[cfg(feature = "bench-metrics")]
-        let next = crate::render_styled_measured(
+        let next = crate::render_view_frame(
             self.frame.take(),
             &self.doc,
+            &self.stylist,
+            &mut base,
+            &out.overrides,
             styles,
             self.viewport,
             &mut self.measure,
@@ -718,18 +722,44 @@ impl<M: TextMeasure> View<M> {
             &mut self.render_metrics,
         )?;
         #[cfg(not(feature = "bench-metrics"))]
-        let next = crate::render_styled(
+        let next = crate::render_view_frame(
             self.frame.take(),
             &self.doc,
+            &self.stylist,
+            &mut base,
+            &out.overrides,
             styles,
             self.viewport,
             &mut self.measure,
             &mut offsets,
             &mut live,
         )?;
+        let container_motion_pending = if base.serial() != initial_base_serial {
+            let needs_motion = self.motion.transition_count() > 0
+                || self.motion.animation_count() > 0
+                || base.styles.iter().any(|s| {
+                    s.as_ref().is_some_and(|e| {
+                        e.style.motion.animation_name.iter().any(Option::is_some)
+                            || e.style.motion.transition_duration.iter().any(|&d| d > 0.0)
+                            || e.style.motion.transition_delay.iter().any(|&d| d != 0.0)
+                    })
+                });
+            let key = (
+                self.doc.doc_id(),
+                self.stylist.env,
+                self.stylist.generation(),
+            );
+            self.base = Some((key, self.doc.revision(), base));
+            needs_motion
+        } else {
+            false
+        };
         self.frame = Some(next);
         self.track_bars();
         self.plan_wake(&out.needs);
+        if container_motion_pending {
+            self.wake = Some(self.wake.map_or(self.now, |w| w.min(self.now)));
+        }
         self.frame_serial += 1;
         let doc = &self.doc;
         for (node, l) in live {
@@ -742,7 +772,8 @@ impl<M: TextMeasure> View<M> {
             .into_iter()
             .filter_map(|(n, o)| Some((doc.handle(n)?, o)))
             .collect();
-        self.motion_idle = out.overrides.is_empty()
+        self.motion_idle = !container_motion_pending
+            && out.overrides.is_empty()
             && out.needs.is_empty()
             && self.motion.transition_count() == 0
             && self.motion.animation_count() == 0;

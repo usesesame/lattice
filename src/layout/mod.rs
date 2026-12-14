@@ -674,10 +674,7 @@ impl Builder<'_> {
         {
             style.flex_shrink = 0.0;
             if let Some(height) = window.fixed {
-                style.box_sizing = taffy::BoxSizing::BorderBox;
-                style.size.height = Dimension::length(height);
-                style.min_size.height = taffy::LengthPercentageAuto::length(height);
-                style.max_size.height = taffy::LengthPercentageAuto::length(height);
+                self.nodes.fix_row_height(&mut style, height);
             }
         }
         let id = self.nodes.push(style, children, leaf.then_some(node));

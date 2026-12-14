@@ -583,3 +583,27 @@ fn cpu_render_path_median_uses_per_sample_sums_not_sum_of_stage_medians() {
     assert_eq!(report.draw_raster.median_ms, 2.0);
     assert_eq!(report.draw_render.median_ms, 41.0);
 }
+
+#[test]
+fn rejects_a_mounted_title_with_the_expected_prefix() {
+    let fixture = TempDir::new("title-prefix");
+    write_valid_fixture(fixture.path());
+    let (loaded, _) = load_verified_assets(fixture.path()).unwrap();
+    let mut session = BenchSession::new(loaded, 1360, 860, false, 40).unwrap();
+    let (list, point, _) = session.list_scroller_info().unwrap();
+    let doc = &mut session.runtime.view_mut().doc;
+    let title = doc
+        .descendants(list)
+        .into_iter()
+        .find(|&n| {
+            doc.element(n).is_some_and(|el| el.tag == "bdi")
+                && doc
+                    .parent(n)
+                    .and_then(|p| doc.element(p))
+                    .is_some_and(|el| el.tag == "strong")
+        })
+        .unwrap();
+    let text = doc.children(title)[0];
+    doc.set_text(text, &format!("{}0", doc.text(text).unwrap()));
+    assert!(matches!(session.scroll_fixed_at(point, 20.), Err(e) if e.contains("mounted entry")));
+}

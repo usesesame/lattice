@@ -313,7 +313,12 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
                 }
             }
         }
-        self.tag_role(n, el)
+        self.tag_role(n, el).or_else(|| {
+            let doc = &self.view.doc;
+            doc.parent(n)
+                .and_then(|p| doc.virtual_window(p))
+                .map(|_| Role::ListItem)
+        })
     }
 
     fn tag_role(&self, n: NodeId, el: &Element) -> Option<Role> {
@@ -851,11 +856,7 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
             }
             let focusable = view.focusable(n) && self.rendered(n);
             let role = if self.shown(n) {
-                self.role(n, el).or_else(|| {
-                    doc.parent(n)
-                        .and_then(|p| doc.virtual_window(p))
-                        .map(|_| Role::ListItem)
-                })
+                self.role(n, el)
             } else {
                 None
             };

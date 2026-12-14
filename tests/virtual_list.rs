@@ -564,3 +564,275 @@ fn horizontal_scroll_preserves_pending_height_correction() {
     assert_eq!(rt.view().scroll_offset(list).0, 80.);
     assert_eq!(y(&rt), before);
 }
+
+struct Scene(fn() -> El<usize>, Vec<usize>);
+
+impl Program for Scene {
+    type Msg = usize;
+    fn view(&self) -> El<usize> {
+        (self.0)()
+    }
+    fn update(&mut self, message: usize, _: &mut Context<usize>) {
+        self.1.push(message);
+    }
+}
+
+fn scene(build: fn() -> El<usize>) -> (Runtime<Scene, FixedAdvance>, usize) {
+    let mut rt = Runtime::new(
+        Scene(build, vec![]),
+        Stylist::new(MediaEnv {
+            width: 320.,
+            height: 1200.,
+            ..Default::default()
+        }),
+        FixedAdvance,
+    );
+    rt.view_mut().update().unwrap();
+    let doc = &rt.view().doc;
+    let root = doc.children(doc.root())[0];
+    (rt, root)
+}
+
+#[test]
+fn estimated_mode_recomputes_flex_shrink_with_reused_nodes() {
+    struct Toggle(bool);
+    impl Program for Toggle {
+        type Msg = bool;
+        fn view(&self) -> El<bool> {
+            let item = |i: usize| el("div").key(i).style("height:20px;min-height:0");
+            if self.0 {
+                virtual_list(2, RowHeight::Estimated(20.), item)
+            } else {
+                el("div").attr("role", "list").children((0..2).map(item))
+            }
+            .style("display:flex;flex-direction:column;height:30px;overflow:auto")
+        }
+        fn update(&mut self, enabled: bool, _: &mut Context<bool>) {
+            self.0 = enabled;
+        }
+    }
+    let mut rt = Runtime::new(
+        Toggle(false),
+        Stylist::new(MediaEnv {
+            width: 200.,
+            height: 200.,
+            ..Default::default()
+        }),
+        FixedAdvance,
+    );
+    rt.view_mut().update().unwrap();
+    let doc = &rt.view().doc;
+    let list = doc.children(doc.root())[0];
+    let child = doc.handle(doc.children(list)[0]).unwrap();
+    for (enabled, height) in [(false, 15.), (true, 20.), (false, 15.)] {
+        rt.sender().send(enabled).unwrap();
+        rt.advance(Duration::ZERO);
+        rt.view_mut().update().unwrap();
+        let node = rt.view().doc.resolve(child).unwrap();
+        assert_eq!(
+            rt.view()
+                .frame()
+                .unwrap()
+                .layout
+                .get(node)
+                .unwrap()
+                .border_box
+                .height,
+            height
+        );
+    }
+}
+
+#[test]
+fn fixed_rows_keep_content_box_width_and_horizontal_constraints() {
+    let (rt, list) = scene(|| {
+        let widths = [
+            "width:100px",
+            "width:60px;min-width:100px",
+            "width:160px;max-width:100px",
+            "width:calc(50% - 10px)",
+            "width:50%;padding:4px 5px 4px 25px",
+            "width:96px;padding:4px 10%",
+        ];
+        virtual_list(widths.len(), RowHeight::Fixed(36.), move |i| {
+            let width = widths[i];
+            el("div").style(&format!("box-sizing:content-box;padding:4px 20px;{width}"))
+        })
+        .style("display:flex;flex-direction:column;align-items:start;width:220px;height:216px;overflow:auto")
+    });
+    assert_eq!(rt.view().doc.children(list).len(), 6);
+    for &child in rt.view().doc.children(list) {
+        let b = rt
+            .view()
+            .frame()
+            .unwrap()
+            .layout
+            .get(child)
+            .unwrap()
+            .border_box;
+        assert_eq!((b.width, b.height), (140., 36.));
+    }
+}
+
+#[test]
+fn a_key_remount_cannot_retarget_a_batched_click() {
+    use latticeui::view::Action;
+    let (mut rt, list) = scene(|| {
+        virtual_list(100, RowHeight::Fixed(40.), |i| el("button").on_click(i))
+            .overscan(0)
+            .style("display:flex;flex-direction:column;height:40px;overflow:auto")
+    });
+    let first = rt.view().doc.children(list)[0];
+    let handle = rt.view().doc.handle(first).unwrap();
+    assert!(rt.view_mut().focus(Some(first), true));
+    rt.apply(vec![
+        Action::Click(first),
+        Action::Key {
+            target: Some(first),
+            event: KeyEvent {
+                key: Key::End,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+                text: None,
+            },
+        },
+        Action::Click(first),
+    ]);
+    assert!(rt.view().doc.resolve(handle).is_none());
+    assert_eq!(rt.program.1, vec![0]);
+}
+
+#[test]
+fn gaps_use_the_layout_content_height_when_revealing_the_last_row() {
+    for gap in ["calc(2px + 2%)", "4%"] {
+        let (mut rt, list) = setup(Rows::new(100));
+        let style = format!(
+            "display:flex;flex-direction:column;box-sizing:content-box;padding:10px 0;row-gap:{gap}"
+        );
+        rt.view_mut().doc.set_inline_style(list, Some(&style));
+        rt.view_mut().update().unwrap();
+        assert_eq!(rt.view().doc.virtual_window(list).unwrap().height, 2396.);
+        assert!(rt.view_mut().scroll_to_index(list, 99));
+        let last_y = |rt: &Test| {
+            rt.view()
+                .frame()
+                .unwrap()
+                .layout
+                .get(row(rt, list, 99))
+                .unwrap()
+                .border_box
+                .y
+        };
+        assert_eq!(last_y(&rt), 100.);
+        assert!(rt.view_mut().scroll_to(list, 0., f32::MAX));
+        rt.view_mut().update().unwrap();
+        assert_eq!(last_y(&rt), 90.);
+    }
+}
+
+#[test]
+fn exhausted_measurements_wake_until_the_viewport_is_filled() {
+    let (mut rt, list) = scene(|| {
+        virtual_list(300, RowHeight::Estimated(2000.), |i| {
+            el("div").style(if i == 0 { "height:900px" } else { "height:1px" })
+        })
+        .overscan(0)
+        .style(
+            "display:flex;flex-direction:column;height:1000px;overflow:auto;scrollbar-width:none",
+        )
+    });
+    for _ in 0..20 {
+        if rt.view().doc.children(list).len() >= 101 {
+            break;
+        }
+        let wake = rt.view().wake().expect("another measurement frame");
+        rt.pump(wake);
+        rt.view_mut().update().unwrap();
+    }
+    assert_eq!(rt.view().doc.children(list).len(), 101);
+    rt.view_mut().update().unwrap();
+    assert_eq!(rt.view().wake(), None);
+}
+
+#[test]
+fn small_scroll_steps_move_rows_at_large_offsets() {
+    let mut model = Rows::new(16_000_000);
+    model.size = RowHeight::Fixed(100.);
+    let (mut rt, list) = setup(model);
+    rt.view_mut().doc.set_inline_style(list, Some("row-gap:0"));
+    rt.view_mut().update().unwrap();
+    assert!(rt.view_mut().scroll_to(list, 0., 1_500_000_000.));
+    rt.view_mut().update().unwrap();
+    for (delta, expected) in [(40., -40.), (40., -80.), (-40., -40.), (-40., 0.)] {
+        assert!(rt.view_mut().scroll_by(list, 0., delta));
+        rt.view_mut().update().unwrap();
+        assert_eq!(
+            rt.view()
+                .frame()
+                .unwrap()
+                .layout
+                .get(row(&rt, list, 15_000_000))
+                .unwrap()
+                .border_box
+                .y,
+            expected
+        );
+    }
+}
+
+#[test]
+fn positive_tab_order_crosses_the_list_boundary() {
+    let (mut rt, root) = scene(|| {
+        el("div")
+            .child(
+                virtual_list(100, RowHeight::Fixed(20.), |i| {
+                    el("button").attr("tabindex", if i == 0 { "1" } else { "0" })
+                })
+                .style("height:60px;display:grid;overflow:auto"),
+            )
+            .child(el("button").attr("tabindex", "2"))
+    });
+    let doc = &rt.view().doc;
+    let first = doc.children(doc.children(root)[0])[0];
+    let outside = doc.children(root)[1];
+    rt.view_mut().focus(Some(first), true);
+    for (shift, expected) in [(false, outside), (true, first)] {
+        rt.dispatch(&Event::Key(KeyEvent {
+            key: Key::Tab,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers {
+                shift,
+                ..Default::default()
+            },
+            text: None,
+        }));
+        assert_eq!(rt.view().focused(), Some(expected));
+    }
+}
+
+#[test]
+fn presentational_rows_are_flattened_without_hiding_controls() {
+    use latticeui::accesskit::Role;
+    let (mut rt, _) = scene(|| {
+        virtual_list(3, RowHeight::Fixed(30.), |i| {
+            let row = el("div").child(el("button").text("Open"));
+            match i {
+                0 => row.attr("role", "presentation"),
+                1 => row.attr("role", "none"),
+                _ => row,
+            }
+        })
+        .style("height:100px;display:grid;overflow:auto")
+    });
+    let tree = rt.accessibility("Tasks", true);
+    let roles = |role| tree.nodes.iter().filter(move |(_, n)| n.role() == role);
+    assert_eq!(roles(Role::Button).count(), 3);
+    assert_eq!(
+        roles(Role::ListItem)
+            .map(|(_, n)| n.position_in_set())
+            .collect::<Vec<_>>(),
+        [Some(3)]
+    );
+}

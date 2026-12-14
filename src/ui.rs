@@ -1072,7 +1072,23 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         let update_started = std::time::Instant::now();
         let mut reply = Reply::default();
         let mut messages = Vec::new();
-        for action in &actions {
+        let targets: Vec<_> = actions
+            .iter()
+            .map(|action| {
+                let target = match action {
+                    Action::Click(n) | Action::Input { target: n, .. } => Some(*n),
+                    Action::Key { target, .. } | Action::FocusChanged(target) => *target,
+                    Action::CloseRequested => None,
+                };
+                target.map(|n| self.view.doc.handle(n))
+            })
+            .collect();
+        for (action, target) in actions.iter().zip(targets) {
+            if let Some(handle) = target
+                && handle.and_then(|h| self.view.doc.resolve(h)).is_none()
+            {
+                continue;
+            }
             let found = self
                 .tree
                 .borrow()

@@ -402,7 +402,18 @@ fn validate_window(doc: &Document, preview: &Preview) -> Result<(), String> {
         return Err("logical and mounted entry counts disagree".into());
     }
     for (row, &i) in rows.into_iter().zip(&shown[window.range.clone()]) {
-        if !node_text(doc, row).contains(preview.entry_title(i).ok_or("missing title")?) {
+        let title = doc
+            .descendants(row)
+            .into_iter()
+            .find(|&n| {
+                doc.element(n).is_some_and(|el| el.tag == "bdi")
+                    && doc
+                        .parent(n)
+                        .and_then(|p| doc.element(p))
+                        .is_some_and(|el| el.tag == "strong")
+            })
+            .ok_or("missing mounted entry title")?;
+        if node_text(doc, title) != preview.entry_title(i).ok_or("missing title")? {
             return Err("mounted entry does not match the filtered model".into());
         }
     }

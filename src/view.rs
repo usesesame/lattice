@@ -173,6 +173,7 @@ pub struct View<M: TextMeasure> {
     pub doc: Document,
     pub(crate) lists: Option<std::rc::Rc<std::cell::RefCell<dyn crate::ui::ListDriver<M>>>>,
     parked: Option<RowFocus>,
+    list_measurement_pending: bool,
     pub stylist: Stylist,
     pub measure: M,
     frame: Option<Frame>,
@@ -227,6 +228,7 @@ impl<M: TextMeasure> View<M> {
             doc,
             lists: None,
             parked: None,
+            list_measurement_pending: false,
             stylist,
             measure,
             frame: None,
@@ -569,7 +571,8 @@ impl<M: TextMeasure> View<M> {
                 soon(t);
             }
         }
-        if self.frame.as_ref().is_some_and(|f| f.relevance_pending) {
+        if self.list_measurement_pending || self.frame.as_ref().is_some_and(|f| f.relevance_pending)
+        {
             soon(self.now);
         }
         self.wake = at.map(|t| wake_after(self.now, t));
@@ -684,6 +687,7 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub fn update(&mut self) -> Result<(), crate::layout::LayoutError> {
+        self.list_measurement_pending = false;
         let Some(lists) = self.lists.clone() else {
             return self.update_frame();
         };
@@ -695,13 +699,16 @@ impl<M: TextMeasure> View<M> {
             .focused()
             .and_then(|n| Some((self.doc.handle(n)?, self.row_focus(n)?)));
         lists.borrow_mut().sync(self, false);
+        let mut changed = false;
         for _ in 0..8 {
             self.update_frame()?;
-            if !lists.borrow_mut().sync(self, true) {
+            changed = lists.borrow_mut().sync(self, true);
+            if !changed {
                 break;
             }
         }
-        if self.frame_revision != self.doc.revision() {
+        if changed {
+            self.list_measurement_pending = true;
             self.update_frame()?;
         }
         if self.focused().is_some() {
@@ -954,6 +961,10 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub fn scroll_to(&mut self, node: NodeId, x: f32, y: f32) -> bool {
+        self.scroll_position(node, x, y, false)
+    }
+
+    fn scroll_position(&mut self, node: NodeId, x: f32, y: f32, relative: bool) -> bool {
         let Some(sc) = self.scroller(node).copied() else {
             return false;
         };
@@ -970,24 +981,40 @@ impl<M: TextMeasure> View<M> {
                 current
             }
         };
-        let next = (
+        let mut next = (
             clamp(x, now.0, sc.max.0, sc.axes.0),
-            clamp(y, now.1, sc.max.1, sc.axes.1),
+            clamp(
+                if relative { now.1 + y } else { y },
+                now.1,
+                sc.max.1,
+                sc.axes.1,
+            ),
         );
-        if next == now {
+        let virtual_list = self.doc.virtual_window(node).is_some();
+        let mut moved = false;
+        if virtual_list
+            && sc.axes.1
+            && (if relative { y != 0.0 } else { next.1 != now.1 })
+            && let Some(lists) = &self.lists
+        {
+            let offset = lists
+                .borrow_mut()
+                .scroll(h, if relative { y } else { next.1 }, relative);
+            if let Some(offset) = offset {
+                next.1 = offset;
+                moved = true;
+            }
+        }
+        if !moved && next == now {
             return false;
         }
         self.scroll.insert(h, next);
-        if self.doc.virtual_window(node).is_some() {
-            if next.1 != now.1
-                && let Some(lists) = &self.lists
+        if virtual_list {
+            if moved
+                && let Some(focus) = self.focused().and_then(|n| self.row_focus(n))
+                && focus.list == h
             {
-                if let Some(focus) = self.focused().and_then(|n| self.row_focus(n))
-                    && focus.list == h
-                {
-                    self.parked = Some(focus);
-                }
-                lists.borrow_mut().scrolled(h, next.1);
+                self.parked = Some(focus);
             }
             self.frame_revision = u64::MAX;
         }
@@ -1034,7 +1061,7 @@ impl<M: TextMeasure> View<M> {
             return false;
         }
         let now = self.scroll_offset(node);
-        self.scroll_to(node, now.0 + dx, now.1 + dy)
+        self.scroll_position(node, now.0 + dx, dy, true)
     }
 
     fn containers(&self, start: Option<NodeId>) -> Vec<NodeId> {
@@ -1747,10 +1774,12 @@ impl<M: TextMeasure> View<M> {
                 } else {
                     Some(at + 1)
                 };
-                if next
-                    .and_then(|i| order.get(i))
-                    .and_then(|&id| self.row_focus(id))
-                    .is_some_and(|other| other.list == row.list && other.index == index)
+                let next = next.and_then(|i| order.get(i)).copied();
+                if self.tab_index(n).unwrap_or(0) > 0
+                    || next.and_then(|id| self.tab_index(id)).unwrap_or(0) > 0
+                    || next
+                        .and_then(|id| self.row_focus(id))
+                        .is_some_and(|other| other.list == row.list && other.index == index)
                 {
                     return false;
                 }

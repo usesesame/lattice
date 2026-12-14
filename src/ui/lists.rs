@@ -216,7 +216,12 @@ impl<Msg: 'static> List<Msg> {
                 .layout
                 .gap
                 .height
-                .resolve_or_zero(Some(self.port), |_, _| 0.0)
+                .resolve_or_zero(Some(b.content_box().height), |handle, basis| {
+                    s.calcs
+                        .iter()
+                        .find(|c| crate::layout::tree::calc_handle(c) == handle)
+                        .map_or(0.0, |c| c.eval(basis))
+                })
                 .clamp(0.0, 65536.0);
         }
         if matches!(self.spec.geometry.height, RowHeight::Estimated(_)) {
@@ -310,7 +315,7 @@ impl<Msg: 'static> List<Msg> {
 pub(crate) trait ListDriver<M: TextMeasure> {
     fn sync(&mut self, view: &mut View<M>, measured: bool) -> bool;
     fn reveal(&mut self, list: NodeRef, index: usize) -> bool;
-    fn scrolled(&mut self, list: NodeRef, y: f32);
+    fn scroll(&mut self, list: NodeRef, y: f32, relative: bool) -> Option<f32>;
     fn child_key(&self, doc: &Document, node: NodeId) -> Option<&str>;
     fn locate(&self, list: NodeRef, key: usize) -> Option<usize>;
     fn resize(&mut self, list: NodeRef, index: usize, height: f32) -> bool;
@@ -357,12 +362,22 @@ impl<Msg: 'static, M: TextMeasure> ListDriver<M> for Tree<Msg> {
         key
     }
 
-    fn scrolled(&mut self, list: NodeRef, y: f32) {
-        if let Some(state) = self.lists.get_mut(&list) {
-            state.pending = None;
-            let max = state.max_offset();
-            state.offset = if y == max as f32 { max } else { f64::from(y) };
+    fn scroll(&mut self, list: NodeRef, y: f32, relative: bool) -> Option<f32> {
+        let state = self.lists.get_mut(&list)?;
+        let max = state.max_offset();
+        let next = if relative {
+            (state.offset + f64::from(y)).clamp(0.0, max)
+        } else if y == max as f32 {
+            max
+        } else {
+            f64::from(y)
+        };
+        if state.offset == next && state.pending.is_none() {
+            return None;
         }
+        state.pending = None;
+        state.offset = next;
+        Some(next as f32)
     }
 
     fn reveal(&mut self, list: NodeRef, index: usize) -> bool {

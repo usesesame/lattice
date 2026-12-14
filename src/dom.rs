@@ -746,7 +746,7 @@ impl Document {
         if self.windows.get(&node) == window.as_ref() {
             return;
         }
-        if self.windows.get(&node).and_then(|w| w.fixed) != window.as_ref().and_then(|w| w.fixed) {
+        if self.windows.get(&node).map(|w| w.fixed) != window.as_ref().map(|w| w.fixed) {
             self.content_version = next_content_version();
         }
         if let Some(window) = window {

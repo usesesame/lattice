@@ -81,6 +81,60 @@ pub fn calc_handle(expr: &Rc<CalcExpr>) -> CalcHandle {
 }
 
 impl Nodes {
+    pub fn fix_row_height(&mut self, style: &mut Style, height: f32) {
+        use taffy::{BoxSizing, CompactLength, Dimension, LengthPercentageAuto};
+        if style.box_sizing == BoxSizing::ContentBox {
+            let edges = [
+                style.padding.left,
+                style.padding.right,
+                style.border.left,
+                style.border.right,
+            ];
+            let mut outer_width = |width: CompactLength| -> Option<LengthPercentageAuto> {
+                if !width.is_length_percentage_or_calc()
+                    || edges.iter().all(|edge| edge.into_raw().is_zero())
+                {
+                    return None;
+                }
+                let mut terms = Vec::new();
+                let mut px = 0.0;
+                let mut percent = 0.0;
+                for value in std::iter::once(width).chain(edges.map(|v| v.into_raw())) {
+                    match value.tag() {
+                        CompactLength::LENGTH_TAG => px += f64::from(value.value()),
+                        CompactLength::PERCENT_TAG => percent += f64::from(value.value()) * 100.0,
+                        _ => terms.push(
+                            self.calcs
+                                .get(&value.calc_value().to_bits())?
+                                .as_ref()
+                                .clone(),
+                        ),
+                    }
+                }
+                if terms.is_empty() && percent == 0.0 {
+                    return Some(LengthPercentageAuto::length(px as f32));
+                }
+                terms.push(CalcExpr::Linear { px, percent });
+                let sum = Rc::new(CalcExpr::Sum(terms));
+                let handle = calc_handle(&sum);
+                self.add_calcs([&sum]);
+                Some(LengthPercentageAuto::calc(handle))
+            };
+            if let Some(width) = outer_width(style.size.width.into_raw()) {
+                style.size.width = width.into();
+            }
+            for width in [&mut style.min_size.width, &mut style.max_size.width] {
+                if let Some(outer) = outer_width(width.into_raw()) {
+                    *width = outer;
+                }
+            }
+            style.box_sizing = BoxSizing::BorderBox;
+        }
+        style.size.height = Dimension::length(height);
+        style.min_size.height = LengthPercentageAuto::length(height);
+        style.max_size.height = LengthPercentageAuto::length(height);
+    }
+
     pub fn add_calcs<'c>(&mut self, calcs: impl IntoIterator<Item = &'c Rc<CalcExpr>>) {
         for c in calcs {
             self.calcs.entry(calc_key(c)).or_insert_with(|| c.clone());

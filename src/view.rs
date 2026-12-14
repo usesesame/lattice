@@ -22,6 +22,55 @@ pub use access::is_secret;
 const LINE_PX: f32 = 40.0;
 const THUMB_GRAB_PX: f32 = 4.0;
 
+struct RowFocus {
+    list: NodeRef,
+    index: usize,
+    key: usize,
+    path: Vec<FocusChild>,
+}
+
+struct FocusChild {
+    tag: String,
+    id: Option<String>,
+    key: Option<String>,
+}
+
+impl RowFocus {
+    fn resolve<M: TextMeasure>(
+        &self,
+        doc: &Document,
+        lists: &dyn crate::ui::ListDriver<M>,
+    ) -> Option<NodeId> {
+        let parent = doc.resolve(self.list)?;
+        let w = doc.virtual_window(parent)?;
+        let mut matches = w
+            .keys
+            .iter()
+            .enumerate()
+            .filter(|(_, key)| **key == self.key);
+        let (slot, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let mut n = *doc.children(parent).get(slot)?;
+        for step in self.path.iter().rev() {
+            if step.id.is_none() && step.key.is_none() {
+                return None;
+            }
+            let mut candidates = doc.children(n).iter().copied().filter(|&child| {
+                doc.element(child)
+                    .is_some_and(|el| el.tag == step.tag && el.id == step.id)
+                    && lists.child_key(doc, child) == step.key.as_deref()
+            });
+            n = candidates.next()?;
+            if candidates.next().is_some() {
+                return None;
+            }
+        }
+        Some(n)
+    }
+}
+
 struct Drag {
     scroller: NodeRef,
     vertical: bool,
@@ -122,6 +171,8 @@ pub enum PreparedFrame<'a> {
 
 pub struct View<M: TextMeasure> {
     pub doc: Document,
+    pub(crate) lists: Option<std::rc::Rc<std::cell::RefCell<dyn crate::ui::ListDriver<M>>>>,
+    parked: Option<RowFocus>,
     pub stylist: Stylist,
     pub measure: M,
     frame: Option<Frame>,
@@ -174,6 +225,8 @@ impl<M: TextMeasure> View<M> {
         let viewport = (stylist.env.width, stylist.env.height);
         View {
             doc,
+            lists: None,
+            parked: None,
             stylist,
             measure,
             frame: None,
@@ -582,7 +635,109 @@ impl<M: TextMeasure> View<M> {
         }
     }
 
+    pub(crate) fn set_list_offset(&mut self, list: NodeRef, offset: (f32, f32)) {
+        self.scroll.insert(list, offset);
+    }
+
+    pub fn set_row_height(&mut self, node: NodeId, index: usize, height: f32) -> bool {
+        let Some(handle) = self.doc.handle(node) else {
+            return false;
+        };
+        self.lists
+            .as_ref()
+            .is_some_and(|lists| lists.borrow_mut().resize(handle, index, height))
+    }
+
+    pub fn scroll_to_index(&mut self, node: NodeId, index: usize) -> bool {
+        let Some(handle) = self.doc.handle(node) else {
+            return false;
+        };
+        if (self.frame.is_none() || self.frame_revision != self.doc.revision())
+            && self.update().is_err()
+        {
+            return false;
+        }
+        let Some(lists) = self.lists.clone() else {
+            return false;
+        };
+        for _ in 0..8 {
+            if !lists.borrow_mut().reveal(handle, index) {
+                return false;
+            }
+            self.show_bars(node);
+            if self.update().is_err() || self.doc.resolve(handle).is_none() {
+                return false;
+            }
+            if let Some(w) = self.doc.virtual_window(node)
+                && w.range.contains(&index)
+                && let Some(&row) = self.doc.children(node).get(index - w.range.start)
+                && let Some(frame) = self.frame()
+                && let Some(port) = frame.layout.get(node).map(|b| b.padding_box())
+                && let Some(item) = frame.layout.get(row).map(|b| b.border_box)
+                && item.y < port.y + port.height
+                && item.y + item.height > port.y
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn update(&mut self) -> Result<(), crate::layout::LayoutError> {
+        let Some(lists) = self.lists.clone() else {
+            return self.update_frame();
+        };
+        if !self.doc.has_windows() {
+            self.parked = None;
+            return self.update_frame();
+        }
+        let focus = self
+            .focused()
+            .and_then(|n| Some((self.doc.handle(n)?, self.row_focus(n)?)));
+        lists.borrow_mut().sync(self, false);
+        for _ in 0..8 {
+            self.update_frame()?;
+            if !lists.borrow_mut().sync(self, true) {
+                break;
+            }
+        }
+        if self.frame_revision != self.doc.revision() {
+            self.update_frame()?;
+        }
+        if self.focused().is_some() {
+            self.parked = None;
+        } else {
+            if let Some((handle, focus)) = focus
+                && self.doc.resolve(handle).is_none()
+            {
+                self.parked = Some(focus);
+            }
+            if let Some(parked) = &mut self.parked {
+                let Some(index) = lists.borrow().locate(parked.list, parked.key) else {
+                    self.parked = None;
+                    return Ok(());
+                };
+                parked.index = index;
+                let target = parked.resolve(&self.doc, &*lists.borrow());
+                if let Some(target) = target {
+                    if self.focus(Some(target), true) {
+                        self.queued.push(Action::FocusChanged(Some(target)));
+                        self.update_frame()?;
+                    }
+                } else if self
+                    .doc
+                    .resolve(parked.list)
+                    .and_then(|n| self.doc.virtual_window(n))
+                    .is_none_or(|w| w.range.contains(&index))
+                {
+                    self.parked = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn update_frame(&mut self) -> Result<(), crate::layout::LayoutError> {
         self.prune();
         self.frame_revision = self.doc.revision();
         let skipped = if self.frame.as_ref().is_some_and(|f| !f.relevance_pending)
@@ -823,6 +978,19 @@ impl<M: TextMeasure> View<M> {
             return false;
         }
         self.scroll.insert(h, next);
+        if self.doc.virtual_window(node).is_some() {
+            if next.1 != now.1
+                && let Some(lists) = &self.lists
+            {
+                if let Some(focus) = self.focused().and_then(|n| self.row_focus(n))
+                    && focus.list == h
+                {
+                    self.parked = Some(focus);
+                }
+                lists.borrow_mut().scrolled(h, next.1);
+            }
+            self.frame_revision = u64::MAX;
+        }
         self.show_bars(node);
         true
     }
@@ -1005,6 +1173,9 @@ impl<M: TextMeasure> View<M> {
             return false;
         }
         let root = self.frame.as_ref().map(|f| f.layout.root);
+        if self.navigate_row(&key.key, false) {
+            return true;
+        }
         let mut candidates: Vec<NodeId> = self
             .containers(focused)
             .into_iter()
@@ -1462,7 +1633,40 @@ impl<M: TextMeasure> View<M> {
         false
     }
 
+    fn row_focus(&self, node: NodeId) -> Option<RowFocus> {
+        if !self.doc.has_windows() {
+            return None;
+        }
+        let mut path = Vec::new();
+        let mut child = node;
+        for parent in self.doc.ancestors(node) {
+            let position = self.doc.children(parent).iter().position(|&n| n == child)?;
+            if let Some(window) = self.doc.virtual_window(parent) {
+                return Some(RowFocus {
+                    list: self.doc.handle(parent)?,
+                    key: *window.keys.get(position)?,
+                    index: window.range.start + position,
+                    path,
+                });
+            }
+            let el = self.doc.element(child)?;
+            path.push(FocusChild {
+                tag: el.tag.clone(),
+                id: el.id.clone(),
+                key: self
+                    .lists
+                    .as_ref()?
+                    .borrow()
+                    .child_key(&self.doc, child)
+                    .map(str::to_owned),
+            });
+            child = parent;
+        }
+        None
+    }
+
     pub fn focus(&mut self, node: Option<NodeId>, visible: bool) -> bool {
+        self.parked = None;
         let node = node.filter(|n| self.doc.is_live(*n) && self.focusable(*n));
         let current = self.focused();
         if node == current && (node.is_some() || self.focused.is_none()) {
@@ -1505,7 +1709,77 @@ impl<M: TextMeasure> View<M> {
         first
     }
 
+    fn navigate_row(&mut self, key: &Key, back: bool) -> bool {
+        let focused = self.focused();
+        let current = focused.and_then(|n| self.row_focus(n));
+        let Some(row) = current.as_ref().or(self.parked.as_ref()) else {
+            return false;
+        };
+        let Some(list) = self.doc.resolve(row.list) else {
+            return false;
+        };
+        let Some(window) = self.doc.virtual_window(list) else {
+            return false;
+        };
+        let index = row.index;
+        let reverse = back || *key == Key::Up;
+        let target = match key {
+            Key::Home => 0,
+            Key::End => window.count.saturating_sub(1),
+            Key::Up | Key::Down | Key::Tab => {
+                if reverse && index == 0 {
+                    return false;
+                }
+                if reverse { index - 1 } else { index + 1 }
+            }
+            _ => return false,
+        };
+        if target >= window.count {
+            return false;
+        }
+        if *key == Key::Tab
+            && let Some(n) = focused
+        {
+            let order = self.tab_order();
+            if let Some(at) = order.iter().position(|&id| id == n) {
+                let next = if back {
+                    at.checked_sub(1)
+                } else {
+                    Some(at + 1)
+                };
+                if next
+                    .and_then(|i| order.get(i))
+                    .and_then(|&id| self.row_focus(id))
+                    .is_some_and(|other| other.list == row.list && other.index == index)
+                {
+                    return false;
+                }
+            }
+        }
+        if !self.scroll_to_index(list, target) {
+            return false;
+        }
+        let Some(w) = self.doc.virtual_window(list) else {
+            return false;
+        };
+        let Some(&node) = self.doc.children(list).get(target - w.range.start) else {
+            return false;
+        };
+        let mut candidates = self.doc.descendants(node).into_iter().filter(|&n| {
+            self.focusable(n) && self.reachable(n) && self.tab_index(n).unwrap_or(0) >= 0
+        });
+        let target = if reverse {
+            candidates.next_back()
+        } else {
+            candidates.next()
+        };
+        target.is_some_and(|n| self.focus(Some(n), true))
+    }
+
     fn move_focus(&mut self, back: bool) -> bool {
+        if self.navigate_row(&Key::Tab, back) {
+            return true;
+        }
         let order = self.tab_order();
         if order.is_empty() {
             return false;

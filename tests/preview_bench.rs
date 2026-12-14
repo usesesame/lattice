@@ -286,7 +286,7 @@ fn row_construction_reuse_and_stage_metrics_match_expected_counts() {
         .expect("select_change succeeds");
     assert!(sel.dispatch.view_rebuilt);
     assert_eq!(sel.dispatch.patch_counts.tracked_elements_built, 2);
-    assert_eq!(sel.dispatch.patch_counts.tracked_elements_reused, 40);
+    assert_eq!(sel.dispatch.patch_counts.tracked_elements_reused, 14);
     assert_eq!(sel.dispatch.patch_counts.tracked_elements_created, 0);
     assert_eq!(sel.dispatch.patch_counts.tracked_elements_removed, 0);
     assert_eq!(sel.dispatch.patch_counts.tracked_elements_mutated, 2);
@@ -305,19 +305,24 @@ fn row_construction_reuse_and_stage_metrics_match_expected_counts() {
         .search_type_query("nor")
         .expect("search_type succeeds");
     assert!(typed.dispatch.view_rebuilt);
-    assert_eq!(typed.dispatch.patch_counts.tracked_elements_built, 0);
-    assert_eq!(typed.dispatch.patch_counts.tracked_elements_created, 0);
-    assert_eq!(typed.dispatch.patch_counts.tracked_elements_removed, 38);
+    assert_eq!(
+        typed.dispatch.patch_counts.tracked_elements_built,
+        typed.dispatch.patch_counts.tracked_elements_created
+    );
+    assert_eq!(
+        typed.dispatch.patch_counts.tracked_elements_removed,
+        12 + typed.dispatch.patch_counts.tracked_elements_created
+    );
     assert!(typed.dispatch.patch_counts.tracked_elements_reused > 0);
 
     let cleared = session
         .search_clear_active()
         .expect("search_clear succeeds");
     assert!(cleared.dispatch.view_rebuilt);
-    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_built, 38);
-    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_reused, 2);
-    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_created, 38);
-    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_removed, 0);
+    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_built, 14);
+    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_reused, 0);
+    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_created, 14);
+    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_removed, 2);
 
     let (_, center, _) = session.list_scroller_info().unwrap();
     let scrolled = session
@@ -405,7 +410,7 @@ fn sesame_toggle_favourite_rebuilds_only_one_row() {
     });
     let counts = &rt.last_dispatch_metrics().patch_counts;
     assert_eq!(counts.tracked_elements_built, 1);
-    assert_eq!(counts.tracked_elements_reused, 40);
+    assert_eq!(counts.tracked_elements_reused, 14);
     assert_eq!(counts.tracked_elements_mutated, 1);
 }
 
@@ -471,7 +476,7 @@ fn gpu_and_compare_benchmark_suites_enforce_warmups_scale_and_output_hygiene() {
                     assert_eq!(gpu_action.last_render_counts.full_cascades, 0);
                 }
                 if gpu_action.name == "scroll_fixed" {
-                    assert_eq!(gpu_action.last_render_counts.layout_passes, 0);
+                    assert_eq!(gpu_action.last_render_counts.layout_passes, 1);
                 }
             }
         }

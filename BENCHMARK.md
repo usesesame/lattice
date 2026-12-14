@@ -38,8 +38,8 @@ Optional flags:
 Every action drives the normal `Runtime::dispatch` and `Runtime::draw` event path at 1360 by 860 CSS pixels and scale 1.0, and checks postconditions after every warmup and sample:
 
 - `select_change`: alternates clicking the first two visible `.entry-row-main` buttons with the detail pane open and verifies the selected index, selected title, detail heading text, single `.entry-row.selected` DOM node and nonempty draw damage.
-- `search_type`: types `"nor"` one character at a time into `#vault-search` with a draw after each character and verifies the query, reduced match count, DOM row count, panel heading count text and nonempty draw damage.
-- `search_clear`: presses `Escape` while `#vault-search` is focused and verifies that the query clears, all entries return in program state and DOM, the panel heading updates and draw damage is nonempty.
-- `scroll_fixed`: sends a fixed vertical scroll event over `.entry-list` and verifies the actual vertical offset increase and nonempty draw damage.
+- `search_type`: types `"nor"` one character at a time into `#vault-search` with a draw after each character and verifies the query, reduced match count, logical list size, mounted row titles, panel heading count text and nonempty draw damage.
+- `search_clear`: presses `Escape` while `#vault-search` is focused and verifies that the query clears, the full count returns in program state and list metadata, the mounted titles match their indices, the panel heading updates and draw damage is nonempty.
+- `scroll_fixed`: sends a fixed vertical scroll event over `.entry-list` and verifies the actual vertical offset increase, mounted titles and nonempty draw damage.
 
 CPU timings cover event dispatch through completed CPU rasterization into `Canvas`. GPU timings cover event dispatch, `View::prepare`, headless GPU command encode and submit, and GPU completion wait, with CPU staging readback reported separately. Neither target includes Wayland upload, swapchain present, compositor compositing, or presentation on screen.

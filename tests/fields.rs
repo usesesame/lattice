@@ -78,7 +78,7 @@ impl Program for Form {
             }))
     }
 
-    fn update(&mut self, msg: Msg, _: &mut Context) {
+    fn update(&mut self, msg: Msg, _: &mut Context<Self::Msg>) {
         if let Msg::Input(k, v) = msg {
             self.seen.push((k.clone(), v.clone()));
             if self.accept

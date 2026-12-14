@@ -178,7 +178,7 @@ impl Program for Vault {
             )
     }
 
-    fn update(&mut self, msg: Msg, cx: &mut Context) {
+    fn update(&mut self, msg: Msg, cx: &mut Context<Self::Msg>) {
         match msg {
             Msg::Nav(i) => self.section = i.min(NAV.len() - 1),
             Msg::Open(i) => self.opened = Some(i.min(ITEMS.len() - 1)),

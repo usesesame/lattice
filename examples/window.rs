@@ -32,7 +32,22 @@ impl App for Timed {
         self.runtime.text_input()
     }
 
-    fn tick(&mut self, now: std::time::Instant) {
+    fn connect(&mut self, waker: platform::Waker) {
+        self.runtime.connect(waker)
+    }
+
+    fn shutdown(&mut self) {
+        self.runtime.shutdown()
+    }
+
+    fn frame_deadline(&mut self) -> Option<std::time::Instant> {
+        self.runtime.frame_deadline()
+    }
+    fn task_deadline(&self) -> Option<std::time::Instant> {
+        self.runtime.task_deadline()
+    }
+
+    fn tick(&mut self, now: std::time::Instant) -> Reply {
         self.runtime.tick(now)
     }
 

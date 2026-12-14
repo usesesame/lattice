@@ -1389,3 +1389,48 @@ fn container_queries_and_modern_css_match_cpu_canvas_on_gpu() {
     assert_eq!(narrow_cpu, narrow_fresh_cpu);
     assert_ne!(wide_gpu.pixel(24, 24), narrow_gpu.pixel(24, 24));
 }
+
+#[test]
+fn virtual_window_jump_matches_cpu_at_both_scales() {
+    use latticeui::ui::{Context, El, Program, RowHeight, Runtime, el, virtual_list};
+    struct List;
+    impl Program for List {
+        type Msg = ();
+        fn view(&self) -> El<()> {
+            virtual_list(100_000, RowHeight::Fixed(28.), |i| {
+                el("div")
+                    .style(if i % 2 == 0 {
+                        "background:#164893"
+                    } else {
+                        "background:#bedefe"
+                    })
+                    .text(i.to_string())
+            })
+            .style("display:grid; overflow:auto; height:120px; width:160px; gap:3px")
+        }
+        fn update(&mut self, _: (), _: &mut Context) {}
+    }
+    let mut rt = Runtime::new(
+        List,
+        Stylist::new(MediaEnv {
+            width: 200.,
+            height: 150.,
+            ..Default::default()
+        }),
+        latticeui::text::SystemText::new(),
+    );
+    let mut renderer = GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).unwrap();
+    let node = rt.view().doc.children(rt.view().doc.root())[0];
+    assert!(rt.view_mut().scroll_to_index(node, 89_013));
+    assert!(rt.view().hit_test(30., 100.).is_some());
+    for scale in [1, 2] {
+        let surface = SurfaceInfo::new(200 * scale, 150 * scale, scale as f32, Rgba::WHITE);
+        assert_parity(
+            &mut renderer,
+            &rt.view().frame().unwrap().display_list,
+            surface,
+            2,
+            "virtual rows",
+        );
+    }
+}

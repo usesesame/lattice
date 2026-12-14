@@ -194,8 +194,20 @@ fn next_doc_id() -> u64 {
     DOC_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct VirtualWindow {
+    pub range: std::ops::Range<usize>,
+    pub count: usize,
+    pub height: f64,
+    pub(crate) prefix: f64,
+    pub(crate) residual: f64,
+    pub(crate) fixed: Option<f32>,
+    pub(crate) keys: Vec<usize>,
+}
+
 #[derive(Debug)]
 pub struct Document {
+    windows: std::collections::HashMap<NodeId, VirtualWindow>,
     doc_id: u64,
     nodes: Vec<Node>,
     free: Vec<NodeId>,
@@ -212,6 +224,7 @@ pub struct Document {
 impl Clone for Document {
     fn clone(&self) -> Self {
         Document {
+            windows: self.windows.clone(),
             doc_id: next_doc_id(),
             nodes: self.nodes.clone(),
             free: self.free.clone(),
@@ -236,6 +249,7 @@ impl Default for Document {
 impl Document {
     pub fn new() -> Self {
         Document {
+            windows: Default::default(),
             doc_id: next_doc_id(),
             nodes: vec![Node {
                 kind: NodeKind::Element(Element::new("root")),
@@ -497,6 +511,7 @@ impl Document {
             node.children = Vec::new();
             node.state = State::default();
             node.kind = NodeKind::Text(String::new());
+            self.windows.remove(&n);
             self.text_fields.remove(&n);
             self.focus_nodes.remove(&n);
             self.reveal_nodes.remove(&n);
@@ -717,6 +732,29 @@ impl Document {
             let parent = self.nodes[id].parent.unwrap_or(self.root());
             self.record_change(ChangeKind::Text(parent));
         }
+    }
+
+    pub(crate) fn has_windows(&self) -> bool {
+        !self.windows.is_empty()
+    }
+
+    pub fn virtual_window(&self, node: NodeId) -> Option<&VirtualWindow> {
+        self.windows.get(&node)
+    }
+
+    pub(crate) fn set_window(&mut self, node: NodeId, window: Option<VirtualWindow>) {
+        if self.windows.get(&node) == window.as_ref() {
+            return;
+        }
+        if self.windows.get(&node).and_then(|w| w.fixed) != window.as_ref().and_then(|w| w.fixed) {
+            self.content_version = next_content_version();
+        }
+        if let Some(window) = window {
+            self.windows.insert(node, window);
+        } else {
+            self.windows.remove(&node);
+        }
+        self.record_change(ChangeKind::NoStyle);
     }
 
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {

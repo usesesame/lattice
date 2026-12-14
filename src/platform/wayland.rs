@@ -7,7 +7,7 @@ use super::transfer::{
 use super::xkb::{Keyboard, MAX_KEYMAP_BYTES};
 use super::{
     App, Button, ClipboardRequest, Cursor, Event, KeyEvent, PlatformError, PresenterChoice,
-    RendererChoice, Reply, WindowOptions, select_presenter,
+    RendererChoice, WindowOptions, select_presenter,
 };
 use crate::raster::{Canvas, PixelRect};
 use crate::secret::Secret;
@@ -803,7 +803,7 @@ impl State {
             PresentOutcome::Skipped => {
                 self.starved = false;
                 self.dirty = false;
-                if due(app.wake(), Instant::now()) {
+                if due(app.frame_deadline(), Instant::now()) {
                     self.request_frame();
                     self.surface.commit();
                 }
@@ -1055,6 +1055,34 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
     result
 }
 
+struct WakeFd(std::sync::Arc<std::os::fd::OwnedFd>);
+
+impl WakeFd {
+    fn new() -> Result<Self, PlatformError> {
+        use rustix::event::{EventfdFlags, eventfd};
+        eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
+            .map(|fd| Self(std::sync::Arc::new(fd)))
+            .map_err(|e| err("eventfd", e))
+    }
+
+    fn waker(&self) -> super::Waker {
+        let fd = self.0.clone();
+        super::Waker(std::sync::Arc::new(move || {
+            while rustix::io::write(&*fd, &1u64.to_ne_bytes()) == Err(rustix::io::Errno::INTR) {}
+        }))
+    }
+
+    fn poll_fd(&self) -> PollFd<'_> {
+        PollFd::new(&*self.0, PollFlags::IN)
+    }
+
+    fn drain(&self) -> u64 {
+        let mut bytes = [0; 8];
+        while rustix::io::read(&*self.0, &mut bytes) == Err(rustix::io::Errno::INTR) {}
+        u64::from_ne_bytes(bytes)
+    }
+}
+
 fn event_loop(
     conn: &Connection,
     queue: &mut wayland_client::EventQueue<State>,
@@ -1062,6 +1090,8 @@ fn event_loop(
     app: &mut dyn App,
     presenter: &mut PresenterHost,
 ) -> Result<(), PlatformError> {
+    let wake = WakeFd::new()?;
+    app.connect(wake.waker());
     let dispatch = |e: DispatchError| err("wayland dispatch", e);
     loop {
         queue.dispatch_pending(state).map_err(dispatch)?;
@@ -1087,17 +1117,23 @@ fn event_loop(
         if let Some(settings) = state.settings.as_mut().and_then(|w| w.take()) {
             state.events.push(Event::Settings(settings));
         }
-        app.tick(Instant::now());
-        let mut reply = Reply::default();
+        let mut reply = app.tick(Instant::now());
         for event in std::mem::take(&mut state.events) {
             if let (Event::Focus(focused), Some(a)) = (&event, state.access.as_mut()) {
                 a.window_focus(*focused);
+            }
+            if reply.close {
+                break;
             }
             let r = app.event(&event);
             reply.redraw |= r.redraw;
             reply.close |= r.close;
             reply.cursor = r.cursor.or(reply.cursor);
         }
+        if reply.close {
+            return Ok(());
+        }
+        state.dirty |= reply.redraw;
         for request in app.clipboard() {
             match request {
                 ClipboardRequest::Copy {
@@ -1111,17 +1147,14 @@ fn event_loop(
         if !state.events.is_empty() {
             continue;
         }
-        if reply.close {
-            return Ok(());
-        }
+
         if let Some(c) = reply.cursor
             && c != state.cursor
         {
             state.cursor = c;
             state.apply_cursor();
         }
-        state.dirty |= reply.redraw;
-        if state.should_draw(app.wake(), Instant::now()) {
+        if state.should_draw(app.frame_deadline(), Instant::now()) {
             state.draw(app, presenter)?;
         }
         if let Some(a) = state.access.as_mut() {
@@ -1146,7 +1179,8 @@ fn event_loop(
             .map(|r| r.next)
             .into_iter()
             .chain(state.clip.next_deadline())
-            .chain(state.motion_deadline(app.wake()))
+            .chain(app.task_deadline())
+            .chain(state.motion_deadline(app.frame_deadline()))
             .min();
         let timeout = poll_timeout(next);
         let ready = {
@@ -1159,13 +1193,16 @@ fn event_loop(
             let writers: Vec<_> = state.clip.writers.iter().map(Writer::fd).collect();
             let access = state.access.as_ref().map(Access::fd);
             let settings = state.settings.as_ref().map(super::settings::Watcher::fd);
-            let mut fds = vec![PollFd::new(&fd, flags)];
+            let mut fds = vec![PollFd::new(&fd, flags), wake.poll_fd()];
             fds.extend(access.iter().map(|a| PollFd::new(a, PollFlags::IN)));
             fds.extend(settings.iter().map(|a| PollFd::new(a, PollFlags::IN)));
             fds.extend(reader.iter().map(|r| PollFd::new(r, PollFlags::IN)));
             fds.extend(writers.iter().map(|w| PollFd::new(w, PollFlags::OUT)));
             match rustix::event::poll(&mut fds, timeout.as_ref()) {
                 Ok(n) => {
+                    if fds[1].revents().contains(PollFlags::IN) {
+                        wake.drain();
+                    }
                     n > 0
                         && fds[0]
                             .revents()
@@ -1726,6 +1763,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::Reply;
 
     #[test]
     fn compositor_sizes_are_bounded() {
@@ -1925,10 +1963,54 @@ mod tests {
             None
         }
 
-        fn tick(&mut self, _now: Instant) {}
+        fn tick(&mut self, _now: Instant) -> Reply {
+            Reply::default()
+        }
 
         fn wake(&mut self) -> Option<Instant> {
             None
+        }
+    }
+
+    #[test]
+    fn worker_wakes_poll_and_rearms_after_drain() {
+        let fd = WakeFd::new().unwrap();
+        let mut rt = crate::ui::Runtime::new(
+            StaticProgram,
+            crate::style::cascade::Stylist::new(Default::default()),
+            crate::layout::FixedAdvance,
+        );
+        rt.connect(fd.waker());
+        let ready = || {
+            rustix::event::poll(
+                &mut [fd.poll_fd()],
+                Some(&Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                }),
+            )
+            .unwrap()
+        };
+        for _ in 0..2 {
+            assert_eq!(ready(), 0);
+            let tx = rt.sender().clone();
+            let (sent, received) = std::sync::mpsc::sync_channel(0);
+            let worker = std::thread::spawn(move || {
+                tx.send(()).unwrap();
+                sent.send(()).unwrap();
+                tx.send(()).unwrap();
+                sent.send(()).unwrap();
+                tx.send(()).unwrap();
+            });
+            received.recv().unwrap();
+            assert_eq!(ready(), 1);
+            received.recv().unwrap();
+            worker.join().unwrap();
+            assert_eq!(fd.drain(), 1);
+            assert_eq!(ready(), 0);
+            assert!(rt.task_deadline().is_some());
+            assert!(!rt.advance(Duration::ZERO).redraw);
+            assert_eq!(rt.task_deadline(), None);
         }
     }
 
@@ -1941,7 +2023,7 @@ mod tests {
             crate::ui::el("div").style("width: 40px; height: 20px; background: #369")
         }
 
-        fn update(&mut self, _msg: Self::Msg, _cx: &mut crate::ui::Context) {}
+        fn update(&mut self, _msg: Self::Msg, _cx: &mut crate::ui::Context<Self::Msg>) {}
     }
 
     #[test]

@@ -601,6 +601,14 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
     fn element_node(&self, n: NodeId, el: &Element, role: Role) -> ak::Node {
         let view = self.view;
         let mut node = ak::Node::new(role);
+        if let Some(parent) = view.doc.parent(n)
+            && let Some(window) = view.doc.virtual_window(parent)
+            && let Some(slot) = view.doc.children(parent).iter().position(|&id| id == n)
+        {
+            node.set_size_of_set(window.count);
+            node.set_position_in_set(window.range.start + slot + 1);
+            node.add_action(ak::Action::ScrollIntoView);
+        }
         if let Some((owner, b)) = view.placed_box(n) {
             node.set_bounds(self.bounds(owner, b));
         }
@@ -843,7 +851,11 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
             }
             let focusable = view.focusable(n) && self.rendered(n);
             let role = if self.shown(n) {
-                self.role(n, el)
+                self.role(n, el).or_else(|| {
+                    doc.parent(n)
+                        .and_then(|p| doc.virtual_window(p))
+                        .map(|_| Role::ListItem)
+                })
             } else {
                 None
             };

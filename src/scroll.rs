@@ -300,6 +300,15 @@ impl Extent {
 }
 
 pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offsets) {
+    apply_windows(None, layout, styles, offsets)
+}
+
+pub(crate) fn apply_windows(
+    doc: Option<&crate::dom::Document>,
+    layout: &mut LayoutResult,
+    styles: &StyleResult,
+    offsets: &mut Offsets,
+) {
     let n = layout.boxes.len();
     if layout.shift.len() != n {
         layout.shift = vec![(0.0, 0.0); n];
@@ -402,14 +411,23 @@ pub fn apply(layout: &mut LayoutResult, styles: &StyleResult, offsets: &mut Offs
                 0.0
             },
         );
-        let max = (clean(max.0, f32::MAX), clean(max.1, f32::MAX));
+        let window = doc.and_then(|d| d.virtual_window(node));
+        let height = window.filter(|_| axes.1).map_or(max.1, |w| {
+            (w.height + f64::from(b.padding[0] + b.padding[2] - port.height)) as f32
+        });
+        let max = (clean(max.0, f32::MAX), clean(height, f32::MAX));
         let want = offsets.get(node);
         let offset = (clean(want.0, max.0), clean(want.1, max.1));
         if offset != (0.0, 0.0) {
             offsets.0.insert(node, offset);
-            applied.insert(node, (offset.0.round(), offset.1.round()));
         } else {
             offsets.0.remove(&node);
+        }
+        let local = window.map_or(offset.1, |w| {
+            (f64::from(offset.1) + w.residual - w.prefix) as f32
+        });
+        if offset.0 != 0.0 || local != 0.0 {
+            applied.insert(node, (offset.0.round(), local.round()));
         }
         if max.0 > 0.0 || max.1 > 0.0 {
             scrollers.push(Scroller {
@@ -540,6 +558,9 @@ pub(crate) fn anchors(
 ) -> Vec<Anchor> {
     let mut out = Vec::new();
     for s in &layout.scrollers {
+        if doc.virtual_window(s.node).is_some() {
+            continue;
+        }
         let Some(style) = styles.style(s.node).filter(|st| st.overflow_anchor) else {
             continue;
         };
@@ -651,6 +672,6 @@ pub(crate) fn hold(
         true
     });
     if moved {
-        apply(layout, styles, offsets);
+        apply_windows(Some(doc), layout, styles, offsets);
     }
 }

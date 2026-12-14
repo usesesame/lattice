@@ -126,7 +126,7 @@ impl Program for List {
             .child(counter().map(Msg::Child))
     }
 
-    fn update(&mut self, msg: Msg, cx: &mut Context) {
+    fn update(&mut self, msg: Msg, cx: &mut Context<Self::Msg>) {
         if let Msg::Open(i) = &msg
             && let Some((when, gone)) = self.open_removes
             && when == *i
@@ -143,7 +143,7 @@ impl Program for List {
         self.log.push(msg);
     }
 
-    fn close_requested(&mut self, cx: &mut Context) {
+    fn close_requested(&mut self, cx: &mut Context<Self::Msg>) {
         if !self.veto_close {
             cx.close();
         }
@@ -619,7 +619,7 @@ impl Program for Breakpoint {
         el("div").class(if self.wide { "wide" } else { "narrow" })
     }
 
-    fn update(&mut self, _: (), _: &mut Context) {}
+    fn update(&mut self, _: (), _: &mut Context<Self::Msg>) {}
 
     fn resized(&mut self, width: f32, _height: f32) -> bool {
         self.asked += 1;

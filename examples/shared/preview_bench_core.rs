@@ -389,6 +389,26 @@ fn find_entry_rows(doc: &Document) -> Vec<NodeId> {
         .collect()
 }
 
+fn validate_window(doc: &Document, preview: &Preview) -> Result<(), String> {
+    let list = find_first_with_class(doc, "entry-list").ok_or("missing entry list")?;
+    let window = doc.virtual_window(list).ok_or("missing virtual window")?;
+    let rows = find_entry_rows(doc);
+    let shown = preview.shown_indices();
+    if window.count != shown.len()
+        || rows.is_empty()
+        || window.range.len() != rows.len()
+        || window.range.end > shown.len()
+    {
+        return Err("logical and mounted entry counts disagree".into());
+    }
+    for (row, &i) in rows.into_iter().zip(&shown[window.range.clone()]) {
+        if !node_text(doc, row).contains(preview.entry_title(i).ok_or("missing title")?) {
+            return Err("mounted entry does not match the filtered model".into());
+        }
+    }
+    Ok(())
+}
+
 fn selected_entry_rows(doc: &Document) -> Vec<NodeId> {
     find_entry_rows(doc)
         .into_iter()
@@ -761,12 +781,7 @@ impl BenchSession {
             return Err("search produced 0 matching rows; expected a non-empty subset".into());
         }
         let doc = &self.runtime.view().doc;
-        let dom_rows = find_entry_rows(doc).len();
-        if dom_rows != after_shown {
-            return Err(format!(
-                "DOM row count mismatch after search: expected {after_shown}, got {dom_rows}"
-            ));
-        }
+        validate_window(doc, &self.runtime.program)?;
         let expected_label = expected_count_label(after_shown);
         let label = panel_count_text(doc);
         if label.as_deref() != Some(expected_label.as_str()) {
@@ -840,12 +855,7 @@ impl BenchSession {
             ));
         }
         let doc = &self.runtime.view().doc;
-        let dom_rows = find_entry_rows(doc).len();
-        if dom_rows != full_count {
-            return Err(format!(
-                "DOM row count mismatch after clear: expected {full_count}, got {dom_rows}"
-            ));
-        }
+        validate_window(doc, &self.runtime.program)?;
         let expected_label = expected_count_label(full_count);
         let label = panel_count_text(doc);
         if label.as_deref() != Some(expected_label.as_str()) {
@@ -925,6 +935,7 @@ impl BenchSession {
         #[cfg(feature = "bench-metrics")]
         let draw_metrics = self.runtime.last_draw_metrics().clone();
 
+        validate_window(&self.runtime.view().doc, &self.runtime.program)?;
         let after_y = self.runtime.view().scroll_offset(list_node).1;
         let moved = after_y - before_y;
         let min_expected = (dy - 10.0).max(1.0);
@@ -1841,12 +1852,7 @@ impl GpuBenchSession {
             ));
         }
         let doc = &self.runtime.view().doc;
-        let dom_rows = find_entry_rows(doc).len();
-        if dom_rows != after_shown {
-            return Err(format!(
-                "DOM row count mismatch after search: expected {after_shown}, got {dom_rows}"
-            ));
-        }
+        validate_window(doc, &self.runtime.program)?;
         let expected_label = expected_count_label(after_shown);
         let label = panel_count_text(doc);
         if label.as_deref() != Some(expected_label.as_str()) {
@@ -1927,12 +1933,7 @@ impl GpuBenchSession {
             ));
         }
         let doc = &self.runtime.view().doc;
-        let dom_rows = find_entry_rows(doc).len();
-        if dom_rows != full_count {
-            return Err(format!(
-                "DOM row count mismatch after clear: expected {full_count}, got {dom_rows}"
-            ));
-        }
+        validate_window(doc, &self.runtime.program)?;
         let expected_label = expected_count_label(full_count);
         let label = panel_count_text(doc);
         if label.as_deref() != Some(expected_label.as_str()) {
@@ -2022,6 +2023,7 @@ impl GpuBenchSession {
         let dispatch_ms = dur_ms(dispatch_started.elapsed());
         let step = self.render_step(true)?;
 
+        validate_window(&self.runtime.view().doc, &self.runtime.program)?;
         let after_y = self.runtime.view().scroll_offset(list_node).1;
         let moved = after_y - before_y;
         let min_expected = (dy - 10.0).max(1.0);

@@ -74,7 +74,7 @@ impl Program for Page {
         body.on_key(|e| (e.key == REFRESH).then_some(Msg::Refresh))
     }
 
-    fn update(&mut self, msg: Msg, _: &mut Context) {
+    fn update(&mut self, msg: Msg, _: &mut Context<Self::Msg>) {
         match msg {
             Msg::Click(name) => self.clicks.push(name),
             Msg::Secret(s) if self.replace => {

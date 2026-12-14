@@ -111,7 +111,7 @@ pub struct WaylandGpuSurface {
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-fn create_wayland_surface(
+unsafe fn create_wayland_surface(
     instance: &wgpu::Instance,
     display: std::ptr::NonNull<std::ffi::c_void>,
     wl_surface: std::ptr::NonNull<std::ffi::c_void>,
@@ -131,7 +131,8 @@ fn create_wayland_surface(
 
 #[cfg(target_os = "linux")]
 impl WaylandGpuSurface {
-    pub fn new(
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn new(
         display_ptr: *mut std::ffi::c_void,
         surface_ptr: *mut std::ffi::c_void,
         initial_width: u32,
@@ -151,7 +152,7 @@ impl WaylandGpuSurface {
             backends,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        let surface = create_wayland_surface(&instance, display, wl_surface)?;
+        let surface = unsafe { create_wayland_surface(&instance, display, wl_surface)? };
 
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -204,18 +205,6 @@ impl WaylandGpuSurface {
             configured: false,
             recovery: SwapchainRecovery::default(),
         })
-    }
-
-    pub fn format(&self) -> GpuFormat {
-        self.renderer.format()
-    }
-
-    pub fn present_mode(&self) -> wgpu::PresentMode {
-        self.config.present_mode
-    }
-
-    pub fn adapter_name(&self) -> &str {
-        self.renderer.adapter_name()
     }
 
     fn configure(&mut self, width: u32, height: u32) -> Result<(), GpuError> {

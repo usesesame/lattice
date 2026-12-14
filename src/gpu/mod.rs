@@ -2,7 +2,7 @@
 
 mod atlas;
 mod layers;
-pub mod surface;
+pub(crate) mod surface;
 
 pub use atlas::{ATLAS_SIZE, MAX_ATLAS_BYTES};
 pub use layers::{MAX_LAYER_DEPTH, MAX_LAYER_VRAM_BYTES};
@@ -897,6 +897,7 @@ impl GpuRenderer {
 
         let encode_started = Instant::now();
         if let Err(err) = self.ensure_target(width, height) {
+            self.target = None;
             let _ = pop_error_scopes(internal_guard, oom_guard, validation_guard);
             let _ = self.take_uncaptured_error();
             return Err(err);
@@ -913,7 +914,8 @@ impl GpuRenderer {
         self.last_submission = None;
         let render_result = self.render_to_view_inner(list, surface, &target.view);
         if let Err(err) = render_result {
-            self.target = Some(target);
+            drop(target);
+            self.layer_pool.clear();
             let _ = pop_error_scopes(internal_guard, oom_guard, validation_guard);
             let _ = self.take_uncaptured_error();
             return Err(err);
@@ -929,7 +931,8 @@ impl GpuRenderer {
             })
             .is_err()
         {
-            self.target = Some(target);
+            drop(target);
+            self.layer_pool.clear();
             pop_error_scopes(internal_guard, oom_guard, validation_guard)?;
             self.take_uncaptured_error()?;
             return Err(GpuError::ReadbackFailed("device poll failed"));
@@ -979,7 +982,8 @@ impl GpuRenderer {
                 })
                 .is_err()
             {
-                self.target = Some(target);
+                drop(target);
+                self.layer_pool.clear();
                 pop_error_scopes(internal_guard, oom_guard, validation_guard)?;
                 self.take_uncaptured_error()?;
                 return Err(GpuError::ReadbackFailed("device poll failed"));
@@ -992,7 +996,8 @@ impl GpuRenderer {
                 Ok(Err(_)) | Err(_) => false,
             };
             if !map_ok {
-                self.target = Some(target);
+                drop(target);
+                self.layer_pool.clear();
                 pop_error_scopes(internal_guard, oom_guard, validation_guard)?;
                 self.take_uncaptured_error()?;
                 return Err(GpuError::ReadbackFailed("buffer map failed"));
@@ -1002,7 +1007,8 @@ impl GpuRenderer {
                 Ok(m) => m,
                 Err(_) => {
                     target.staging.unmap();
-                    self.target = Some(target);
+                    drop(target);
+                    self.layer_pool.clear();
                     pop_error_scopes(internal_guard, oom_guard, validation_guard)?;
                     self.take_uncaptured_error()?;
                     return Err(GpuError::ReadbackFailed("mapped range failed"));
@@ -1028,9 +1034,14 @@ impl GpuRenderer {
             (None, Duration::ZERO)
         };
 
+        let scope_res = pop_error_scopes(internal_guard, oom_guard, validation_guard);
+        let uncaptured_res = self.take_uncaptured_error();
+        if let Err(err) = scope_res.and(uncaptured_res) {
+            drop(target);
+            self.layer_pool.clear();
+            return Err(err);
+        }
         self.target = Some(target);
-        pop_error_scopes(internal_guard, oom_guard, validation_guard)?;
-        self.take_uncaptured_error()?;
         Ok((
             frame,
             GpuRenderTimings {
@@ -1053,6 +1064,9 @@ impl GpuRenderer {
         let res = self.render_to_view_inner(list, surface, target_view);
         let scope_res = pop_error_scopes(internal_guard, oom_guard, validation_guard);
         let uncaptured_res = self.take_uncaptured_error();
+        if res.is_err() || scope_res.is_err() || uncaptured_res.is_err() {
+            self.layer_pool.clear();
+        }
         res?;
         scope_res?;
         uncaptured_res
@@ -1063,11 +1077,20 @@ impl GpuRenderer {
         let oom_guard = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let internal_guard = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
 
-        self.ensure_target(scene.width, scene.height)?;
-        let target = self
-            .target
-            .take()
-            .ok_or(GpuError::ReadbackFailed("missing offscreen target"))?;
+        if let Err(err) = self.ensure_target(scene.width, scene.height) {
+            self.target = None;
+            let _ = pop_error_scopes(internal_guard, oom_guard, validation_guard);
+            let _ = self.take_uncaptured_error();
+            return Err(err);
+        }
+        let target = match self.target.take() {
+            Some(t) => t,
+            None => {
+                let _ = pop_error_scopes(internal_guard, oom_guard, validation_guard);
+                let _ = self.take_uncaptured_error();
+                return Err(GpuError::ReadbackFailed("missing offscreen target"));
+            }
+        };
 
         let submit_res = self.submit_pass(
             &scene.pass,
@@ -1078,8 +1101,9 @@ impl GpuRenderer {
             Some(scene.clear_color),
         );
         if let Err(err) = submit_res {
-            self.target = Some(target);
+            drop(target);
             let _ = pop_error_scopes(internal_guard, oom_guard, validation_guard);
+            let _ = self.take_uncaptured_error();
             return Err(err);
         }
 
@@ -1124,22 +1148,25 @@ impl GpuRenderer {
             })
             .is_err()
         {
-            self.target = Some(target);
+            drop(target);
             pop_error_scopes(internal_guard, oom_guard, validation_guard)?;
+            self.take_uncaptured_error()?;
             return Err(GpuError::ReadbackFailed("device poll failed"));
         }
         let map_ok = matches!(rx.recv(), Ok(Ok(())));
         if !map_ok {
-            self.target = Some(target);
+            drop(target);
             pop_error_scopes(internal_guard, oom_guard, validation_guard)?;
+            self.take_uncaptured_error()?;
             return Err(GpuError::ReadbackFailed("buffer map failed"));
         }
         let mapped = match slice.get_mapped_range() {
             Ok(m) => m,
             Err(_) => {
                 target.staging.unmap();
-                self.target = Some(target);
+                drop(target);
                 pop_error_scopes(internal_guard, oom_guard, validation_guard)?;
+                self.take_uncaptured_error()?;
                 return Err(GpuError::ReadbackFailed("mapped range failed"));
             }
         };
@@ -1158,9 +1185,13 @@ impl GpuRenderer {
             format: self.format,
             bytes,
         };
+        let scope_res = pop_error_scopes(internal_guard, oom_guard, validation_guard);
+        let uncaptured_res = self.take_uncaptured_error();
+        if let Err(err) = scope_res.and(uncaptured_res) {
+            drop(target);
+            return Err(err);
+        }
         self.target = Some(target);
-        pop_error_scopes(internal_guard, oom_guard, validation_guard)?;
-        self.take_uncaptured_error()?;
         Ok(frame)
     }
 
@@ -1794,9 +1825,14 @@ impl GpuRenderer {
             Ok(())
         })();
 
-        for layer in active_layers.drain(..) {
-            if let Some(tex) = layer.texture {
-                self.layer_pool.release(tex);
+        if result.is_err() {
+            drop(active_layers);
+            self.layer_pool.clear();
+        } else {
+            for layer in active_layers.drain(..) {
+                if let Some(tex) = layer.texture {
+                    self.layer_pool.release(tex);
+                }
             }
         }
         result

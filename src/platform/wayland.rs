@@ -184,12 +184,14 @@ impl GpuPresenter {
     ) -> Result<GpuPresenter, crate::gpu::GpuError> {
         let display_ptr = conn.backend().display_ptr().cast::<std::ffi::c_void>();
         let surface_ptr = surface.id().as_ptr().cast::<std::ffi::c_void>();
-        let gpu = crate::gpu::surface::WaylandGpuSurface::new(
-            display_ptr,
-            surface_ptr,
-            initial_size.0.max(1) as u32,
-            initial_size.1.max(1) as u32,
-        )?;
+        let gpu = unsafe {
+            crate::gpu::surface::WaylandGpuSurface::new(
+                display_ptr,
+                surface_ptr,
+                initial_size.0.max(1) as u32,
+                initial_size.1.max(1) as u32,
+            )?
+        };
         Ok(GpuPresenter {
             gpu,
             deferred: false,

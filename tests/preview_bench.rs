@@ -514,3 +514,67 @@ fn gpu_target_returns_error_without_gpu_feature() {
         assert!(err.contains("gpu"));
     }
 }
+
+#[cfg(feature = "gpu")]
+#[test]
+fn render_path_median_uses_per_sample_sums_not_sum_of_stage_medians() {
+    use preview_bench_core::{GpuSampleRecord, summarize_gpu_action};
+
+    let samples = vec![
+        GpuSampleRecord {
+            total_ms: 41.0,
+            total_with_readback_ms: 42.0,
+            gpu_encode_submit_ms: 1.0,
+            gpu_wait_ms: 40.0,
+            gpu_readback_ms: 1.0,
+            frames_rendered: 1,
+            ..Default::default()
+        },
+        GpuSampleRecord {
+            total_ms: 4.0,
+            total_with_readback_ms: 5.0,
+            gpu_encode_submit_ms: 2.0,
+            gpu_wait_ms: 2.0,
+            gpu_readback_ms: 1.0,
+            frames_rendered: 1,
+            ..Default::default()
+        },
+        GpuSampleRecord {
+            total_ms: 41.0,
+            total_with_readback_ms: 42.0,
+            gpu_encode_submit_ms: 40.0,
+            gpu_wait_ms: 1.0,
+            gpu_readback_ms: 1.0,
+            frames_rendered: 1,
+            ..Default::default()
+        },
+    ];
+    let report = summarize_gpu_action("skewed", 1, &samples).expect("summary");
+    assert_eq!(report.gpu_encode_submit.median_ms, 2.0);
+    assert_eq!(report.gpu_wait.median_ms, 2.0);
+    assert_eq!(report.gpu_render.median_ms, 41.0);
+}
+
+#[cfg(feature = "bench-metrics")]
+#[test]
+fn cpu_render_path_median_uses_per_sample_sums_not_sum_of_stage_medians() {
+    use preview_bench_core::{SampleRecord, summarize_action};
+    use std::time::Duration;
+
+    let make = |damage_ms: u64, raster_ms: u64| {
+        let mut rec = SampleRecord {
+            total_ms: (damage_ms + raster_ms) as f64,
+            damage_areas: 1,
+            damage_pixels: 100,
+            ..Default::default()
+        };
+        rec.draw.damage = Duration::from_millis(damage_ms);
+        rec.draw.raster = Duration::from_millis(raster_ms);
+        rec
+    };
+    let samples = vec![make(1, 40), make(2, 2), make(40, 1)];
+    let report = summarize_action("skewed", 1, &samples).expect("summary");
+    assert_eq!(report.draw_damage.median_ms, 2.0);
+    assert_eq!(report.draw_raster.median_ms, 2.0);
+    assert_eq!(report.draw_render.median_ms, 41.0);
+}

@@ -322,6 +322,8 @@ pub struct ActionReport {
     #[cfg(feature = "bench-metrics")]
     pub draw_raster: SummaryStats,
     #[cfg(feature = "bench-metrics")]
+    pub draw_render: SummaryStats,
+    #[cfg(feature = "bench-metrics")]
     pub last_patch_counts: latticeui::metrics::PatchMetrics,
     #[cfg(feature = "bench-metrics")]
     pub last_render_counts: RenderCountSummary,
@@ -953,7 +955,7 @@ impl BenchSession {
     }
 }
 
-fn summarize_action(
+pub fn summarize_action(
     name: &str,
     steps_per_sample: usize,
     samples: &[SampleRecord],
@@ -1061,6 +1063,8 @@ fn summarize_action(
         draw_damage: collect(|s| dur_ms(s.draw.damage))?,
         #[cfg(feature = "bench-metrics")]
         draw_raster: collect(|s| dur_ms(s.draw.raster))?,
+        #[cfg(feature = "bench-metrics")]
+        draw_render: collect(|s| dur_ms(s.draw.damage + s.draw.raster))?,
         #[cfg(feature = "bench-metrics")]
         last_patch_counts: last.dispatch.patch_counts.clone(),
         #[cfg(feature = "bench-metrics")]
@@ -1376,6 +1380,7 @@ pub struct GpuActionReport {
     pub render_prep: SummaryStats,
     pub gpu_encode_submit: SummaryStats,
     pub gpu_wait: SummaryStats,
+    pub gpu_render: SummaryStats,
     pub gpu_readback: SummaryStats,
     pub frames_rendered_last: usize,
     pub atlas_entries_last: usize,
@@ -2056,7 +2061,7 @@ impl GpuBenchSession {
 }
 
 #[cfg(feature = "gpu")]
-fn summarize_gpu_action(
+pub fn summarize_gpu_action(
     name: &str,
     steps_per_sample: usize,
     samples: &[GpuSampleRecord],
@@ -2096,6 +2101,7 @@ fn summarize_gpu_action(
         render_prep: collect(|s| s.render_prep_ms)?,
         gpu_encode_submit: collect(|s| s.gpu_encode_submit_ms)?,
         gpu_wait: collect(|s| s.gpu_wait_ms)?,
+        gpu_render: collect(|s| s.gpu_encode_submit_ms + s.gpu_wait_ms)?,
         gpu_readback: collect(|s| s.gpu_readback_ms)?,
         frames_rendered_last: last.frames_rendered,
         atlas_entries_last: last.atlas_entries,
@@ -2371,8 +2377,8 @@ pub fn format_compare_size_report(pair: &CompareSizeReport) -> String {
         );
         #[cfg(feature = "bench-metrics")]
         {
-            let cpu_render_ms = cpu.draw_damage.median_ms + cpu.draw_raster.median_ms;
-            let gpu_render_ms = gpu.gpu_encode_submit.median_ms + gpu.gpu_wait.median_ms;
+            let cpu_render_ms = cpu.draw_render.median_ms;
+            let gpu_render_ms = gpu.gpu_render.median_ms;
             let render_speedup = if gpu_render_ms > 0.0 {
                 cpu_render_ms / gpu_render_ms
             } else {
@@ -2380,7 +2386,7 @@ pub fn format_compare_size_report(pair: &CompareSizeReport) -> String {
             };
             let _ = writeln!(
                 out,
-                "  render path: CPU damage+raster {:.2} ms ({:.2} + {:.2}) vs GPU encode+wait {:.2} ms ({:.2} + {:.2}) [{:.2}x], readback {:.2} ms",
+                "  render path: CPU damage+raster {:.2} ms (stage medians {:.2} + {:.2}) vs GPU encode+wait {:.2} ms (stage medians {:.2} + {:.2}) [{:.2}x], readback {:.2} ms",
                 cpu_render_ms,
                 cpu.draw_damage.median_ms,
                 cpu.draw_raster.median_ms,

@@ -11,6 +11,14 @@ use tree::Nodes;
 pub trait TextMeasure {
     fn measure(&mut self, text: &str, style: &ComputedStyle, max_width: Option<f32>) -> (f32, f32);
 
+    fn min_content(&mut self, text: &str, style: &ComputedStyle) -> (f32, f32) {
+        self.measure(text, style, Some(0.0))
+    }
+
+    fn inline_min_content(&mut self, input: &inline::InlineInput<'_>) -> inline::InlineOutput {
+        self.inline(input, Some(0.0))
+    }
+
     fn shape(
         &mut self,
         _text: &str,
@@ -100,6 +108,21 @@ pub struct LayoutBox {
 }
 
 impl LayoutBox {
+    pub(crate) fn resize_grip(&self) -> Option<Rect> {
+        let r = self.padding_box();
+        if r.width < 6. || r.height < 6. {
+            return None;
+        }
+        let width = r.width.min(12.);
+        let height = r.height.min(12.);
+        Some(Rect {
+            x: r.x + r.width - width,
+            y: r.y + r.height - height,
+            width,
+            height,
+        })
+    }
+
     pub fn padding_box(&self) -> Rect {
         let b = self.border_box;
         Rect {
@@ -409,7 +432,7 @@ impl Builder<'_> {
             }
             match style.display {
                 BoxDisplay::None => {}
-                BoxDisplay::Contents if self.doc.element(child).is_some_and(|e| e.tag == "svg") => {
+                BoxDisplay::Contents if self.doc.element(child).is_some_and(|e| e.is_graphic()) => {
                 }
                 BoxDisplay::Contents => {
                     for grandchild in self.box_children(child) {
@@ -449,7 +472,7 @@ impl Builder<'_> {
             }
             match style.display {
                 BoxDisplay::None => {}
-                BoxDisplay::Contents if self.doc.element(child).is_some_and(|e| e.tag == "svg") => {
+                BoxDisplay::Contents if self.doc.element(child).is_some_and(|e| e.is_graphic()) => {
                 }
                 BoxDisplay::Contents => out.extend(self.flow_children(child)),
                 _ => out.push(child),
@@ -490,7 +513,7 @@ impl Builder<'_> {
         let atomic = self
             .doc
             .element(node)
-            .is_some_and(|e| e.tag == "svg" || e.tag == "button" || crate::field::is_text_field(e));
+            .is_some_and(|e| e.is_graphic() || e.tag == "button" || crate::field::is_text_field(e));
         if atomic || self.skipped.contains_key(&node) {
             return Level::Atom;
         }
@@ -678,19 +701,20 @@ impl Builder<'_> {
             }
         }
         let id = self.nodes.push(style, children, leaf.then_some(node));
-        if !leaf
-            && self.styles.pseudo(node).is_none()
+        if self.styles.pseudo(node).is_none()
             && let Some(s) = self.styles.style(node)
             && s.container_type != crate::style::computed::ContainerType::Normal
         {
-            self.nodes.set_containment(
-                id,
-                s.container_type,
-                [
-                    s.contain_intrinsic[0].map(|i| i.px),
-                    s.contain_intrinsic[1].map(|i| i.px),
-                ],
-            );
+            if !leaf {
+                self.nodes.set_containment(
+                    id,
+                    s.container_type,
+                    [
+                        s.contain_intrinsic[0].map(|i| i.px),
+                        s.contain_intrinsic[1].map(|i| i.px),
+                    ],
+                );
+            }
             self.contained.insert(node);
         }
         self.dom_of.push(node);
@@ -797,7 +821,7 @@ impl Builder<'_> {
                         self.add(own, Vec::new(), node, true);
                         continue;
                     }
-                    if let Some(e) = self.doc.element(node).filter(|e| e.tag == "svg") {
+                    if let Some(e) = self.doc.element(node).filter(|e| e.is_graphic()) {
                         let mut own = self.own_layout(node);
                         own.item_is_replaced = true;
                         own.overflow = taffy::Point {
@@ -886,7 +910,10 @@ impl Builder<'_> {
                         for k in &kids {
                             if let Some(&id) = self.map.get(k) {
                                 let child = self.nodes.style_mut(id);
-                                if child.position.is_out_of_flow() && child.justify_self.is_none() {
+                                if child.position.is_out_of_flow()
+                                    && child.justify_self.is_none()
+                                    && (child.inset.left.is_auto() || child.inset.right.is_auto())
+                                {
                                     child.justify_self = Some(taffy::AlignItems::START);
                                 }
                             }
@@ -962,7 +989,11 @@ impl tree::Measure for Host<'_> {
             AvailableSpace::MinContent => Some(0.0),
             AvailableSpace::MaxContent => None,
         };
-        let (w, h) = self.measure.measure(text, style, max);
+        let (w, h) = if available.width == AvailableSpace::MinContent {
+            self.measure.min_content(text, style)
+        } else {
+            self.measure.measure(text, style, max)
+        };
         let mut w = intrinsic_width(w, max);
         if let (None, Some(room)) = (known.width, max)
             && w < room
@@ -989,7 +1020,7 @@ impl tree::Measure for Host<'_> {
         &mut self,
         flow: usize,
         atoms: &[tree::AtomSize],
-        max_width: Option<f32>,
+        available: AvailableSpace,
     ) -> inline::InlineOutput {
         let Some(spec) = self.flows.get(flow) else {
             return inline::InlineOutput::default();
@@ -1028,7 +1059,11 @@ impl tree::Measure for Host<'_> {
             })
             .collect();
         let input = inline::InlineInput { root, items };
-        let mut out = self.measure.inline(&input, max_width);
+        let mut out = match available {
+            AvailableSpace::MinContent => self.measure.inline_min_content(&input),
+            AvailableSpace::Definite(w) => self.measure.inline(&input, Some(w.max(0.0))),
+            AvailableSpace::MaxContent => self.measure.inline(&input, None),
+        };
         out.atoms = spec
             .atom_items
             .iter()
@@ -1863,7 +1898,7 @@ pub(crate) fn patch_skips(
             || style.layout.flex_basis != Dimension::auto()
             || doc
                 .element(row)
-                .is_some_and(|e| e.tag == "svg" || crate::field::is_text_field(e))
+                .is_some_and(|e| e.is_graphic() || crate::field::is_text_field(e))
         {
             return Ok(false);
         }
@@ -1955,7 +1990,7 @@ pub(crate) fn patch_skips(
             || style.layout.flex_basis != Dimension::auto()
             || doc
                 .element(row)
-                .is_some_and(|e| e.tag == "svg" || crate::field::is_text_field(e))
+                .is_some_and(|e| e.is_graphic() || crate::field::is_text_field(e))
         {
             return Ok(false);
         }

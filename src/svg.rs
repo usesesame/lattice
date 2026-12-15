@@ -1,3 +1,4 @@
+pub mod data;
 use crate::layout::Rect;
 use crate::style::computed::ComputedStyle;
 use crate::style::value::Rgba;
@@ -720,7 +721,11 @@ pub fn viewport_map(view_box: ViewBox, fit: Fit, content: Rect) -> Option<Matrix
 }
 
 pub fn resolve(graphic: &Arc<Graphic>, style: &ComputedStyle, content: Rect) -> Option<Drawing> {
-    let map = viewport_map(graphic.view_box, graphic.fit, content)?;
+    let map = viewport_map(
+        graphic.view_box,
+        style.object_fit.unwrap_or(graphic.fit),
+        content,
+    )?;
     let width = if style.stroke_width.is_finite() {
         style.stroke_width.clamp(0.0, MAX_STROKE_WIDTH)
     } else {

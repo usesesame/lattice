@@ -1099,7 +1099,7 @@ fn masked_password_with_system_text_emits_only_bullets_to_gpu_atlas() {
         ..MediaEnv::default()
     });
     stylist.add_stylesheet(Stylesheet::parse(
-        "input { width: 200px; height: 32px; padding: 4px 8px; background: #fff; border: 1px solid #888; border-radius: 6px; color: #111; font-size: 14px }",
+        ":root { overflow-wrap:anywhere; word-break:break-all } input { width: 200px; height: 32px; padding: 4px 8px; background: #fff; border: 1px solid #888; border-radius: 6px; color: #111; font-size: 14px }",
     ));
     let mut view = View::new(doc, stylist, SystemText::new());
     view.update().expect("layout");
@@ -1432,5 +1432,193 @@ fn virtual_window_jump_matches_cpu_at_both_scales() {
             2,
             "virtual rows",
         );
+    }
+}
+
+#[test]
+fn wrapped_lines_reach_both_renderers() {
+    let mut d = Document::new();
+    let p = d.append(d.root(), Element::new("div"));
+    d.append_text(p, "ab");
+    let s = d.append(p, Element::new("span"));
+    d.append_text(s, "cdefghij");
+    let mut sty = Stylist::new(MediaEnv::default());
+    sty.add_stylesheet(Stylesheet::parse("div{font-family:'Wrap Fixture';font-size:20px;line-height:24px;width:61px;overflow-wrap:anywhere;overflow:hidden}"));
+    let mut text = latticeui::text::SystemText::new();
+    assert_eq!(
+        text.register_font(include_bytes!("fonts/wrap.ttf").to_vec()),
+        1
+    );
+    let f = latticeui::render(&d, &sty, (100.0, 80.0), &mut text).unwrap();
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    for scale in [1, 2] {
+        let surface = SurfaceInfo::new(100 * scale, 80 * scale, scale as f32, Rgba::WHITE);
+        let frame = assert_parity(&mut renderer, &f.display_list, surface, 2, "wrapped spans");
+        let ink = |x: usize, y: usize| {
+            frame.premul_bgra()[4 * (y * scale * surface.width + x * scale)] < 128
+        };
+        for y in [10, 34] {
+            for x in [2, 14, 26, 38, 50] {
+                assert!(ink(x, y));
+            }
+        }
+        assert!(!ink(62, 10) && !ink(2, 58));
+    }
+}
+
+#[test]
+fn css_layers_and_inline_images_match_at_both_scales() {
+    let mut d = Document::new();
+    let n = d.append(d.root(), Element::new("div"));
+    d.append(n, Element::new("section"));
+    d.append(d.root(), Element::new("aside"));
+    let mut sty = Stylist::new(MediaEnv::default());
+    sty.add_stylesheet(Stylesheet::parse(r#"div{position:absolute;left:4px;top:3px;width:40px;height:20px;clip:rect(0,39px,auto,1px);background:red;filter:brightness(.5);mask-image:linear-gradient(to left,transparent,black 10px,black calc(100% - 10px),transparent)}
+ section{height:20px;background:url("data:image/svg+xml,%3Csvg viewBox='0 0 8 8'%3E%3Cpath fill='%23fff' d='M0 0H8V8H0Z'/%3E%3C/svg%3E") center / 8px 8px no-repeat}
+ aside{position:absolute;top:28px;width:40px;height:16px;background:linear-gradient(to right,black 50%,white 50%)}
+ aside::before{content:'';display:block;width:40px;height:16px;backdrop-filter:blur(3px)}"#));
+    let f = latticeui::render(&d, &sty, (64., 48.), &mut FixedAdvance).unwrap();
+    let mut renderer = GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).unwrap();
+    for scale in [1, 2] {
+        let surface = SurfaceInfo::new(64 * scale, 48 * scale, scale as f32, Rgba::TRANSPARENT);
+        let frame = assert_parity(&mut renderer, &f.display_list, surface, 2, "CSS effects");
+        let pixels = frame.premul_bgra();
+        let at = |x: usize, y: usize| {
+            let i = 4 * (y * scale * surface.width + x * scale);
+            &pixels[i..i + 4]
+        };
+        assert_eq!(at(4, 8), [0; 4]);
+        assert!(at(24, 12)[0].abs_diff(128) <= 1);
+        assert!(at(15, 8)[2].abs_diff(128) <= 1);
+        assert!((100..150).contains(&at(9, 8)[3]));
+        assert!((80..128).contains(&at(19, 36)[0]));
+    }
+}
+
+#[test]
+fn conic_gradient_has_a_clockwise_hard_edge() {
+    let mut d = Document::new();
+    d.append(d.root(), Element::new("div"));
+    let mut s = Stylist::new(MediaEnv::default());
+    s.add_stylesheet(Stylesheet::parse("div{width:32px;height:32px;border-radius:50%;--sweep:25%;background:conic-gradient(red var(--sweep),blue 0)}"));
+    let f = latticeui::render(&d, &s, (32., 32.), &mut FixedAdvance).unwrap();
+    let mut g = GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).unwrap();
+    for scale in [1, 2] {
+        let result = assert_parity(
+            &mut g,
+            &f.display_list,
+            SurfaceInfo::new(32 * scale, 32 * scale, scale as f32, Rgba::WHITE),
+            2,
+            "conic",
+        );
+        assert_eq!(result.pixel(21 * scale, 10 * scale), [255, 0, 0, 255]);
+        assert_eq!(result.pixel(10 * scale, 10 * scale), [0, 0, 255, 255]);
+    }
+}
+
+#[test]
+fn exhausted_layer_pool_never_draws_the_unmasked_group() {
+    let mut d = Document::new();
+    d.append(d.root(), Element::new("div"));
+    let mut s = Stylist::new(MediaEnv::default());
+    s.add_stylesheet(Stylesheet::parse("div{width:32px;height:32px;background:red;mask-image:linear-gradient(transparent,transparent)}"));
+    let f = latticeui::render(&d, &s, (32., 32.), &mut FixedAdvance).unwrap();
+    let mut g = GpuRenderer::with_limits(GpuFormat::Bgra8Unorm, 256, 32).unwrap();
+    let surface = SurfaceInfo::new(32, 32, 1., Rgba::WHITE);
+    assert!(matches!(
+        g.render_offscreen(&f.display_list, surface),
+        Err(GpuError::OutOfMemory(_))
+    ));
+    let normal = g
+        .render_offscreen(&DisplayList::default(), surface)
+        .unwrap();
+    assert_eq!(normal.pixel(10, 10), [255; 4]);
+}
+
+#[test]
+fn webkit_scrollbar_track_and_inset_thumb_reach_both_renderers() {
+    let mut d = Document::new();
+    let n = d.append(d.root(), Element::new("div"));
+    d.append(n, Element::new("section"));
+    let mut s = Stylist::new(MediaEnv::default());
+    s.add_stylesheet(Stylesheet::parse("div{overflow:auto;width:80px;height:100px}section{height:400px}div::-webkit-scrollbar{width:12px}div::-webkit-scrollbar-track{background:blue}div::-webkit-scrollbar-thumb{border:4px solid transparent;border-radius:20px;background:red;background-clip:padding-box}"));
+    let f = latticeui::render(&d, &s, (80., 100.), &mut FixedAdvance).unwrap();
+    let mut g = GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).unwrap();
+    for scale in [1, 2] {
+        let surface = SurfaceInfo::new(80 * scale, 100 * scale, scale as f32, Rgba::WHITE);
+        let b = assert_parity(&mut g, &f.display_list, surface, 2, "scrollbar parts").premul_bgra();
+        for (x, y, expected) in [
+            (74, 12, [0, 0, 255, 255]),
+            (69, 12, [255, 0, 0, 255]),
+            (74, 76, [255, 0, 0, 255]),
+        ] {
+            let i = (y * surface.width + x) * scale * 4;
+            assert_eq!(b[i..i + 4], expected);
+        }
+    }
+}
+
+#[test]
+fn nested_allocation_failure_releases_the_frame_budget() {
+    let surface = SurfaceInfo::new(64, 64, 1., Rgba::WHITE);
+    let frame = |css: &str| {
+        let mut d = Document::new();
+        let host = d.append(d.root(), Element::new("div"));
+        d.append(host, Element::new("section"));
+        let mut sty = Stylist::new(MediaEnv::default());
+        sty.add_stylesheet(Stylesheet::parse(css));
+        latticeui::render(&d, &sty, (64., 64.), &mut FixedAdvance)
+            .unwrap()
+            .display_list
+    };
+    let small = frame("div{width:12px;height:12px;background:red;filter:brightness(.5)}");
+    for (effect, cap) in [
+        ("filter:brightness(.5)", 16384),
+        ("backdrop-filter:blur(2px)", 32768),
+    ] {
+        let mut g = GpuRenderer::with_limits(GpuFormat::Bgra8Unorm, 256, cap).unwrap();
+        let big = frame(&format!(
+            "div{{width:64px;height:64px;background:blue;opacity:.5}}section{{width:64px;height:64px;background:red;{effect}}}"
+        ));
+        assert!(
+            matches!(
+                g.render_offscreen(&big, surface),
+                Err(GpuError::OutOfMemory(_))
+            ),
+            "{effect}"
+        );
+        assert_eq!(g.layer_pool_vram_bytes(), 0, "{effect}");
+        let result = g.render_offscreen(&small, surface).unwrap();
+        assert!(result.pixel(4, 4)[0].abs_diff(128) <= 1);
+    }
+}
+
+#[test]
+fn translated_backdrop_samples_and_covers_the_same_pixels() {
+    let items = list(vec![
+        Item::Fill {
+            rect: rect(50., 0., 30., 20.),
+            radii: Radii::default(),
+            color: Rgba::BLACK,
+        },
+        Item::SetTransform(Matrix([1., 0., 0., 1., 40., 0.])),
+        Item::Backdrop {
+            rect: rect(0., 0., 20., 20.),
+            radii: Radii::default(),
+            sigma: 3.,
+            own_layer: false,
+        },
+    ]);
+    let mut g = GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).unwrap();
+    for scale in [1, 2] {
+        let result = assert_parity(
+            &mut g,
+            &items,
+            SurfaceInfo::new(80 * scale, 20 * scale, scale as f32, Rgba::WHITE),
+            2,
+            "translated blur",
+        );
+        assert!((80..150).contains(&result.pixel(50 * scale, 10 * scale)[0]));
     }
 }

@@ -2,7 +2,7 @@ use crate::css::sheet::{FontFace, FontSource};
 use crate::layout::inline::{InlineInput, InlineItem, InlineOutput, InlinePiece};
 use crate::layout::{Rect, TextMeasure};
 use crate::style::computed::{
-    ComputedStyle, LineHeight, TextAlign, TextTransform, UnicodeBidi, WhiteSpace,
+    ComputedStyle, LineHeight, TextAlign, TextTransform, UnicodeBidi, WhiteSpace, WordBreak,
 };
 use parley::fontique::FontInfoOverride;
 use parley::{
@@ -52,28 +52,52 @@ struct Key {
     size: u32,
     weight: u32,
     italic: bool,
+    synthesis: bool,
+    optical: bool,
+    legibility: bool,
+    numeric: Option<parley::setting::Tag>,
+    variations: Vec<(parley::setting::Tag, u32)>,
+    features: Vec<(parley::setting::Tag, u16)>,
     line_height: (u8, u32),
     letter_spacing: u32,
     white_space: u8,
+    word_break: u8,
+    overflow_wrap: u8,
     bidi: u8,
 }
 
 impl Key {
     fn new(text: &str, style: &ComputedStyle) -> Key {
+        Self::with_budget(text, style, MAX_TEXT_BYTES)
+    }
+
+    fn with_budget(text: &str, style: &ComputedStyle, budget: usize) -> Key {
         let line_height = match style.line_height {
             LineHeight::Normal => (0, 0),
             LineHeight::Px(v) => (1, v.to_bits()),
             LineHeight::Number(n) => (2, n.to_bits()),
         };
         Key {
-            text: transform_text(text, style.text_transform),
+            text: bounded_text(text, style.text_transform, budget),
             families: style.font_family.clone(),
             size: style.font_size.to_bits(),
             weight: style.font_weight.to_bits(),
             italic: style.italic,
+            synthesis: style.synthesis,
+            optical: style.optical,
+            legibility: style.legibility,
+            numeric: style.numeric,
+            variations: style
+                .variations
+                .iter()
+                .map(|v| (v.tag, v.value.to_bits()))
+                .collect(),
+            features: style.features.iter().map(|v| (v.tag, v.value)).collect(),
             line_height,
             letter_spacing: style.letter_spacing.to_bits(),
             white_space: style.white_space as u8,
+            word_break: style.word_break as u8,
+            overflow_wrap: style.overflow_wrap as u8,
             bidi: style.unicode_bidi as u8,
         }
     }
@@ -283,18 +307,55 @@ fn family_names(families: &[String]) -> Vec<FontFamilyName<'static>> {
     out
 }
 
+fn breaking(style: &ComputedStyle) -> (parley::WordBreak, parley::OverflowWrap) {
+    match style.word_break {
+        WordBreak::Normal => (parley::WordBreak::Normal, style.overflow_wrap),
+        WordBreak::BreakAll => (parley::WordBreak::BreakAll, style.overflow_wrap),
+        WordBreak::BreakWord => (parley::WordBreak::Normal, parley::OverflowWrap::Anywhere),
+    }
+}
+
+fn features(s: &ComputedStyle) -> parley::FontFeatures<'static> {
+    let mut list = s.features.clone();
+    if s.legibility {
+        for tag in [b"kern", b"liga"] {
+            let tag = parley::setting::Tag::new(tag);
+            if !list.iter().any(|f| f.tag == tag) {
+                list.push(parley::FontFeature::new(tag, 1));
+            }
+        }
+    }
+    if let Some(tag) = s.numeric
+        && !list.iter().any(|f| f.tag == tag)
+    {
+        list.push(parley::FontFeature::new(tag, 1));
+    }
+    parley::FontFeatures::List(Cow::Owned(list))
+}
+
+fn variations(s: &ComputedStyle) -> parley::FontVariations<'static> {
+    let mut list = s.variations.clone();
+    let opsz = parley::setting::Tag::new(b"opsz");
+    if s.optical && !list.iter().any(|v| v.tag == opsz) {
+        list.push(parley::FontVariation::new(opsz, s.font_size));
+    }
+    parley::FontVariations::List(Cow::Owned(list))
+}
+
 fn build(
     fonts: &mut FontContext,
     layouts: &mut LayoutContext<()>,
     key: &Key,
     style: &ComputedStyle,
 ) -> Layout<()> {
-    let text = clamp_text(&key.text);
+    let text = key.text.as_str();
     let mut builder = layouts.ranged_builder(fonts, text, 1.0, true);
     builder.set_base_direction(base_direction(style));
     builder.push_default(StyleProperty::FontFamily(FontFamily::List(Cow::Owned(
         family_names(&key.families),
     ))));
+    builder.push_default(StyleProperty::FontFeatures(features(style)));
+    builder.push_default(StyleProperty::FontVariations(variations(style)));
     builder.push_default(StyleProperty::FontSize(style.font_size.max(0.0)));
     builder.push_default(StyleProperty::FontWeight(FontWeight::new(
         style.font_weight.clamp(1.0, 1000.0),
@@ -310,11 +371,24 @@ fn build(
         LineHeight::Number(n) => parley::LineHeight::FontSizeRelative(n),
     }));
     builder.push_default(StyleProperty::LetterSpacing(style.letter_spacing));
+    let (word, overflow) = breaking(style);
+    builder.push_default(StyleProperty::WordBreak(word));
+    builder.push_default(StyleProperty::OverflowWrap(overflow));
+    builder.push_default(StyleProperty::TextWrapMode(if wraps(style) {
+        TextWrapMode::Wrap
+    } else {
+        TextWrapMode::NoWrap
+    }));
     builder.build(text)
 }
 
 fn span_style(style: &ComputedStyle, brush: u32) -> TextStyle<'static, 'static, u32> {
+    let (word_break, overflow_wrap) = breaking(style);
     TextStyle {
+        word_break,
+        overflow_wrap,
+        font_features: features(style),
+        font_variations: variations(style),
         font_family: FontFamily::List(Cow::Owned(family_names(&style.font_family))),
         font_size: style.font_size.max(0.0),
         font_style: if style.italic {
@@ -394,13 +468,18 @@ fn bits(v: f32) -> u32 {
 }
 
 fn flow_key(input: &InlineInput<'_>) -> FlowKey {
+    let mut budget = MAX_TEXT_BYTES;
     let parts = input
         .items
         .iter()
         .map(|item| match item {
             InlineItem::Open { style, .. } => Part::Open(Key::new("", style)),
             InlineItem::Close => Part::Close,
-            InlineItem::Text { text, style, .. } => Part::Text(Key::new(text, style)),
+            InlineItem::Text { text, style, .. } => {
+                let key = Key::with_budget(text, style, budget);
+                budget -= key.text.len();
+                Part::Text(key)
+            }
             InlineItem::Atom {
                 width,
                 height,
@@ -461,7 +540,6 @@ impl SystemText {
             let root = span_style(input.root, u32::MAX);
             let mut b = self.flows.tree_builder(&mut self.fonts, 1.0, true, &root);
             b.set_base_direction(base_direction(input.root));
-            let mut budget = MAX_TEXT_BYTES;
             let mut open = Vec::new();
             for (i, item) in input.items.iter().enumerate() {
                 match item {
@@ -483,21 +561,12 @@ impl SystemText {
                         }
                         b.pop_style_span()
                     }
-                    InlineItem::Text { text, style, .. } => {
-                        let shown = transform_text(text, style.text_transform);
-                        let shown = clamp_text(&shown[..]);
-                        let take = if shown.len() <= budget {
-                            shown
-                        } else {
-                            let mut end = budget;
-                            while !shown.is_char_boundary(end) {
-                                end -= 1;
-                            }
-                            &shown[..end]
+                    InlineItem::Text { style, .. } => {
+                        let Part::Text(part) = &key.parts[i] else {
+                            unreachable!()
                         };
-                        budget -= take.len();
                         b.push_style_span(span_style(style, i as u32));
-                        b.push_text(take);
+                        b.push_text(&part.text);
                         b.pop_style_span();
                     }
                     InlineItem::Atom {
@@ -520,11 +589,17 @@ impl SystemText {
     }
 }
 
-fn clamp_text(text: &str) -> &str {
-    if text.len() <= MAX_TEXT_BYTES {
+fn bounded_text(text: &str, transform: TextTransform, budget: usize) -> String {
+    let mut value = transform_text(prefix(text, budget), transform);
+    value.truncate(prefix(&value, budget).len());
+    value
+}
+
+fn prefix(text: &str, budget: usize) -> &str {
+    if text.len() <= budget {
         return text;
     }
-    let mut end = MAX_TEXT_BYTES;
+    let mut end = budget;
     while !text.is_char_boundary(end) {
         end -= 1;
     }
@@ -551,6 +626,21 @@ fn finite_width(w: Option<f32>) -> Option<f32> {
 }
 
 impl TextMeasure for SystemText {
+    fn min_content(&mut self, text: &str, style: &ComputedStyle) -> (f32, f32) {
+        let layout = self.layout(text, style);
+        let min = layout.calculate_content_widths().min;
+        layout.break_all_lines(Some(min));
+        (min, layout.height())
+    }
+
+    fn inline_min_content(&mut self, input: &InlineInput<'_>) -> InlineOutput {
+        let layout = self.flow(input);
+        let min = layout.calculate_content_widths().min;
+        let mut out = Self::place_inline(layout, input, Some(min));
+        out.width = min;
+        out
+    }
+
     fn measure(&mut self, text: &str, style: &ComputedStyle, max_width: Option<f32>) -> (f32, f32) {
         let wrap = wraps(style);
         let layout = self.layout(text, style);
@@ -616,8 +706,8 @@ impl TextMeasure for SystemText {
                         .iter()
                         .map(|c| c.to_bits())
                         .collect(),
-                    skew: synthesis.skew(),
-                    embolden: synthesis.embolden(),
+                    skew: synthesis.skew().filter(|_| style.synthesis),
+                    embolden: style.synthesis && synthesis.embolden(),
                     glyphs,
                 });
             }
@@ -636,85 +726,7 @@ impl TextMeasure for SystemText {
     }
 
     fn inline(&mut self, input: &InlineInput<'_>, max_width: Option<f32>) -> InlineOutput {
-        let align = alignment(input.root.text_align);
-        let count = input.items.len();
-        let layout = self.flow(input);
-        layout.set_alignment(align, AlignmentOptions::default());
-        layout.break_all_lines(finite_width(max_width).map(|w| w + INLINE_SLACK));
-        let mut out = InlineOutput {
-            width: layout.width(),
-            height: layout.height(),
-            first_baseline: None,
-            pieces: vec![InlinePiece::default(); count],
-            atoms: Vec::new(),
-        };
-        let mut exact_top = 0.0;
-        for (index, line) in layout.lines().enumerate() {
-            if out.first_baseline.is_none() {
-                out.first_baseline = Some(line.metrics().baseline);
-            }
-            let end = content_end(line.metrics(), input.root.white_space);
-            let shift = line_shift(&line, exact_top);
-            exact_top += line.metrics().line_height;
-            for item in line.items() {
-                match item {
-                    PositionedLayoutItem::GlyphRun(glyph_run) => {
-                        let i = glyph_run.style().brush as usize;
-                        let Some(piece) = out.pieces.get_mut(i) else {
-                            continue;
-                        };
-                        let run = glyph_run.run();
-                        let m = run.font_metrics();
-                        let rect = Rect {
-                            x: glyph_run.offset(),
-                            y: glyph_run.baseline() + shift - m.ascent.round(),
-                            width: glyph_run.advance().min(end - glyph_run.offset()).max(0.0),
-                            height: m.ascent.round() + m.descent.round(),
-                        };
-                        piece.rect = Some(union(piece.rect, rect));
-                        match piece.lines.last_mut() {
-                            Some((at, line)) if *at == index => *line = union(Some(*line), rect),
-                            _ => piece.lines.push((index, rect)),
-                        }
-                        let synthesis = run.synthesis();
-                        piece.runs.push(GlyphRun {
-                            font: run.font().clone(),
-                            size: run.font_size(),
-                            coords: run
-                                .normalized_coords()
-                                .iter()
-                                .map(|c| c.to_bits())
-                                .collect(),
-                            skew: synthesis.skew(),
-                            embolden: synthesis.embolden(),
-                            glyphs: glyph_run
-                                .positioned_glyphs()
-                                .map(|g| PlacedGlyph {
-                                    id: g.id,
-                                    x: g.x,
-                                    y: g.y + shift,
-                                })
-                                .collect(),
-                        });
-                    }
-                    PositionedLayoutItem::InlineBox(b) => {
-                        let Some(piece) = out.pieces.get_mut(b.id as usize) else {
-                            continue;
-                        };
-                        piece.rect = Some(union(
-                            piece.rect,
-                            Rect {
-                                x: b.x,
-                                y: b.y,
-                                width: b.width,
-                                height: b.height,
-                            },
-                        ));
-                    }
-                }
-            }
-        }
-        out
+        Self::place_inline(self.flow(input), input, max_width)
     }
 
     fn caret_xs(&mut self, text: &str, style: &ComputedStyle, at: &[usize]) -> Vec<f32> {
@@ -763,6 +775,99 @@ impl TextMeasure for SystemText {
     }
 }
 
+impl SystemText {
+    fn place_inline(
+        layout: &mut Layout<u32>,
+        input: &InlineInput<'_>,
+        max_width: Option<f32>,
+    ) -> InlineOutput {
+        let align = alignment(input.root.text_align);
+        let count = input.items.len();
+        layout.set_alignment(align, AlignmentOptions::default());
+        layout.break_all_lines(finite_width(max_width).map(|w| w + INLINE_SLACK));
+        let mut out = InlineOutput {
+            width: layout.width(),
+            height: layout.height(),
+            first_baseline: None,
+            pieces: vec![InlinePiece::default(); count],
+            atoms: Vec::new(),
+        };
+        let mut exact_top = 0.0;
+        for (index, line) in layout.lines().enumerate() {
+            if out.first_baseline.is_none() {
+                out.first_baseline = Some(line.metrics().baseline);
+            }
+            let end = content_end(line.metrics(), input.root.white_space);
+            let shift = line_shift(&line, exact_top);
+            exact_top += line.metrics().line_height;
+            for item in line.items() {
+                match item {
+                    PositionedLayoutItem::GlyphRun(glyph_run) => {
+                        let i = glyph_run.style().brush as usize;
+                        let Some(piece) = out.pieces.get_mut(i) else {
+                            continue;
+                        };
+                        let run = glyph_run.run();
+                        let m = run.font_metrics();
+                        let rect = Rect {
+                            x: glyph_run.offset(),
+                            y: glyph_run.baseline() + shift - m.ascent.round(),
+                            width: glyph_run.advance().min(end - glyph_run.offset()).max(0.0),
+                            height: m.ascent.round() + m.descent.round(),
+                        };
+                        piece.rect = Some(union(piece.rect, rect));
+                        match piece.lines.last_mut() {
+                            Some((at, line)) if *at == index => *line = union(Some(*line), rect),
+                            _ => piece.lines.push((index, rect)),
+                        }
+                        let enabled = match &input.items[i] {
+                            InlineItem::Text { style, .. } | InlineItem::Open { style, .. } => {
+                                style.synthesis
+                            }
+                            _ => input.root.synthesis,
+                        };
+                        let synthesis = run.synthesis();
+                        piece.runs.push(GlyphRun {
+                            font: run.font().clone(),
+                            size: run.font_size(),
+                            coords: run
+                                .normalized_coords()
+                                .iter()
+                                .map(|c| c.to_bits())
+                                .collect(),
+                            skew: synthesis.skew().filter(|_| enabled),
+                            embolden: enabled && synthesis.embolden(),
+                            glyphs: glyph_run
+                                .positioned_glyphs()
+                                .map(|g| PlacedGlyph {
+                                    id: g.id,
+                                    x: g.x,
+                                    y: g.y + shift,
+                                })
+                                .collect(),
+                        });
+                    }
+                    PositionedLayoutItem::InlineBox(b) => {
+                        let Some(piece) = out.pieces.get_mut(b.id as usize) else {
+                            continue;
+                        };
+                        piece.rect = Some(union(
+                            piece.rect,
+                            Rect {
+                                x: b.x,
+                                y: b.y,
+                                width: b.width,
+                                height: b.height,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 pub fn transform_text(text: &str, t: TextTransform) -> String {
     match t {
         TextTransform::None => text.to_string(),
@@ -784,5 +889,89 @@ pub fn transform_text(text: &str, t: TextTransform) -> String {
             }
             out
         }
+    }
+}
+
+#[cfg(test)]
+mod wrapping_tests {
+    use super::*;
+    use crate::{
+        css::sheet::{MediaEnv, Stylesheet},
+        dom::{Document, Element},
+        secret::Secret,
+        style::cascade::Stylist,
+        view::View,
+    };
+
+    #[test]
+    fn wrapping_never_caches_a_masked_value() {
+        let mut d = Document::new();
+        let value = "fictional-field-sample";
+        d.append(
+            d.root(),
+            Element::new("input")
+                .attr("type", "password")
+                .secret_value(&Secret::from(value)),
+        );
+        let mut sty = Stylist::new(MediaEnv::default());
+        sty.add_stylesheet(Stylesheet::parse(
+            ":root{overflow-wrap:anywhere;word-break:break-all} input{width:24px}",
+        ));
+        let mut v = View::new(d, sty, SystemText::new());
+        v.update().unwrap();
+        let f = v.frame().unwrap();
+        assert!(f.warnings.is_empty());
+        let mut baselines = Vec::new();
+        for item in &f.display_list.items {
+            if let crate::paint::Item::Glyphs { runs, .. } = item {
+                baselines.extend(runs.iter().flat_map(|run| run.glyphs.iter().map(|g| g.y)));
+            }
+        }
+        assert_eq!(baselines.len(), value.len());
+        assert!(baselines.windows(2).all(|p| p[0] == p[1]));
+        assert!(
+            v.measure
+                .cache
+                .keys()
+                .any(|k| k.text == "•".repeat(value.len()))
+        );
+        assert!(v.measure.cache.keys().all(|k| !k.text.contains(value)));
+        assert!(
+            v.measure
+                .flow_cache
+                .keys()
+                .flat_map(|k| &k.parts)
+                .all(|p| !matches!(p, Part::Text(k) if k.text.contains(value)))
+        );
+        assert!(!format!("{:?}", v.accessibility("Fixture", true)).contains(value));
+    }
+
+    #[test]
+    fn cache_keys_bound_transformed_text() {
+        let s = ComputedStyle::default();
+        let long = "中".repeat(MAX_TEXT_BYTES / 3 + 1);
+        let key = Key::new(&long, &s);
+        assert_eq!(key.text.len(), MAX_TEXT_BYTES - 1);
+        let style = ComputedStyle {
+            text_transform: TextTransform::Uppercase,
+            ..s
+        };
+        let input = InlineInput {
+            root: &style,
+            items: vec![
+                InlineItem::Text {
+                    node: 0,
+                    style: &style,
+                    text: &long,
+                },
+                InlineItem::Text {
+                    node: 1,
+                    style: &style,
+                    text: "more",
+                },
+            ],
+        };
+        let k = flow_key(&input);
+        assert!(matches!(&k.parts[1], Part::Text(item) if item.text == "M"));
     }
 }

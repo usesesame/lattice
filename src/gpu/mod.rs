@@ -43,6 +43,14 @@ const FLAG_BORDER_UNIFORM: u32 = 4;
 const PRIMITIVE_STRIDE: usize = 224;
 const STOP_STRIDE: usize = 32;
 const CLIP_STRIDE: usize = 64;
+const BLIT_BYTES: usize = 336 + 400 + MAX_CLIP_DEPTH * CLIP_STRIDE;
+
+enum Blit<'a> {
+    Copy,
+    Layer(f32, Option<&'a crate::paint::Effect>),
+    Horizontal((u32, u32), &'a [f32]),
+    Vertical(&'a [ClipShapeGpu], &'a [f32]),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuFormat {
@@ -268,6 +276,7 @@ struct ClipEntry {
 }
 
 struct ActiveLayer {
+    effect: Option<Box<crate::paint::Effect>>,
     texture: Option<LayerTexture>,
     origin: (u32, u32),
     size: (u32, u32),
@@ -405,6 +414,7 @@ pub struct GpuRenderer {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     blit_pipeline: wgpu::RenderPipeline,
+    replace_pipeline: wgpu::RenderPipeline,
     blit_bind_group_layout: wgpu::BindGroupLayout,
     viewport_buffer: wgpu::Buffer,
     blit_uniform_buffer: wgpu::Buffer,
@@ -674,7 +684,7 @@ impl GpuRenderer {
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
-                            min_binding_size: std::num::NonZeroU64::new(48),
+                            min_binding_size: std::num::NonZeroU64::new(BLIT_BYTES as u64),
                         },
                         count: None,
                     },
@@ -697,40 +707,44 @@ impl GpuRenderer {
             immediate_size: 0,
         });
 
-        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("lattice-blit-pipeline"),
-            layout: Some(&blit_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &blit_shader,
-                entry_point: Some("vs_blit"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &blit_shader,
-                entry_point: Some("fs_blit"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: format.texture_format(),
-                    blend: Some(blend),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_blit = |mode| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("lattice-blit-pipeline"),
+                layout: Some(&blit_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &blit_shader,
+                    entry_point: Some("vs_blit"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &blit_shader,
+                    entry_point: Some("fs_blit"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: format.texture_format(),
+                        blend: mode,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
 
+        let blit_pipeline = make_blit(Some(blend));
+        let replace_pipeline = make_blit(None);
         let viewport_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lattice-viewport-uniform"),
             size: 16,
@@ -739,7 +753,7 @@ impl GpuRenderer {
         });
         let blit_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lattice-blit-uniform"),
-            size: 48,
+            size: BLIT_BYTES as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -769,6 +783,7 @@ impl GpuRenderer {
             pipeline,
             bind_group_layout,
             blit_pipeline,
+            replace_pipeline,
             blit_bind_group_layout,
             viewport_buffer,
             blit_uniform_buffer,
@@ -1199,6 +1214,41 @@ impl GpuRenderer {
         &mut self,
         list: &DisplayList,
         surface: SurfaceInfo,
+        view: &wgpu::TextureView,
+    ) -> Result<(), GpuError> {
+        if !list
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Backdrop { .. }))
+        {
+            return self.render_passes(list, surface, view);
+        }
+        let (w, h, _) = self.validate_surface(surface)?;
+        let texture = self
+            .layer_pool
+            .acquire(&self.device, self.format.texture_format(), w, h, true)
+            .ok_or_else(|| GpuError::OutOfMemory("backdrop target exceeds layer pool".into()))?;
+        let result = self.render_passes(list, surface, &texture.view);
+        if result.is_ok() {
+            self.blit_layer(
+                &texture.view,
+                (0, 0),
+                (w, h),
+                Blit::Copy,
+                view,
+                (w, h),
+                (0, 0),
+                (w, h),
+            );
+        }
+        self.layer_pool.release(texture);
+        result
+    }
+
+    fn render_passes(
+        &mut self,
+        list: &DisplayList,
+        surface: SurfaceInfo,
         main_view: &wgpu::TextureView,
     ) -> Result<(), GpuError> {
         let (width, height, scale) = self.validate_surface(surface)?;
@@ -1225,6 +1275,92 @@ impl GpuRenderer {
                     Item::SetTransform(m) => {
                         matrix = *m;
                     }
+                    Item::Backdrop {
+                        rect,
+                        radii,
+                        sigma,
+                        own_layer,
+                    } => {
+                        self.flush_current_target(
+                            &mut pass,
+                            &mut clip_stack,
+                            &mut active_layers,
+                            main_view,
+                            (width, height),
+                            main_clear,
+                            &mut main_cleared,
+                            true,
+                        )?;
+                        let mut layers = active_layers
+                            .iter()
+                            .rev()
+                            .filter(|l| l.texture.is_some())
+                            .map(|layer| {
+                                let t = layer.texture.as_ref().unwrap();
+                                (&t.view, layer.origin, layer.size, (t.width, t.height))
+                            });
+                        let root = (main_view, (0, 0), (width, height), (width, height));
+                        let dst = layers.next().unwrap_or(root);
+                        let src = if *own_layer {
+                            layers.next().unwrap_or(root)
+                        } else {
+                            dst
+                        };
+                        let mut scissor = clip_stack.last().map_or(full_scissor, |c| c.scissor);
+                        for (_, origin, size, _) in [src, dst] {
+                            scissor[0] = scissor[0].max(origin.0);
+                            scissor[1] = scissor[1].max(origin.1);
+                            scissor[2] = scissor[2].min(origin.0 + size.0);
+                            scissor[3] = scissor[3].min(origin.1 + size.1);
+                        }
+                        let shapes = clip_stack.last().map_or(&[][..], |c| c.shapes.as_slice());
+                        let clip = push_clip(scissor, shapes, *rect, *radii, scale, matrix);
+                        let [x, y, right, bottom] = clip.scissor;
+                        if right > x && bottom > y {
+                            let size = (right - x, bottom - y);
+                            if (size.0 as usize).saturating_mul(size.1 as usize)
+                                > crate::paint::MAX_BLUR_PIXELS
+                            {
+                                return Err(GpuError::OutOfMemory(
+                                    "backdrop exceeds pixel limit".into(),
+                                ));
+                            }
+                            let tmp = self
+                                .layer_pool
+                                .acquire(
+                                    &self.device,
+                                    self.format.texture_format(),
+                                    size.0,
+                                    size.1,
+                                    false,
+                                )
+                                .ok_or_else(|| {
+                                    GpuError::OutOfMemory("blur exceeds layer pool".into())
+                                })?;
+                            let weights = crate::paint::blur_weights(sigma * scale);
+                            self.blit_layer(
+                                src.0,
+                                (x, y),
+                                size,
+                                Blit::Horizontal((x - src.1.0, y - src.1.1), &weights),
+                                &tmp.view,
+                                (tmp.width, tmp.height),
+                                (x, y),
+                                size,
+                            );
+                            self.blit_layer(
+                                &tmp.view,
+                                (x, y),
+                                size,
+                                Blit::Vertical(&clip.shapes, &weights),
+                                dst.0,
+                                dst.3,
+                                dst.1,
+                                dst.2,
+                            );
+                            self.layer_pool.release(tmp);
+                        }
+                    }
                     Item::PushClip { rect, radii } => {
                         let parent_scissor = clip_stack.last().map_or(full_scissor, |c| c.scissor);
                         let parent_shapes = clip_stack
@@ -1241,7 +1377,17 @@ impl GpuRenderer {
                             clip_stack.pop();
                         }
                     }
-                    Item::PushLayer { opacity } => {
+                    Item::PushLayer { opacity } | Item::PushEffect { opacity, .. } => {
+                        let effect = if let Item::PushEffect { effect, .. } = &list.items[i] {
+                            let mut e = effect.clone();
+                            for row in [&mut e.u, &mut e.v] {
+                                row[0] /= scale;
+                                row[1] /= scale;
+                            }
+                            Some(e)
+                        } else {
+                            None
+                        };
                         let end = find_matching_pop_layer(&list.items, i + 1);
                         let slice = match end {
                             Some(e) => &list.items[i + 1..e],
@@ -1257,8 +1403,9 @@ impl GpuRenderer {
                             continue;
                         }
                         let op = opacity.clamp(0.0, 1.0);
-                        if op >= 1.0 {
+                        if op >= 1.0 && effect.is_none() {
                             active_layers.push(ActiveLayer {
+                                effect,
                                 texture: None,
                                 origin: (0, 0),
                                 size: (0, 0),
@@ -1287,6 +1434,7 @@ impl GpuRenderer {
                                 self.format.texture_format(),
                                 lw,
                                 lh,
+                                false,
                             )
                         } else {
                             None
@@ -1300,9 +1448,23 @@ impl GpuRenderer {
                                 (width, height),
                                 main_clear,
                                 &mut main_cleared,
-                                false,
+                                slice
+                                    .iter()
+                                    .find(|i| {
+                                        !matches!(i, Item::PushClip { .. } | Item::SetTransform(_))
+                                    })
+                                    .is_some_and(|i| {
+                                        matches!(
+                                            i,
+                                            Item::Backdrop {
+                                                own_layer: true,
+                                                ..
+                                            }
+                                        )
+                                    }),
                             )?;
                             active_layers.push(ActiveLayer {
+                                effect,
                                 texture: Some(tex),
                                 origin: (lx0, ly0),
                                 size: (lw, lh),
@@ -1310,8 +1472,13 @@ impl GpuRenderer {
                                 cleared: false,
                                 clip_depth: clip_stack.len(),
                             });
+                        } else if effect.is_some() {
+                            return Err(GpuError::OutOfMemory(
+                                "effect exceeds layer pool or depth limit".into(),
+                            ));
                         } else {
                             active_layers.push(ActiveLayer {
+                                effect,
                                 texture: None,
                                 origin: (lx0, ly0),
                                 size: (lw, lh),
@@ -1365,7 +1532,13 @@ impl GpuRenderer {
                             max_clips,
                         );
                     }
-                    Item::LinearGradient {
+                    Item::ConicGradient {
+                        rect,
+                        radii,
+                        angle_deg,
+                        stops,
+                    }
+                    | Item::LinearGradient {
                         rect,
                         radii,
                         angle_deg,
@@ -1390,7 +1563,7 @@ impl GpuRenderer {
                                 false,
                             )?;
                         }
-                        encode_linear_gradient(
+                        encode_gradient(
                             &mut pass,
                             &mut clip_stack,
                             full_scissor,
@@ -1399,6 +1572,7 @@ impl GpuRenderer {
                             *rect,
                             *radii,
                             *angle_deg,
+                            matches!(list.items[i], Item::ConicGradient { .. }),
                             stops,
                             max_primitives,
                             max_stops,
@@ -1825,14 +1999,9 @@ impl GpuRenderer {
             Ok(())
         })();
 
-        if result.is_err() {
-            drop(active_layers);
-            self.layer_pool.clear();
-        } else {
-            for layer in active_layers.drain(..) {
-                if let Some(tex) = layer.texture {
-                    self.layer_pool.release(tex);
-                }
+        for layer in active_layers {
+            if let Some(tex) = layer.texture {
+                self.layer_pool.release(tex);
             }
         }
         result
@@ -1941,7 +2110,7 @@ impl GpuRenderer {
                     &tex.view,
                     layer.origin,
                     layer.size,
-                    layer.opacity,
+                    Blit::Layer(layer.opacity, layer.effect.as_deref()),
                     &pt.view,
                     (pt.width, pt.height),
                     p.origin,
@@ -1964,7 +2133,7 @@ impl GpuRenderer {
                     &tex.view,
                     layer.origin,
                     layer.size,
-                    layer.opacity,
+                    Blit::Layer(layer.opacity, layer.effect.as_deref()),
                     main_view,
                     main_size,
                     (0, 0),
@@ -2174,13 +2343,19 @@ impl GpuRenderer {
         src_view: &wgpu::TextureView,
         src_origin: (u32, u32),
         src_size: (u32, u32),
-        opacity: f32,
+        mode: Blit<'_>,
         dst_view: &wgpu::TextureView,
         dst_tex_size: (u32, u32),
         dst_origin: (u32, u32),
         dst_logical_size: (u32, u32),
     ) {
-        let mut params = Vec::with_capacity(48);
+        let mut params = Vec::with_capacity(336);
+        let (opacity, effect, kind) = match mode {
+            Blit::Layer(op, e) => (op, e, 0.),
+            Blit::Copy => (1., None, 0.),
+            Blit::Horizontal(..) => (1., None, 1.),
+            Blit::Vertical(..) => (1., None, 2.),
+        };
         write_f32s(
             &mut params,
             &[
@@ -2193,11 +2368,42 @@ impl GpuRenderer {
                 src_size.0 as f32,
                 src_size.1 as f32,
                 opacity,
-                0.0,
-                0.0,
-                0.0,
+                effect.map_or(1., |e| e.brightness),
+                effect.map_or(0., |e| e.stops.len() as f32),
+                kind,
             ],
         );
+        if let Some(e) = effect {
+            write_f32s(&mut params, &e.u);
+            write_f32s(&mut params, &[e.axis[0]]);
+            write_f32s(&mut params, &e.v);
+            write_f32s(&mut params, &[e.axis[1]]);
+            for &[pos, a] in &e.stops {
+                write_f32s(&mut params, &[pos, a, 0., 0.]);
+            }
+        }
+        if let Blit::Horizontal(_, weights) | Blit::Vertical(_, weights) = mode {
+            let (offset, clips) = match mode {
+                Blit::Horizontal(offset, _) => (offset, &[][..]),
+                Blit::Vertical(clips, _) => ((0, 0), clips),
+                _ => unreachable!(),
+            };
+            write_f32s(
+                &mut params,
+                &[
+                    offset.0 as f32,
+                    offset.1 as f32,
+                    weights.len() as f32,
+                    clips.len() as f32,
+                ],
+            );
+            params.resize(336, 0);
+            write_f32s(&mut params, weights);
+            params.resize(736, 0);
+            for shape in clips {
+                shape.write_bytes(&mut params);
+            }
+        }
         self.queue
             .write_buffer(&self.blit_uniform_buffer, 0, &params);
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2257,7 +2463,11 @@ impl GpuRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            rpass.set_pipeline(&self.blit_pipeline);
+            rpass.set_pipeline(if matches!(mode, Blit::Layer(..)) {
+                &self.blit_pipeline
+            } else {
+                &self.replace_pipeline
+            });
             rpass.set_bind_group(0, &bind_group, &[]);
             rpass.set_scissor_rect(sx0, sy0, sx1 - sx0, sy1 - sy0);
             rpass.draw(0..6, 0..1);
@@ -2292,8 +2502,10 @@ impl GpuRenderer {
         for item in items {
             match item {
                 Item::SetTransform(m) => local_matrix = *m,
-                Item::Fill { rect, radii, .. }
+                Item::Backdrop { rect, radii, .. }
+                | Item::Fill { rect, radii, .. }
                 | Item::LinearGradient { rect, radii, .. }
+                | Item::ConicGradient { rect, radii, .. }
                 | Item::Border { rect, radii, .. } => {
                     if let Some((sr, _)) = sanitize_shape(*rect, *radii, scale)
                         && let Some((m, _, _, is_id)) = device_inverse(local_matrix, scale)
@@ -2373,6 +2585,7 @@ impl GpuRenderer {
                 Item::PushClip { .. }
                 | Item::PopClip
                 | Item::PushLayer { .. }
+                | Item::PushEffect { .. }
                 | Item::PopLayer
                 | Item::Text { .. } => {}
             }
@@ -2537,7 +2750,8 @@ fn prepare_scene_with_limits(
             Item::SetTransform(m) => {
                 matrix = *m;
             }
-            Item::PushLayer { .. } => {
+            Item::Backdrop { .. } => {}
+            Item::PushLayer { .. } | Item::PushEffect { .. } => {
                 layer_clip_floors.push(clip_stack.len());
             }
             Item::PopLayer => {
@@ -2572,13 +2786,19 @@ fn prepare_scene_with_limits(
                     max_clips,
                 );
             }
-            Item::LinearGradient {
+            Item::ConicGradient {
+                rect,
+                radii,
+                angle_deg,
+                stops,
+            }
+            | Item::LinearGradient {
                 rect,
                 radii,
                 angle_deg,
                 stops,
             } => {
-                encode_linear_gradient(
+                encode_gradient(
                     &mut pass,
                     &mut clip_stack,
                     full_scissor,
@@ -2587,6 +2807,7 @@ fn prepare_scene_with_limits(
                     *rect,
                     *radii,
                     *angle_deg,
+                    matches!(item, Item::ConicGradient { .. }),
                     stops,
                     max_primitives,
                     max_stops,
@@ -2714,7 +2935,7 @@ fn encode_fill(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_linear_gradient(
+fn encode_gradient(
     pass: &mut PassBuffer,
     clip_stack: &mut [ClipEntry],
     full_scissor: [u32; 4],
@@ -2723,6 +2944,7 @@ fn encode_linear_gradient(
     rect: Rect,
     radii: Radii,
     angle_deg: f32,
+    conic: bool,
     stops: &[GradientStop],
     max_primitives: usize,
     max_stops: usize,
@@ -2769,7 +2991,7 @@ fn encode_linear_gradient(
             rect: scaled_rect,
             radii: scaled_radii,
             aux_rect: [cx, cy, dx, dy],
-            aux_radii: [len, 0.0, 0.0, 0.0],
+            aux_radii: [len, if conic { 1. } else { 0. }, angle_deg / 360., 0.0],
             extra: [0.0; 4],
             inv0,
             inv1,
@@ -3018,7 +3240,7 @@ fn find_matching_pop_layer(items: &[Item], start: usize) -> Option<usize> {
     let mut depth = 1usize;
     for (idx, item) in items.iter().enumerate().skip(start) {
         match item {
-            Item::PushLayer { .. } => depth += 1,
+            Item::PushLayer { .. } | Item::PushEffect { .. } => depth += 1,
             Item::PopLayer => {
                 depth -= 1;
                 if depth == 0 {

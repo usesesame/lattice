@@ -102,6 +102,10 @@ impl Element {
             .map(|(_, v)| v.as_str())
     }
 
+    pub(crate) fn is_graphic(&self) -> bool {
+        matches!(self.tag.as_str(), "svg" | "img")
+    }
+
     pub fn has_class(&self, name: &str) -> bool {
         self.classes.iter().any(|c| c == name)
     }
@@ -119,6 +123,7 @@ pub struct Node {
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
     pub state: State,
+    pub(crate) resized_height: Option<f32>,
     generation: u64,
     live: bool,
 }
@@ -256,6 +261,7 @@ impl Document {
                 parent: None,
                 children: Vec::new(),
                 state: State::default(),
+                resized_height: None,
                 generation: 0,
                 live: true,
             }],
@@ -401,6 +407,7 @@ impl Document {
             parent: Some(parent),
             children: Vec::new(),
             state: State::default(),
+            resized_height: None,
             generation,
             live: true,
         };
@@ -667,6 +674,13 @@ impl Document {
         }
         el.id = value.map(str::to_string);
         self.record_change(ChangeKind::Props(id));
+    }
+
+    pub(crate) fn resize_height(&mut self, id: NodeId, height: f32) {
+        if height.is_finite() && self.nodes[id].resized_height != Some(height) {
+            self.nodes[id].resized_height = Some(height);
+            self.record_change(ChangeKind::InlineStyle(id));
+        }
     }
 
     pub fn set_inline_style(&mut self, id: NodeId, css: Option<&str>) {

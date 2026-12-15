@@ -63,7 +63,7 @@ fn presentation(doc: &Document, node: NodeId) -> Vec<Declaration> {
     let Some(e) = doc.element(node) else {
         return Vec::new();
     };
-    if e.tag != "svg" {
+    if !e.is_graphic() {
         return Vec::new();
     }
     e.attrs
@@ -103,6 +103,7 @@ pub struct StyleResult {
     pub styles: Vec<Option<Styled>>,
     pub warnings: BTreeSet<String>,
     pub dark: bool,
+    pub(crate) hovered_thumb: Option<(NodeId, bool)>,
     env: MediaEnv,
     pub first_pseudo: NodeId,
     pub pseudos: Vec<PseudoBox>,
@@ -146,6 +147,7 @@ impl StyleResult {
             styles,
             warnings: self.warnings.clone(),
             dark: self.dark,
+            hovered_thumb: self.hovered_thumb,
             env: self.env,
             first_pseudo: self.first_pseudo,
             pseudos: self.pseudos.clone(),
@@ -240,6 +242,9 @@ struct RuleIndex {
     by_tag: HashMap<String, Vec<Entry>>,
     rest: Vec<Entry>,
     generated: Vec<Entry>,
+    placeholders: Vec<Entry>,
+    scrollbar: Vec<Entry>,
+    markers: Vec<Entry>,
 }
 
 fn index_compound(sel: &Selector, depth: usize) -> Option<&Compound> {
@@ -269,8 +274,11 @@ impl RuleIndex {
                     selector: xi as u32,
                 };
                 if let Some(p) = sel.pseudo_element {
-                    if matches!(p, PseudoElement::Before | PseudoElement::After) {
-                        self.generated.push(entry);
+                    match p {
+                        PseudoElement::Before | PseudoElement::After => self.generated.push(entry),
+                        PseudoElement::Placeholder => self.placeholders.push(entry),
+                        PseudoElement::DetailsMarker => self.markers.push(entry),
+                        _ => self.scrollbar.push(entry),
                     }
                     continue;
                 }
@@ -297,6 +305,7 @@ struct Parent<'a> {
     custom: &'a Rc<CustomProps>,
     root_font: f32,
     generated: bool,
+    inline_size: Option<f32>,
 }
 
 struct Scratch<'a> {
@@ -305,7 +314,7 @@ struct Scratch<'a> {
     warnings: &'a mut BTreeSet<String>,
 }
 
-type ShareKey = (usize, usize, Vec<(u32, u32, Specificity)>);
+type ShareKey = (usize, usize, Option<u32>, Vec<(u32, u32, Specificity)>);
 
 struct Caches<'a> {
     shared: &'a mut HashMap<ShareKey, Styled>,
@@ -368,6 +377,7 @@ struct StateReach {
     within_ancestors: Vec<Compound>,
     within_anywhere: bool,
     has_empty: bool,
+    has_relational: bool,
     has_subsequent_sibling: bool,
     max_next_sibling_chain: usize,
 }
@@ -383,6 +393,7 @@ impl StateReach {
             within_ancestors: &'a mut Vec<Compound>,
             within_anywhere: bool,
             empty: bool,
+            relational: bool,
             subsequent_sibling: bool,
             next_sibling_count: usize,
         }
@@ -421,6 +432,10 @@ impl StateReach {
                         }
                         Pseudo::Disabled | Pseudo::Enabled => State::DISABLED,
                         Pseudo::Checked => State::CHECKED,
+                        Pseudo::HasClass(_) => {
+                            w.relational = true;
+                            continue;
+                        }
                         Pseudo::Empty => {
                             w.empty = true;
                             continue;
@@ -453,6 +468,7 @@ impl StateReach {
             within_ancestors: &mut self.within_ancestors,
             within_anywhere: false,
             empty: false,
+            relational: false,
             subsequent_sibling: false,
             next_sibling_count: 0,
         };
@@ -483,6 +499,7 @@ impl StateReach {
         self.focus_within |= within;
         self.within_anywhere |= within_anywhere;
         self.has_empty |= empty;
+        self.has_relational |= w.relational;
         self.has_subsequent_sibling |= subsequent_sibling;
         self.max_next_sibling_chain = self.max_next_sibling_chain.max(next_sibling_count);
     }
@@ -647,6 +664,23 @@ fn same_container_size(a: ContainerSize, b: ContainerSize) -> bool {
     (a.width - b.width).abs() <= 1e-3 && (a.height - b.height).abs() <= 1e-3
 }
 
+fn container_width(
+    doc: &Document,
+    mut start: Option<NodeId>,
+    containers: &HashMap<NodeId, ContainerSize>,
+) -> Option<f32> {
+    if containers.is_empty() {
+        return None;
+    }
+    while let Some(n) = start {
+        if let Some(size) = containers.get(&n) {
+            return Some(size.width);
+        }
+        start = doc.parent(n);
+    }
+    None
+}
+
 fn matches_containers(
     doc: &Document,
     start: Option<NodeId>,
@@ -771,6 +805,7 @@ impl Stylist {
             viewport_width: self.env.width,
             viewport_height: self.env.height,
             parent_font_weight: base.style.font_weight,
+            inline_size: None,
         };
         let mut out = Vec::new();
         for frame in &rule.frames {
@@ -846,6 +881,7 @@ impl Stylist {
         &self,
         doc: &Document,
         node: NodeId,
+        pseudo: Option<PseudoElement>,
         active: &[Vec<bool>],
         result: &StyleResult,
         containers: &HashMap<NodeId, ContainerSize>,
@@ -862,7 +898,11 @@ impl Stylist {
                 if !rule.container_conditions.is_empty()
                     && !matches_containers(
                         doc,
-                        doc.parent(node),
+                        if pseudo.is_some() {
+                            Some(node)
+                        } else {
+                            doc.parent(node)
+                        },
                         &rule.container_conditions,
                         result,
                         containers,
@@ -873,30 +913,45 @@ impl Stylist {
                     continue;
                 }
                 let sel = &rule.selectors[e.selector as usize];
-                if sel.matches_cached(doc, node, matcher) {
+                let part_matches = sel.pseudo_element == pseudo
+                    || (pseudo == Some(PseudoElement::ScrollbarThumbHover)
+                        && sel.pseudo_element == Some(PseudoElement::ScrollbarThumb));
+                if part_matches && sel.matches_cached(doc, node, matcher) {
                     matched.push((e.sheet, e.rule, sel.specificity()));
                 }
             }
         };
-        if let Some(el) = doc.element(node) {
-            if let Some(entries) = el.id.as_ref().and_then(|id| self.index.by_id.get(id)) {
-                visit(entries, matcher);
-            }
-            for class in &el.classes {
-                if let Some(entries) = self.index.by_class.get(class) {
+        if let Some(which) = pseudo {
+            visit(
+                match which {
+                    PseudoElement::Placeholder => &self.index.placeholders,
+                    PseudoElement::Before | PseudoElement::After => &self.index.generated,
+                    PseudoElement::DetailsMarker => &self.index.markers,
+                    _ => &self.index.scrollbar,
+                },
+                matcher,
+            );
+        } else {
+            if let Some(el) = doc.element(node) {
+                if let Some(entries) = el.id.as_ref().and_then(|id| self.index.by_id.get(id)) {
+                    visit(entries, matcher);
+                }
+                for class in &el.classes {
+                    if let Some(entries) = self.index.by_class.get(class) {
+                        visit(entries, matcher);
+                    }
+                }
+                let by_tag = if el.tag.bytes().any(|b| b.is_ascii_uppercase()) {
+                    self.index.by_tag.get(&el.tag.to_ascii_lowercase())
+                } else {
+                    self.index.by_tag.get(el.tag.as_str())
+                };
+                if let Some(entries) = by_tag {
                     visit(entries, matcher);
                 }
             }
-            let by_tag = if el.tag.bytes().any(|b| b.is_ascii_uppercase()) {
-                self.index.by_tag.get(&el.tag.to_ascii_lowercase())
-            } else {
-                self.index.by_tag.get(el.tag.as_str())
-            };
-            if let Some(entries) = by_tag {
-                visit(entries, matcher);
-            }
+            visit(&self.index.rest, matcher);
         }
-        visit(&self.index.rest, matcher);
         matched.sort_by(|a, b| (a.0, a.1, b.2).cmp(&(b.0, b.1, a.2)));
         matched.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
         matched
@@ -936,11 +991,19 @@ impl Stylist {
         }
         let mut dirty_trees: HashSet<NodeId> = HashSet::new();
         let mut pseudo_owners: Vec<NodeId> = Vec::new();
+        let mut dirty_nodes = HashSet::new();
         for &c in &changed_containers {
             if !doc.is_live(c) {
                 continue;
             }
-            pseudo_owners.push(c);
+            if !self.index.scrollbar.is_empty()
+                || (!self.index.placeholders.is_empty()
+                    && doc.element(c).is_some_and(crate::field::is_text_field))
+            {
+                dirty_nodes.insert(c);
+            } else {
+                pseudo_owners.push(c);
+            }
             for &child in doc.children(c) {
                 dirty_trees.insert(child);
             }
@@ -955,7 +1018,7 @@ impl Stylist {
         Some(self.restyle_incremental(
             doc,
             prev,
-            HashSet::new(),
+            dirty_nodes,
             dirty_trees,
             Vec::new(),
             Vec::new(),
@@ -1016,6 +1079,19 @@ impl Stylist {
         };
         let mut structural_change = false;
         for kind in doc.changes_since(prev.doc_revision) {
+            if self.reach.has_relational
+                && matches!(
+                    kind,
+                    ChangeKind::Props(_)
+                        | ChangeKind::ElementMut(_)
+                        | ChangeKind::Children(_)
+                        | ChangeKind::Inserted(_)
+                        | ChangeKind::Removed(_)
+                )
+            {
+                dirty_trees.insert(doc.root());
+                break;
+            }
             match kind {
                 ChangeKind::State(node) => {
                     if doc.is_live(node) {
@@ -1498,15 +1574,48 @@ impl Stylist {
             full_cascade: true,
             ..StyleResult::default()
         };
-        for (si, sheet) in self.sheets.iter().enumerate() {
-            for rule in &sheet.rules {
-                if rule.selectors.iter().any(|s| {
-                    s.pseudo_element
-                        .is_some_and(|p| !matches!(p, PseudoElement::Before | PseudoElement::After))
-                }) {
+        for e in &self.index.scrollbar {
+            let rule = &self.sheets[e.sheet as usize].rules[e.rule as usize];
+            let bar = rule.selectors[e.selector as usize].pseudo_element
+                == Some(PseudoElement::Scrollbar);
+            for decl in &rule.declarations {
+                let name = decl.name.as_str();
+                if !(name.starts_with("--")
+                    || ((name.starts_with("background-") || name.starts_with("border-"))
+                        && super::computed::supports_declaration(name, &decl.value))
+                    || matches!(
+                        name,
+                        "background" | "border" | "box-shadow" | "display" | "visibility" | "color"
+                    )
+                    || bar && matches!(name, "width" | "height"))
+                {
                     result
                         .warnings
-                        .insert(format!("pseudo-elements are not rendered yet (sheet {si})"));
+                        .insert(format!("unsupported scrollbar property: {name}"));
+                }
+            }
+        }
+        for e in &self.index.markers {
+            let rule = &self.sheets[e.sheet as usize].rules[e.rule as usize];
+            for decl in &rule.declarations {
+                if decl.name != "display"
+                    || !matches!(words(&decl.value).as_slice(),[Tok::Ident(n)] if n.eq_ignore_ascii_case("none"))
+                {
+                    result.warnings.insert(
+                        "only display:none is supported on ::-webkit-details-marker".into(),
+                    );
+                }
+            }
+        }
+        for e in &self.index.placeholders {
+            let rule = &self.sheets[e.sheet as usize].rules[e.rule as usize];
+            for decl in &rule.declarations {
+                if !matches!(decl.name.as_str(), "color" | "opacity")
+                    && !decl.name.starts_with("--")
+                {
+                    result
+                        .warnings
+                        .insert(format!("unsupported ::placeholder property: {}", decl.name));
                 }
             }
         }
@@ -1624,26 +1733,32 @@ impl Stylist {
         let matched = self.matched_rules(
             doc,
             node,
+            None,
             active,
             result,
             containers,
             root_font,
             caches.matcher,
         );
-        let has_inline = doc
-            .element(node)
-            .is_some_and(|e| e.inline_style.is_some() || e.tag == "svg");
+        let has_inline = doc.element(node).is_some_and(|e| {
+            e.inline_style.is_some()
+                || e.is_graphic()
+                || e.tag == "input"
+                || doc.node(node).resized_height.is_some()
+        });
+        let inline_size = container_width(doc, doc.parent(node), containers);
         let key = (!has_inline && node != doc.root()).then(|| {
             (
                 Rc::as_ptr(&parent_style) as usize,
                 Rc::as_ptr(&parent_custom) as usize,
+                inline_size.map(f32::to_bits),
                 matched.clone(),
             )
         });
         if let Some(hit) = key.as_ref().and_then(|k| caches.shared.get(k)) {
             return hit.clone();
         }
-        let styled = self.compute_element(
+        let mut styled = self.compute_element(
             doc,
             node,
             &matched,
@@ -1653,6 +1768,7 @@ impl Stylist {
                 custom: &parent_custom,
                 root_font,
                 generated: false,
+                inline_size,
             },
             Scratch {
                 initial: caches.initial,
@@ -1660,7 +1776,101 @@ impl Stylist {
                 warnings: &mut result.warnings,
             },
         );
-        if let Some(k) = key {
+        let placeholder = !self.index.placeholders.is_empty()
+            && doc.element(node).is_some_and(crate::field::is_text_field);
+        let overflow = styled.style.layout.overflow;
+        let scrollable = node == doc.root()
+            || overflow.x == taffy::Overflow::Scroll
+            || overflow.y == taffy::Overflow::Scroll;
+        let scrollbar = !self.index.scrollbar.is_empty()
+            && scrollable
+            && styled.style.scrollbar_width == super::computed::ScrollbarWidth::Auto
+            && styled.style.scrollbar_color.is_none();
+        if self.has_container_queries && (placeholder || scrollbar) {
+            result.styles[node] = Some(styled.clone());
+        }
+        if placeholder {
+            let rules = self.matched_rules(
+                doc,
+                node,
+                Some(PseudoElement::Placeholder),
+                active,
+                result,
+                containers,
+                root_font,
+                caches.matcher,
+            );
+            if !rules.is_empty() {
+                let placeholder = self.compute_element(
+                    doc,
+                    node,
+                    &rules,
+                    layers,
+                    Parent {
+                        style: &styled.style,
+                        custom: &styled.custom,
+                        root_font,
+                        generated: true,
+                        inline_size,
+                    },
+                    Scratch {
+                        initial: caches.initial,
+                        backup: caches.backup,
+                        warnings: &mut result.warnings,
+                    },
+                );
+                let color = placeholder.style.color;
+                Rc::make_mut(&mut styled.style).placeholder_color =
+                    Some(color.with_alpha(color.a * placeholder.style.opacity));
+            }
+        }
+        if scrollbar {
+            let mut part = |which| {
+                let rules = self.matched_rules(
+                    doc,
+                    node,
+                    Some(which),
+                    active,
+                    result,
+                    containers,
+                    root_font,
+                    caches.matcher,
+                );
+                if rules.is_empty() {
+                    return None;
+                }
+                Some(
+                    self.compute_element(
+                        doc,
+                        node,
+                        &rules,
+                        layers,
+                        Parent {
+                            style: &styled.style,
+                            custom: &styled.custom,
+                            root_font,
+                            generated: true,
+                            inline_size: container_width(doc, Some(node), containers),
+                        },
+                        Scratch {
+                            initial: caches.initial,
+                            backup: caches.backup,
+                            warnings: &mut result.warnings,
+                        },
+                    )
+                    .style,
+                )
+            };
+            let parts = crate::scroll::ScrollbarParts {
+                bar: part(PseudoElement::Scrollbar),
+                track: part(PseudoElement::ScrollbarTrack),
+                thumb: part(PseudoElement::ScrollbarThumb),
+                hover: part(PseudoElement::ScrollbarThumbHover),
+            };
+            if parts != crate::scroll::ScrollbarParts::default() {
+                Rc::make_mut(&mut styled.style).scrollbar_parts = Some(Rc::new(parts));
+            }
+        } else if let Some(k) = key {
             caches.shared.insert(k, styled.clone());
         }
         let font = match node == doc.root() {
@@ -1694,7 +1904,7 @@ impl Stylist {
     ) {
         if doc
             .element(node)
-            .is_none_or(|e| e.tag == "svg" || crate::field::is_text_field(e))
+            .is_none_or(|e| e.is_graphic() || crate::field::is_text_field(e))
         {
             return;
         }
@@ -1710,36 +1920,19 @@ impl Stylist {
             } else {
                 PseudoElement::Before
             };
-            let mut matched: Vec<(u32, u32, Specificity)> = self
-                .index
-                .generated
-                .iter()
-                .filter(|e| active[e.sheet as usize][e.rule as usize])
-                .filter_map(|e| {
-                    let rule = &self.sheets[e.sheet as usize].rules[e.rule as usize];
-                    if !rule.container_conditions.is_empty()
-                        && !matches_containers(
-                            doc,
-                            Some(node),
-                            &rule.container_conditions,
-                            result,
-                            containers,
-                            root_font,
-                            &self.env,
-                        )
-                    {
-                        return None;
-                    }
-                    let sel = &rule.selectors[e.selector as usize];
-                    (sel.pseudo_element == Some(want) && sel.matches_cached(doc, node, matcher))
-                        .then(|| (e.sheet, e.rule, sel.specificity()))
-                })
-                .collect();
+            let matched = self.matched_rules(
+                doc,
+                node,
+                Some(want),
+                active,
+                result,
+                containers,
+                root_font,
+                matcher,
+            );
             if matched.is_empty() {
                 continue;
             }
-            matched.sort_by(|a, b| (a.0, a.1, b.2).cmp(&(b.0, b.1, a.2)));
-            matched.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
             let styled = self.compute_element(
                 doc,
                 node,
@@ -1750,6 +1943,7 @@ impl Stylist {
                     custom: &owner.custom,
                     root_font,
                     generated: true,
+                    inline_size: container_width(doc, Some(node), containers),
                 },
                 Scratch {
                     initial,
@@ -1930,6 +2124,7 @@ impl Stylist {
             custom: parent_custom,
             root_font,
             generated,
+            inline_size,
         } = parent;
         let Scratch {
             initial,
@@ -2119,13 +2314,29 @@ impl Stylist {
                 .unwrap_or(&c.decl.name)
                 .to_string();
             let value = if has_var(&c.decl.value) {
-                substitute_vars(&c.decl.value, &custom)
+                let wrapping = matches!(name.as_str(), "word-break" | "overflow-wrap");
+                if wrapping && !super::computed::valid_var_syntax(&c.decl.value, 0) {
+                    warnings.insert(format!("invalid var() syntax for {name}"));
+                    continue;
+                }
+                match substitute_vars(&c.decl.value, &custom) {
+                    None => {
+                        warnings
+                            .insert(format!("{name} has a var() with no value and no fallback"));
+                        if super::computed::UNRENDERED.contains(&name.as_str()) {
+                            warnings.insert(format!("{name} is parsed but not rendered yet"));
+                        }
+                        None
+                    }
+                    Some(v) if wrapping && !super::computed::supports_declaration(&name, &v) => {
+                        warnings.insert(format!("unsupported value for {name} after substitution"));
+                        None
+                    }
+                    value => value,
+                }
             } else {
                 Some(c.decl.value.clone())
             };
-            if value.is_none() {
-                warnings.insert(format!("{name} has a var() with no value and no fallback"));
-            }
             resolved.push((name, value));
             weights.push(c.important);
             layer_ids.push(c.layer_id);
@@ -2137,6 +2348,7 @@ impl Stylist {
             viewport_width: self.env.width,
             viewport_height: self.env.height,
             parent_font_weight: parent.font_weight,
+            inline_size,
         };
         let is_root = node == doc.root() && !generated;
         let mut font_plans: Vec<Option<FontPlan>> = vec![None; resolved.len()];
@@ -2175,7 +2387,7 @@ impl Stylist {
             } else {
                 let shown = value
                     .as_deref()
-                    .map(crate::css::token::serialize)
+                    .map(crate::css::token::diagnostic_value)
                     .unwrap_or_default();
                 warnings.insert(format!("unsupported value for {name}: {shown}"));
             }
@@ -2268,7 +2480,7 @@ impl Stylist {
                             if !set_value(long, &toks, &mut style, &ctx) {
                                 warnings.insert(format!(
                                     "unsupported value for {long}: {}",
-                                    crate::css::token::serialize(&toks)
+                                    crate::css::token::diagnostic_value(&toks)
                                 ));
                             }
                         }
@@ -2366,7 +2578,7 @@ impl Stylist {
                             None => {
                                 warnings.insert(format!(
                                     "unsupported value for {name}: {}",
-                                    crate::css::token::serialize(&v)
+                                    crate::css::token::diagnostic_value(&v)
                                 ));
                                 continue;
                             }
@@ -2411,7 +2623,7 @@ impl Stylist {
                             warnings.insert(if known {
                                 format!(
                                     "unsupported value for {long}: {}",
-                                    crate::css::token::serialize(toks)
+                                    crate::css::token::diagnostic_value(toks)
                                 )
                             } else {
                                 format!("unsupported property {long}")
@@ -2428,12 +2640,54 @@ impl Stylist {
         for (name, _) in &style.unrendered {
             warnings.insert(format!("{name} is parsed but not rendered yet"));
         }
+        if !generated {
+            if style.resize_vertical
+                && let Some(h) = doc.node(node).resized_height
+            {
+                style.layout.size.height = taffy::Dimension::length(h);
+            }
+            if style.appearance.unwrap_or(style.accent.is_some()) {
+                style.control = control(doc, node);
+            }
+        }
         style.finish();
         style.propagate_decorations(parent);
         Styled {
             style: Rc::new(style),
             custom,
         }
+    }
+}
+
+fn control(doc: &Document, node: NodeId) -> Option<super::computed::Control> {
+    use super::computed::Control;
+    let element = doc.element(node)?;
+    if element.tag != "input" || element.secret.is_some() {
+        return None;
+    }
+    let kind = element.get_attr("type")?.trim().to_ascii_lowercase();
+    match kind.as_str() {
+        "checkbox" | "radio" => Some(Control::Check {
+            checked: doc.state(node).contains(State::CHECKED),
+            radio: kind == "radio",
+        }),
+        "range" => {
+            let value = |key| {
+                element
+                    .get_attr(key)
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && v.abs() <= f32::MAX as f64)
+            };
+            let min = value("min").unwrap_or(0.);
+            let max = value("max").unwrap_or(100.);
+            let p = if max > min {
+                value("value").map_or(0.5, |v| ((v - min) / (max - min)).clamp(0., 1.))
+            } else {
+                0.
+            };
+            Some(Control::Range(p as f32))
+        }
+        _ => None,
     }
 }
 

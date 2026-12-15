@@ -45,6 +45,11 @@ pub enum PseudoElement {
     Before,
     After,
     Placeholder,
+    Scrollbar,
+    ScrollbarTrack,
+    ScrollbarThumb,
+    ScrollbarThumbHover,
+    DetailsMarker,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +72,7 @@ pub enum Pseudo {
     NthChild(i32, i32),
     NthLastChild(i32, i32),
     NthOfType(i32, i32),
+    HasClass(String),
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     Where(Vec<Selector>),
@@ -320,6 +326,15 @@ fn parse_one_inner(
                         "before" => PseudoElement::Before,
                         "after" => PseudoElement::After,
                         "placeholder" => PseudoElement::Placeholder,
+                        "-webkit-scrollbar" => PseudoElement::Scrollbar,
+                        "-webkit-scrollbar-track" => PseudoElement::ScrollbarTrack,
+                        "-webkit-scrollbar-thumb" if matches!(toks.get(i+3..i+5),Some([Tok::Colon,Tok::Ident(n)]) if n.eq_ignore_ascii_case("hover")) =>
+                        {
+                            i += 2;
+                            PseudoElement::ScrollbarThumbHover
+                        }
+                        "-webkit-scrollbar-thumb" => PseudoElement::ScrollbarThumb,
+                        "-webkit-details-marker" => PseudoElement::DetailsMarker,
                         other => return err(format!("unsupported pseudo-element ::{other}")),
                     });
                     i += 3;
@@ -348,7 +363,7 @@ fn parse_one_inner(
                 }
                 i += 1;
             }
-            other => return err(format!("unexpected token in selector: {other:?}")),
+            _ => return err("unexpected token in selector"),
         }
         has_current = true;
         i += 1;
@@ -401,6 +416,10 @@ fn functional_pseudo(
     depth: usize,
 ) -> Result<Pseudo, SelectorError> {
     Ok(match name {
+        "has" => match super::token::trim(args.to_vec()).as_slice() {
+            [Tok::Delim('.'), Tok::Ident(class)] => Pseudo::HasClass(class.clone()),
+            _ => return err("unsupported relative selector in :has()"),
+        },
         "not" => Pseudo::Not(parse_list_inner(args, parent, depth)?),
         "is" => Pseudo::Is(parse_list_inner(args, parent, depth)?),
         "where" => Pseudo::Where(parse_list_inner(args, parent, depth)?),
@@ -437,7 +456,7 @@ fn parse_nth(args: &[Tok]) -> Result<(i32, i32), SelectorError> {
             "-" => Ok(-1),
             _ => s
                 .parse()
-                .map_err(|_| SelectorError(format!("bad nth expression {text}"))),
+                .map_err(|_| SelectorError("bad nth expression".into())),
         }
     };
     match text.find('n') {
@@ -448,7 +467,7 @@ fn parse_nth(args: &[Tok]) -> Result<(i32, i32), SelectorError> {
                 0
             } else {
                 rest.parse()
-                    .map_err(|_| SelectorError(format!("bad nth expression {text}")))?
+                    .map_err(|_| SelectorError("bad nth expression".into()))?
             };
             Ok((a, b))
         }
@@ -513,9 +532,43 @@ pub(crate) struct MatchCache {
     type_parents: HashSet<NodeId>,
     type_index: Vec<u32>,
     focus_within: Option<HashSet<NodeId>>,
+    subtree_ranges: Vec<std::ops::Range<usize>>,
+    class_positions: HashMap<String, Vec<usize>>,
 }
 
 impl MatchCache {
+    fn has_descendant_class(&mut self, doc: &Document, node: NodeId, class: &str) -> bool {
+        if self.subtree_ranges.is_empty() {
+            self.subtree_ranges.resize(doc.len(), 0..0);
+            let mut stack = vec![(doc.root(), false)];
+            let mut pos = 0;
+            while let Some((id, leaving)) = stack.pop() {
+                if leaving {
+                    self.subtree_ranges[id].end = pos;
+                    continue;
+                }
+                if let Some(el) = doc.element(id) {
+                    for name in &el.classes {
+                        self.class_positions
+                            .entry(name.clone())
+                            .or_default()
+                            .push(pos);
+                    }
+                }
+                pos += 1;
+                self.subtree_ranges[id].start = pos;
+                stack.push((id, true));
+                stack.extend(doc.children(id).iter().rev().map(|&child| (child, false)));
+            }
+        }
+        let Some(positions) = self.class_positions.get(class) else {
+            return false;
+        };
+        let range = &self.subtree_ranges[node];
+        let first = positions.partition_point(|&pos| pos < range.start);
+        positions.get(first).is_some_and(|&pos| pos < range.end)
+    }
+
     fn ensure_siblings(&mut self, doc: &Document, parent: NodeId) -> &[NodeId] {
         if self.sibling_index.len() < doc.len() {
             self.sibling_index.resize(doc.len(), u32::MAX);
@@ -623,6 +676,9 @@ impl Selector {
             .fold(Specificity::default(), |a, b| a + b);
         if self.pseudo_element.is_some() {
             s.2 += 1;
+            if self.pseudo_element == Some(PseudoElement::ScrollbarThumbHover) {
+                s.1 += 1;
+            }
         }
         s
     }
@@ -851,6 +907,14 @@ fn pseudo_matches(
             };
             nth_matches(*a, *b, pos as i32 + 1)
         }
+        Pseudo::HasClass(class) => match cache.as_deref_mut() {
+            Some(c) => c.has_descendant_class(doc, node, class),
+            None => doc
+                .descendants(node)
+                .into_iter()
+                .skip(1)
+                .any(|n| doc.element(n).is_some_and(|e| e.has_class(class))),
+        },
         Pseudo::Not(list) => !list
             .iter()
             .any(|s| matches_from(&s.parts, 0, doc, node, cache)),
@@ -1095,7 +1159,7 @@ mod tests {
             "a > > b",
             ".",
             "a:unknown",
-            "a::-webkit-scrollbar",
+            "a::-webkit-scrollbar-unknown",
             "a::before b",
             "[=x]",
             "a, ",
@@ -1260,5 +1324,22 @@ mod tests {
         assert!(one("[id=\"Main-Box\"]").matches(&doc, a));
         assert!(one("[id=\"main-box\" i]").matches(&doc, a));
         assert!(!one("[id=\"main-box\"]").matches(&doc, a));
+    }
+
+    #[test]
+    fn many_descendant_classes_share_the_index() {
+        let mut doc = Document::new();
+        let host = doc.append(doc.root(), Element::new("div"));
+        let sibling = doc.append(doc.root(), Element::new("div"));
+        let mut cache = MatchCache::default();
+        for i in 0..40 {
+            doc.append(host, Element::new("span").class(&format!("item{i}")));
+        }
+        for i in 0..40 {
+            let name = format!("item{i}");
+            assert!(cache.has_descendant_class(&doc, host, &name));
+            assert!(!cache.has_descendant_class(&doc, sibling, &name));
+        }
+        assert_eq!(cache.class_positions.len(), 40);
     }
 }

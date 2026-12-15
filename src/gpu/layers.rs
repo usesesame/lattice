@@ -52,9 +52,8 @@ impl LayerPool {
     }
 
     pub(crate) fn clear(&mut self) {
-        for tex in self.free.drain(..) {
-            self.allocated_bytes = self.allocated_bytes.saturating_sub(tex.byte_size());
-        }
+        self.free.clear();
+        self.allocated_bytes = 0;
     }
 
     pub(crate) fn acquire(
@@ -63,6 +62,7 @@ impl LayerPool {
         format: wgpu::TextureFormat,
         width: u32,
         height: u32,
+        exact: bool,
     ) -> Option<LayerTexture> {
         let max_dim = device.limits().max_texture_dimension_2d;
         if width == 0 || height == 0 || width > max_dim || height > max_dim {
@@ -86,7 +86,8 @@ impl LayerPool {
             .iter()
             .enumerate()
             .filter(|(_, t)| {
-                t.width >= width
+                !exact
+                    && t.width >= width
                     && t.height >= height
                     && t.byte_size() <= need_bytes.saturating_mul(2)
             })

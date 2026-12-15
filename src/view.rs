@@ -9,7 +9,7 @@ use crate::motion::{Engine, Need, wake_after};
 use crate::platform::ime::{self, CursorRect, ImeEvent, MAX_IME_TEXT, Preedit, Purpose, TextInput};
 use crate::platform::{Button, ClipboardRequest, Cursor, Event, Key, KeyEvent, Modifiers, Reply};
 use crate::raster::{Canvas, PixelRect, SurfaceInfo};
-use crate::scroll::{BarFade, Offsets, Scroller, bar_width};
+use crate::scroll::{BarFade, Offsets, Scroller};
 use crate::secret::Secret;
 use crate::style::cascade::{StyleResult, Stylist};
 use std::collections::HashMap;
@@ -69,6 +69,20 @@ impl RowFocus {
         }
         Some(n)
     }
+}
+
+enum BarHit {
+    Track,
+    Thumb(Drag),
+    Page { node: NodeId, dx: f32, dy: f32 },
+}
+
+#[derive(Clone, Copy)]
+struct ResizeDrag {
+    document: u64,
+    owner: NodeRef,
+    inverse: crate::transform::Matrix,
+    offset: f32,
 }
 
 struct Drag {
@@ -187,6 +201,8 @@ pub struct View<M: TextMeasure> {
     scroll: HashMap<NodeRef, (f32, f32)>,
     bars: HashMap<NodeRef, BarFade>,
     drag: Option<Drag>,
+    touch_pan: Option<(u64, NodeRef, [bool; 2])>,
+    resizing: Option<ResizeDrag>,
     active: Vec<NodeRef>,
     drawn: Option<(Summary, u64)>,
     drawn_serial: Option<(u64, u64)>,
@@ -242,6 +258,8 @@ impl<M: TextMeasure> View<M> {
             scroll: HashMap::new(),
             bars: HashMap::new(),
             drag: None,
+            touch_pan: None,
+            resizing: None,
             active: Vec::new(),
             drawn: None,
             drawn_serial: None,
@@ -781,7 +799,7 @@ impl<M: TextMeasure> View<M> {
         let hover_moved = self
             .pointer
             .is_some_and(|(x, y)| self.set_hover(self.hit_test(x, y)));
-        if lost_focus || hover_moved {
+        if lost_focus || hover_moved || self.thumb_hover_changed() {
             self.render_frame()?;
         }
         Ok(())
@@ -796,10 +814,15 @@ impl<M: TextMeasure> View<M> {
         let initial_base_serial = base.serial();
         #[cfg(feature = "bench-metrics")]
         let motion_started = Instant::now();
-        let out = self
+        let before_motion = (self.stylist.has_container_queries()
+            || !base.container_nodes().is_empty()
+            || !base.container_sizes().is_empty())
+        .then(|| self.motion.clone());
+        let mut out = self
             .motion
             .update(&self.doc, &base, &self.stylist, self.now, self.drawing);
-        let styles = if out.overrides.is_empty() {
+        let hovered_thumb = self.hovered_thumb();
+        let mut styles = if out.overrides.is_empty() {
             base.clone()
         } else {
             crate::motion::apply(&self.doc, &base, &out.overrides)
@@ -808,6 +831,7 @@ impl<M: TextMeasure> View<M> {
         {
             self.render_metrics.motion += motion_started.elapsed();
         }
+        styles.hovered_thumb = hovered_thumb;
         self.fields.retain(|h, _| {
             self.doc
                 .resolve(*h)
@@ -869,59 +893,46 @@ impl<M: TextMeasure> View<M> {
                 },
             );
         }
-        #[cfg(feature = "bench-metrics")]
+        let mut sample = |target: &crate::style::cascade::StyleResult| {
+            if let Some(before) = &before_motion {
+                self.motion.clone_from(before);
+            }
+            out = self
+                .motion
+                .update(doc, target, &self.stylist, self.now, self.drawing);
+            let mut styles = if out.overrides.is_empty() {
+                target.clone()
+            } else {
+                crate::motion::apply(doc, target, &out.overrides)
+            };
+            styles.hovered_thumb = hovered_thumb;
+            styles
+        };
         let next = crate::render_view_frame(
             self.frame.take(),
             &self.doc,
             &self.stylist,
             &mut base,
-            &out.overrides,
+            &mut sample,
             styles,
             self.viewport,
             &mut self.measure,
             &mut offsets,
             &mut live,
+            #[cfg(feature = "bench-metrics")]
             &mut self.render_metrics,
         )?;
-        #[cfg(not(feature = "bench-metrics"))]
-        let next = crate::render_view_frame(
-            self.frame.take(),
-            &self.doc,
-            &self.stylist,
-            &mut base,
-            &out.overrides,
-            styles,
-            self.viewport,
-            &mut self.measure,
-            &mut offsets,
-            &mut live,
-        )?;
-        let container_motion_pending = if base.serial() != initial_base_serial {
-            let needs_motion = self.motion.transition_count() > 0
-                || self.motion.animation_count() > 0
-                || base.styles.iter().any(|s| {
-                    s.as_ref().is_some_and(|e| {
-                        e.style.motion.animation_name.iter().any(Option::is_some)
-                            || e.style.motion.transition_duration.iter().any(|&d| d > 0.0)
-                            || e.style.motion.transition_delay.iter().any(|&d| d != 0.0)
-                    })
-                });
+        if base.serial() != initial_base_serial {
             let key = (
                 self.doc.doc_id(),
                 self.stylist.env,
                 self.stylist.generation(),
             );
             self.base = Some((key, self.doc.revision(), base));
-            needs_motion
-        } else {
-            false
-        };
+        }
         self.frame = Some(next);
         self.track_bars();
         self.plan_wake(&out.needs);
-        if container_motion_pending {
-            self.wake = Some(self.wake.map_or(self.now, |w| w.min(self.now)));
-        }
         self.frame_serial += 1;
         let doc = &self.doc;
         for (node, l) in live {
@@ -934,8 +945,7 @@ impl<M: TextMeasure> View<M> {
             .into_iter()
             .filter_map(|(n, o)| Some((doc.handle(n)?, o)))
             .collect();
-        self.motion_idle = !container_motion_pending
-            && out.overrides.is_empty()
+        self.motion_idle = out.overrides.is_empty()
             && out.needs.is_empty()
             && self.motion.transition_count() == 0
             && self.motion.animation_count() == 0;
@@ -1042,8 +1052,9 @@ impl<M: TextMeasure> View<M> {
             let drawn = frame
                 .styles
                 .style(sc.node)
-                .and_then(|s| bar_width(s.scrollbar_width))
-                .is_some_and(|w| sc.track(true, w).is_some() || sc.track(false, w).is_some());
+                .filter(|s| s.scrollbar_parts.is_none())
+                .and_then(|s| sc.bars(s))
+                .is_some_and(|bars| bars.track(true).is_some() || bars.track(false).is_some());
             if let (true, Some(h)) = (drawn, self.doc.handle(sc.node)) {
                 let fade = self
                     .bars
@@ -1090,6 +1101,73 @@ impl<M: TextMeasure> View<M> {
             .is_some_and(|f| f.layout.pinned(&f.styles, node))
     }
 
+    pub fn begin_touch_pan(&mut self, x: f32, y: f32) -> bool {
+        self.end_touch_pan();
+        if self.frame_revision != self.doc.revision()
+            || self
+                .last_frame_key
+                .as_ref()
+                .is_none_or(|key| key.doc_id != self.doc.doc_id())
+        {
+            return false;
+        }
+        let Some(node) = self.hit_test(x, y) else {
+            return false;
+        };
+        let Some(owner) = self
+            .containers(Some(node))
+            .into_iter()
+            .find(|&n| self.scroller(n).is_some())
+        else {
+            return false;
+        };
+        let Some(handle) = self.doc.handle(owner) else {
+            return false;
+        };
+        let mut pan = [true, true];
+        for n in self.chain(Some(node)) {
+            if let Some(s) = self.frame.as_ref().and_then(|f| f.styles.style(n)) {
+                pan[0] &= s.touch_pan[0];
+                pan[1] &= s.touch_pan[1];
+            }
+            if n == owner {
+                break;
+            }
+        }
+        if pan == [false, false] {
+            return false;
+        }
+        self.touch_pan = Some((self.doc.doc_id(), handle, pan));
+        true
+    }
+
+    pub fn touch_pan_by(&mut self, dx: f32, dy: f32) -> bool {
+        let Some((id, h, pan)) = self.touch_pan else {
+            return false;
+        };
+        let Some(n) = self.doc.resolve(h).filter(|_| id == self.doc.doc_id()) else {
+            self.end_touch_pan();
+            return false;
+        };
+        if self
+            .last_frame_key
+            .as_ref()
+            .is_none_or(|k| k.doc_id != id || k.doc_revision != self.doc.revision())
+            || !self.rendered(n)
+        {
+            return false;
+        }
+        self.scroll_chain(
+            Some(n),
+            if pan[0] { dx } else { 0. },
+            if pan[1] { dy } else { 0. },
+        )
+    }
+
+    pub fn end_touch_pan(&mut self) {
+        self.touch_pan = None;
+    }
+
     fn scroll_chain(&mut self, start: Option<NodeId>, dx: f32, dy: f32) -> bool {
         let mut chain = self.containers(start);
         if let Some(root) = self.frame.as_ref().map(|f| f.layout.root)
@@ -1097,9 +1175,24 @@ impl<M: TextMeasure> View<M> {
         {
             chain.push(root);
         }
+        let (mut dx, mut dy) = (dx, dy);
         for n in chain {
-            if self.scroller(n).is_some() && self.scroll_by(n, dx, dy) {
+            if self.scroller(n).is_none() {
+                continue;
+            }
+            if self.scroll_by(n, dx, dy) {
                 return true;
+            }
+            if let Some(s) = self.frame.as_ref().and_then(|f| f.styles.style(n)) {
+                if !s.chain_x {
+                    dx = 0.;
+                }
+                if !s.chain_y {
+                    dy = 0.;
+                }
+                if dx == 0. && dy == 0. {
+                    break;
+                }
             }
         }
         false
@@ -1254,17 +1347,37 @@ impl<M: TextMeasure> View<M> {
         false
     }
 
-    fn thumb_at(&self, x: f32, y: f32) -> Option<(NodeRef, bool, f32)> {
+    fn hovered_thumb(&self) -> Option<(NodeId, bool)> {
+        if !self.window_focused {
+            return None;
+        }
+        if let Some(drag) = &self.drag {
+            return Some((self.doc.resolve(drag.scroller)?, drag.vertical));
+        }
+        let (x, y) = self.pointer?;
+        let BarHit::Thumb(d) = self.bar_at(x, y, false)? else {
+            return None;
+        };
+        Some((self.doc.resolve(d.scroller)?, d.vertical))
+    }
+
+    fn thumb_hover_changed(&self) -> bool {
+        self.frame
+            .as_ref()
+            .is_some_and(|f| f.styles.hovered_thumb != self.hovered_thumb())
+    }
+
+    fn bar_at(&self, x: f32, y: f32, pressing: bool) -> Option<BarHit> {
+        let g = if pressing { THUMB_GRAB_PX } else { 0. };
         let frame = self.frame.as_ref()?;
         let top = frame.display_list.hit_test(x, y);
         let above = self.containers(top);
         let on_top = |n: NodeId| above.contains(&n);
         for sc in frame.layout.scrollers.iter().rev() {
-            let Some(width) = frame
-                .styles
-                .style(sc.node)
-                .and_then(|s| bar_width(s.scrollbar_width))
-            else {
+            let Some(style) = frame.styles.style(sc.node) else {
+                continue;
+            };
+            let Some(bars) = sc.bars(style) else {
                 continue;
             };
             let Some(inv) = frame.layout.matrix(sc.node).inverse() else {
@@ -1275,15 +1388,48 @@ impl<M: TextMeasure> View<M> {
                 continue;
             }
             for vertical in [true, false] {
-                let Some(t) = sc.thumb(vertical, width) else {
+                let Some(track) = bars.track(vertical) else {
                     continue;
                 };
-                let g = THUMB_GRAB_PX;
-                let inside =
-                    x >= t.x - g && x < t.x + t.width + g && y >= t.y - g && y < t.y + t.height + g;
-                if inside {
-                    let grab = if vertical { y - t.y } else { x - t.x };
-                    return Some((self.doc.handle(sc.node)?, vertical, grab));
+                let (at, page, midpoint) = if vertical {
+                    (y, sc.port.height, track.y + track.height / 2.)
+                } else {
+                    (x, sc.port.width, track.x + track.width / 2.)
+                };
+                let mut start = midpoint;
+                if let Some(t) = bars.thumb(vertical) {
+                    start = if vertical { t.y } else { t.x };
+                    if t.contains(x, y)
+                        || (style.scrollbar_parts.is_none()
+                            && x >= t.x - g
+                            && x < t.x + t.width + g
+                            && y >= t.y - g
+                            && y < t.y + t.height + g)
+                    {
+                        if pressing && !bars.draggable {
+                            if !bars.track_visible {
+                                continue;
+                            }
+                            return Some(BarHit::Track);
+                        }
+                        return Some(BarHit::Thumb(Drag {
+                            scroller: self.doc.handle(sc.node)?,
+                            vertical,
+                            grab: at - start,
+                        }));
+                    }
+                }
+                if bars.track_visible
+                    && sc.displayed_alpha(style, frame.styles.hovered_thumb) > 0.
+                    && track.contains(x, y)
+                {
+                    let delta = page * if at < start { -0.875 } else { 0.875 };
+                    let (dx, dy) = if vertical { (0., delta) } else { (delta, 0.) };
+                    return Some(BarHit::Page {
+                        node: sc.node,
+                        dx,
+                        dy,
+                    });
                 }
             }
         }
@@ -1300,14 +1446,16 @@ impl<M: TextMeasure> View<M> {
             return false;
         };
         let Some(sc) = self.scroller(node).copied() else {
+            self.drag = None;
             return false;
         };
-        let Some(width) = self
+        let Some(bars) = self
             .frame
             .as_ref()
             .and_then(|f| f.styles.style(node))
-            .and_then(|s| bar_width(s.scrollbar_width))
+            .and_then(|s| sc.bars(s))
         else {
+            self.drag = None;
             return false;
         };
         let Some(inv) = self
@@ -1319,7 +1467,8 @@ impl<M: TextMeasure> View<M> {
         };
         let (x, y) = inv.point(x, y);
         let at = if vertical { y } else { x } - grab;
-        let Some(v) = sc.offset_for_thumb(vertical, width, at) else {
+        let Some(v) = bars.offset_for_thumb(vertical, at) else {
+            self.drag = None;
             return false;
         };
         let now = self.scroll_offset(node);
@@ -1844,6 +1993,32 @@ impl<M: TextMeasure> View<M> {
         rank
     }
 
+    fn resize_at(&self, x: f32, y: f32) -> Option<ResizeDrag> {
+        let f = self.frame.as_ref()?;
+        let n = self.hit_test(x, y)?;
+        let s = f.styles.style(n)?;
+        if !s.resize_vertical || self.doc.is_disabled(n) {
+            return None;
+        }
+        let b = f.layout.get(n)?;
+        let inverse = f.layout.matrix(n).inverse()?;
+        let (x, y) = inverse.point(x, y);
+        if !b.resize_grip()?.contains(x, y) {
+            return None;
+        }
+        let height = if s.layout.box_sizing == taffy::BoxSizing::BorderBox {
+            b.border_box.height
+        } else {
+            b.content_box().height
+        };
+        Some(ResizeDrag {
+            document: self.doc.doc_id(),
+            owner: self.doc.handle(n)?,
+            inverse,
+            offset: height - y,
+        })
+    }
+
     fn cursor_at(&self, node: Option<NodeId>) -> Cursor {
         node.and_then(|n| self.frame.as_ref()?.styles.style(n))
             .map_or(Cursor::Default, |s| Cursor::from_css(&s.cursor))
@@ -1874,6 +2049,38 @@ impl<M: TextMeasure> View<M> {
                 self.stylist.env.height = *height;
                 reply.redraw = true;
             }
+            Event::PointerMoved { x, y } if let Some(drag) = self.resizing => {
+                self.pointer = Some((*x, *y));
+                if self.doc.doc_id() == drag.document
+                    && let Some(n) = self.doc.resolve(drag.owner)
+                    && let Some(f) = &self.frame
+                    && f.styles.style(n).is_some_and(|s| s.resize_vertical)
+                    && f.layout.get(n).is_some()
+                    && !self.doc.is_disabled(n)
+                {
+                    let height = drag.inverse.point(*x, *y).1 + drag.offset;
+                    if height.is_finite() {
+                        self.doc
+                            .resize_height(n, height.clamp(0., crate::style::value::MAX_PX));
+                        reply.redraw = true;
+                    }
+                } else {
+                    self.resizing = None;
+                }
+            }
+            Event::PointerButton {
+                button: Button::Left,
+                pressed: false,
+            } if self.resizing.take().is_some() => {
+                reply.redraw = true;
+            }
+            Event::PointerButton {
+                button: Button::Left,
+                pressed: true,
+            } if let Some(start) = self.pointer.and_then(|(x, y)| self.resize_at(x, y)) => {
+                self.resizing = Some(start);
+                reply.redraw = true;
+            }
             Event::PointerMoved { x, y } if self.drag.is_some() => {
                 self.pointer = Some((*x, *y));
                 reply.redraw = self.drag_to(*x, *y);
@@ -1887,27 +2094,29 @@ impl<M: TextMeasure> View<M> {
                 for n in self.containers(hit) {
                     shown |= self.show_bars(n);
                 }
-                reply.redraw = self.set_hover(hit) || selected || shown;
+                reply.redraw =
+                    self.set_hover(hit) || selected || shown || self.thumb_hover_changed();
                 reply.cursor = Some(self.cursor_at(hit));
             }
             Event::PointerLeft => {
                 self.pointer = None;
                 self.drag = None;
+                self.resizing = None;
                 self.selecting = None;
-                reply.redraw = self.set_hover(None);
+                reply.redraw = self.set_hover(None) || self.thumb_hover_changed();
             }
             Event::PointerButton {
                 button: Button::Left,
                 pressed: true,
-            } if let Some((scroller, vertical, grab)) =
-                self.pointer.and_then(|(x, y)| self.thumb_at(x, y)) =>
-            {
-                self.drag = Some(Drag {
-                    scroller,
-                    vertical,
-                    grab,
-                });
-                reply.redraw = true;
+            } if let Some(hit) = self.pointer.and_then(|(x, y)| self.bar_at(x, y, true)) => {
+                match hit {
+                    BarHit::Track => {}
+                    BarHit::Thumb(d) => {
+                        self.drag = Some(d);
+                        reply.redraw = true;
+                    }
+                    BarHit::Page { node, dx, dy } => reply.redraw = self.scroll_by(node, dx, dy),
+                }
             }
             Event::PointerButton {
                 button: Button::Left,
@@ -1996,11 +2205,13 @@ impl<M: TextMeasure> View<M> {
             }
             Event::Focus(focused) => {
                 self.window_focused = *focused;
+                self.end_touch_pan();
                 if !focused {
                     self.preedit = None;
                 }
                 self.modifiers = Modifiers::default();
                 self.drag = None;
+                self.resizing = None;
                 self.selecting = None;
                 self.pressed = None;
                 self.clear_active();

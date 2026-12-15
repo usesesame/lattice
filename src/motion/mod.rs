@@ -248,13 +248,13 @@ struct Slot {
     before: Option<Rc<ComputedStyle>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct ActiveMotion {
     transitions: Vec<Transition>,
     animations: Vec<Animation>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Engine {
     doc_id: u64,
     last_serial: Option<u64>,

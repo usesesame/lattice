@@ -98,6 +98,13 @@ pub enum TextAlign {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordBreak {
+    Normal,
+    BreakAll,
+    BreakWord,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WhiteSpace {
     Normal,
     Nowrap,
@@ -115,6 +122,12 @@ pub enum TextTransform {
     Capitalize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Control {
+    Check { checked: bool, radio: bool },
+    Range(f32),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComputedStyle {
     pub display: BoxDisplay,
@@ -124,8 +137,34 @@ pub struct ComputedStyle {
     pub border_colors: [Option<Rgba>; 4],
     pub radii: [Corner; 4],
     pub color: Rgba,
+    pub placeholder_color: Option<Rgba>,
+    pub background_padding_clip: bool,
     pub background_color: Rgba,
+    pub background_svg: Option<Rc<crate::svg::data::Image>>,
     pub background_image: Vec<Tok>,
+    pub clip_inset: Option<f32>,
+    pub clip: Option<[Option<f32>; 4]>,
+    pub background_size: Option<[f32; 2]>,
+    pub background_position: [f32; 2],
+    pub background_repeat: bool,
+    pub chain_x: bool,
+    pub chain_y: bool,
+    pub numeric: Option<parley::setting::Tag>,
+    pub variations: Vec<parley::FontVariation>,
+    pub features: Vec<parley::FontFeature>,
+    pub optical: bool,
+    pub synthesis: bool,
+    pub brightness: Option<f32>,
+    pub mask: Vec<Tok>,
+    pub backdrop_blur: Option<f32>,
+    pub appearance: Option<bool>,
+    pub dark_scheme: Option<bool>,
+    pub accent: Option<Rgba>,
+    pub object_fit: Option<crate::svg::Fit>,
+    pub resize_vertical: bool,
+    pub legibility: bool,
+    pub control: Option<Control>,
+    pub touch_pan: [bool; 2],
     pub opacity: f32,
     pub visible: bool,
     pub z_index: Option<i32>,
@@ -146,6 +185,8 @@ pub struct ComputedStyle {
     pub letter_spacing: f32,
     pub text_align: TextAlign,
     pub white_space: WhiteSpace,
+    pub word_break: WordBreak,
+    pub overflow_wrap: parley::OverflowWrap,
     pub transform: crate::transform::Transform,
     pub transform_origin: crate::transform::Origin,
     pub text_transform: TextTransform,
@@ -164,6 +205,7 @@ pub struct ComputedStyle {
     pub cursor: String,
     pub pointer_events: bool,
     pub user_select: bool,
+    pub scrollbar_parts: Option<Rc<crate::scroll::ScrollbarParts>>,
     pub scrollbar_width: ScrollbarWidth,
     pub scrollbar_gutter: bool,
     pub scrollbar_color: Option<(Option<Rgba>, Option<Rgba>)>,
@@ -197,8 +239,34 @@ impl Default for ComputedStyle {
             border_colors: [None; 4],
             radii: [Corner::default(); 4],
             color: Rgba::BLACK,
+            placeholder_color: None,
+            background_padding_clip: false,
             background_color: Rgba::TRANSPARENT,
+            background_svg: None,
             background_image: Vec::new(),
+            clip: None,
+            clip_inset: None,
+            background_size: None,
+            background_position: [0.; 2],
+            background_repeat: true,
+            chain_x: true,
+            chain_y: true,
+            numeric: None,
+            variations: Vec::new(),
+            features: Vec::new(),
+            optical: true,
+            synthesis: true,
+            brightness: None,
+            mask: Vec::new(),
+            backdrop_blur: None,
+            appearance: None,
+            dark_scheme: None,
+            accent: None,
+            object_fit: None,
+            resize_vertical: false,
+            legibility: false,
+            control: None,
+            touch_pan: [true; 2],
             opacity: 1.0,
             visible: true,
             z_index: None,
@@ -219,6 +287,8 @@ impl Default for ComputedStyle {
             letter_spacing: 0.0,
             text_align: TextAlign::Start,
             white_space: WhiteSpace::Normal,
+            word_break: WordBreak::Normal,
+            overflow_wrap: parley::OverflowWrap::Normal,
             transform: Default::default(),
             transform_origin: Default::default(),
             text_transform: TextTransform::None,
@@ -237,6 +307,7 @@ impl Default for ComputedStyle {
             cursor: "auto".into(),
             pointer_events: true,
             user_select: true,
+            scrollbar_parts: None,
             scrollbar_width: ScrollbarWidth::Auto,
             scrollbar_gutter: false,
             scrollbar_color: None,
@@ -262,6 +333,12 @@ impl ComputedStyle {
             && self.transform.active() == other.transform.active()
             && self.layout == other.layout
             && self.order == other.order
+            && self.legibility == other.legibility
+            && self.numeric == other.numeric
+            && self.variations == other.variations
+            && self.features == other.features
+            && self.optical == other.optical
+            && self.synthesis == other.synthesis
             && self.font_family == other.font_family
             && self.font_size == other.font_size
             && self.font_weight == other.font_weight
@@ -270,6 +347,8 @@ impl ComputedStyle {
             && self.letter_spacing == other.letter_spacing
             && self.text_align == other.text_align
             && self.white_space == other.white_space
+            && self.word_break == other.word_break
+            && self.overflow_wrap == other.overflow_wrap
             && self.text_transform == other.text_transform
             && self.content_visibility == other.content_visibility
             && self.unicode_bidi == other.unicode_bidi
@@ -392,6 +471,14 @@ pub const INHERITED: &[&str] = &[
     "stroke-linejoin",
     "shape-rendering",
     "color",
+    "font-variant-numeric",
+    "font-variation-settings",
+    "font-feature-settings",
+    "font-optical-sizing",
+    "font-synthesis",
+    "color-scheme",
+    "accent-color",
+    "text-rendering",
     "font-family",
     "font-size",
     "font-weight",
@@ -400,38 +487,25 @@ pub const INHERITED: &[&str] = &[
     "letter-spacing",
     "text-align",
     "white-space",
+    "word-break",
+    "overflow-wrap",
     "text-transform",
     "visibility",
     "cursor",
     "pointer-events",
 ];
 
-pub const UNRENDERED: &[&str] = &[
-    "filter",
-    "backdrop-filter",
-    "mask-image",
-    "font-variant-numeric",
-    "font-variation-settings",
-    "font-optical-sizing",
-    "font-synthesis",
-    "word-break",
-    "overflow-wrap",
-    "scroll-behavior",
-    "overscroll-behavior",
-    "overscroll-behavior-x",
-    "overscroll-behavior-y",
-    "touch-action",
-    "resize",
-    "appearance",
-    "accent-color",
-    "color-scheme",
-    "object-fit",
-    "will-change",
-    "list-style",
-    "text-rendering",
-    "-webkit-font-smoothing",
-    "-moz-osx-font-smoothing",
-];
+pub fn native_default(name: &str) -> Option<&'static str> {
+    match name {
+        "list-style" | "list-style-type" => Some("none"),
+        "scroll-behavior" => Some("auto"),
+        "-webkit-font-smoothing" => Some("antialiased"),
+        "-moz-osx-font-smoothing" => Some("grayscale"),
+        _ => None,
+    }
+}
+
+pub const UNRENDERED: &[&str] = &["will-change"];
 
 macro_rules! transfer {
     ($name:expr, $dst:ident, $src:ident, { $($n:literal => ($($f:tt)+)),* $(,)? }) => {
@@ -449,6 +523,9 @@ pub fn transfer_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyl
                 dst.calcs.push(c.clone());
             }
         }
+    }
+    if name == "background-image" {
+        dst.background_svg = src.background_svg.clone();
     }
     if transfer!(name, dst, src, {
         "display" => (display),
@@ -513,8 +590,31 @@ pub fn transfer_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyl
         "border-bottom-right-radius" => (radii[2]),
         "border-bottom-left-radius" => (radii[3]),
         "color" => (color),
+        "background-clip" => (background_padding_clip),
         "background-color" => (background_color),
         "background-image" => (background_image),
+        "clip" => (clip),
+        "clip-path" => (clip_inset),
+        "background-size" => (background_size),
+        "background-position" => (background_position),
+        "background-repeat" => (background_repeat),
+        "overscroll-behavior-x" => (chain_x),
+        "overscroll-behavior-y" => (chain_y),
+        "font-variant-numeric" => (numeric),
+        "font-variation-settings" => (variations),
+        "font-feature-settings" => (features),
+        "font-optical-sizing" => (optical),
+        "font-synthesis" => (synthesis),
+        "filter" => (brightness),
+        "mask-image" => (mask),
+        "backdrop-filter" => (backdrop_blur),
+        "appearance" => (appearance),
+        "color-scheme" => (dark_scheme),
+        "accent-color" => (accent),
+        "object-fit" => (object_fit),
+        "resize" => (resize_vertical),
+        "text-rendering" => (legibility),
+        "touch-action" => (touch_pan),
         "opacity" => (opacity),
         "visibility" => (visible),
         "z-index" => (z_index),
@@ -541,6 +641,8 @@ pub fn transfer_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyl
         "letter-spacing" => (letter_spacing),
         "text-align" => (text_align),
         "white-space" => (white_space),
+        "word-break" => (word_break),
+        "overflow-wrap" => (overflow_wrap),
         "transform" => (transform),
         "transform-origin" => (transform_origin),
         "text-transform" => (text_transform),
@@ -573,6 +675,7 @@ pub fn transfer_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyl
         return true;
     }
     match name {
+        n if native_default(n).is_some() => true,
         "text-decoration-style" => true,
         "grid-template-columns" => {
             dst.layout.grid_template_columns = src.layout.grid_template_columns.clone();
@@ -830,6 +933,63 @@ pub fn math_range(name: &str) -> Option<MathRange> {
 }
 
 const MAX_FACTOR: f32 = 1.0e6;
+
+fn font_settings<T>(
+    toks: &[Tok],
+    parse: impl Fn(parley::setting::Tag, &[&Tok]) -> Option<T>,
+) -> Option<Vec<T>> {
+    if ident(toks).as_deref() == Some("normal") {
+        return Some(Vec::new());
+    }
+    let mut settings = Vec::new();
+    for (i, part) in toks.split(|t| matches!(t, Tok::Comma)).enumerate() {
+        if i >= 64 {
+            return None;
+        }
+        let w = words(part);
+        let [Tok::Str(name), rest @ ..] = w.as_slice() else {
+            return None;
+        };
+        let tag = parley::setting::Tag::parse(name)?;
+        let value = parse(tag, rest)?;
+        settings.retain(|(old, _)| *old != tag);
+        settings.push((tag, value));
+    }
+    Some(settings.into_iter().map(|(_, value)| value).collect())
+}
+
+fn clip_rect(toks: &[Tok]) -> Option<Option<[Option<f32>; 4]>> {
+    if ident(toks).as_deref() == Some("auto") {
+        return Some(None);
+    }
+    let Tok::Func(name, args) = single(toks)? else {
+        return None;
+    };
+    if name != "rect" {
+        return None;
+    }
+    let parts = split_commas(args);
+    let edges = if parts.len() == 1 {
+        words(args)
+    } else if parts.len() == 4 {
+        parts
+            .iter()
+            .map(|p| single(p))
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        return None;
+    };
+    if edges.len() != 4 {
+        return None;
+    }
+    let mut rect = [None; 4];
+    for (out, edge) in rect.iter_mut().zip(edges) {
+        if !matches!(edge,Tok::Ident(i) if i.eq_ignore_ascii_case("auto")) {
+            *out = Some(length_px(edge)?);
+        }
+    }
+    Some(Some(rect))
+}
 
 fn intrinsic_size(toks: &[Tok]) -> Option<Option<IntrinsicSize>> {
     let w = words(toks);
@@ -1186,15 +1346,165 @@ pub fn set_longhand(name: &str, toks: &[Tok], s: &mut ComputedStyle, ctx: &LenCt
         "border-bottom-right-radius" => set(corner(toks).map(|v| s.radii[2] = v)),
         "border-bottom-left-radius" => set(corner(toks).map(|v| s.radii[3] = v)),
         "color" => set(parse_color(toks, s.color).map(|v| s.color = v)),
+        "background-clip" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "border-box" => Some(false),
+                "padding-box" => Some(true),
+                _ => None,
+            })
+            .map(|v| s.background_padding_clip = v)),
         "background-color" => set(parse_color(toks, s.color).map(|v| s.background_color = v)),
-        "background-image" => set(match single(toks) {
+        "overscroll-behavior-x" | "overscroll-behavior-y" => set(ident(toks).and_then(|v| {
+            let chain = match v.as_str() {
+                "auto" => true,
+                "none" | "contain" => false,
+                _ => return None,
+            };
+            if name.ends_with('x') {
+                s.chain_x = chain;
+            } else {
+                s.chain_y = chain;
+            }
+            Some(())
+        })),
+        "mask-image" => set(match single(toks) {
             Some(Tok::Ident(i)) if i.eq_ignore_ascii_case("none") => Some(Vec::new()),
-            Some(Tok::Func(_, _)) if crate::paint::is_valid_linear_gradient(toks) => {
+            Some(Tok::Func(_, args)) if args.len() <= 256 && crate::paint::valid_mask(toks) => {
                 Some(toks.to_vec())
             }
             _ => None,
         }
-        .map(|v| s.background_image = v)),
+        .map(|v| s.mask = v)),
+        "backdrop-filter" => set(match single(toks) {
+            Some(Tok::Ident(i)) if i.eq_ignore_ascii_case("none") => Some(None),
+            Some(Tok::Func(n, args)) if n == "blur" => match words(args).as_slice() {
+                [] => Some(0.),
+                [t] => length_px(t),
+                _ => None,
+            }
+            .filter(|v| (0.0..=32.).contains(v))
+            .map(Some),
+            _ => None,
+        }
+        .map(|v| s.backdrop_blur = v)),
+        n if native_default(n).is_some() => ident(toks).as_deref() == native_default(n),
+        "appearance" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "none" => Some(false),
+                "auto" => Some(true),
+                _ => None,
+            })
+            .map(|v| s.appearance = Some(v))),
+        "color-scheme" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "normal" => Some(None),
+                "dark" => Some(Some(true)),
+                "light" => Some(Some(false)),
+                _ => None,
+            })
+            .map(|v| s.dark_scheme = v)),
+        "accent-color" => set(if ident(toks).as_deref() == Some("auto") {
+            Some(None)
+        } else {
+            parse_color(toks, s.color).map(Some)
+        }
+        .map(|v| s.accent = v)),
+        "object-fit" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "contain" => Some(crate::svg::Fit::Meet),
+                "fill" => Some(crate::svg::Fit::Stretch),
+                _ => None,
+            })
+            .map(|v| s.object_fit = Some(v))),
+        "resize" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "vertical" => Some(true),
+                "none" => Some(false),
+                _ => None,
+            })
+            .map(|v| s.resize_vertical = v)),
+        "text-rendering" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "optimizelegibility" => Some(true),
+                "auto" => Some(false),
+                _ => None,
+            })
+            .map(|v| s.legibility = v)),
+        "touch-action" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "auto" => Some([true, true]),
+                "none" => Some([false, false]),
+                "pan-x" => Some([true, false]),
+                "pan-y" => Some([false, true]),
+                _ => None,
+            })
+            .map(|v| s.touch_pan = v)),
+        "filter" => set(match single(toks) {
+            Some(Tok::Ident(i)) if i.eq_ignore_ascii_case("none") => Some(None),
+            Some(Tok::Func(n, args)) if n == "brightness" => match words(args).as_slice() {
+                [] => Some(1.0),
+                [Tok::Number(v)] => Some(*v as f32),
+                [Tok::Percent(v)] => Some(v / 100.),
+                _ => None,
+            }
+            .filter(|v| v.is_finite() && *v >= 0.)
+            .map(Some),
+            _ => None,
+        }
+        .map(|v| s.brightness = v)),
+        "clip-path" => set(match single(toks) {
+            Some(Tok::Ident(i)) if i.eq_ignore_ascii_case("none") => Some(None),
+            Some(Tok::Func(name, args)) if name == "inset" => match single(args) {
+                Some(Tok::Percent(v)) if v.is_finite() && *v >= 0. => {
+                    Some(Some((*v / 100.).min(0.5)))
+                }
+                Some(Tok::Number(0.0)) => Some(Some(0.)),
+                _ => None,
+            },
+            _ => None,
+        }
+        .map(|v| s.clip_inset = v)),
+        "clip" => set(clip_rect(toks).map(|v| s.clip = v)),
+        "background-position" => set(match words(toks).as_slice() {
+            [Tok::Ident(p)] if p.eq_ignore_ascii_case("center") => Some([0.5; 2]),
+            [Tok::Percent(x), Tok::Percent(y)] => Some([x / 100., y / 100.]),
+            _ => None,
+        }
+        .map(|v| s.background_position = v)),
+        "background-repeat" => set(ident(toks)
+            .and_then(|p| match p.as_str() {
+                "repeat" => Some(true),
+                "no-repeat" => Some(false),
+                _ => None,
+            })
+            .map(|v| s.background_repeat = v)),
+        "background-size" => set(match words(toks).as_slice() {
+            [Tok::Ident(p)] if p.eq_ignore_ascii_case("auto") => Some(None),
+            [x, y] => length_px(x)
+                .and_then(nonneg)
+                .zip(length_px(y).and_then(nonneg))
+                .map(|(x, y)| Some([x, y])),
+            _ => None,
+        }
+        .map(|v| s.background_size = v)),
+        "background-image" if matches!(single(toks), Some(Tok::Url(_))) => set(single(toks)
+            .and_then(|t| match t {
+                Tok::Url(url) => crate::svg::data::Image::parse(url),
+                _ => None,
+            })
+            .map(|image| {
+                s.background_image = toks.to_vec();
+                s.background_svg = Some(Rc::new(image));
+            })),
+        "background-image" => set(match single(toks) {
+            Some(Tok::Ident(i)) if i.eq_ignore_ascii_case("none") => Some(Vec::new()),
+            Some(Tok::Func(_, _)) if crate::paint::is_valid_gradient(toks) => Some(toks.to_vec()),
+            _ => None,
+        }
+        .map(|v| {
+            s.background_svg = None;
+            s.background_image = v
+        })),
         "opacity" => set(match single(toks) {
             Some(Tok::Number(v)) => Some(*v as f32),
             Some(Tok::Percent(v)) => Some(v / 100.0),
@@ -1276,6 +1586,42 @@ pub fn set_longhand(name: &str, toks: &[Tok], s: &mut ComputedStyle, ctx: &LenCt
             .collect::<Option<Vec<_>>>()
             .map(|v| s.font_family = v)),
         "font-size" => true,
+        "font-variant-numeric" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "normal" => Some(None),
+                "tabular-nums" => Some(Some(parley::setting::Tag::new(b"tnum"))),
+                "proportional-nums" => Some(Some(parley::setting::Tag::new(b"pnum"))),
+                _ => None,
+            })
+            .map(|v| s.numeric = v)),
+        "font-variation-settings" => set(font_settings(toks, |tag, rest| match rest {
+            [Tok::Number(v)] if (*v as f32).is_finite() => {
+                Some(parley::FontVariation::new(tag, *v as f32))
+            }
+            _ => None,
+        })
+        .map(|v| s.variations = v)),
+        "font-feature-settings" => set(font_settings(toks, |tag, rest| {
+            let value = match rest {
+                [] => 1,
+                [Tok::Ident(i)] if i.eq_ignore_ascii_case("on") => 1,
+                [Tok::Ident(i)] if i.eq_ignore_ascii_case("off") => 0,
+                [Tok::Number(n)] if n.fract() == 0. && (0.0..=65535.).contains(n) => *n as u16,
+                _ => return None,
+            };
+            Some(parley::FontFeature::new(tag, value))
+        })
+        .map(|v| s.features = v)),
+        "font-optical-sizing" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "auto" => Some(true),
+                "none" => Some(false),
+                _ => None,
+            })
+            .map(|v| s.optical = v)),
+        "font-synthesis" => set(ident(toks)
+            .filter(|v| v == "none")
+            .map(|_| s.synthesis = false)),
         "font-weight" => set(match single(toks) {
             Some(Tok::Number(v)) if (1.0..=1000.0).contains(v) => Some(*v as f32),
             Some(Tok::Ident(i)) => match i.to_ascii_lowercase().as_str() {
@@ -1328,6 +1674,22 @@ pub fn set_longhand(name: &str, toks: &[Tok], s: &mut ComputedStyle, ctx: &LenCt
                 })
             })
             .map(|v| s.text_align = v)),
+        "word-break" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "normal" => Some(WordBreak::Normal),
+                "break-all" => Some(WordBreak::BreakAll),
+                "break-word" => Some(WordBreak::BreakWord),
+                _ => None,
+            })
+            .map(|v| s.word_break = v)),
+        "overflow-wrap" => set(ident(toks)
+            .and_then(|v| match v.as_str() {
+                "normal" => Some(parley::OverflowWrap::Normal),
+                "anywhere" => Some(parley::OverflowWrap::Anywhere),
+                "break-word" => Some(parley::OverflowWrap::BreakWord),
+                _ => None,
+            })
+            .map(|v| s.overflow_wrap = v)),
         "white-space" => set(ident(toks)
             .and_then(|v| {
                 Some(match v.as_str() {
@@ -1823,6 +2185,7 @@ pub fn longhands_of(name: &str) -> Vec<&'static str> {
         ],
         "grid-row" => vec!["grid-row-start", "grid-row-end"],
         "grid-column" => vec!["grid-column-start", "grid-column-end"],
+        "overscroll-behavior" => vec!["overscroll-behavior-x", "overscroll-behavior-y"],
         "overflow" => vec!["overflow-x", "overflow-y"],
         "outline" => vec!["outline-width", "outline-style", "outline-color"],
         "text-decoration" => vec![
@@ -1830,7 +2193,14 @@ pub fn longhands_of(name: &str) -> Vec<&'static str> {
             "text-decoration-color",
             "text-decoration-thickness",
         ],
-        "background" => vec!["background-color", "background-image"],
+        "background" => vec![
+            "background-color",
+            "background-image",
+            "background-position",
+            "background-size",
+            "background-repeat",
+            "background-clip",
+        ],
         "font" => vec![
             "font-style",
             "font-weight",
@@ -1934,6 +2304,7 @@ pub fn expand(name: &str, toks: &[Tok]) -> Option<Option<Expansion>> {
         | "inset-block"
         | "inset-inline"
         | "gap"
+        | "overscroll-behavior"
         | "overflow" => pair(toks).and_then(|p| zip(p.to_vec())),
         "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => {
             border_parts(toks).and_then(|(w, s, c)| {
@@ -2070,16 +2441,64 @@ pub fn expand(name: &str, toks: &[Tok]) -> Option<Option<Expansion>> {
             };
             zip(vec![row_start, col_start, row_end, col_end])
         }),
-        "background" => match words(toks).as_slice() {
-            [Tok::Ident(i)] if i.eq_ignore_ascii_case("none") => {
-                zip(vec![kw("transparent"), kw("none")])
+        "background" => {
+            let reset = |c, i| {
+                zip(vec![
+                    c,
+                    i,
+                    vec![Tok::Percent(0.), Tok::Percent(0.)],
+                    kw("auto"),
+                    kw("repeat"),
+                    kw("border-box"),
+                ])
+            };
+            match words(toks).as_slice() {
+                [
+                    color @ ..,
+                    image @ Tok::Url(_),
+                    pos,
+                    Tok::Delim('/'),
+                    w,
+                    h,
+                    repeat,
+                ] => {
+                    let c = match color {
+                        [] => kw("transparent"),
+                        [t] if color_token(t, Rgba::BLACK).is_some() => tok_list(t),
+                        _ => return Some(None),
+                    };
+                    zip(vec![
+                        c,
+                        tok_list(image),
+                        tok_list(pos),
+                        vec![(*w).clone(), (*h).clone()],
+                        tok_list(repeat),
+                        kw("border-box"),
+                    ])
+                }
+                [t @ Tok::Url(_)] => reset(kw("transparent"), tok_list(t)),
+                [Tok::Ident(i)] if i.eq_ignore_ascii_case("none") => {
+                    reset(kw("transparent"), kw("none"))
+                }
+                [t] if color_token(t, Rgba::BLACK).is_some() => reset(tok_list(t), kw("none")),
+                [image, Tok::Comma, c] | [image, c]
+                    if color_token(c, Rgba::BLACK).is_some()
+                        && crate::paint::is_valid_gradient(std::slice::from_ref(*image)) =>
+                {
+                    reset(tok_list(c), tok_list(image))
+                }
+                [c, image]
+                    if color_token(c, Rgba::BLACK).is_some()
+                        && crate::paint::is_valid_gradient(std::slice::from_ref(*image)) =>
+                {
+                    reset(tok_list(c), tok_list(image))
+                }
+                [Tok::Func(_, _)] if crate::paint::is_valid_gradient(toks) => {
+                    reset(kw("transparent"), toks.to_vec())
+                }
+                _ => None,
             }
-            [t] if color_token(t, Rgba::BLACK).is_some() => zip(vec![tok_list(t), kw("none")]),
-            [Tok::Func(_, _)] if crate::paint::is_valid_linear_gradient(toks) => {
-                zip(vec![kw("transparent"), toks.to_vec()])
-            }
-            _ => None,
-        },
+        }
         "font" => {
             let w = words(toks);
             let lower = |t: &Tok| match t {
@@ -2328,7 +2747,7 @@ pub(crate) fn plan_font(
     }
 }
 
-fn valid_var_syntax(toks: &[Tok], depth: usize) -> bool {
+pub(crate) fn valid_var_syntax(toks: &[Tok], depth: usize) -> bool {
     if depth > super::value::MAX_VALUE_NESTING {
         return false;
     }

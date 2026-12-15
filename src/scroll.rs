@@ -3,6 +3,7 @@ use crate::layout::{LayoutResult, Rect};
 use crate::style::cascade::StyleResult;
 use crate::style::computed::{ComputedStyle, ScrollbarWidth};
 use std::collections::HashMap;
+use std::rc::Rc;
 use taffy::Overflow;
 
 pub const MIN_INTERSECT_FOR_REVEAL: f32 = 32.0;
@@ -70,18 +71,109 @@ impl Scroller {
     }
 
     pub fn track(&self, vertical: bool, width: f32) -> Option<Rect> {
-        if !self.shows(vertical) {
+        Bars::native(self, width).track(vertical)
+    }
+
+    pub fn thumb(&self, vertical: bool, width: f32) -> Option<Rect> {
+        Bars::native(self, width).thumb(vertical)
+    }
+
+    pub fn offset_for_thumb(&self, vertical: bool, width: f32, start: f32) -> Option<f32> {
+        Bars::native(self, width).offset_for_thumb(vertical, start)
+    }
+
+    pub(crate) fn displayed_alpha(
+        &self,
+        style: &ComputedStyle,
+        hovered: Option<(NodeId, bool)>,
+    ) -> f32 {
+        if style.scrollbar_parts.is_some() || hovered.is_some_and(|(node, _)| node == self.node) {
+            1.
+        } else {
+            self.bar_alpha
+        }
+    }
+
+    pub(crate) fn bars(&self, style: &ComputedStyle) -> Option<Bars<'_>> {
+        let width = bar_width(style.scrollbar_width)?;
+        let Some(parts) = style.scrollbar_parts.as_deref() else {
+            return Some(Bars::native(self, width));
+        };
+        let size = |value: taffy::Dimension| match value.expand() {
+            taffy::style::ExpandedDimension::Length(px) if px.is_finite() => px.max(0.),
+            _ => width,
+        };
+        let (width, height) = match &parts.bar {
+            Some(s) if !s.visible || s.display == crate::style::computed::BoxDisplay::None => {
+                return None;
+            }
+            Some(s) => (size(s.layout.size.width), size(s.layout.size.height)),
+            None => (width, width),
+        };
+        Some(Bars {
+            scroller: self,
+            width,
+            height,
+            track_visible: parts
+                .track
+                .as_ref()
+                .is_none_or(|s| s.visible && s.display != crate::style::computed::BoxDisplay::None),
+            draggable: parts
+                .hover
+                .as_ref()
+                .or(parts.thumb.as_ref())
+                .is_none_or(|s| s.visible && s.display != crate::style::computed::BoxDisplay::None),
+            side: 0.,
+            end: 0.,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScrollbarParts {
+    pub(crate) bar: Option<Rc<ComputedStyle>>,
+    pub(crate) track: Option<Rc<ComputedStyle>>,
+    pub(crate) thumb: Option<Rc<ComputedStyle>>,
+    pub(crate) hover: Option<Rc<ComputedStyle>>,
+}
+
+pub(crate) struct Bars<'a> {
+    scroller: &'a Scroller,
+    width: f32,
+    height: f32,
+    pub(crate) track_visible: bool,
+    pub(crate) draggable: bool,
+    side: f32,
+    end: f32,
+}
+
+impl<'a> Bars<'a> {
+    fn native(scroller: &'a Scroller, width: f32) -> Self {
+        Self {
+            scroller,
+            width,
+            height: width,
+            draggable: true,
+            track_visible: true,
+            side: SIDE,
+            end: END,
+        }
+    }
+
+    pub fn track(&self, vertical: bool) -> Option<Rect> {
+        let width = if vertical { self.width } else { self.height };
+        if width <= 0. || !width.is_finite() || !self.scroller.shows(vertical) {
             return None;
         }
-        let p = self.port;
-        let corner = if self.shows(!vertical) {
-            width + SIDE
+        let p = self.scroller.port;
+        let corner = if self.scroller.shows(!vertical) {
+            (if vertical { self.height } else { self.width }) + self.side
         } else {
             0.0
         };
         let r = if vertical {
             Rect {
-                x: p.x + p.width - SIDE - width,
+                x: p.x + p.width - self.side - width,
                 y: p.y,
                 width,
                 height: p.height - corner,
@@ -89,7 +181,7 @@ impl Scroller {
         } else {
             Rect {
                 x: p.x,
-                y: p.y + p.height - SIDE - width,
+                y: p.y + p.height - self.side - width,
                 width: p.width - corner,
                 height: width,
             }
@@ -97,12 +189,22 @@ impl Scroller {
         (r.width > 0.0 && r.height > 0.0 && r.x >= p.x && r.y >= p.y).then_some(r)
     }
 
-    fn slot(&self, vertical: bool, width: f32) -> Option<(Rect, f32, f32)> {
-        let t = self.track(vertical, width)?;
+    fn slot(&self, vertical: bool) -> Option<(Rect, f32, f32)> {
+        let t = self.track(vertical)?;
         let (len, view, max, off) = if vertical {
-            (t.height, self.port.height, self.max.1, self.offset.1)
+            (
+                t.height,
+                self.scroller.port.height,
+                self.scroller.max.1,
+                self.scroller.offset.1,
+            )
         } else {
-            (t.width, self.port.width, self.max.0, self.offset.0)
+            (
+                t.width,
+                self.scroller.port.width,
+                self.scroller.max.0,
+                self.scroller.offset.0,
+            )
         };
         let size = (view * len / (view + max))
             .round()
@@ -111,36 +213,39 @@ impl Scroller {
         Some((t, size, at))
     }
 
-    pub fn thumb(&self, vertical: bool, width: f32) -> Option<Rect> {
-        let (t, size, at) = self.slot(vertical, width)?;
-        let drawn = size - 2.0 * END;
+    pub fn thumb(&self, vertical: bool) -> Option<Rect> {
+        let (t, size, at) = self.slot(vertical)?;
+        let drawn = size - 2.0 * self.end;
         if drawn <= 0.0 {
             return None;
         }
         Some(if vertical {
             Rect {
-                y: t.y + at + END,
+                y: t.y + at + self.end,
                 height: drawn,
                 ..t
             }
         } else {
             Rect {
-                x: t.x + at + END,
+                x: t.x + at + self.end,
                 width: drawn,
                 ..t
             }
         })
     }
 
-    pub fn offset_for_thumb(&self, vertical: bool, width: f32, start: f32) -> Option<f32> {
-        let (t, size, _) = self.slot(vertical, width)?;
+    pub fn offset_for_thumb(&self, vertical: bool, start: f32) -> Option<f32> {
+        if !self.draggable {
+            return None;
+        }
+        let (t, size, _) = self.slot(vertical)?;
         let (len, origin, max) = if vertical {
-            (t.height, t.y, self.max.1)
+            (t.height, t.y, self.scroller.max.1)
         } else {
-            (t.width, t.x, self.max.0)
+            (t.width, t.x, self.scroller.max.0)
         };
         let room = len - size;
-        (room > 0.0).then(|| ((start - END - origin) / room).clamp(0.0, 1.0) * max)
+        (room > 0.0).then(|| ((start - self.end - origin) / room).clamp(0.0, 1.0) * max)
     }
 }
 

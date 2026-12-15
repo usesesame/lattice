@@ -994,3 +994,514 @@ button { height: 36px; display: block; padding: 0; border: 0 }
         }
     }
 }
+
+#[test]
+fn overscroll_stops_only_the_requested_axis() {
+    for (style, expected) in [
+        ("contain", 0.),
+        ("auto none", 0.),
+        ("contain auto", 40.),
+        ("none;overscroll-behavior-y:auto", 40.),
+        ("auto;overscroll-behavior-y:contain", 0.),
+    ] {
+        let mut outer = 0;
+        let mut v = view_with(
+            &format!("{CSS} .inner{{overscroll-behavior:{style}}}"),
+            |d| {
+                outer = list(d, d.root(), "box", 0).0;
+                list(d, outer, "inner", 4);
+                for _ in 0..6 {
+                    d.append(outer, Element::new("div").class("item"));
+                }
+            },
+        );
+        assert!(wheel(&mut v, 20., 10., 60.));
+        wheel(&mut v, 20., 10., 40.);
+        assert_eq!(v.scroll_offset(outer).1, expected, "{style}");
+    }
+}
+
+#[test]
+fn vertical_resize_drag_is_bounded_and_cancelled_when_the_pointer_leaves() {
+    let mut n = 0;
+    let mut v = view_with(
+        "textarea{display:block;box-sizing:border-box;width:100px;height:40px;min-height:30px;max-height:70px;resize:vertical}",
+        |d| {
+            n = d.append(d.root(), Element::new("textarea"));
+        },
+    );
+    let rect = |v: &View<FixedAdvance>| v.frame().unwrap().layout.get(n).unwrap().border_box;
+    assert!(press(&mut v, 97., 37., true).is_empty());
+    send(&mut v, Event::PointerMoved { x: 140., y: 100. });
+    assert_eq!(rect(&v).height, 70.);
+    assert_eq!(rect(&v).width, 100.);
+    send(&mut v, Event::PointerMoved { x: 97., y: 20. });
+    assert_eq!(rect(&v).height, 30.);
+    send(&mut v, Event::PointerLeft);
+    send(&mut v, Event::PointerMoved { x: 97., y: 100. });
+    assert_eq!(rect(&v).height, 30.);
+    assert!(v.doc.element(n).unwrap().inline_style.is_none());
+}
+
+#[test]
+fn touch_gesture_keeps_the_start_policy_and_stops_on_slot_reuse() {
+    let mut n = 0;
+    let mut v = view_with(&format!("{CSS} .box{{touch-action:none}}"), |d| {
+        n = list(d, d.root(), "box", 10).0;
+    });
+    assert!(!v.begin_touch_pan(5., 5.));
+    assert!(!v.touch_pan_by(0., 10.));
+    assert!(wheel(&mut v, 5., 5., 10.));
+    v.doc.set_inline_style(n, Some("touch-action:pan-y"));
+    v.update().unwrap();
+    assert!(v.begin_touch_pan(5., 5.));
+    v.doc.set_inline_style(n, None);
+    v.update().unwrap();
+    assert!(v.touch_pan_by(0., 10.));
+    assert_eq!(v.scroll_offset(n), (0., 20.));
+    v.end_touch_pan();
+    assert!(!v.touch_pan_by(0., 20.));
+    v.doc.set_inline_style(n, Some("touch-action:auto"));
+    v.update().unwrap();
+    assert!(v.begin_touch_pan(5., 5.));
+    v.doc.remove(n).unwrap();
+    let root = v.doc.root();
+    let m = list(&mut v.doc, root, "box", 10).0;
+    v.update().unwrap();
+    assert!(!v.touch_pan_by(0., 10.));
+    assert_eq!(v.scroll_offset(m), (0., 0.));
+}
+
+#[test]
+fn explicit_scheme_recolors_the_native_edge_and_auto_scroll_is_immediate() {
+    let mut n = 0;
+    let mut v = view_with(
+        &format!("{CSS} :root{{color-scheme:dark}} .box{{scroll-behavior:auto}}"),
+        |d| {
+            n = list(d, d.root(), "box", 10).0;
+        },
+    );
+    assert_eq!(fills(&v)[0].1, Rgba::new(0., 0., 0., 0.2));
+    assert!(v.scroll_to(n, 0., 30.));
+    assert_eq!(v.scroll_offset(n), (0., 30.));
+    v.doc.set_inline_style(n, Some("color-scheme:light"));
+    v.update().unwrap();
+    assert_eq!(fills(&v)[0].1, Rgba::new(1., 1., 1., 0.4));
+}
+
+const PARTS: &str = "
+:root { --ink: red }
+*::-webkit-scrollbar { width: 18px; height: 10px }
+*::-webkit-scrollbar-thumb { background:var(--ink); border: 2px solid transparent; background-clip:padding-box; border-radius:99px }
+*::-webkit-scrollbar-thumb:hover { background:lime; background-clip:padding-box }
+*::-webkit-scrollbar-track { background:blue }
+.hide::-webkit-scrollbar {display:none}
+";
+
+#[test]
+fn webkit_thumb_uses_its_own_hover_target_and_drag_geometry() {
+    let mut node = 0;
+    let mut v = view_with(&format!("{CSS}{PARTS}"), |d| {
+        node = list(d, d.root(), "box", 10).0
+    });
+    let red = Rgba::from_u8(255, 0, 0, 255);
+    let green = Rgba::from_u8(0, 255, 0, 255);
+    let thumb =
+        |v: &View<FixedAdvance>| fills(v).into_iter().find(|(r, _)| r.width == 14.).unwrap();
+    assert!(v.frame().unwrap().warnings.is_empty());
+    assert_eq!(thumb(&v).0.x, 184.);
+    assert_eq!(thumb(&v).0.height, 36.);
+    assert_eq!(thumb(&v).1, red);
+    assert!(send(&mut v, Event::PointerMoved { x: 184., y: 18. }).0);
+    assert_eq!(thumb(&v).1, green);
+    at(&mut v, 6.);
+    assert_eq!(thumb(&v).1, green);
+    assert!(send(&mut v, Event::PointerMoved { x: 184., y: 41. }).0);
+    assert_eq!(thumb(&v).1, red);
+    press(&mut v, 184., 18., true);
+    let actions = press(&mut v, 184., 78., false);
+    assert_eq!(v.scroll_offset(node).1, 200.);
+    assert!(!actions.iter().any(|a| matches!(a, Action::Click(_))));
+    send(&mut v, Event::PointerLeft);
+    assert_eq!(thumb(&v).1, red);
+    v.doc.set_classes(node, &["box".into(), "hide".into()]);
+    v.update().unwrap();
+    assert!(fills(&v).is_empty());
+    assert!(v.scroll_by(node, 0., -50.));
+}
+
+#[test]
+fn webkit_parts_are_scoped_and_respect_standard_overrides() {
+    let css = format!("{CSS}{PARTS} .second::-webkit-scrollbar-thumb{{background:lime}}");
+    let v = view_with(&css, |d| {
+        list(d, d.root(), "box hide", 10);
+        list(d, d.root(), "box second", 10);
+    });
+    let items = fills(&v);
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert_eq!(items[1].0.width, 18.);
+    assert_eq!(items[1].1, Rgba::from_u8(0, 255, 0, 255));
+    for class in ["box thin", "box red", "box none"] {
+        let build = |d: &mut Document| {
+            list(d, d.root(), class, 10);
+        };
+        assert_eq!(
+            fills(&view_with(&css, build)),
+            fills(&view_with(CSS, build))
+        );
+    }
+}
+
+#[test]
+fn webkit_axis_sizes_do_not_overlap_at_the_corner() {
+    let mut v = view_with(&format!("{CSS}{PARTS} .box{{overflow:auto}}"), |d| {
+        let n = d.append(d.root(), Element::new("div").class("box"));
+        d.append(n, Element::new("section").style("width:500px;height:400px"));
+    });
+    let tracks: Vec<_> = fills(&v)
+        .into_iter()
+        .filter(|(_, c)| *c == Rgba::from_u8(0, 0, 255, 255))
+        .map(|(r, _)| r)
+        .collect();
+    assert_eq!(tracks.len(), 2);
+    assert_eq!((tracks[0].width, tracks[0].height), (18., 90.));
+    assert_eq!((tracks[1].width, tracks[1].height), (182., 10.));
+    send(&mut v, Event::PointerMoved { x: 20., y: 95. });
+    assert_eq!(
+        fills(&v)
+            .iter()
+            .filter(|(_, c)| *c == Rgba::from_u8(0, 255, 0, 255))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn webkit_marker_hides_are_native_and_unsupported_parts_still_warn() {
+    let v = view_with("summary::-webkit-details-marker{display:none}", |d| {
+        let n = d.append(d.root(), Element::new("summary"));
+        d.append_text(n, "Details");
+    });
+    assert!(v.frame().unwrap().warnings.is_empty());
+    assert_eq!(
+        v.frame()
+            .unwrap()
+            .display_list
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::Text { .. }))
+            .count(),
+        1
+    );
+    let v = view_with("summary::-webkit-details-marker{display:block}", |_| {});
+    assert!(
+        v.frame()
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|w| w.contains("details-marker"))
+    );
+    for bad in [
+        "::-webkit-scrollbar-thumb:hover:hover",
+        "::-webkit-scrollbar-button",
+        "::-webkit-scrollbar-thumb > a",
+        "::-webkit-scrollbar:hover",
+    ] {
+        assert!(
+            !Stylesheet::parse(&format!("div{bad}{{color:red}}"))
+                .warnings
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn native_thumb_stays_visible_when_hovered() {
+    let mut v = view_with(CSS, |d| {
+        list(d, d.root(), "box thin", 10);
+    });
+    send(&mut v, Event::PointerMoved { x: 195., y: 15. });
+    at(&mut v, 6.);
+    assert!(!fills(&v).is_empty());
+    send(&mut v, Event::PointerLeft);
+    at(&mut v, 12.);
+    assert!(fills(&v).is_empty());
+}
+
+#[test]
+fn webkit_track_pages_without_activating_a_button_under_it() {
+    let mut node = 0;
+    let mut v = view_with(&format!("{CSS}{PARTS}"), |d| {
+        node = d.append(d.root(), Element::new("div").class("box"));
+        for _ in 0..10 {
+            d.append(node, Element::new("button").style("width:200px"));
+        }
+    });
+    let mut actions = press(&mut v, 190., 80., true);
+    actions.extend(press(&mut v, 190., 80., false));
+    assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(v.scroll_offset(node).1, 87.5);
+    press(&mut v, 190., 8., true);
+    press(&mut v, 190., 8., false);
+    assert_eq!(v.scroll_offset(node).1, 0.);
+    v.doc.set_classes(node, &["box".into(), "hide".into()]);
+    v.update().unwrap();
+    assert!(wheel(&mut v, 190., 80., 25.));
+    assert_eq!(v.scroll_offset(node).1, 25.);
+}
+
+#[test]
+fn webkit_hidden_parts_and_impossible_sizes_leave_no_drag_target() {
+    for rule in [
+        "::-webkit-scrollbar-thumb{display:none}",
+        "::-webkit-scrollbar{width:0}",
+        "::-webkit-scrollbar{width:99999999px}",
+    ] {
+        let mut node = 0;
+        let mut v = view_with(&format!("{CSS}{PARTS} .box{rule}"), |d| {
+            node = list(d, d.root(), "box", 10).0
+        });
+        press(&mut v, 190., 20., true);
+        press(&mut v, 190., 65., false);
+        assert_eq!(v.scroll_offset(node).1, 0., "{rule}");
+    }
+}
+
+#[test]
+fn webkit_unsupported_part_properties_warn_even_with_standard_overrides() {
+    let v = view_with(
+        "*{scrollbar-width:thin} *::-webkit-scrollbar-thumb{position:fixed}",
+        |_| {},
+    );
+    assert!(
+        v.frame()
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|w| w.contains("scrollbar") && w.contains("position"))
+    );
+}
+
+#[test]
+fn webkit_hover_updates_after_scroll_and_drag_does_not_transfer() {
+    let mut n = 0;
+    let mut v = view_with(&format!("{CSS}{PARTS}"), |d| {
+        n = list(d, d.root(), "box", 10).0
+    });
+    send(&mut v, Event::PointerMoved { x: 190., y: 18. });
+    assert_eq!(fills(&v)[1].1, Rgba::from_u8(0, 255, 0, 255));
+    v.scroll_to(n, 0., 200.);
+    v.update().unwrap();
+    assert_eq!(fills(&v)[1].1, Rgba::from_u8(255, 0, 0, 255));
+    press(&mut v, 190., 80., true);
+    v.doc.remove(n).unwrap();
+    let root = v.doc.root();
+    let replacement = list(&mut v.doc, root, "box", 10).0;
+    v.update().unwrap();
+    press(&mut v, 190., 10., false);
+    assert_eq!(v.scroll_offset(replacement).1, 0.);
+}
+
+#[test]
+fn resize_grip_above_content_owns_the_drag() {
+    let mut node = 0;
+    let mut v = view_with(
+        "div{width:80px;height:80px;resize:vertical}button{width:80px;height:80px}",
+        |d| {
+            node = d.append(d.root(), Element::new("div"));
+            d.append(node, Element::new("button"));
+        },
+    );
+    let mut actions = press(&mut v, 76., 76., true);
+    actions.extend(press(&mut v, 76., 56., false));
+    assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(
+        v.frame()
+            .unwrap()
+            .layout
+            .get(node)
+            .unwrap()
+            .border_box
+            .height,
+        60.
+    );
+    let cover = v.doc.append(
+        v.doc.root(),
+        Element::new("button").style("position:fixed;left:0;top:0;z-index:5"),
+    );
+    v.update().unwrap();
+    press(&mut v, 76., 56., true);
+    assert!(press(&mut v, 76., 56., false).contains(&Action::Click(cover)));
+}
+
+#[test]
+fn hidden_thumb_keeps_visible_track_clicks_off_the_content() {
+    let mut node = 0;
+    let mut v = view_with(
+        &format!("{CSS}{PARTS}.box::-webkit-scrollbar-thumb{{display:none}}"),
+        |d| {
+            node = d.append(d.root(), Element::new("div").class("box"));
+            for _ in 0..10 {
+                d.append(node, Element::new("button").style("width:200px"));
+            }
+        },
+    );
+    let mut actions = press(&mut v, 190., 80., true);
+    actions.extend(press(&mut v, 190., 80., false));
+    assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(v.scroll_offset(node).1, 87.5);
+    assert!(wheel(&mut v, 190., 80., 25.));
+}
+
+#[test]
+fn unsupported_scrollbar_decoration_names_still_warn() {
+    let v = view_with(
+        "*{scrollbar-width:thin} *::-webkit-scrollbar-thumb{background-blend-mode:screen;border-image:none;border-top:2px solid red;background-color:blue}",
+        |_| {},
+    );
+    let warnings = &v.frame().unwrap().warnings;
+    for name in ["background-blend-mode", "border-image"] {
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("scrollbar") && w.contains(name)),
+            "{warnings:?}"
+        );
+    }
+    assert_eq!(warnings.len(), 2);
+}
+
+#[test]
+fn thumb_hidden_on_hover_cannot_capture_a_drag() {
+    let mut node = 0;
+    let mut v = view_with(
+        &format!("{CSS}{PARTS}.box::-webkit-scrollbar-thumb:hover{{display:none}}"),
+        |d| node = list(d, d.root(), "box", 10).0,
+    );
+    press(&mut v, 190., 15., true);
+    press(&mut v, 190., 85., false);
+    assert_eq!(v.scroll_offset(node).1, 0.);
+}
+
+#[test]
+fn tiny_resize_button_keeps_its_click() {
+    let mut button = 0;
+    let mut v = view_with(
+        "button{display:block;resize:vertical;width:5px;height:5px;padding:0}",
+        |d| button = d.append(d.root(), Element::new("button")),
+    );
+    press(&mut v, 3., 3., true);
+    assert!(press(&mut v, 3., 3., false).contains(&Action::Click(button)));
+}
+
+#[test]
+fn resize_capture_cannot_transfer_to_a_replacement_document() {
+    let mut v = view_with("div{width:80px;height:80px;resize:vertical}", |d| {
+        d.append(d.root(), Element::new("div"));
+    });
+    press(&mut v, 76., 76., true);
+    v.doc = Document::new();
+    let n = v.doc.append(v.doc.root(), Element::new("div"));
+    v.update().unwrap();
+    send(&mut v, Event::PointerMoved { x: 76., y: 100. });
+    assert_eq!(
+        v.frame().unwrap().layout.get(n).unwrap().border_box.height,
+        80.
+    );
+}
+
+#[test]
+fn resize_capture_keeps_initial_transform() {
+    let mut n = 0;
+    let mut v = view_with(
+        "div{width:100px;height:100px;resize:vertical;transform:scaleY(2)}",
+        |d| n = d.append(d.root(), Element::new("div")),
+    );
+    press(&mut v, 96., 140., true);
+    for _ in 0..3 {
+        send(&mut v, Event::PointerMoved { x: 96., y: 160. });
+        assert_eq!(
+            v.frame().unwrap().layout.get(n).unwrap().border_box.height,
+            110.
+        );
+    }
+}
+
+#[test]
+fn short_track_pages_in_both_directions_without_a_thumb() {
+    let mut node = 0;
+    let mut v = view_with(&format!("{CSS} .box{{height:10px}}"), |d| {
+        node = list(d, d.root(), "box red", 10).0
+    });
+    assert_eq!(fills(&v).len(), 1);
+    press(&mut v, 195., 8., true);
+    press(&mut v, 195., 8., false);
+    assert_eq!(v.scroll_offset(node).1, 8.75);
+    press(&mut v, 195., 2., true);
+    press(&mut v, 195., 2., false);
+    assert_eq!(v.scroll_offset(node).1, 0.);
+}
+
+#[test]
+fn hidden_track_allows_the_underlying_button_to_receive_clicks() {
+    for hide in ["display:none", "visibility:hidden"] {
+        let mut node = 0;
+        let mut v = view_with(
+            &format!("{CSS} .box::-webkit-scrollbar-track{{{hide}}}"),
+            |d| {
+                node = d.append(d.root(), Element::new("div").class("box"));
+                for _ in 0..10 {
+                    d.append(node, Element::new("button").style("width:200px"));
+                }
+            },
+        );
+        let hit = v.hit_test(198., 80.).unwrap();
+        press(&mut v, 198., 80., true);
+        assert!(press(&mut v, 198., 80., false).contains(&Action::Click(hit)));
+        assert_eq!(v.scroll_offset(node).1, 0.);
+        press(&mut v, 198., 10., true);
+        press(&mut v, 198., 80., false);
+        assert!(v.scroll_offset(node).1 > 0.);
+        v.stylist.add_stylesheet(Stylesheet::parse(&format!(
+            ".box::-webkit-scrollbar-thumb{{{hide}}}"
+        )));
+        v.scroll_to(node, 0., 0.);
+        v.update().unwrap();
+        let hit = v.hit_test(198., 10.).unwrap();
+        press(&mut v, 198., 10., true);
+        assert!(press(&mut v, 198., 10., false).contains(&Action::Click(hit)));
+    }
+}
+
+#[test]
+fn hovered_track_uses_displayed_alpha_before_the_next_frame() {
+    let mut node = 0;
+    let mut v = view_with(&format!("{CSS} .box{{overflow:auto}}"), |d| {
+        node = d.append(d.root(), Element::new("div").class("box red"));
+        d.append(
+            node,
+            Element::new("section").style("width:500px;height:400px"),
+        );
+    });
+    send(&mut v, Event::PointerMoved { x: 20., y: 95. });
+    at(&mut v, 6.);
+    assert_eq!(
+        v.scrollers()
+            .iter()
+            .find(|s| s.node == node)
+            .unwrap()
+            .bar_alpha,
+        0.
+    );
+    assert!(!fills(&v).is_empty());
+    let mut actions = vec![];
+    v.handle(&Event::PointerMoved { x: 195., y: 80. }, &mut actions);
+    v.handle(
+        &Event::PointerButton {
+            button: Button::Left,
+            pressed: true,
+        },
+        &mut actions,
+    );
+    assert_eq!(v.scroll_offset(node).1, 87.5);
+}

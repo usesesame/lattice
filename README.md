@@ -15,6 +15,7 @@ Lattice is early experimental software built on Linux Wayland. Windows and macOS
 - **Accessibility and sensitive input**: `src/view/access.rs` exposes an AccessKit tree, while `src/secret.rs` and `src/field.rs` keep masked password values in zeroized `Secret` storage out of debug output, accessibility trees, and IME surrounding text.
 
 Unsupported CSS declarations and malformed rules are reported through diagnostics rather than silently panicking.
+See [desktop CSS support](CSS.md) for the stylesheet audit, wrapping examples and rendering limits.
 
 ## Scheduling work
 

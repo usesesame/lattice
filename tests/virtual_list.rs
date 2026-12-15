@@ -836,3 +836,34 @@ fn presentational_rows_are_flattened_without_hiding_controls() {
         [Some(3)]
     );
 }
+
+#[test]
+fn touch_pan_outlives_the_mounted_row() {
+    let (mut rt, list) = setup(Rows::new(1000));
+    let v = rt.view_mut();
+    let hit = v.hit_test(10., 10.).unwrap();
+    assert_ne!(hit, list);
+    let handle = v.doc.handle(hit).unwrap();
+    assert!(v.begin_touch_pan(10., 10.));
+    assert!(v.touch_pan_by(0., 600.));
+    v.update().unwrap();
+    assert!(v.doc.resolve(handle).is_none());
+    assert!(v.touch_pan_by(0., 100.));
+    v.update().unwrap();
+    assert_eq!(v.scroll_offset(list).1, 700.);
+    v.doc = latticeui::dom::Document::new();
+    assert!(!v.touch_pan_by(0., 100.));
+}
+
+#[test]
+fn touch_pan_accumulates_deltas_before_the_next_frame() {
+    let (mut rt, list) = setup(Rows::new(1000));
+    let v = rt.view_mut();
+    assert!(v.begin_touch_pan(10., 10.));
+    assert!(v.touch_pan_by(0., 4.));
+    assert!(v.touch_pan_by(0., 5.));
+    v.doc.set_classes(list, &["list".into(), "changed".into()]);
+    assert!(!v.touch_pan_by(0., 6.));
+    v.update().unwrap();
+    assert_eq!(v.scroll_offset(list).1, 9.);
+}

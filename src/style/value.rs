@@ -46,6 +46,7 @@ pub struct LenCtx {
     pub font_size: f32,
     pub root_font_size: f32,
     pub viewport_width: f32,
+    pub inline_size: Option<f32>,
     pub viewport_height: f32,
     pub parent_font_weight: f32,
 }
@@ -56,6 +57,7 @@ impl Default for LenCtx {
             font_size: 16.0,
             root_font_size: 16.0,
             viewport_width: 1280.0,
+            inline_size: None,
             viewport_height: 800.0,
             parent_font_weight: 400.0,
         }
@@ -157,6 +159,7 @@ pub fn unit_to_px(value: f32, unit: &str, ctx: &LenCtx) -> Option<f32> {
         "em" => value * ctx.font_size,
         "ex" => value * ctx.font_size * 0.5,
         "ch" => value * ctx.font_size * 0.5,
+        "cqi" => value * ctx.inline_size.unwrap_or(ctx.viewport_width) / 100.0,
         "vw" | "svw" | "lvw" | "dvw" => value * ctx.viewport_width / 100.0,
         "vh" | "svh" | "lvh" | "dvh" => value * ctx.viewport_height / 100.0,
         "vmin" => value * ctx.viewport_width.min(ctx.viewport_height) / 100.0,

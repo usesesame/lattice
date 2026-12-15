@@ -35,7 +35,7 @@ pub trait Measure {
         None
     }
 
-    fn flow(&mut self, flow: usize, atoms: &[AtomSize], max_width: Option<f32>) -> InlineOutput;
+    fn flow(&mut self, flow: usize, atoms: &[AtomSize], available: AvailableSpace) -> InlineOutput;
 }
 
 pub struct Node {
@@ -315,7 +315,7 @@ impl<M: Measure> Tree<M> {
             let sized: Vec<(AtomSize, taffy::Rect<f32>)> =
                 atoms.iter().map(|&a| self.size_atom(a, max)).collect();
             let sizes: Vec<AtomSize> = sized.iter().map(|s| s.0).collect();
-            let out = self.measure.flow(flow, &sizes, max);
+            let out = self.measure.flow(flow, &sizes, available.width);
             let mut width = super::intrinsic_width(out.width, max);
             if let (None, Some(room)) = (known.width, max)
                 && width < room
@@ -324,7 +324,7 @@ impl<M: Measure> Tree<M> {
                     atoms.iter().map(|&a| self.size_atom(a, None).0).collect();
                 width = self
                     .measure
-                    .flow(flow, &widest, None)
+                    .flow(flow, &widest, AvailableSpace::MaxContent)
                     .width
                     .min(room)
                     .max(width);

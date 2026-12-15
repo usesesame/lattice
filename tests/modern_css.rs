@@ -614,7 +614,7 @@ fn supports_evaluates_real_lattice_properties_booleans_and_malformed_inputs() {
         @supports (--custom-token: 1px solid red) and (color: var(--custom-token)) {
             .e { opacity: 0.5; }
         }
-        @supports ((display: table) or (color: revert-layer)) and (not (backdrop-filter: blur(8px))) {
+        @supports ((display: table) or (color: revert-layer)) and (not (backdrop-filter: url(external))) {
             .f { margin-top: 9px; }
         }
         @supports (width: calc(100% - 20px)) {
@@ -1475,4 +1475,146 @@ fn container_restyle_handles_pseudo_owner_swap_transform_scroll_and_motion_wake(
         (op5 - 0.6).abs() < 0.05,
         "expected animation mid ~0.6, got {op5}"
     );
+}
+
+#[test]
+fn selector_queries_use_the_supported_selector_grammar() {
+    let (s, ids, _) = style_doc(
+        "div{color:red}@supports selector(div:is(.x,.y) > button:hover){div{color:green}}@supports selector(div,span) or selector(:not()) or selector(div:has(:has(.x))){div{color:blue}}",
+        |d| vec![d.append(d.root(), Element::new("div"))],
+    );
+    assert_eq!(s.style(ids[0]).unwrap().color, rgb("green"));
+}
+
+#[test]
+fn mixed_container_math_uses_the_container_font_and_current_viewport() {
+    let mut d = Document::new();
+    let c = d.append(d.root(), Element::new("div"));
+    let n = d.append(c, Element::new("section"));
+    let mut sty = Stylist::new(MediaEnv {
+        width: 400.,
+        height: 240.,
+        ..Default::default()
+    });
+    sty.add_stylesheet(Stylesheet::parse(":root{font-size:10px}div{font-size:20px;container-type:inline-size;width:151px}section{color:red}@container (calc(5em + 1rem + 10vw) <= width < max(8em,120px)){section{color:green}} @container not (width > calc(10px * 2px)){section{color:blue}} @container not (width > calc(10% + 1px)){section{color:blue}}"));
+    let mut v = View::new(d, sty, FixedAdvance);
+    for (width, expected) in [(400., "green"), (420., "red"), (410., "green")] {
+        v.handle(
+            &Event::Resized {
+                width,
+                height: 240.,
+                scale: 1.,
+            },
+            &mut Vec::new(),
+        );
+        v.update().unwrap();
+        assert_eq!(
+            v.frame().unwrap().styles.style(n).unwrap().color,
+            rgb(expected)
+        );
+    }
+}
+
+#[test]
+fn descendant_class_changes_restyle_ancestors_and_their_children() {
+    let mut d = Document::new();
+    let a = d.append(d.root(), Element::new("div"));
+    let b = d.append(d.root(), Element::new("div"));
+    let p = d.append(a, Element::new("section"));
+    let mut s = Stylist::new(MediaEnv::default());
+    s.add_stylesheet(Stylesheet::parse(
+        "div:has(.flag){color:red}div{color:blue}",
+    ));
+    let mut f = s.compute(&d);
+    let mut check = |doc: &Document, first: &str, second: &str| {
+        f = s.restyle(doc, &f);
+        same_styles(&f, &s.compute(doc));
+        for (n, c) in [(a, first), (p, first), (b, second)] {
+            assert_eq!(f.style(n).unwrap().color, rgb(c));
+        }
+    };
+    let n = d.append(p, Element::new("span").class("flag"));
+    check(&d, "red", "blue");
+    d.set_classes(n, &[]);
+    check(&d, "blue", "blue");
+    d.set_classes(n, &["flag".into()]);
+    check(&d, "red", "blue");
+    d.element_mut(n).unwrap().classes.clear();
+    check(&d, "blue", "blue");
+    d.element_mut(n).unwrap().classes.push("flag".into());
+    check(&d, "red", "blue");
+    d.move_before(n, b, None).unwrap();
+    check(&d, "blue", "red");
+    d.remove(n).unwrap();
+    check(&d, "blue", "blue");
+    for bad in ["", "..bad", ".a:has(.b)", ".a::before", ">"] {
+        assert!(
+            !Stylesheet::parse(&format!("div:has({bad}){{color:red}}"))
+                .warnings
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn inline_container_lengths_observe_the_nearest_content_box() {
+    let mut d = Document::new();
+    let outer = d.append(d.root(), Element::new("section"));
+    let inner = d.append(outer, Element::new("section"));
+    let child = d.append(inner, Element::new("div"));
+    let other = d.append(outer, Element::new("div"));
+    let alone = d.append(d.root(), Element::new("aside").style("width:50cqi"));
+    let mut s = Stylist::new(MediaEnv {
+        width: 600.,
+        height: 240.,
+        ..Default::default()
+    });
+    s.add_stylesheet(Stylesheet::parse("section{box-sizing:content-box;padding:8px;container-type:inline-size;width:400px}div{--limit:100cqi;width:min(264px,var(--limit));height:10px}"));
+    let mut v = View::new(d, s, FixedAdvance);
+    for width in [190, 280, 215] {
+        v.doc
+            .set_inline_style(inner, Some(&format!("width:{width}px")));
+        v.update().unwrap();
+        let f = v.frame().unwrap();
+        assert!(f.warnings.is_empty(), "{:?}", f.warnings);
+        for (n, w) in [(child, width.min(264)), (other, 264), (alone, 300)] {
+            assert_eq!(f.layout.get(n).unwrap().border_box.width, w as f32);
+        }
+    }
+}
+
+#[test]
+fn owner_pseudos_use_current_container_on_measurement_and_resize() {
+    for full in [false, true] {
+        let mut d = Document::new();
+        let field = d.append(d.root(), Element::new("input").attr("placeholder", "Type"));
+        let sc = d.append(d.root(), Element::new("div"));
+        for _ in 0..if full { 70 } else { 1 } {
+            d.append(sc, Element::new("section"));
+        }
+        let mut s = Stylist::new(MediaEnv::default());
+        s.add_stylesheet(Stylesheet::parse("input,div{display:block;container-type:inline-size;width:400px;height:50px}div{overflow:auto}section{height:200px}input::placeholder{color:blue}div::-webkit-scrollbar-thumb{background:green}@container (min-width:300px){input::placeholder{color:red}div::-webkit-scrollbar-thumb{background:purple}}"));
+        let mut v = View::new(d, s, FixedAdvance);
+        for (width, expected) in [(400, "red"), (200, "blue"), (400, "red")] {
+            if v.frame().is_some() {
+                for n in [field, sc] {
+                    v.doc.set_inline_style(n, Some(&format!("width:{width}px")));
+                }
+            }
+            v.update().unwrap();
+            let f = v.frame().unwrap();
+            assert_eq!(f.styles.was_full_cascade(), full);
+            let thumb = rgb(if width == 400 { "purple" } else { "green" });
+            assert_eq!(
+                f.styles.style(field).unwrap().placeholder_color,
+                Some(rgb(expected))
+            );
+            assert!(
+                f.display_list
+                    .items
+                    .iter()
+                    .any(|i| matches!(i,latticeui::paint::Item::Fill{color,..} if *color==thumb))
+            );
+        }
+    }
 }

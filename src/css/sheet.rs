@@ -145,8 +145,9 @@ pub enum ContainerAxis {
     Block,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ContainerLength {
+    Math(Box<Tok>),
     Px(f32),
     Em(f32),
     Rem(f32),
@@ -157,8 +158,19 @@ pub enum ContainerLength {
 }
 
 impl ContainerLength {
-    fn resolve(self, container_font: f32, root_font: f32, env: &MediaEnv) -> f32 {
-        match self {
+    fn resolve(&self, container_font: f32, root_font: f32, env: &MediaEnv) -> f32 {
+        match *self {
+            ContainerLength::Math(ref expr) => query_math(
+                expr,
+                &crate::style::value::LenCtx {
+                    font_size: container_font,
+                    root_font_size: root_font,
+                    viewport_width: env.width,
+                    viewport_height: env.height,
+                    ..Default::default()
+                },
+            )
+            .unwrap_or(f32::NAN),
             ContainerLength::Px(v) => v,
             ContainerLength::Em(v) => v * container_font,
             ContainerLength::Rem(v) => v * root_font,
@@ -228,13 +240,13 @@ impl ContainerFeature {
         };
         let matched = match *self {
             ContainerFeature::Boolean(axis) => axis_val(axis) > 0.0,
-            ContainerFeature::Compare(axis, op, len) => {
+            ContainerFeature::Compare(axis, op, ref len) => {
                 op.compare(axis_val(axis), len.resolve(container_font, root_font, env))
             }
             ContainerFeature::Range {
                 axis,
-                low: (low_len, low_inc),
-                high: (high_len, high_inc),
+                low: (ref low_len, low_inc),
+                high: (ref high_len, high_inc),
             } => {
                 let actual = axis_val(axis);
                 let low_v = low_len.resolve(container_font, root_font, env);
@@ -659,7 +671,7 @@ impl<'i> QualifiedRuleParser<'i> for BlockParser<'_> {
             Some(parent) => selector::parse_nested_list(&toks, parent),
             None => selector::parse_list(&toks),
         };
-        Ok(parsed.map_err(|e| format!("{} in `{}`", e.0, super::token::serialize(&toks))))
+        Ok(parsed.map_err(|e| format!("{} in `{}`", e.0, super::token::diagnostic_value(&toks))))
     }
 
     fn parse_block(
@@ -721,12 +733,13 @@ impl<'i> AtRuleParser<'i> for BlockParser<'_> {
             "media" => AtPrelude::Media(parse_media_list(&toks, &mut self.sheet.warnings)),
             "supports" => AtPrelude::Supports(
                 parse_supports_condition(&toks, 0),
-                super::token::serialize(&toks),
+                super::token::diagnostic_value(&toks),
             ),
             "layer" => AtPrelude::Layer(toks),
-            "container" => {
-                AtPrelude::Container(parse_container_query(&toks), super::token::serialize(&toks))
-            }
+            "container" => AtPrelude::Container(
+                parse_container_query(&toks),
+                super::token::diagnostic_value(&toks),
+            ),
             "keyframes" => match words(&toks).as_slice() {
                 [Tok::Ident(n)] | [Tok::Str(n)] => AtPrelude::Keyframes(n.clone()),
                 _ => AtPrelude::Unsupported("@keyframes without a name".into()),
@@ -758,7 +771,7 @@ impl<'i> AtRuleParser<'i> for BlockParser<'_> {
                 }
                 self.sheet.warnings.push(format!(
                     "invalid @layer statement `{}`",
-                    super::token::serialize(&toks)
+                    super::token::diagnostic_value(&toks)
                 ));
                 Ok(Item::Ignored)
             }
@@ -840,7 +853,7 @@ impl<'i> AtRuleParser<'i> for BlockParser<'_> {
                 } else {
                     self.sheet.warnings.push(format!(
                         "invalid @layer name `{}`",
-                        super::token::serialize(&toks)
+                        super::token::diagnostic_value(&toks)
                     ));
                     while input.next().is_ok() {}
                     return Ok(Item::Ignored);
@@ -978,14 +991,14 @@ fn parse_rule_block(
         pending_decls: Vec::new(),
         emitted_any: false,
     };
-    let errors: Vec<String> = if top {
+    let errors = if top {
         StyleSheetParser::new(input, &mut bp)
-            .filter_map(|r| r.err().map(|(_, slice, _)| slice.to_string()))
-            .collect()
+            .filter(Result::is_err)
+            .count()
     } else {
         RuleBodyParser::new(input, &mut bp)
-            .filter_map(|r| r.err().map(|(_, slice, _)| slice.to_string()))
-            .collect()
+            .filter(Result::is_err)
+            .count()
     };
     if !bp.pending_decls.is_empty() {
         bp.flush_pending();
@@ -995,13 +1008,13 @@ fn parse_rule_block(
     {
         bp.push_rule(selectors, Vec::new());
     }
-    for slice in errors {
+    for _ in 0..errors {
         let label = if in_style {
             "invalid declaration"
         } else {
             "invalid rule"
         };
-        sheet.warnings.push(format!("{label} `{}`", slice.trim()));
+        sheet.warnings.push(label.to_string());
     }
 }
 
@@ -1099,6 +1112,9 @@ fn eval_supports_in_parens(tok: &Tok, depth: usize) -> Result<bool, CondErr> {
                 Err(CondErr::Invalid) => Ok(false),
             }
         }
+        Tok::Func(name, args) if name == "selector" => {
+            Ok(super::selector::parse_list(args).is_ok_and(|list| list.len() == 1))
+        }
         Tok::Func(_, _) => Ok(false),
         _ => Err(CondErr::Invalid),
     }
@@ -1118,8 +1134,17 @@ fn split_supports_decl(inner: &[Tok]) -> Option<(&str, &[Tok])> {
     Some((prop.as_str(), &inner[colon_idx + 1..]))
 }
 
+fn query_math(expr: &Tok, ctx: &crate::style::value::LenCtx) -> Option<f32> {
+    match crate::style::value::absolutize(std::slice::from_ref(expr), ctx).as_slice() {
+        [Tok::Dim(v, u)] if u == "px" && v.is_finite() => Some(*v),
+        _ => None,
+    }
+}
+
 fn parse_container_length(tok: &Tok) -> Option<ContainerLength> {
     match tok {
+        Tok::Func(_, _) => query_math(tok, &Default::default())
+            .map(|_| ContainerLength::Math(Box::new(tok.clone()))),
         Tok::Dim(v, u) if v.is_finite() => Some(match u.as_str() {
             "px" => ContainerLength::Px(*v),
             "pt" => ContainerLength::Px(*v * 96.0 / 72.0),
@@ -1224,10 +1249,10 @@ fn parse_container_feature(inner: &[Tok]) -> Option<ContainerFeature> {
     match seq.as_slice() {
         [RangeTok::Axis(axis)] => Some(ContainerFeature::Boolean(*axis)),
         [RangeTok::Axis(axis), RangeTok::Op(op), RangeTok::Len(len)] => {
-            Some(ContainerFeature::Compare(*axis, *op, *len))
+            Some(ContainerFeature::Compare(*axis, *op, len.clone()))
         }
         [RangeTok::Len(len), RangeTok::Op(op), RangeTok::Axis(axis)] => {
-            Some(ContainerFeature::Compare(*axis, op.flip(), *len))
+            Some(ContainerFeature::Compare(*axis, op.flip(), len.clone()))
         }
         [
             RangeTok::Len(a),
@@ -1238,13 +1263,13 @@ fn parse_container_feature(inner: &[Tok]) -> Option<ContainerFeature> {
         ] => match (*op1, *op2) {
             (CmpOp::Lt | CmpOp::Le, CmpOp::Lt | CmpOp::Le) => Some(ContainerFeature::Range {
                 axis: *axis,
-                low: (*a, *op1 == CmpOp::Le),
-                high: (*b, *op2 == CmpOp::Le),
+                low: (a.clone(), *op1 == CmpOp::Le),
+                high: (b.clone(), *op2 == CmpOp::Le),
             }),
             (CmpOp::Gt | CmpOp::Ge, CmpOp::Gt | CmpOp::Ge) => Some(ContainerFeature::Range {
                 axis: *axis,
-                low: (*b, *op2 == CmpOp::Ge),
-                high: (*a, *op1 == CmpOp::Ge),
+                low: (b.clone(), *op2 == CmpOp::Ge),
+                high: (a.clone(), *op1 == CmpOp::Ge),
             }),
             _ => None,
         },
@@ -1406,9 +1431,7 @@ fn declarations_in(input: &mut Parser<'_>, warnings: &mut Vec<String>) -> Vec<De
             match r {
                 Ok(Some(d)) => out.push(d),
                 Ok(None) => {}
-                Err((_, slice, _)) => {
-                    errors.push(format!("invalid declaration `{}`", slice.trim()))
-                }
+                Err(_) => errors.push("invalid declaration".to_owned()),
             }
         }
     }
@@ -1484,7 +1507,7 @@ fn parse_keyframes(input: &mut Parser<'_>, warnings: &mut Vec<String>) -> Vec<Ke
             match r {
                 Ok(Some(f)) => frames.push(f),
                 Ok(None) => {}
-                Err((_, slice, _)) => errors.push(format!("invalid keyframe `{}`", slice.trim())),
+                Err(_) => errors.push("invalid keyframe".to_owned()),
             }
         }
     }
@@ -1583,7 +1606,7 @@ fn parse_media_list(toks: &[Tok], warnings: &mut Vec<String>) -> MediaList {
                     if f == MediaFeature::Unknown {
                         warnings.push(format!(
                             "unsupported media feature ({})",
-                            super::token::serialize(inner)
+                            super::token::diagnostic_value(inner)
                         ));
                     }
                     q.features.push(f);
@@ -1595,7 +1618,7 @@ fn parse_media_list(toks: &[Tok], warnings: &mut Vec<String>) -> MediaList {
         if !valid || (expect_feature && !w.is_empty()) {
             warnings.push(format!(
                 "invalid media query `{}`",
-                super::token::serialize(&part)
+                super::token::diagnostic_value(&part)
             ));
             q = MediaQuery {
                 negated: false,

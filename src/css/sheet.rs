@@ -145,8 +145,9 @@ pub enum ContainerAxis {
     Block,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ContainerLength {
+    Math(Box<Tok>),
     Px(f32),
     Em(f32),
     Rem(f32),
@@ -157,8 +158,19 @@ pub enum ContainerLength {
 }
 
 impl ContainerLength {
-    fn resolve(self, container_font: f32, root_font: f32, env: &MediaEnv) -> f32 {
-        match self {
+    fn resolve(&self, container_font: f32, root_font: f32, env: &MediaEnv) -> f32 {
+        match *self {
+            ContainerLength::Math(ref expr) => query_math(
+                expr,
+                &crate::style::value::LenCtx {
+                    font_size: container_font,
+                    root_font_size: root_font,
+                    viewport_width: env.width,
+                    viewport_height: env.height,
+                    ..Default::default()
+                },
+            )
+            .unwrap_or(f32::NAN),
             ContainerLength::Px(v) => v,
             ContainerLength::Em(v) => v * container_font,
             ContainerLength::Rem(v) => v * root_font,
@@ -228,13 +240,13 @@ impl ContainerFeature {
         };
         let matched = match *self {
             ContainerFeature::Boolean(axis) => axis_val(axis) > 0.0,
-            ContainerFeature::Compare(axis, op, len) => {
+            ContainerFeature::Compare(axis, op, ref len) => {
                 op.compare(axis_val(axis), len.resolve(container_font, root_font, env))
             }
             ContainerFeature::Range {
                 axis,
-                low: (low_len, low_inc),
-                high: (high_len, high_inc),
+                low: (ref low_len, low_inc),
+                high: (ref high_len, high_inc),
             } => {
                 let actual = axis_val(axis);
                 let low_v = low_len.resolve(container_font, root_font, env);
@@ -1099,6 +1111,9 @@ fn eval_supports_in_parens(tok: &Tok, depth: usize) -> Result<bool, CondErr> {
                 Err(CondErr::Invalid) => Ok(false),
             }
         }
+        Tok::Func(name, args) if name == "selector" => {
+            Ok(super::selector::parse_list(args).is_ok_and(|list| list.len() == 1))
+        }
         Tok::Func(_, _) => Ok(false),
         _ => Err(CondErr::Invalid),
     }
@@ -1118,8 +1133,17 @@ fn split_supports_decl(inner: &[Tok]) -> Option<(&str, &[Tok])> {
     Some((prop.as_str(), &inner[colon_idx + 1..]))
 }
 
+fn query_math(expr: &Tok, ctx: &crate::style::value::LenCtx) -> Option<f32> {
+    match crate::style::value::absolutize(std::slice::from_ref(expr), ctx).as_slice() {
+        [Tok::Dim(v, u)] if u == "px" && v.is_finite() => Some(*v),
+        _ => None,
+    }
+}
+
 fn parse_container_length(tok: &Tok) -> Option<ContainerLength> {
     match tok {
+        Tok::Func(_, _) => query_math(tok, &Default::default())
+            .map(|_| ContainerLength::Math(Box::new(tok.clone()))),
         Tok::Dim(v, u) if v.is_finite() => Some(match u.as_str() {
             "px" => ContainerLength::Px(*v),
             "pt" => ContainerLength::Px(*v * 96.0 / 72.0),
@@ -1224,10 +1248,10 @@ fn parse_container_feature(inner: &[Tok]) -> Option<ContainerFeature> {
     match seq.as_slice() {
         [RangeTok::Axis(axis)] => Some(ContainerFeature::Boolean(*axis)),
         [RangeTok::Axis(axis), RangeTok::Op(op), RangeTok::Len(len)] => {
-            Some(ContainerFeature::Compare(*axis, *op, *len))
+            Some(ContainerFeature::Compare(*axis, *op, len.clone()))
         }
         [RangeTok::Len(len), RangeTok::Op(op), RangeTok::Axis(axis)] => {
-            Some(ContainerFeature::Compare(*axis, op.flip(), *len))
+            Some(ContainerFeature::Compare(*axis, op.flip(), len.clone()))
         }
         [
             RangeTok::Len(a),
@@ -1238,13 +1262,13 @@ fn parse_container_feature(inner: &[Tok]) -> Option<ContainerFeature> {
         ] => match (*op1, *op2) {
             (CmpOp::Lt | CmpOp::Le, CmpOp::Lt | CmpOp::Le) => Some(ContainerFeature::Range {
                 axis: *axis,
-                low: (*a, *op1 == CmpOp::Le),
-                high: (*b, *op2 == CmpOp::Le),
+                low: (a.clone(), *op1 == CmpOp::Le),
+                high: (b.clone(), *op2 == CmpOp::Le),
             }),
             (CmpOp::Gt | CmpOp::Ge, CmpOp::Gt | CmpOp::Ge) => Some(ContainerFeature::Range {
                 axis: *axis,
-                low: (*b, *op2 == CmpOp::Ge),
-                high: (*a, *op1 == CmpOp::Ge),
+                low: (b.clone(), *op2 == CmpOp::Ge),
+                high: (a.clone(), *op1 == CmpOp::Ge),
             }),
             _ => None,
         },

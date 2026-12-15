@@ -55,3 +55,7 @@ test = true
 [[example]]
 name = "preview_bench"
 required-features = ["bench-metrics"]
+
+[[example]]
+name = "audit"
+test = true

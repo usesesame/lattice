@@ -45,6 +45,11 @@ pub enum PseudoElement {
     Before,
     After,
     Placeholder,
+    Scrollbar,
+    ScrollbarTrack,
+    ScrollbarThumb,
+    ScrollbarThumbHover,
+    DetailsMarker,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +72,7 @@ pub enum Pseudo {
     NthChild(i32, i32),
     NthLastChild(i32, i32),
     NthOfType(i32, i32),
+    HasClass(String),
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     Where(Vec<Selector>),
@@ -320,6 +326,15 @@ fn parse_one_inner(
                         "before" => PseudoElement::Before,
                         "after" => PseudoElement::After,
                         "placeholder" => PseudoElement::Placeholder,
+                        "-webkit-scrollbar" => PseudoElement::Scrollbar,
+                        "-webkit-scrollbar-track" => PseudoElement::ScrollbarTrack,
+                        "-webkit-scrollbar-thumb" if matches!(toks.get(i+3..i+5),Some([Tok::Colon,Tok::Ident(n)]) if n.eq_ignore_ascii_case("hover")) =>
+                        {
+                            i += 2;
+                            PseudoElement::ScrollbarThumbHover
+                        }
+                        "-webkit-scrollbar-thumb" => PseudoElement::ScrollbarThumb,
+                        "-webkit-details-marker" => PseudoElement::DetailsMarker,
                         other => return err(format!("unsupported pseudo-element ::{other}")),
                     });
                     i += 3;
@@ -401,6 +416,10 @@ fn functional_pseudo(
     depth: usize,
 ) -> Result<Pseudo, SelectorError> {
     Ok(match name {
+        "has" => match super::token::trim(args.to_vec()).as_slice() {
+            [Tok::Delim('.'), Tok::Ident(class)] => Pseudo::HasClass(class.clone()),
+            _ => return err("unsupported relative selector in :has()"),
+        },
         "not" => Pseudo::Not(parse_list_inner(args, parent, depth)?),
         "is" => Pseudo::Is(parse_list_inner(args, parent, depth)?),
         "where" => Pseudo::Where(parse_list_inner(args, parent, depth)?),
@@ -513,9 +532,33 @@ pub(crate) struct MatchCache {
     type_parents: HashSet<NodeId>,
     type_index: Vec<u32>,
     focus_within: Option<HashSet<NodeId>>,
+    class_ancestors: HashMap<String, HashSet<NodeId>>,
 }
 
 impl MatchCache {
+    fn has_descendant_class(&mut self, doc: &Document, node: NodeId, class: &str) -> bool {
+        if let Some(nodes) = self.class_ancestors.get(class) {
+            return nodes.contains(&node);
+        }
+        let mut nodes = HashSet::new();
+        for n in doc.descendants(doc.root()) {
+            if doc.element(n).is_some_and(|e| e.has_class(class)) {
+                let mut cur = doc.parent(n);
+                while let Some(parent) = cur {
+                    if !nodes.insert(parent) {
+                        break;
+                    }
+                    cur = doc.parent(parent);
+                }
+            }
+        }
+        let found = nodes.contains(&node);
+        if self.class_ancestors.len() < 32 {
+            self.class_ancestors.insert(class.to_owned(), nodes);
+        }
+        found
+    }
+
     fn ensure_siblings(&mut self, doc: &Document, parent: NodeId) -> &[NodeId] {
         if self.sibling_index.len() < doc.len() {
             self.sibling_index.resize(doc.len(), u32::MAX);
@@ -623,6 +666,9 @@ impl Selector {
             .fold(Specificity::default(), |a, b| a + b);
         if self.pseudo_element.is_some() {
             s.2 += 1;
+            if self.pseudo_element == Some(PseudoElement::ScrollbarThumbHover) {
+                s.1 += 1;
+            }
         }
         s
     }
@@ -851,6 +897,14 @@ fn pseudo_matches(
             };
             nth_matches(*a, *b, pos as i32 + 1)
         }
+        Pseudo::HasClass(class) => match cache.as_deref_mut() {
+            Some(c) => c.has_descendant_class(doc, node, class),
+            None => doc
+                .descendants(node)
+                .into_iter()
+                .skip(1)
+                .any(|n| doc.element(n).is_some_and(|e| e.has_class(class))),
+        },
         Pseudo::Not(list) => !list
             .iter()
             .any(|s| matches_from(&s.parts, 0, doc, node, cache)),
@@ -1095,7 +1149,7 @@ mod tests {
             "a > > b",
             ".",
             "a:unknown",
-            "a::-webkit-scrollbar",
+            "a::-webkit-scrollbar-unknown",
             "a::before b",
             "[=x]",
             "a, ",

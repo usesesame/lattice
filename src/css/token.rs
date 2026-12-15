@@ -54,8 +54,8 @@ fn tokenize_inner(input: &mut Parser<'_>, reject_curly: bool) -> Option<Vec<Tok>
                 let name = name.to_ascii_lowercase();
                 let inner = nested(input);
                 if name == "url" {
-                    match inner.iter().find(|t| !matches!(t, Tok::Ws)) {
-                        Some(Tok::Str(s)) => Tok::Url(s.clone()),
+                    match words(&inner).as_slice() {
+                        [Tok::Str(s)] => Tok::Url(s.clone()),
                         _ => Tok::Func(name, inner),
                     }
                 } else {
@@ -153,6 +153,22 @@ fn literal(v: f32) -> f32 {
         f32::MAX.copysign(v)
     } else {
         v
+    }
+}
+
+pub fn diagnostic_value(toks: &[Tok]) -> String {
+    fn contains_url(toks: &[Tok]) -> bool {
+        toks.iter().any(|t| match t {
+            Tok::Url(_) => true,
+            Tok::Func(n, _) if n == "url" => true,
+            Tok::Func(_, v) | Tok::Paren(v) | Tok::Square(v) => contains_url(v),
+            _ => false,
+        })
+    }
+    if contains_url(toks) {
+        "<resource omitted>".into()
+    } else {
+        serialize(toks)
     }
 }
 

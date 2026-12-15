@@ -1,0 +1,9 @@
+div {
+    width: 61px;
+    word-wrap: anywhere;
+}
+
+span {
+    overflow-wrap: inherit;
+    word-break: normal;
+}

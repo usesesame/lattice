@@ -80,7 +80,7 @@ pub fn render_scrolled(
         Some(ContainerPass {
             stylist,
             base: None,
-            overrides: None,
+            sample: None,
         }),
         #[cfg(feature = "bench-metrics")]
         None,
@@ -143,7 +143,7 @@ pub fn render_live(
         Some(ContainerPass {
             stylist,
             base: None,
-            overrides: None,
+            sample: None,
         }),
         #[cfg(feature = "bench-metrics")]
         None,
@@ -173,16 +173,13 @@ pub fn render_styled(
     )
 }
 
-type MotionOverrides =
-    std::collections::HashMap<dom::NodeId, Vec<(motion::value::Prop, motion::value::Value)>>;
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_view_frame(
     previous: Option<Frame>,
     doc: &Document,
     stylist: &Stylist,
     base: &mut StyleResult,
-    overrides: &MotionOverrides,
+    sample: &mut dyn FnMut(&StyleResult) -> StyleResult,
     styles: StyleResult,
     viewport: (f32, f32),
     measure: &mut dyn TextMeasure,
@@ -201,7 +198,7 @@ pub(crate) fn render_view_frame(
         Some(ContainerPass {
             stylist,
             base: Some(base),
-            overrides: (!overrides.is_empty()).then_some(overrides),
+            sample: Some(sample),
         }),
         #[cfg(feature = "bench-metrics")]
         Some(metrics),
@@ -211,7 +208,7 @@ pub(crate) fn render_view_frame(
 struct ContainerPass<'a> {
     stylist: &'a Stylist,
     base: Option<&'a mut StyleResult>,
-    overrides: Option<&'a MotionOverrides>,
+    sample: Option<&'a mut dyn FnMut(&StyleResult) -> StyleResult>,
 }
 
 fn collect_container_sizes(
@@ -355,9 +352,11 @@ fn finish(
     let mut layout_passes = 0usize;
     #[cfg(feature = "bench-metrics")]
     let mut visibility_passes = 0usize;
-    let has_cq = container
-        .as_ref()
-        .is_some_and(|c| c.stylist.has_container_queries());
+    let has_cq = container.as_ref().is_some_and(|c| {
+        c.stylist.has_container_queries()
+            || !styles.container_nodes().is_empty()
+            || !styles.container_sizes().is_empty()
+    });
     let saved_offsets = has_cq.then(|| offsets.clone());
     let saved_anchors = has_cq.then(|| anchors.clone());
     let mut gated = !styles.cv_nodes().is_empty();
@@ -428,7 +427,7 @@ fn finish(
         relevance_pending = pass == visibility::MAX_PASSES;
     }
     if let Some(mut cp) = container
-        && cp.stylist.has_container_queries()
+        && has_cq
     {
         let mut container_pass = 0usize;
         loop {
@@ -450,8 +449,8 @@ fn finish(
             let Some(next_base) = next_base else {
                 break;
             };
-            let next_styles = match cp.overrides {
-                Some(overrides) => motion::apply(doc, &next_base, overrides),
+            let next_styles = match cp.sample.as_mut() {
+                Some(sample) => sample(&next_base),
                 None => next_base.clone(),
             };
             if let Some(base_slot) = cp.base.as_deref_mut() {

@@ -18,6 +18,7 @@ pub struct Canvas {
     clips: Vec<Clip>,
     clip_floor: usize,
     pub skipped_text: usize,
+    pub skipped_effects: usize,
     pub glyphs: GlyphCache,
     background: Rgba,
     stamp: u64,
@@ -249,6 +250,7 @@ impl<'a> InkMetrics<'a> {
 
 struct Layer {
     below: Vec<Px>,
+    effect: Option<Box<crate::paint::Effect>>,
     x0: usize,
     y0: usize,
     x1: usize,
@@ -450,6 +452,22 @@ impl Shape {
     }
 }
 
+fn convolve(weights: &[f32], at: usize, len: usize, sample: impl Fn(usize) -> Px) -> Px {
+    let mirror = |i: isize| {
+        let p = i.rem_euclid(2 * len as isize) as usize;
+        p.min(2 * len - 1 - p)
+    };
+    let mut out = sample(at).0.map(|c| c * weights[0]);
+    for (d, &weight) in weights.iter().enumerate().skip(1) {
+        let a = sample(mirror(at as isize - d as isize));
+        let b = sample(mirror(at as isize + d as isize));
+        for (i, c) in out.iter_mut().enumerate() {
+            *c += (a.0[i] + b.0[i]) * weight;
+        }
+    }
+    Px(out)
+}
+
 fn erf(x: f32) -> f32 {
     let t = 1.0 / (1.0 + 0.3275911 * x.abs());
     let y = 1.0
@@ -484,6 +502,7 @@ impl Canvas {
             clips: Vec::new(),
             clip_floor: 0,
             skipped_text: 0,
+            skipped_effects: 0,
             glyphs: GlyphCache::default(),
             background,
             stamp: next_stamp(),
@@ -676,7 +695,7 @@ impl Canvas {
     fn draw_list(&mut self, items: &[Item]) {
         let mut i = 0;
         while i < items.len() {
-            if let Item::PushLayer { opacity } = items[i]
+            if let Item::PushLayer { opacity } | Item::PushEffect { opacity, .. } = items[i]
                 && let Some(end) = find_matching_pop_layer(items, i + 1)
             {
                 if opacity <= 0.0 {
@@ -694,7 +713,25 @@ impl Canvas {
                     i = end + 1;
                     continue;
                 }
+                let pixels = (lx1 - lx0).saturating_mul(ly1 - ly0);
+                if (matches!(items[i], Item::PushEffect { .. })
+                    || self.layers.iter().any(|l| l.effect.is_some()))
+                    && (self.layers.len() >= 16
+                        || self
+                            .layers
+                            .iter()
+                            .fold(pixels, |n, l| n.saturating_add(l.below.len()))
+                            > 16 * 1024 * 1024)
+                {
+                    self.skipped_effects += 1;
+                    self.matrix = end_matrix;
+                    i = end + 1;
+                    continue;
+                }
                 self.push_layer_rect(lx0, ly0, lx1, ly1, opacity);
+                if let Item::PushEffect { effect, .. } = &items[i] {
+                    self.layers.last_mut().unwrap().effect = Some(effect.clone());
+                }
                 i += 1;
                 continue;
             }
@@ -714,6 +751,7 @@ impl Canvas {
         }
         self.layers.push(Layer {
             below,
+            effect: None,
             x0,
             y0,
             x1,
@@ -742,8 +780,10 @@ impl Canvas {
         for item in items {
             match item {
                 Item::SetTransform(m) => local_matrix = *m,
-                Item::Fill { rect, radii, .. }
+                Item::Backdrop { rect, radii, .. }
+                | Item::Fill { rect, radii, .. }
                 | Item::LinearGradient { rect, radii, .. }
+                | Item::ConicGradient { rect, radii, .. }
                 | Item::Border { rect, radii, .. } => {
                     let shape = Shape::new(*rect, *radii, s);
                     let (a, b, c, d) =
@@ -809,6 +849,7 @@ impl Canvas {
                 Item::PushClip { .. }
                 | Item::PopClip
                 | Item::PushLayer { .. }
+                | Item::PushEffect { .. }
                 | Item::PopLayer
                 | Item::Text { .. } => {}
             }
@@ -830,12 +871,60 @@ impl Canvas {
         self.matrix = Matrix::ID;
     }
 
+    fn backdrop(&mut self, rect: Rect, radii: Radii, sigma: f32, own_layer: bool) {
+        let shape = Shape::new(rect, radii, self.scale);
+        let (x0, y0, x1, y1) = self.transformed_pixel_range(self.matrix, shape.bounds(0.));
+        let (w, h) = (x1 - x0, y1 - y0);
+        if w == 0 || h == 0 {
+            return;
+        }
+        if w.saturating_mul(h) > crate::paint::MAX_BLUR_PIXELS {
+            self.skipped_effects += 1;
+            return;
+        }
+        let weights = crate::paint::blur_weights(sigma * self.scale);
+        let source = self.layers.last().filter(|_| own_layer);
+        let mut scratch = Vec::with_capacity(w * h);
+        for y in y0..y1 {
+            let row = if let Some(l) = source {
+                if x0 < l.x0 || x1 > l.x1 || y < l.y0 || y >= l.y1 {
+                    return;
+                }
+                let start = (y - l.y0) * (l.x1 - l.x0) + x0 - l.x0;
+                &l.below[start..start + w]
+            } else {
+                &self.data[y * self.width + x0..y * self.width + x1]
+            };
+            for x in 0..w {
+                scratch.push(convolve(&weights, x, w, |i| row[i]));
+            }
+        }
+        let inv = self.matrix.device(self.scale).inverse();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if self.clip_at(x, y) < 0.5
+                    || shape.transformed_coverage(x as f32 + 0.5, y as f32 + 0.5, inv) < 0.5
+                {
+                    continue;
+                }
+                let color = convolve(&weights, y - y0, h, |i| scratch[i * w + x - x0]);
+                self.data[y * self.width + x] = color;
+            }
+        }
+    }
+
     fn draw_item(&mut self, item: &Item) {
         let s = self.scale;
         let m = self.matrix.device(s);
         let inv = m.inverse();
         let coverage = |shape: Shape, x: f32, y: f32| shape.transformed_coverage(x, y, inv);
         match item {
+            Item::Backdrop {
+                rect,
+                radii,
+                sigma,
+                own_layer,
+            } => self.backdrop(*rect, *radii, *sigma, *own_layer),
             Item::SetTransform(m) => self.matrix = *m,
             Item::Fill { rect, radii, color } => {
                 if color.a <= 0.0 {
@@ -925,7 +1014,13 @@ impl Canvas {
                     });
                 }
             }
-            Item::LinearGradient {
+            Item::ConicGradient {
+                rect,
+                radii,
+                angle_deg,
+                stops,
+            }
+            | Item::LinearGradient {
                 rect,
                 radii,
                 angle_deg,
@@ -947,7 +1042,11 @@ impl Canvas {
                     if c <= 0.0 {
                         return None;
                     }
-                    let t = ((x - cx) * dx + (y - cy) * dy) / len.max(1e-3) + 0.5;
+                    let t = if matches!(item, Item::ConicGradient { .. }) {
+                        ((x - cx).atan2(cy - y).to_degrees() - angle_deg).rem_euclid(360.) / 360.
+                    } else {
+                        ((x - cx) * dx + (y - cy) * dy) / len.max(1e-3) + 0.5
+                    };
                     let mut p = gradient_at(&stops, t);
                     p.0.iter_mut().for_each(|v| *v *= c);
                     Some(p)
@@ -1166,7 +1265,7 @@ impl Canvas {
                     self.clips.pop();
                 }
             }
-            Item::PushLayer { opacity } => {
+            Item::PushLayer { opacity } | Item::PushEffect { opacity, .. } => {
                 let (x0, y0, x1, y1) = self
                     .clips
                     .last()
@@ -1174,6 +1273,9 @@ impl Canvas {
                         (c.x0, c.y0, c.x1, c.y1)
                     });
                 self.push_layer_rect(x0, y0, x1, y1, *opacity);
+                if let Item::PushEffect { effect, .. } = item {
+                    self.layers.last_mut().unwrap().effect = Some(effect.clone());
+                }
             }
             Item::PopLayer => {
                 if let Some(layer) = self.layers.pop() {
@@ -1182,8 +1284,19 @@ impl Canvas {
                         let row =
                             &mut self.data[y * self.width + layer.x0..y * self.width + layer.x1];
                         let saved = &layer.below[(y - layer.y0) * w..(y - layer.y0 + 1) * w];
-                        for (d, b) in row.iter_mut().zip(saved) {
+                        for (i, (d, b)) in row.iter_mut().zip(saved).enumerate() {
                             let mut src = *d;
+                            if let Some(effect) = &layer.effect {
+                                let alpha = effect.alpha(
+                                    ((layer.x0 + i) as f32 + 0.5) / self.scale,
+                                    (y as f32 + 0.5) / self.scale,
+                                );
+                                let a = src.0[3];
+                                for channel in &mut src.0[..3] {
+                                    *channel = (*channel * effect.brightness).min(a);
+                                }
+                                src.0.iter_mut().for_each(|v| *v *= alpha);
+                            }
                             src.0.iter_mut().for_each(|v| *v *= layer.opacity);
                             *d = *b;
                             over(d, src);
@@ -1334,6 +1447,7 @@ impl Canvas {
         self.layers.clear();
         self.clips.clear();
         self.skipped_text = 0;
+        self.skipped_effects = 0;
         self.background = background;
         self.stamp = next_stamp();
     }
@@ -1366,7 +1480,7 @@ fn find_matching_pop_layer(items: &[Item], start: usize) -> Option<usize> {
     let mut depth = 1usize;
     for (idx, item) in items.iter().enumerate().skip(start) {
         match item {
-            Item::PushLayer { .. } => depth += 1,
+            Item::PushLayer { .. } | Item::PushEffect { .. } => depth += 1,
             Item::PopLayer => {
                 depth -= 1;
                 if depth == 0 {

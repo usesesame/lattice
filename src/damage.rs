@@ -17,6 +17,7 @@ pub struct Entry {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Summary {
     entries: Vec<Entry>,
+    backdrop: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,7 +67,13 @@ fn hash_item(item: &Item) -> u64 {
             radii(&mut h, q);
             color(&mut h, c);
         }
-        Item::LinearGradient {
+        Item::ConicGradient {
+            rect: r,
+            radii: q,
+            angle_deg,
+            stops,
+        }
+        | Item::LinearGradient {
             rect: r,
             radii: q,
             angle_deg,
@@ -180,6 +187,27 @@ fn hash_item(item: &Item) -> u64 {
             rect(&mut h, r);
             radii(&mut h, q);
         }
+        Item::Backdrop {
+            rect: r,
+            radii: q,
+            sigma,
+            own_layer,
+        } => {
+            rect(&mut h, r);
+            radii(&mut h, q);
+            f(&mut h, *sigma);
+            own_layer.hash(&mut h);
+        }
+        Item::PushEffect { opacity, effect } => {
+            f(&mut h, *opacity);
+            f(&mut h, effect.brightness);
+            effect.u.map(f32::to_bits).hash(&mut h);
+            effect.v.map(f32::to_bits).hash(&mut h);
+            effect.axis.map(f32::to_bits).hash(&mut h);
+            for stop in &effect.stops {
+                stop.map(f32::to_bits).hash(&mut h);
+            }
+        }
         Item::PushLayer { opacity } => f(&mut h, *opacity),
         Item::SetTransform(m) => m.0.map(f64::to_bits).hash(&mut h),
         Item::Graphic(d) => {
@@ -217,8 +245,10 @@ fn reach(item: &Item, scale: f32, m: Matrix, metrics: &mut InkMetrics<'_>) -> Op
     m.inverse()?;
     match item {
         Item::SetTransform(_) => None,
-        Item::Fill { rect, radii, .. }
+        Item::Backdrop { rect, radii, .. }
+        | Item::Fill { rect, radii, .. }
         | Item::LinearGradient { rect, radii, .. }
+        | Item::ConicGradient { rect, radii, .. }
         | Item::Border { rect, radii, .. }
         | Item::PushClip { rect, radii } => Some(m.rounded_bounds(*rect, *radii)),
         Item::Text { rect, .. } | Item::Decoration { rect, .. } => Some(m.bounds(*rect)),
@@ -240,7 +270,7 @@ fn reach(item: &Item, scale: f32, m: Matrix, metrics: &mut InkMetrics<'_>) -> Op
             .reduce(union),
         Item::Graphic(d) => metrics.graphic_ink(scale, m, d),
 
-        Item::PopClip | Item::PushLayer { .. } | Item::PopLayer => None,
+        Item::PopClip | Item::PushLayer { .. } | Item::PushEffect { .. } | Item::PopLayer => None,
     }
 }
 
@@ -337,7 +367,7 @@ pub fn summarize(
                     context.pop();
                 }
             }
-            Item::PushLayer { .. } => {
+            Item::PushLayer { .. } | Item::PushEffect { .. } => {
                 layers.push(at);
                 context.push(mix(around, own));
             }
@@ -355,10 +385,19 @@ pub fn summarize(
             }
         }
     }
-    Summary { entries }
+    Summary {
+        entries,
+        backdrop: list
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Backdrop { .. })),
+    }
 }
 
 pub fn diff(old: &Summary, new: &Summary, viewport: (f32, f32)) -> Damage {
+    if (old.backdrop || new.backdrop) && old != new {
+        return Damage::Full;
+    }
     let (a, b) = (&old.entries, &new.entries);
     let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let tail = a[head..]

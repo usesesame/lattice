@@ -296,7 +296,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let dx = prim.aux_rect.z;
         let dy = prim.aux_rect.w;
         let len = max(prim.aux_radii.x, 1e-3);
-        let t = ((lx - cx) * dx + (ly - cy) * dy) / len + 0.5;
+        var t = ((lx - cx) * dx + (ly - cy) * dy) / len + 0.5;
+        if prim.aux_radii.y > 0.0 {
+            t = fract(atan2(lx - cx, cy - ly) / 6.28318530718 - prim.aux_radii.z);
+        }
         let color = gradient_at(prim.meta1.x, prim.meta1.y, t);
         return color * (cov * clip_cov);
     }

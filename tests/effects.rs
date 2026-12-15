@@ -563,7 +563,19 @@ fn malformed_url_does_not_replace_a_valid_background() {
 
 #[test]
 fn stylesheet_recovery_omits_resource_values() {
+    let ordinary = Stylesheet::parse("div:unsupported{}");
+    assert!(
+        ordinary
+            .warnings
+            .iter()
+            .any(|w| w.contains("unsupported pseudo-class") && w.contains("div:unsupported"))
+    );
     for css in [
+        "url('image.svg'){}",
+        ":nth-child(url('image.svg')){}",
+        ":nth-child(2n+url('image.svg')){}",
+        r"div:nth-last-child(u\72l('image.svg')){}",
+        "[foo=url('image.svg')]{}",
         "div{color:red;background-image:url('image.svg') & span {color:blue}}",
         "@media (foo: url('image.svg')){div{color:red}}",
         "@layer url('image.svg');",

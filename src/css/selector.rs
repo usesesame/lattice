@@ -363,7 +363,7 @@ fn parse_one_inner(
                 }
                 i += 1;
             }
-            other => return err(format!("unexpected token in selector: {other:?}")),
+            _ => return err("unexpected token in selector"),
         }
         has_current = true;
         i += 1;
@@ -456,7 +456,7 @@ fn parse_nth(args: &[Tok]) -> Result<(i32, i32), SelectorError> {
             "-" => Ok(-1),
             _ => s
                 .parse()
-                .map_err(|_| SelectorError(format!("bad nth expression {text}"))),
+                .map_err(|_| SelectorError("bad nth expression".into())),
         }
     };
     match text.find('n') {
@@ -467,7 +467,7 @@ fn parse_nth(args: &[Tok]) -> Result<(i32, i32), SelectorError> {
                 0
             } else {
                 rest.parse()
-                    .map_err(|_| SelectorError(format!("bad nth expression {text}")))?
+                    .map_err(|_| SelectorError("bad nth expression".into()))?
             };
             Ok((a, b))
         }

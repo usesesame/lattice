@@ -182,6 +182,20 @@ mod tests {
     }
 
     #[test]
+    fn selector_errors_do_not_repeat_resource_values() {
+        let mut a = Audit::default();
+        a.add("url('image.svg'){} :nth-child(url('image.svg')){} div{color:blue}")
+            .unwrap();
+        assert_eq!(a.warnings.values().sum::<usize>(), 2);
+        assert!(
+            a.warnings
+                .keys()
+                .all(|w| w.contains("resource omitted") && !w.contains("image.svg"))
+        );
+        assert_eq!(a.accepted["color"], 1);
+    }
+
+    #[test]
     fn incomplete_checks_fail() {
         assert!(Audit::read([]).is_err());
         for css in ["", "/* empty */", "a{--n:1}", "a::unavailable{color:red}"] {

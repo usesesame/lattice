@@ -108,16 +108,19 @@ pub struct LayoutBox {
 }
 
 impl LayoutBox {
-    pub(crate) fn resize_grip(&self) -> Rect {
+    pub(crate) fn resize_grip(&self) -> Option<Rect> {
         let r = self.padding_box();
+        if r.width < 6. || r.height < 6. {
+            return None;
+        }
         let width = r.width.min(12.);
         let height = r.height.min(12.);
-        Rect {
+        Some(Rect {
             x: r.x + r.width - width,
             y: r.y + r.height - height,
             width,
             height,
-        }
+        })
     }
 
     pub fn padding_box(&self) -> Rect {
@@ -698,19 +701,20 @@ impl Builder<'_> {
             }
         }
         let id = self.nodes.push(style, children, leaf.then_some(node));
-        if !leaf
-            && self.styles.pseudo(node).is_none()
+        if self.styles.pseudo(node).is_none()
             && let Some(s) = self.styles.style(node)
             && s.container_type != crate::style::computed::ContainerType::Normal
         {
-            self.nodes.set_containment(
-                id,
-                s.container_type,
-                [
-                    s.contain_intrinsic[0].map(|i| i.px),
-                    s.contain_intrinsic[1].map(|i| i.px),
-                ],
-            );
+            if !leaf {
+                self.nodes.set_containment(
+                    id,
+                    s.container_type,
+                    [
+                        s.contain_intrinsic[0].map(|i| i.px),
+                        s.contain_intrinsic[1].map(|i| i.px),
+                    ],
+                );
+            }
             self.contained.insert(node);
         }
         self.dom_of.push(node);

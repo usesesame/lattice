@@ -1382,3 +1382,126 @@ fn thumb_hidden_on_hover_cannot_capture_a_drag() {
     press(&mut v, 190., 85., false);
     assert_eq!(v.scroll_offset(node).1, 0.);
 }
+
+#[test]
+fn tiny_resize_button_keeps_its_click() {
+    let mut button = 0;
+    let mut v = view_with(
+        "button{display:block;resize:vertical;width:5px;height:5px;padding:0}",
+        |d| button = d.append(d.root(), Element::new("button")),
+    );
+    press(&mut v, 3., 3., true);
+    assert!(press(&mut v, 3., 3., false).contains(&Action::Click(button)));
+}
+
+#[test]
+fn resize_capture_cannot_transfer_to_a_replacement_document() {
+    let mut v = view_with("div{width:80px;height:80px;resize:vertical}", |d| {
+        d.append(d.root(), Element::new("div"));
+    });
+    press(&mut v, 76., 76., true);
+    v.doc = Document::new();
+    let n = v.doc.append(v.doc.root(), Element::new("div"));
+    v.update().unwrap();
+    send(&mut v, Event::PointerMoved { x: 76., y: 100. });
+    assert_eq!(
+        v.frame().unwrap().layout.get(n).unwrap().border_box.height,
+        80.
+    );
+}
+
+#[test]
+fn resize_capture_keeps_initial_transform() {
+    let mut n = 0;
+    let mut v = view_with(
+        "div{width:100px;height:100px;resize:vertical;transform:scaleY(2)}",
+        |d| n = d.append(d.root(), Element::new("div")),
+    );
+    press(&mut v, 96., 140., true);
+    for _ in 0..3 {
+        send(&mut v, Event::PointerMoved { x: 96., y: 160. });
+        assert_eq!(
+            v.frame().unwrap().layout.get(n).unwrap().border_box.height,
+            110.
+        );
+    }
+}
+
+#[test]
+fn short_track_pages_in_both_directions_without_a_thumb() {
+    let mut node = 0;
+    let mut v = view_with(&format!("{CSS} .box{{height:10px}}"), |d| {
+        node = list(d, d.root(), "box red", 10).0
+    });
+    assert_eq!(fills(&v).len(), 1);
+    press(&mut v, 195., 8., true);
+    press(&mut v, 195., 8., false);
+    assert_eq!(v.scroll_offset(node).1, 8.75);
+    press(&mut v, 195., 2., true);
+    press(&mut v, 195., 2., false);
+    assert_eq!(v.scroll_offset(node).1, 0.);
+}
+
+#[test]
+fn hidden_track_allows_the_underlying_button_to_receive_clicks() {
+    for hide in ["display:none", "visibility:hidden"] {
+        let mut node = 0;
+        let mut v = view_with(
+            &format!("{CSS} .box::-webkit-scrollbar-track{{{hide}}}"),
+            |d| {
+                node = d.append(d.root(), Element::new("div").class("box"));
+                for _ in 0..10 {
+                    d.append(node, Element::new("button").style("width:200px"));
+                }
+            },
+        );
+        let hit = v.hit_test(198., 80.).unwrap();
+        press(&mut v, 198., 80., true);
+        assert!(press(&mut v, 198., 80., false).contains(&Action::Click(hit)));
+        assert_eq!(v.scroll_offset(node).1, 0.);
+        press(&mut v, 198., 10., true);
+        press(&mut v, 198., 80., false);
+        assert!(v.scroll_offset(node).1 > 0.);
+        v.stylist.add_stylesheet(Stylesheet::parse(&format!(
+            ".box::-webkit-scrollbar-thumb{{{hide}}}"
+        )));
+        v.scroll_to(node, 0., 0.);
+        v.update().unwrap();
+        let hit = v.hit_test(198., 10.).unwrap();
+        press(&mut v, 198., 10., true);
+        assert!(press(&mut v, 198., 10., false).contains(&Action::Click(hit)));
+    }
+}
+
+#[test]
+fn hovered_track_uses_displayed_alpha_before_the_next_frame() {
+    let mut node = 0;
+    let mut v = view_with(&format!("{CSS} .box{{overflow:auto}}"), |d| {
+        node = d.append(d.root(), Element::new("div").class("box red"));
+        d.append(
+            node,
+            Element::new("section").style("width:500px;height:400px"),
+        );
+    });
+    send(&mut v, Event::PointerMoved { x: 20., y: 95. });
+    at(&mut v, 6.);
+    assert_eq!(
+        v.scrollers()
+            .iter()
+            .find(|s| s.node == node)
+            .unwrap()
+            .bar_alpha,
+        0.
+    );
+    assert!(!fills(&v).is_empty());
+    let mut actions = vec![];
+    v.handle(&Event::PointerMoved { x: 195., y: 80. }, &mut actions);
+    v.handle(
+        &Event::PointerButton {
+            button: Button::Left,
+            pressed: true,
+        },
+        &mut actions,
+    );
+    assert_eq!(v.scroll_offset(node).1, 87.5);
+}

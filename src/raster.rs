@@ -899,12 +899,13 @@ impl Canvas {
                 scratch.push(convolve(&weights, x, w, |i| row[i]));
             }
         }
-        let inv = self.matrix.device(self.scale).inverse();
+        let Some(inv) = self.matrix.device(self.scale).inverse() else {
+            return;
+        };
         for y in y0..y1 {
             for x in x0..x1 {
-                if self.clip_at(x, y) < 0.5
-                    || shape.transformed_coverage(x as f32 + 0.5, y as f32 + 0.5, inv) < 0.5
-                {
+                let (px, py) = inv.point(x as f32 + 0.5, y as f32 + 0.5);
+                if self.clip_at(x, y) < 0.5 || shape.transformed_coverage(px, py, Some(inv)) < 0.5 {
                     continue;
                 }
                 let color = convolve(&weights, y - y0, h, |i| scratch[i * w + x - x0]);
@@ -1026,6 +1027,9 @@ impl Canvas {
                 angle_deg,
                 stops,
             } => {
+                if stops.is_empty() {
+                    return;
+                }
                 let shape = Shape::new(*rect, *radii, s);
                 let rad = angle_deg.to_radians();
                 let (dx, dy) = (rad.sin(), -rad.cos());

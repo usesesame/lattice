@@ -1999,14 +1999,9 @@ impl GpuRenderer {
             Ok(())
         })();
 
-        if result.is_err() {
-            drop(active_layers);
-            self.layer_pool.clear();
-        } else {
-            for layer in active_layers.drain(..) {
-                if let Some(tex) = layer.texture {
-                    self.layer_pool.release(tex);
-                }
+        for layer in active_layers {
+            if let Some(tex) = layer.texture {
+                self.layer_pool.release(tex);
             }
         }
         result

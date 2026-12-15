@@ -991,11 +991,19 @@ impl Stylist {
         }
         let mut dirty_trees: HashSet<NodeId> = HashSet::new();
         let mut pseudo_owners: Vec<NodeId> = Vec::new();
+        let mut dirty_nodes = HashSet::new();
         for &c in &changed_containers {
             if !doc.is_live(c) {
                 continue;
             }
-            pseudo_owners.push(c);
+            if !self.index.scrollbar.is_empty()
+                || (!self.index.placeholders.is_empty()
+                    && doc.element(c).is_some_and(crate::field::is_text_field))
+            {
+                dirty_nodes.insert(c);
+            } else {
+                pseudo_owners.push(c);
+            }
             for &child in doc.children(c) {
                 dirty_trees.insert(child);
             }
@@ -1010,7 +1018,7 @@ impl Stylist {
         Some(self.restyle_incremental(
             doc,
             prev,
-            HashSet::new(),
+            dirty_nodes,
             dirty_trees,
             Vec::new(),
             Vec::new(),
@@ -1075,6 +1083,7 @@ impl Stylist {
                 && matches!(
                     kind,
                     ChangeKind::Props(_)
+                        | ChangeKind::ElementMut(_)
                         | ChangeKind::Children(_)
                         | ChangeKind::Inserted(_)
                         | ChangeKind::Removed(_)
@@ -1767,9 +1776,20 @@ impl Stylist {
                 warnings: &mut result.warnings,
             },
         );
-        if !self.index.placeholders.is_empty()
-            && doc.element(node).is_some_and(crate::field::is_text_field)
-        {
+        let placeholder = !self.index.placeholders.is_empty()
+            && doc.element(node).is_some_and(crate::field::is_text_field);
+        let overflow = styled.style.layout.overflow;
+        let scrollable = node == doc.root()
+            || overflow.x == taffy::Overflow::Scroll
+            || overflow.y == taffy::Overflow::Scroll;
+        let scrollbar = !self.index.scrollbar.is_empty()
+            && scrollable
+            && styled.style.scrollbar_width == super::computed::ScrollbarWidth::Auto
+            && styled.style.scrollbar_color.is_none();
+        if self.has_container_queries && (placeholder || scrollbar) {
+            result.styles[node] = Some(styled.clone());
+        }
+        if placeholder {
             let rules = self.matched_rules(
                 doc,
                 node,
@@ -1804,15 +1824,7 @@ impl Stylist {
                     Some(color.with_alpha(color.a * placeholder.style.opacity));
             }
         }
-        let overflow = styled.style.layout.overflow;
-        let scrollable = node == doc.root()
-            || overflow.x == taffy::Overflow::Scroll
-            || overflow.y == taffy::Overflow::Scroll;
-        if !self.index.scrollbar.is_empty()
-            && scrollable
-            && styled.style.scrollbar_width == super::computed::ScrollbarWidth::Auto
-            && styled.style.scrollbar_color.is_none()
-        {
+        if scrollbar {
             let mut part = |which| {
                 let rules = self.matched_rules(
                     doc,

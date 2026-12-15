@@ -82,6 +82,18 @@ impl Scroller {
         Bars::native(self, width).offset_for_thumb(vertical, start)
     }
 
+    pub(crate) fn displayed_alpha(
+        &self,
+        style: &ComputedStyle,
+        hovered: Option<(NodeId, bool)>,
+    ) -> f32 {
+        if style.scrollbar_parts.is_some() || hovered.is_some_and(|(node, _)| node == self.node) {
+            1.
+        } else {
+            self.bar_alpha
+        }
+    }
+
     pub(crate) fn bars(&self, style: &ComputedStyle) -> Option<Bars<'_>> {
         let width = bar_width(style.scrollbar_width)?;
         let Some(parts) = style.scrollbar_parts.as_deref() else {
@@ -102,6 +114,10 @@ impl Scroller {
             scroller: self,
             width,
             height,
+            track_visible: parts
+                .track
+                .as_ref()
+                .is_none_or(|s| s.visible && s.display != crate::style::computed::BoxDisplay::None),
             draggable: parts
                 .hover
                 .as_ref()
@@ -125,6 +141,7 @@ pub(crate) struct Bars<'a> {
     scroller: &'a Scroller,
     width: f32,
     height: f32,
+    pub(crate) track_visible: bool,
     pub(crate) draggable: bool,
     side: f32,
     end: f32,
@@ -137,6 +154,7 @@ impl<'a> Bars<'a> {
             width,
             height: width,
             draggable: true,
+            track_visible: true,
             side: SIDE,
             end: END,
         }

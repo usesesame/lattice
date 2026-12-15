@@ -1558,3 +1558,67 @@ fn webkit_scrollbar_track_and_inset_thumb_reach_both_renderers() {
         }
     }
 }
+
+#[test]
+fn nested_allocation_failure_releases_the_frame_budget() {
+    let surface = SurfaceInfo::new(64, 64, 1., Rgba::WHITE);
+    let frame = |css: &str| {
+        let mut d = Document::new();
+        let host = d.append(d.root(), Element::new("div"));
+        d.append(host, Element::new("section"));
+        let mut sty = Stylist::new(MediaEnv::default());
+        sty.add_stylesheet(Stylesheet::parse(css));
+        latticeui::render(&d, &sty, (64., 64.), &mut FixedAdvance)
+            .unwrap()
+            .display_list
+    };
+    let small = frame("div{width:12px;height:12px;background:red;filter:brightness(.5)}");
+    for (effect, cap) in [
+        ("filter:brightness(.5)", 16384),
+        ("backdrop-filter:blur(2px)", 32768),
+    ] {
+        let mut g = GpuRenderer::with_limits(GpuFormat::Bgra8Unorm, 256, cap).unwrap();
+        let big = frame(&format!(
+            "div{{width:64px;height:64px;background:blue;opacity:.5}}section{{width:64px;height:64px;background:red;{effect}}}"
+        ));
+        assert!(
+            matches!(
+                g.render_offscreen(&big, surface),
+                Err(GpuError::OutOfMemory(_))
+            ),
+            "{effect}"
+        );
+        assert_eq!(g.layer_pool_vram_bytes(), 0, "{effect}");
+        let result = g.render_offscreen(&small, surface).unwrap();
+        assert!(result.pixel(4, 4)[0].abs_diff(128) <= 1);
+    }
+}
+
+#[test]
+fn translated_backdrop_samples_and_covers_the_same_pixels() {
+    let items = list(vec![
+        Item::Fill {
+            rect: rect(50., 0., 30., 20.),
+            radii: Radii::default(),
+            color: Rgba::BLACK,
+        },
+        Item::SetTransform(Matrix([1., 0., 0., 1., 40., 0.])),
+        Item::Backdrop {
+            rect: rect(0., 0., 20., 20.),
+            radii: Radii::default(),
+            sigma: 3.,
+            own_layer: false,
+        },
+    ]);
+    let mut g = GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).unwrap();
+    for scale in [1, 2] {
+        let result = assert_parity(
+            &mut g,
+            &items,
+            SurfaceInfo::new(80 * scale, 20 * scale, scale as f32, Rgba::WHITE),
+            2,
+            "translated blur",
+        );
+        assert!((80..150).contains(&result.pixel(50 * scale, 10 * scale)[0]));
+    }
+}

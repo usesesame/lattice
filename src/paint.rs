@@ -1132,8 +1132,10 @@ impl<'a> Painter<'a> {
     }
 
     fn paint_end(&mut self, b: &LayoutBox, s: &ComputedStyle) {
-        if s.resize_vertical {
-            self.record_area(b.node, b.resize_grip(), Radii::default(), s);
+        if s.resize_vertical
+            && let Some(grip) = b.resize_grip()
+        {
+            self.record_area(b.node, grip, Radii::default(), s);
             let r = b.padding_box();
             for w in [4., 8.] {
                 if r.width >= w + 2. && r.height >= w + 2. {
@@ -1179,11 +1181,7 @@ impl<'a> Painter<'a> {
             .hovered_thumb
             .filter(|(node, _)| *node == b.node)
             .map(|(_, axis)| axis);
-        let alpha = if hovered.is_some() || s.scrollbar_parts.is_some() {
-            1.
-        } else {
-            sc.bar_alpha
-        };
+        let alpha = sc.displayed_alpha(s, self.styles.hovered_thumb);
         let fade = |c: Rgba| c.with_alpha(c.a * alpha);
         let (thumb, track) = match s.scrollbar_color {
             Some((thumb, track)) => (thumb.unwrap_or(s.color), track.unwrap_or(s.color)),
@@ -1201,7 +1199,12 @@ impl<'a> Painter<'a> {
             };
             let width = if vertical { rect.width } else { rect.height };
             if let Some(parts) = s.scrollbar_parts.as_deref() {
-                for style in [&parts.bar, &parts.track].into_iter().flatten() {
+                if let Some(style) = &parts.bar {
+                    self.paint_scrollbar_part(b.node, rect, style);
+                }
+                if bars.track_visible
+                    && let Some(style) = &parts.track
+                {
                     self.paint_scrollbar_part(b.node, rect, style);
                 }
                 let part = if hovered == Some(vertical) {

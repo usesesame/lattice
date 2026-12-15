@@ -51,6 +51,7 @@ fn centered_path_survives_invalid_replacements() {
             "",
         );
         assert_eq!(c.pixel(20, 10), [255; 4]);
+        assert_eq!(c.pixel(4, 10), [255, 0, 0, 255]);
         assert!(!f.warnings.is_empty());
     }
     let (_, c) = scene(&format!("{style};background:blue"), "");
@@ -590,5 +591,49 @@ fn stylesheet_recovery_omits_resource_values() {
             "{:?}",
             sheet.warnings
         );
+    }
+}
+
+#[test]
+fn public_gradients_with_no_stops_draw_nothing() {
+    use latticeui::paint::{DisplayList, Item, Radii};
+    let rect = latticeui::layout::Rect {
+        x: 0.,
+        y: 0.,
+        width: 10.,
+        height: 10.,
+    };
+    let list = DisplayList {
+        items: vec![
+            Item::ConicGradient {
+                rect,
+                radii: Radii::default(),
+                angle_deg: 0.,
+                stops: vec![],
+            },
+            Item::LinearGradient {
+                rect,
+                radii: Radii::default(),
+                angle_deg: 0.,
+                stops: vec![],
+            },
+        ],
+        ..Default::default()
+    };
+    let mut c = Canvas::new(10, 10, 1., Rgba::WHITE);
+    c.draw(&list);
+    assert_eq!(c.pixel(4, 4), [255; 4]);
+}
+
+#[test]
+fn gradient_and_color_share_the_final_layer_in_either_order() {
+    for bg in [
+        "linear-gradient(transparent,transparent) red",
+        "red linear-gradient(transparent,transparent)",
+        "linear-gradient(transparent,transparent), red",
+    ] {
+        let (f, c) = scene(&format!("background:blue;background:{bg}"), "");
+        assert!(f.warnings.is_empty(), "{bg} {:?}", f.warnings);
+        assert_eq!(c.pixel(6, 5), [255, 0, 0, 255]);
     }
 }

@@ -1620,6 +1620,7 @@ fn container_crossing_starts_a_transition_without_flashing_the_end() {
     v.doc.set_inline_style(ids[0], Some("width:200px"));
     at(&mut v, 0.2);
     assert_eq!(style(&v, ids[1]).opacity, 1.);
+    assert_eq!(v.wake_time(), Some(0.2));
     at(&mut v, 0.7);
     assert!((style(&v, ids[1]).opacity - 0.5).abs() < 0.01);
     at(&mut v, 1.3);

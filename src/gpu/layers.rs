@@ -52,9 +52,8 @@ impl LayerPool {
     }
 
     pub(crate) fn clear(&mut self) {
-        for tex in self.free.drain(..) {
-            self.allocated_bytes = self.allocated_bytes.saturating_sub(tex.byte_size());
-        }
+        self.free.clear();
+        self.allocated_bytes = 0;
     }
 
     pub(crate) fn acquire(

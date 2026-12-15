@@ -1538,6 +1538,11 @@ fn descendant_class_changes_restyle_ancestors_and_their_children() {
     d.set_classes(n, &[]);
     check(&d, "blue", "blue");
     d.set_classes(n, &["flag".into()]);
+    check(&d, "red", "blue");
+    d.element_mut(n).unwrap().classes.clear();
+    check(&d, "blue", "blue");
+    d.element_mut(n).unwrap().classes.push("flag".into());
+    check(&d, "red", "blue");
     d.move_before(n, b, None).unwrap();
     check(&d, "blue", "red");
     d.remove(n).unwrap();
@@ -1574,6 +1579,42 @@ fn inline_container_lengths_observe_the_nearest_content_box() {
         assert!(f.warnings.is_empty(), "{:?}", f.warnings);
         for (n, w) in [(child, width.min(264)), (other, 264), (alone, 300)] {
             assert_eq!(f.layout.get(n).unwrap().border_box.width, w as f32);
+        }
+    }
+}
+
+#[test]
+fn owner_pseudos_use_current_container_on_measurement_and_resize() {
+    for full in [false, true] {
+        let mut d = Document::new();
+        let field = d.append(d.root(), Element::new("input").attr("placeholder", "Type"));
+        let sc = d.append(d.root(), Element::new("div"));
+        for _ in 0..if full { 70 } else { 1 } {
+            d.append(sc, Element::new("section"));
+        }
+        let mut s = Stylist::new(MediaEnv::default());
+        s.add_stylesheet(Stylesheet::parse("input,div{display:block;container-type:inline-size;width:400px;height:50px}div{overflow:auto}section{height:200px}input::placeholder{color:blue}div::-webkit-scrollbar-thumb{background:green}@container (min-width:300px){input::placeholder{color:red}div::-webkit-scrollbar-thumb{background:purple}}"));
+        let mut v = View::new(d, s, FixedAdvance);
+        for (width, expected) in [(400, "red"), (200, "blue"), (400, "red")] {
+            if v.frame().is_some() {
+                for n in [field, sc] {
+                    v.doc.set_inline_style(n, Some(&format!("width:{width}px")));
+                }
+            }
+            v.update().unwrap();
+            let f = v.frame().unwrap();
+            assert_eq!(f.styles.was_full_cascade(), full);
+            let thumb = rgb(if width == 400 { "purple" } else { "green" });
+            assert_eq!(
+                f.styles.style(field).unwrap().placeholder_color,
+                Some(rgb(expected))
+            );
+            assert!(
+                f.display_list
+                    .items
+                    .iter()
+                    .any(|i| matches!(i,latticeui::paint::Item::Fill{color,..} if *color==thumb))
+            );
         }
     }
 }

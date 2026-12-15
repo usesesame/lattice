@@ -77,6 +77,14 @@ enum BarHit {
     Page { node: NodeId, dx: f32, dy: f32 },
 }
 
+#[derive(Clone, Copy)]
+struct ResizeDrag {
+    document: u64,
+    owner: NodeRef,
+    inverse: crate::transform::Matrix,
+    offset: f32,
+}
+
 struct Drag {
     scroller: NodeRef,
     vertical: bool,
@@ -194,7 +202,7 @@ pub struct View<M: TextMeasure> {
     bars: HashMap<NodeRef, BarFade>,
     drag: Option<Drag>,
     touch_pan: Option<(u64, NodeRef, [bool; 2])>,
-    resizing: Option<(NodeRef, f32)>,
+    resizing: Option<ResizeDrag>,
     active: Vec<NodeRef>,
     drawn: Option<(Summary, u64)>,
     drawn_serial: Option<(u64, u64)>,
@@ -1095,13 +1103,25 @@ impl<M: TextMeasure> View<M> {
 
     pub fn begin_touch_pan(&mut self, x: f32, y: f32) -> bool {
         self.end_touch_pan();
-        if self.frame_revision != self.doc.revision() {
+        if self.frame_revision != self.doc.revision()
+            || self
+                .last_frame_key
+                .as_ref()
+                .is_none_or(|key| key.doc_id != self.doc.doc_id())
+        {
             return false;
         }
         let Some(node) = self.hit_test(x, y) else {
             return false;
         };
-        let Some(handle) = self.doc.handle(node) else {
+        let Some(owner) = self
+            .containers(Some(node))
+            .into_iter()
+            .find(|&n| self.scroller(n).is_some())
+        else {
+            return false;
+        };
+        let Some(handle) = self.doc.handle(owner) else {
             return false;
         };
         let mut pan = [true, true];
@@ -1110,7 +1130,7 @@ impl<M: TextMeasure> View<M> {
                 pan[0] &= s.touch_pan[0];
                 pan[1] &= s.touch_pan[1];
             }
-            if self.scroller(n).is_some() {
+            if n == owner {
                 break;
             }
         }
@@ -1129,7 +1149,12 @@ impl<M: TextMeasure> View<M> {
             self.end_touch_pan();
             return false;
         };
-        if self.frame_revision != self.doc.revision() || !self.rendered(n) {
+        if self
+            .last_frame_key
+            .as_ref()
+            .is_none_or(|k| k.doc_id != id || k.doc_revision != self.doc.revision())
+            || !self.rendered(n)
+        {
             return false;
         }
         self.scroll_chain(
@@ -1363,34 +1388,40 @@ impl<M: TextMeasure> View<M> {
                 continue;
             }
             for vertical in [true, false] {
-                let Some(t) = bars.thumb(vertical) else {
+                let Some(track) = bars.track(vertical) else {
                     continue;
                 };
-
-                let custom = style.scrollbar_parts.is_some();
-                let (at, start, page) = if vertical {
-                    (y, t.y, sc.port.height)
+                let (at, page, midpoint) = if vertical {
+                    (y, sc.port.height, track.y + track.height / 2.)
                 } else {
-                    (x, t.x, sc.port.width)
+                    (x, sc.port.width, track.x + track.width / 2.)
                 };
-                if t.contains(x, y)
-                    || (!custom
-                        && x >= t.x - g
-                        && x < t.x + t.width + g
-                        && y >= t.y - g
-                        && y < t.y + t.height + g)
-                {
-                    if pressing && !bars.draggable {
-                        return Some(BarHit::Track);
+                let mut start = midpoint;
+                if let Some(t) = bars.thumb(vertical) {
+                    start = if vertical { t.y } else { t.x };
+                    if t.contains(x, y)
+                        || (style.scrollbar_parts.is_none()
+                            && x >= t.x - g
+                            && x < t.x + t.width + g
+                            && y >= t.y - g
+                            && y < t.y + t.height + g)
+                    {
+                        if pressing && !bars.draggable {
+                            if !bars.track_visible {
+                                continue;
+                            }
+                            return Some(BarHit::Track);
+                        }
+                        return Some(BarHit::Thumb(Drag {
+                            scroller: self.doc.handle(sc.node)?,
+                            vertical,
+                            grab: at - start,
+                        }));
                     }
-                    return Some(BarHit::Thumb(Drag {
-                        scroller: self.doc.handle(sc.node)?,
-                        vertical,
-                        grab: at - start,
-                    }));
                 }
-                if (custom || sc.bar_alpha > 0.)
-                    && bars.track(vertical).is_some_and(|r| r.contains(x, y))
+                if bars.track_visible
+                    && sc.displayed_alpha(style, frame.styles.hovered_thumb) > 0.
+                    && track.contains(x, y)
                 {
                     let delta = page * if at < start { -0.875 } else { 0.875 };
                     let (dx, dy) = if vertical { (0., delta) } else { (delta, 0.) };
@@ -1962,7 +1993,7 @@ impl<M: TextMeasure> View<M> {
         rank
     }
 
-    fn resize_at(&self, x: f32, y: f32) -> Option<(NodeRef, f32)> {
+    fn resize_at(&self, x: f32, y: f32) -> Option<ResizeDrag> {
         let f = self.frame.as_ref()?;
         let n = self.hit_test(x, y)?;
         let s = f.styles.style(n)?;
@@ -1970,8 +2001,9 @@ impl<M: TextMeasure> View<M> {
             return None;
         }
         let b = f.layout.get(n)?;
-        let (x, y) = f.layout.matrix(n).inverse()?.point(x, y);
-        if !b.resize_grip().contains(x, y) {
+        let inverse = f.layout.matrix(n).inverse()?;
+        let (x, y) = inverse.point(x, y);
+        if !b.resize_grip()?.contains(x, y) {
             return None;
         }
         let height = if s.layout.box_sizing == taffy::BoxSizing::BorderBox {
@@ -1979,7 +2011,12 @@ impl<M: TextMeasure> View<M> {
         } else {
             b.content_box().height
         };
-        Some((self.doc.handle(n)?, height - y))
+        Some(ResizeDrag {
+            document: self.doc.doc_id(),
+            owner: self.doc.handle(n)?,
+            inverse,
+            offset: height - y,
+        })
     }
 
     fn cursor_at(&self, node: Option<NodeId>) -> Cursor {
@@ -2012,16 +2049,16 @@ impl<M: TextMeasure> View<M> {
                 self.stylist.env.height = *height;
                 reply.redraw = true;
             }
-            Event::PointerMoved { x, y } if let Some((handle, offset)) = self.resizing => {
+            Event::PointerMoved { x, y } if let Some(drag) = self.resizing => {
                 self.pointer = Some((*x, *y));
-                if let Some(n) = self.doc.resolve(handle)
+                if self.doc.doc_id() == drag.document
+                    && let Some(n) = self.doc.resolve(drag.owner)
                     && let Some(f) = &self.frame
                     && f.styles.style(n).is_some_and(|s| s.resize_vertical)
                     && f.layout.get(n).is_some()
                     && !self.doc.is_disabled(n)
-                    && let Some(inv) = f.layout.matrix(n).inverse()
                 {
-                    let height = inv.point(*x, *y).1 + offset;
+                    let height = drag.inverse.point(*x, *y).1 + drag.offset;
                     if height.is_finite() {
                         self.doc
                             .resize_height(n, height.clamp(0., crate::style::value::MAX_PX));

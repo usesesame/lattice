@@ -2481,7 +2481,13 @@ pub fn expand(name: &str, toks: &[Tok]) -> Option<Option<Expansion>> {
                     reset(kw("transparent"), kw("none"))
                 }
                 [t] if color_token(t, Rgba::BLACK).is_some() => reset(tok_list(t), kw("none")),
-                [image @ Tok::Func(_, _), Tok::Comma, c]
+                [image, Tok::Comma, c] | [image, c]
+                    if color_token(c, Rgba::BLACK).is_some()
+                        && crate::paint::is_valid_gradient(std::slice::from_ref(*image)) =>
+                {
+                    reset(tok_list(c), tok_list(image))
+                }
+                [c, image]
                     if color_token(c, Rgba::BLACK).is_some()
                         && crate::paint::is_valid_gradient(std::slice::from_ref(*image)) =>
                 {

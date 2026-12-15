@@ -46,6 +46,7 @@ fn tokenize_inner(input: &mut Parser<'_>, reject_curly: bool) -> Option<Vec<Tok>
             Token::Hash(v) | Token::IDHash(v) => Tok::Hash(v.to_string()),
             Token::QuotedString(v) => Tok::Str(v.to_string()),
             Token::UnquotedUrl(v) => Tok::Url(v.to_string()),
+            Token::BadUrl(_) => Tok::Func("url".into(), Vec::new()),
             Token::Delim(c) => Tok::Delim(c),
             Token::Colon => Tok::Colon,
             Token::Comma => Tok::Comma,

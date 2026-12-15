@@ -108,6 +108,18 @@ pub struct LayoutBox {
 }
 
 impl LayoutBox {
+    pub(crate) fn resize_grip(&self) -> Rect {
+        let r = self.padding_box();
+        let width = r.width.min(12.);
+        let height = r.height.min(12.);
+        Rect {
+            x: r.x + r.width - width,
+            y: r.y + r.height - height,
+            width,
+            height,
+        }
+    }
+
     pub fn padding_box(&self) -> Rect {
         let b = self.border_box;
         Rect {

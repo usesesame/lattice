@@ -174,6 +174,11 @@ mod tests {
             .unwrap();
         assert_eq!(a.invalid.len(), 2);
         assert!(a.invalid.keys().all(|k| !k.contains("example")));
+        a.add("div{background:blue url(bad name.svg);color:red;background-image:url('image.svg') & span {color:blue}}").unwrap();
+        assert_eq!(a.invalid.values().sum::<usize>(), 3);
+        assert!(a.invalid.keys().all(|k| !k.contains(".svg")));
+        assert!(!a.warnings.is_empty());
+        assert!(a.warnings.keys().all(|k| !k.contains(".svg")));
     }
 
     #[test]

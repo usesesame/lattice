@@ -1301,3 +1301,84 @@ fn webkit_hover_updates_after_scroll_and_drag_does_not_transfer() {
     press(&mut v, 190., 10., false);
     assert_eq!(v.scroll_offset(replacement).1, 0.);
 }
+
+#[test]
+fn resize_grip_above_content_owns_the_drag() {
+    let mut node = 0;
+    let mut v = view_with(
+        "div{width:80px;height:80px;resize:vertical}button{width:80px;height:80px}",
+        |d| {
+            node = d.append(d.root(), Element::new("div"));
+            d.append(node, Element::new("button"));
+        },
+    );
+    let mut actions = press(&mut v, 76., 76., true);
+    actions.extend(press(&mut v, 76., 56., false));
+    assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(
+        v.frame()
+            .unwrap()
+            .layout
+            .get(node)
+            .unwrap()
+            .border_box
+            .height,
+        60.
+    );
+    let cover = v.doc.append(
+        v.doc.root(),
+        Element::new("button").style("position:fixed;left:0;top:0;z-index:5"),
+    );
+    v.update().unwrap();
+    press(&mut v, 76., 56., true);
+    assert!(press(&mut v, 76., 56., false).contains(&Action::Click(cover)));
+}
+
+#[test]
+fn hidden_thumb_keeps_visible_track_clicks_off_the_content() {
+    let mut node = 0;
+    let mut v = view_with(
+        &format!("{CSS}{PARTS}.box::-webkit-scrollbar-thumb{{display:none}}"),
+        |d| {
+            node = d.append(d.root(), Element::new("div").class("box"));
+            for _ in 0..10 {
+                d.append(node, Element::new("button").style("width:200px"));
+            }
+        },
+    );
+    let mut actions = press(&mut v, 190., 80., true);
+    actions.extend(press(&mut v, 190., 80., false));
+    assert!(actions.is_empty(), "{actions:?}");
+    assert_eq!(v.scroll_offset(node).1, 87.5);
+    assert!(wheel(&mut v, 190., 80., 25.));
+}
+
+#[test]
+fn unsupported_scrollbar_decoration_names_still_warn() {
+    let v = view_with(
+        "*{scrollbar-width:thin} *::-webkit-scrollbar-thumb{background-blend-mode:screen;border-image:none;border-top:2px solid red;background-color:blue}",
+        |_| {},
+    );
+    let warnings = &v.frame().unwrap().warnings;
+    for name in ["background-blend-mode", "border-image"] {
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("scrollbar") && w.contains(name)),
+            "{warnings:?}"
+        );
+    }
+    assert_eq!(warnings.len(), 2);
+}
+
+#[test]
+fn thumb_hidden_on_hover_cannot_capture_a_drag() {
+    let mut node = 0;
+    let mut v = view_with(
+        &format!("{CSS}{PARTS}.box::-webkit-scrollbar-thumb:hover{{display:none}}"),
+        |d| node = list(d, d.root(), "box", 10).0,
+    );
+    press(&mut v, 190., 15., true);
+    press(&mut v, 190., 85., false);
+    assert_eq!(v.scroll_offset(node).1, 0.);
+}

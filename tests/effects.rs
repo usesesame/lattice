@@ -506,3 +506,77 @@ fn field_placeholder_cascades_separately_from_entered_text() {
         v.doc.set_classes(parent, &[]);
     }
 }
+
+#[test]
+fn fixed_descendants_keep_ancestor_paths_but_escape_ordinary_overflow() {
+    for (clip, inside) in [
+        ("clip-path:inset(50%)", false),
+        ("clip-path:inset(25%)", true),
+        ("overflow:hidden", true),
+    ] {
+        for nested in [false, true] {
+            let mut d = Document::new();
+            let outer = d.append(
+                d.root(),
+                Element::new("div").style(&format!("width:40px;height:20px;{clip}")),
+            );
+            let parent = if nested {
+                d.append(
+                    outer,
+                    Element::new("section").style("position:relative;z-index:2"),
+                )
+            } else {
+                outer
+            };
+            let child = d.append(
+                parent,
+                Element::new("button")
+                    .style("position:fixed;left:0;top:0;width:60px;height:20px;background:blue"),
+            );
+            let f = render(
+                &d,
+                &Stylist::new(MediaEnv::default()),
+                (80., 40.),
+                &mut FixedAdvance,
+            )
+            .unwrap();
+            let mut c = Canvas::new(80, 40, 1., Rgba::TRANSPARENT);
+            c.draw(&f.display_list);
+            for (x, expected) in [(16, inside), (50, clip == "overflow:hidden")] {
+                assert_eq!(c.pixel(x, 10)[3] > 0, expected, "{clip} {x} {nested}");
+                assert_eq!(
+                    f.display_list.hit_test(x as f32, 10.) == Some(child),
+                    expected,
+                    "{clip} {x} {nested}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_url_does_not_replace_a_valid_background() {
+    let (f, c) = scene("background:red;background:blue url(bad name.svg)", "");
+    assert_eq!(c.pixel(2, 2), [255, 0, 0, 255]);
+    assert!(f.warnings.iter().any(|w| w.contains("resource omitted")));
+}
+
+#[test]
+fn stylesheet_recovery_omits_resource_values() {
+    for css in [
+        "div{color:red;background-image:url('image.svg') & span {color:blue}}",
+        "@media (foo: url('image.svg')){div{color:red}}",
+        "@layer url('image.svg');",
+        "@container url('image.svg'){a{color:red}}",
+        "@keyframes x{url('image.svg'){opacity:1}}",
+        "a{bad url('image.svg');color:red}",
+    ] {
+        let sheet = Stylesheet::parse(css);
+        assert!(!sheet.warnings.is_empty(), "{css}");
+        assert!(
+            sheet.warnings.iter().all(|w| !w.contains("image.svg")),
+            "{:?}",
+            sheet.warnings
+        );
+    }
+}

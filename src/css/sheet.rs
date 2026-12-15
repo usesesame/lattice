@@ -671,7 +671,7 @@ impl<'i> QualifiedRuleParser<'i> for BlockParser<'_> {
             Some(parent) => selector::parse_nested_list(&toks, parent),
             None => selector::parse_list(&toks),
         };
-        Ok(parsed.map_err(|e| format!("{} in `{}`", e.0, super::token::serialize(&toks))))
+        Ok(parsed.map_err(|e| format!("{} in `{}`", e.0, super::token::diagnostic_value(&toks))))
     }
 
     fn parse_block(
@@ -733,12 +733,13 @@ impl<'i> AtRuleParser<'i> for BlockParser<'_> {
             "media" => AtPrelude::Media(parse_media_list(&toks, &mut self.sheet.warnings)),
             "supports" => AtPrelude::Supports(
                 parse_supports_condition(&toks, 0),
-                super::token::serialize(&toks),
+                super::token::diagnostic_value(&toks),
             ),
             "layer" => AtPrelude::Layer(toks),
-            "container" => {
-                AtPrelude::Container(parse_container_query(&toks), super::token::serialize(&toks))
-            }
+            "container" => AtPrelude::Container(
+                parse_container_query(&toks),
+                super::token::diagnostic_value(&toks),
+            ),
             "keyframes" => match words(&toks).as_slice() {
                 [Tok::Ident(n)] | [Tok::Str(n)] => AtPrelude::Keyframes(n.clone()),
                 _ => AtPrelude::Unsupported("@keyframes without a name".into()),
@@ -770,7 +771,7 @@ impl<'i> AtRuleParser<'i> for BlockParser<'_> {
                 }
                 self.sheet.warnings.push(format!(
                     "invalid @layer statement `{}`",
-                    super::token::serialize(&toks)
+                    super::token::diagnostic_value(&toks)
                 ));
                 Ok(Item::Ignored)
             }
@@ -852,7 +853,7 @@ impl<'i> AtRuleParser<'i> for BlockParser<'_> {
                 } else {
                     self.sheet.warnings.push(format!(
                         "invalid @layer name `{}`",
-                        super::token::serialize(&toks)
+                        super::token::diagnostic_value(&toks)
                     ));
                     while input.next().is_ok() {}
                     return Ok(Item::Ignored);
@@ -990,14 +991,14 @@ fn parse_rule_block(
         pending_decls: Vec::new(),
         emitted_any: false,
     };
-    let errors: Vec<String> = if top {
+    let errors = if top {
         StyleSheetParser::new(input, &mut bp)
-            .filter_map(|r| r.err().map(|(_, slice, _)| slice.to_string()))
-            .collect()
+            .filter(Result::is_err)
+            .count()
     } else {
         RuleBodyParser::new(input, &mut bp)
-            .filter_map(|r| r.err().map(|(_, slice, _)| slice.to_string()))
-            .collect()
+            .filter(Result::is_err)
+            .count()
     };
     if !bp.pending_decls.is_empty() {
         bp.flush_pending();
@@ -1007,13 +1008,13 @@ fn parse_rule_block(
     {
         bp.push_rule(selectors, Vec::new());
     }
-    for slice in errors {
+    for _ in 0..errors {
         let label = if in_style {
             "invalid declaration"
         } else {
             "invalid rule"
         };
-        sheet.warnings.push(format!("{label} `{}`", slice.trim()));
+        sheet.warnings.push(label.to_string());
     }
 }
 
@@ -1430,9 +1431,7 @@ fn declarations_in(input: &mut Parser<'_>, warnings: &mut Vec<String>) -> Vec<De
             match r {
                 Ok(Some(d)) => out.push(d),
                 Ok(None) => {}
-                Err((_, slice, _)) => {
-                    errors.push(format!("invalid declaration `{}`", slice.trim()))
-                }
+                Err(_) => errors.push("invalid declaration".to_owned()),
             }
         }
     }
@@ -1508,7 +1507,7 @@ fn parse_keyframes(input: &mut Parser<'_>, warnings: &mut Vec<String>) -> Vec<Ke
             match r {
                 Ok(Some(f)) => frames.push(f),
                 Ok(None) => {}
-                Err((_, slice, _)) => errors.push(format!("invalid keyframe `{}`", slice.trim())),
+                Err(_) => errors.push("invalid keyframe".to_owned()),
             }
         }
     }
@@ -1607,7 +1606,7 @@ fn parse_media_list(toks: &[Tok], warnings: &mut Vec<String>) -> MediaList {
                     if f == MediaFeature::Unknown {
                         warnings.push(format!(
                             "unsupported media feature ({})",
-                            super::token::serialize(inner)
+                            super::token::diagnostic_value(inner)
                         ));
                     }
                     q.features.push(f);
@@ -1619,7 +1618,7 @@ fn parse_media_list(toks: &[Tok], warnings: &mut Vec<String>) -> MediaList {
         if !valid || (expect_feature && !w.is_empty()) {
             warnings.push(format!(
                 "invalid media query `{}`",
-                super::token::serialize(&part)
+                super::token::diagnostic_value(&part)
             ));
             q = MediaQuery {
                 negated: false,

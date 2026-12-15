@@ -532,31 +532,41 @@ pub(crate) struct MatchCache {
     type_parents: HashSet<NodeId>,
     type_index: Vec<u32>,
     focus_within: Option<HashSet<NodeId>>,
-    class_ancestors: HashMap<String, HashSet<NodeId>>,
+    subtree_ranges: Vec<std::ops::Range<usize>>,
+    class_positions: HashMap<String, Vec<usize>>,
 }
 
 impl MatchCache {
     fn has_descendant_class(&mut self, doc: &Document, node: NodeId, class: &str) -> bool {
-        if let Some(nodes) = self.class_ancestors.get(class) {
-            return nodes.contains(&node);
-        }
-        let mut nodes = HashSet::new();
-        for n in doc.descendants(doc.root()) {
-            if doc.element(n).is_some_and(|e| e.has_class(class)) {
-                let mut cur = doc.parent(n);
-                while let Some(parent) = cur {
-                    if !nodes.insert(parent) {
-                        break;
-                    }
-                    cur = doc.parent(parent);
+        if self.subtree_ranges.is_empty() {
+            self.subtree_ranges.resize(doc.len(), 0..0);
+            let mut stack = vec![(doc.root(), false)];
+            let mut pos = 0;
+            while let Some((id, leaving)) = stack.pop() {
+                if leaving {
+                    self.subtree_ranges[id].end = pos;
+                    continue;
                 }
+                if let Some(el) = doc.element(id) {
+                    for name in &el.classes {
+                        self.class_positions
+                            .entry(name.clone())
+                            .or_default()
+                            .push(pos);
+                    }
+                }
+                pos += 1;
+                self.subtree_ranges[id].start = pos;
+                stack.push((id, true));
+                stack.extend(doc.children(id).iter().rev().map(|&child| (child, false)));
             }
         }
-        let found = nodes.contains(&node);
-        if self.class_ancestors.len() < 32 {
-            self.class_ancestors.insert(class.to_owned(), nodes);
-        }
-        found
+        let Some(positions) = self.class_positions.get(class) else {
+            return false;
+        };
+        let range = &self.subtree_ranges[node];
+        let first = positions.partition_point(|&pos| pos < range.start);
+        positions.get(first).is_some_and(|&pos| pos < range.end)
     }
 
     fn ensure_siblings(&mut self, doc: &Document, parent: NodeId) -> &[NodeId] {
@@ -1314,5 +1324,22 @@ mod tests {
         assert!(one("[id=\"Main-Box\"]").matches(&doc, a));
         assert!(one("[id=\"main-box\" i]").matches(&doc, a));
         assert!(!one("[id=\"main-box\"]").matches(&doc, a));
+    }
+
+    #[test]
+    fn many_descendant_classes_share_the_index() {
+        let mut doc = Document::new();
+        let host = doc.append(doc.root(), Element::new("div"));
+        let sibling = doc.append(doc.root(), Element::new("div"));
+        let mut cache = MatchCache::default();
+        for i in 0..40 {
+            doc.append(host, Element::new("span").class(&format!("item{i}")));
+        }
+        for i in 0..40 {
+            let name = format!("item{i}");
+            assert!(cache.has_descendant_class(&doc, host, &name));
+            assert!(!cache.has_descendant_class(&doc, sibling, &name));
+        }
+        assert_eq!(cache.class_positions.len(), 40);
     }
 }

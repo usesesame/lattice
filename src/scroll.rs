@@ -102,9 +102,10 @@ impl Scroller {
             scroller: self,
             width,
             height,
-            thumb_visible: parts
-                .thumb
+            draggable: parts
+                .hover
                 .as_ref()
+                .or(parts.thumb.as_ref())
                 .is_none_or(|s| s.visible && s.display != crate::style::computed::BoxDisplay::None),
             side: 0.,
             end: 0.,
@@ -124,7 +125,7 @@ pub(crate) struct Bars<'a> {
     scroller: &'a Scroller,
     width: f32,
     height: f32,
-    thumb_visible: bool,
+    pub(crate) draggable: bool,
     side: f32,
     end: f32,
 }
@@ -135,7 +136,7 @@ impl<'a> Bars<'a> {
             scroller,
             width,
             height: width,
-            thumb_visible: true,
+            draggable: true,
             side: SIDE,
             end: END,
         }
@@ -171,9 +172,6 @@ impl<'a> Bars<'a> {
     }
 
     fn slot(&self, vertical: bool) -> Option<(Rect, f32, f32)> {
-        if !self.thumb_visible {
-            return None;
-        }
         let t = self.track(vertical)?;
         let (len, view, max, off) = if vertical {
             (
@@ -219,6 +217,9 @@ impl<'a> Bars<'a> {
     }
 
     pub fn offset_for_thumb(&self, vertical: bool, start: f32) -> Option<f32> {
+        if !self.draggable {
+            return None;
+        }
         let (t, size, _) = self.slot(vertical)?;
         let (len, origin, max) = if vertical {
             (t.height, t.y, self.scroller.max.1)

@@ -72,6 +72,7 @@ impl RowFocus {
 }
 
 enum BarHit {
+    Track,
     Thumb(Drag),
     Page { node: NodeId, dx: f32, dy: f32 },
 }
@@ -1329,7 +1330,7 @@ impl<M: TextMeasure> View<M> {
             return Some((self.doc.resolve(drag.scroller)?, drag.vertical));
         }
         let (x, y) = self.pointer?;
-        let BarHit::Thumb(d) = self.bar_at(x, y, 0.)? else {
+        let BarHit::Thumb(d) = self.bar_at(x, y, false)? else {
             return None;
         };
         Some((self.doc.resolve(d.scroller)?, d.vertical))
@@ -1341,7 +1342,8 @@ impl<M: TextMeasure> View<M> {
             .is_some_and(|f| f.styles.hovered_thumb != self.hovered_thumb())
     }
 
-    fn bar_at(&self, x: f32, y: f32, g: f32) -> Option<BarHit> {
+    fn bar_at(&self, x: f32, y: f32, pressing: bool) -> Option<BarHit> {
+        let g = if pressing { THUMB_GRAB_PX } else { 0. };
         let frame = self.frame.as_ref()?;
         let top = frame.display_list.hit_test(x, y);
         let above = self.containers(top);
@@ -1378,6 +1380,9 @@ impl<M: TextMeasure> View<M> {
                         && y >= t.y - g
                         && y < t.y + t.height + g)
                 {
+                    if pressing && !bars.draggable {
+                        return Some(BarHit::Track);
+                    }
                     return Some(BarHit::Thumb(Drag {
                         scroller: self.doc.handle(sc.node)?,
                         vertical,
@@ -1965,11 +1970,8 @@ impl<M: TextMeasure> View<M> {
             return None;
         }
         let b = f.layout.get(n)?;
-        let r = b.padding_box();
         let (x, y) = f.layout.matrix(n).inverse()?.point(x, y);
-        let dx = r.x + r.width - x;
-        let dy = r.y + r.height - y;
-        if !(0.0..=12.0).contains(&dx) || !(0.0..=12.0).contains(&dy) {
+        if !b.resize_grip().contains(x, y) {
             return None;
         }
         let height = if s.layout.box_sizing == taffy::BoxSizing::BorderBox {
@@ -2069,11 +2071,9 @@ impl<M: TextMeasure> View<M> {
             Event::PointerButton {
                 button: Button::Left,
                 pressed: true,
-            } if let Some(hit) = self
-                .pointer
-                .and_then(|(x, y)| self.bar_at(x, y, THUMB_GRAB_PX)) =>
-            {
+            } if let Some(hit) = self.pointer.and_then(|(x, y)| self.bar_at(x, y, true)) => {
                 match hit {
+                    BarHit::Track => {}
                     BarHit::Thumb(d) => {
                         self.drag = Some(d);
                         reply.redraw = true;

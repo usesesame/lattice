@@ -589,6 +589,7 @@ struct Deferred {
     context: bool,
     clips: Clips,
     abs_clips: Clips,
+    fixed_clips: Clips,
 }
 
 fn is_positioned(s: &ComputedStyle) -> bool {
@@ -693,6 +694,10 @@ fn with_clip(clips: &Clips, own: Option<ClipShape>) -> Clips {
 
 impl<'a> Painter<'a> {
     fn record_hit(&mut self, node: NodeId, b: &LayoutBox, s: &ComputedStyle) {
+        self.record_area(node, b.border_box, resolve_radii(&s.radii, b.border_box), s);
+    }
+
+    fn record_area(&mut self, node: NodeId, rect: Rect, radii: Radii, s: &ComputedStyle) {
         if s.visible && s.pointer_events {
             let clip = match &self.clip_snapshot {
                 Some(c) => c.clone(),
@@ -705,22 +710,10 @@ impl<'a> Painter<'a> {
             self.out.hits.push(Hit {
                 matrix: self.matrix,
                 node: self.styles.real(node),
-                rect: b.border_box,
-                radii: resolve_radii(&s.radii, b.border_box),
+                rect,
+                radii,
                 clip,
             });
-        }
-    }
-
-    fn record_text_hit(&mut self, parent: NodeId, text: &LayoutBox, s: &ComputedStyle) {
-        if s.visible && s.pointer_events {
-            let rect = text.border_box;
-            let saved = self.out.hits.len();
-            self.record_hit(parent, text, s);
-            if let Some(h) = self.out.hits.get_mut(saved) {
-                h.rect = rect;
-                h.radii = Radii::default();
-            }
         }
     }
 
@@ -772,24 +765,6 @@ impl<'a> Painter<'a> {
         self.clip_snapshot = None;
     }
 
-    fn fixed_clips(&self, mut n: NodeId) -> Clips {
-        let mut chain = Vec::new();
-        loop {
-            if let (Some(b), Some(s)) = (self.layout.get(n), self.styles.style(n)) {
-                chain.extend(overflow_clip(b, s, self.layout));
-                chain.extend(positioned_clip(b, s, self.layout));
-            }
-            if self.layout.pinned(self.styles, n) {
-                break;
-            }
-            let Some(p) = self.layout.containing_block(n) else {
-                break;
-            };
-            n = p;
-        }
-        chain.reverse();
-        chain.into()
-    }
     fn skipped_culled(&self, b: &LayoutBox, s: &ComputedStyle, clips: &[ClipShape]) -> bool {
         if self.matrix != crate::transform::Matrix::ID
             || clips.is_empty()
@@ -840,7 +815,14 @@ impl<'a> Painter<'a> {
         })
     }
 
-    fn collect(&self, node: NodeId, content: &Clips, abs: &Clips, out: &mut Vec<Deferred>) {
+    fn collect(
+        &self,
+        node: NodeId,
+        content: &Clips,
+        abs: &Clips,
+        fixed: &Clips,
+        out: &mut Vec<Deferred>,
+    ) {
         let (Some(b), Some(parent)) = (self.layout.get(node), self.styles.style(node)) else {
             return;
         };
@@ -851,30 +833,23 @@ impl<'a> Painter<'a> {
             if cb.text.is_some() {
                 continue;
             }
-            let clips_slice: Option<&[ClipShape]> = match cs.layout.position {
-                Position::Absolute => Some(abs),
-                Position::Fixed => None,
-                _ => Some(content),
+            let inherited = match cs.layout.position {
+                Position::Absolute => abs,
+                Position::Fixed => fixed,
+                _ => content,
             };
-            if let Some(cs_clips) = clips_slice
-                && self.skipped_culled(cb, cs, cs_clips)
-            {
+            if self.skipped_culled(cb, cs, inherited) {
                 continue;
             }
-            let clips = match cs.layout.position {
-                Position::Absolute => abs.clone(),
-                Position::Fixed => self
-                    .layout
-                    .containing_block(child)
-                    .filter(|p| self.layout.transformed[*p])
-                    .map_or_else(|| Clips::from([]), |p| self.fixed_clips(p)),
-                _ => content.clone(),
-            };
-            if clips_slice.is_none() && self.skipped_culled(cb, cs, &clips) {
-                continue;
-            }
-            let clips = with_clip(&clips, positioned_clip(cb, cs, self.layout));
+            let own = positioned_clip(cb, cs, self.layout);
+            let clips = with_clip(inherited, own);
             let inner = with_clip(&clips, overflow_clip(cb, cs, self.layout));
+            let inner_fixed =
+                if self.layout.transformed[child] || self.layout.contained.contains_key(&child) {
+                    inner.clone()
+                } else {
+                    with_clip(fixed, own)
+                };
             let inner_abs = if self.layout.transformed[child] || is_positioned(cs) {
                 inner.clone()
             } else {
@@ -893,10 +868,11 @@ impl<'a> Painter<'a> {
                     context,
                     clips,
                     abs_clips: inner_abs.clone(),
+                    fixed_clips: inner_fixed.clone(),
                 });
             }
             if !context {
-                self.collect(child, &inner, &inner_abs, out);
+                self.collect(child, &inner, &inner_abs, &inner_fixed, out);
             }
         }
     }
@@ -1157,6 +1133,7 @@ impl<'a> Painter<'a> {
 
     fn paint_end(&mut self, b: &LayoutBox, s: &ComputedStyle) {
         if s.resize_vertical {
+            self.record_area(b.node, b.resize_grip(), Radii::default(), s);
             let r = b.padding_box();
             for w in [4., 8.] {
                 if r.width >= w + 2. && r.height >= w + 2. {
@@ -1577,7 +1554,7 @@ impl<'a> Painter<'a> {
         self.pop_clip();
     }
 
-    fn paint_context(&mut self, node: NodeId, clips: Clips, abs: Clips) {
+    fn paint_context(&mut self, node: NodeId, clips: Clips, abs: Clips, fixed: Clips) {
         let (Some(b), Some(s)) = (self.layout.get(node), self.styles.style(node)) else {
             return;
         };
@@ -1622,7 +1599,7 @@ impl<'a> Painter<'a> {
             abs
         };
         let mut deferred = Vec::new();
-        self.collect(node, &inner, &inner_abs, &mut deferred);
+        self.collect(node, &inner, &inner_abs, &fixed, &mut deferred);
         deferred.sort_by_key(|d| (d.z, d.order));
         let split = deferred.partition_point(|d| d.z < 0);
         let rest = deferred.split_off(split);
@@ -1658,7 +1635,7 @@ impl<'a> Painter<'a> {
 
     fn paint_deferred(&mut self, d: Deferred) {
         if d.context {
-            self.paint_context(d.node, d.clips, d.abs_clips);
+            self.paint_context(d.node, d.clips, d.abs_clips, d.fixed_clips);
             return;
         }
         let (Some(b), Some(s)) = (self.layout.get(d.node), self.styles.style(d.node)) else {
@@ -1703,7 +1680,7 @@ impl<'a> Painter<'a> {
                     }
                     self.record_hit(cb.node, cb, cs);
                 } else {
-                    self.record_text_hit(b.node, cb, cs);
+                    self.record_area(b.node, cb.border_box, Radii::default(), cs);
                 }
                 self.paint_text(cb, cs);
                 continue;
@@ -1777,7 +1754,7 @@ impl<'a> Painter<'a> {
                     }
                     self.record_hit(cb.node, cb, cs);
                 } else {
-                    self.record_text_hit(b.node, cb, cs);
+                    self.record_area(b.node, cb.border_box, Radii::default(), cs);
                 }
                 self.paint_text(cb, cs);
                 continue;
@@ -1835,7 +1812,8 @@ pub fn paint_with_fields(
         .get(layout.root)
         .zip(styles.style(layout.root))
         .and_then(|(b, s)| positioned_clip(b, s, layout));
-    p.paint_context(layout.root, with_clip(&none, root_clip), none);
+    let clips = with_clip(&none, root_clip);
+    p.paint_context(layout.root, clips.clone(), none, clips);
     p.out.warnings.sort();
     p.out.warnings.dedup();
     (p.out, p.field_scrolls)

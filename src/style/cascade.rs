@@ -1572,8 +1572,8 @@ impl Stylist {
             for decl in &rule.declarations {
                 let name = decl.name.as_str();
                 if !(name.starts_with("--")
-                    || name.starts_with("background-")
-                    || name.starts_with("border-")
+                    || ((name.starts_with("background-") || name.starts_with("border-"))
+                        && super::computed::supports_declaration(name, &decl.value))
                     || matches!(
                         name,
                         "background" | "border" | "box-shadow" | "display" | "visibility" | "color"

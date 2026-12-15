@@ -7,7 +7,7 @@ use latticeui::secret::Secret;
 use latticeui::style::cascade::Stylist;
 use latticeui::svg::{Graphic, Paint, Shape, ViewBox};
 use latticeui::text::SystemText;
-use latticeui::ui::{Child, Context, El, Program, Runtime, el, memo};
+use latticeui::ui::{Child, Context, El, Program, RowHeight, Runtime, el, memo, virtual_list};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -421,6 +421,7 @@ fn build_entry_row(login: &Login, i: usize, selected: bool) -> El<Msg> {
     }
     let mut main = el("button")
         .attr("type", "button")
+        .key("main")
         .class("entry-row-main")
         .attr_if("aria-current", "true", selected)
         .on_click(Msg::Select(i))
@@ -472,6 +473,7 @@ fn build_entry_row(login: &Login, i: usize, selected: bool) -> El<Msg> {
         .child(
             el("button")
                 .attr("type", "button")
+                .key("favourite")
                 .class("entry-favourite")
                 .class_if("active", login.favourite)
                 .attr("aria-label", &favourite)
@@ -513,8 +515,9 @@ pub struct Preview {
     flagged: bool,
     clear_open: bool,
     diagnostics_open: bool,
-    logins: Vec<Rc<Login>>,
-    shown_cache: Vec<usize>,
+    logins: Rc<Vec<Rc<Login>>>,
+    shown_cache: Rc<Vec<usize>>,
+    positions: Rc<Vec<usize>>,
     findings_count: usize,
     pub dark: bool,
     pub wide: bool,
@@ -549,8 +552,9 @@ impl Preview {
             flagged: false,
             clear_open: false,
             diagnostics_open: false,
-            logins,
-            shown_cache: Vec::new(),
+            logins: Rc::new(logins),
+            shown_cache: Rc::default(),
+            positions: Rc::default(),
             findings_count,
             dark,
             wide: true,
@@ -575,8 +579,9 @@ impl Preview {
             flagged: false,
             clear_open: false,
             diagnostics_open: false,
-            logins,
-            shown_cache: Vec::new(),
+            logins: Rc::new(logins),
+            shown_cache: Rc::default(),
+            positions: Rc::default(),
             findings_count,
             dark,
             wide,
@@ -615,8 +620,8 @@ impl Preview {
         &self.query
     }
 
-    pub fn shown_indices(&self) -> Vec<usize> {
-        self.shown_cache.clone()
+    pub fn shown_indices(&self) -> &[usize] {
+        &self.shown_cache
     }
 
     pub fn shown_count(&self) -> usize {
@@ -643,7 +648,13 @@ impl Preview {
     }
 
     fn refresh_shown(&mut self) {
-        self.shown_cache = self.shown();
+        let shown = self.shown();
+        let mut positions = vec![usize::MAX; self.logins.len()];
+        for (index, &key) in shown.iter().enumerate() {
+            positions[key] = index;
+        }
+        self.shown_cache = Rc::new(shown);
+        self.positions = Rc::new(positions);
     }
 
     fn shown(&self) -> Vec<usize> {
@@ -882,9 +893,7 @@ impl Preview {
             )
     }
 
-    fn entry_row(&self, i: usize) -> Child<Msg> {
-        let login = Rc::clone(&self.logins[i]);
-        let selected = self.selected == Some(i);
+    fn entry_row(login: Rc<Login>, i: usize, selected: bool) -> Child<Msg> {
         let dep = (i, selected, login.rev);
         let key = login.title.clone();
         memo(key, dep, move || build_entry_row(&login, i, selected))
@@ -1191,12 +1200,19 @@ impl Preview {
                         .text("Show everything"),
                 )
         } else {
-            el("div")
-                .key("list")
-                .class("entry-list")
-                .attr("role", "list")
-                .attr("aria-label", "Saved items")
-                .children(shown.iter().map(|&i| self.entry_row(i)))
+            let logins = self.logins.clone();
+            let selected = self.selected;
+            let indices = shown.clone();
+            let keys = indices.clone();
+            let positions = self.positions.clone();
+            virtual_list(indices.len(), RowHeight::Fixed(58.0), move |index| {
+                let i = indices[index];
+                Self::entry_row(logins[i].clone(), i, selected == Some(i))
+            })
+            .list_keys(move |i| keys[i], move |key| positions.get(key).copied())
+            .key("list")
+            .class("entry-list")
+            .attr("aria-label", "Saved items")
         };
         let pane = if self.detail { "detail" } else { "list" };
         let mut layout = el("div").class(&format!("vault-layout pane-{pane}"));
@@ -1705,7 +1721,7 @@ impl Program for Preview {
         changed
     }
 
-    fn update(&mut self, msg: Msg, cx: &mut Context) {
+    fn update(&mut self, msg: Msg, cx: &mut Context<Self::Msg>) {
         let last = self.logins.len().saturating_sub(1);
         match msg {
             Msg::Password(value) => {
@@ -1754,7 +1770,7 @@ impl Program for Preview {
                 self.refresh_shown();
             }
             Msg::ToggleFavourite(i) => {
-                if let Some(slot) = self.logins.get_mut(i) {
+                if let Some(slot) = Rc::make_mut(&mut self.logins).get_mut(i) {
                     let login = Rc::make_mut(slot);
                     login.favourite = !login.favourite;
                     login.rev += 1;

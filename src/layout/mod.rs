@@ -665,6 +665,18 @@ impl Builder<'_> {
         node: NodeId,
         leaf: bool,
     ) -> taffy::NodeId {
+        let mut style = style;
+        if self.doc.is_live(node)
+            && let Some(window) = self
+                .doc
+                .parent(node)
+                .and_then(|p| self.doc.virtual_window(p))
+        {
+            style.flex_shrink = 0.0;
+            if let Some(height) = window.fixed {
+                self.nodes.fix_row_height(&mut style, height);
+            }
+        }
         let id = self.nodes.push(style, children, leaf.then_some(node));
         if !leaf
             && self.styles.pseudo(node).is_none()

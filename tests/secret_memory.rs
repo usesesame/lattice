@@ -110,7 +110,7 @@ impl Program for Login {
             )
     }
 
-    fn update(&mut self, msg: Msg, _: &mut Context) {
+    fn update(&mut self, msg: Msg, _: &mut Context<Self::Msg>) {
         let s = match msg {
             Msg::Password(s) => s,
             Msg::Generate => {
@@ -498,7 +498,7 @@ impl Program for Switch {
             .child(field)
     }
 
-    fn update(&mut self, msg: SwitchMsg, _: &mut Context) {
+    fn update(&mut self, msg: SwitchMsg, _: &mut Context<Self::Msg>) {
         match msg {
             SwitchMsg::Plain => self.plain += 1,
             SwitchMsg::Secret(s) => self.password = s,

@@ -44,7 +44,31 @@ pub enum Child<Msg> {
     Memo(Memo<Msg>),
 }
 
+mod lists;
+pub(crate) use lists::ListDriver;
+pub use lists::{RowHeight, virtual_list};
+use std::cell::RefCell;
+
+impl<Msg: 'static> Child<Msg> {
+    fn map_rc<B: 'static>(self, f: &Rc<dyn Fn(Msg) -> B>) -> Child<B> {
+        match self {
+            Child::Element(e) => Child::Element(Box::new(e.map_rc(f))),
+            Child::Text(t) => Child::Text(t),
+            Child::Memo(memo) => {
+                let f = f.clone();
+                let build = memo.build;
+                Child::Memo(Memo {
+                    key: memo.key,
+                    dep: None,
+                    build: Box::new(move || build().map_rc(&f)),
+                })
+            }
+        }
+    }
+}
+
 pub struct El<Msg> {
+    list: Option<Box<lists::Spec<Msg>>>,
     element: Element,
     key: Option<String>,
     children: Vec<Child<Msg>>,
@@ -57,6 +81,7 @@ pub struct El<Msg> {
 pub fn el<Msg>(tag: &str) -> El<Msg> {
     El {
         element: Element::new(tag),
+        list: None,
         key: None,
         children: Vec::new(),
         on_click: None,
@@ -210,24 +235,9 @@ impl<Msg: 'static> El<Msg> {
         });
         El {
             element: self.element,
+            list: self.list.map(|list| Box::new(list.map(f.clone()))),
             key: self.key,
-            children: self
-                .children
-                .into_iter()
-                .map(|c| match c {
-                    Child::Element(e) => Child::Element(Box::new(e.map_rc(f))),
-                    Child::Text(t) => Child::Text(t),
-                    Child::Memo(memo) => {
-                        let f = f.clone();
-                        let build = memo.build;
-                        Child::Memo(Memo {
-                            key: memo.key,
-                            dep: None,
-                            build: Box::new(move || build().map_rc(&f)),
-                        })
-                    }
-                })
-                .collect(),
+            children: self.children.into_iter().map(|c| c.map_rc(f)).collect(),
             on_click,
             on_key,
             on_input,
@@ -295,6 +305,7 @@ impl KeyBucket {
 }
 
 pub struct Tree<Msg> {
+    lists: HashMap<NodeRef, lists::List<Msg>>,
     container: Option<NodeRef>,
     mounted: Vec<Mounted>,
     root_unique_keys: bool,
@@ -313,6 +324,7 @@ impl<Msg: 'static> Tree<Msg> {
         Tree {
             container: doc.handle(container),
             mounted: Vec::new(),
+            lists: HashMap::new(),
             root_unique_keys: true,
             handlers: HashMap::new(),
             warnings: Vec::new(),
@@ -381,6 +393,7 @@ impl<Msg: 'static> Tree<Msg> {
     }
 
     fn remove_handlers(&mut self, m: &Mounted) {
+        self.lists.remove(&m.node);
         self.handlers.remove(&m.node);
         for child in &m.children {
             self.remove_handlers(child);
@@ -397,6 +410,7 @@ impl<Msg: 'static> Tree<Msg> {
             self.warnings
                 .push("the app tree's container was removed, so nothing was built".into());
             self.mounted.clear();
+            self.lists.clear();
             self.handlers.clear();
             return;
         };
@@ -715,6 +729,7 @@ impl<Msg: 'static> Tree<Msg> {
         #[cfg(feature = "bench-metrics")] reused: bool,
     ) -> Mounted {
         let El {
+            list,
             element,
             key,
             children,
@@ -765,6 +780,27 @@ impl<Msg: 'static> Tree<Msg> {
         } else {
             self.handlers.remove(&m.node);
         }
+        let children = if let Some(spec) = list {
+            let state = match self.lists.entry(m.node) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(lists::List::new(*spec))
+                }
+                std::collections::hash_map::Entry::Occupied(slot) => {
+                    let state = slot.into_mut();
+                    state.replace(*spec);
+                    state
+                }
+            };
+            let window = state.window();
+            let children = state.children(&window);
+            doc.set_window(node, Some(window));
+            children
+        } else {
+            if self.lists.remove(&m.node).is_some() {
+                doc.set_window(node, None);
+            }
+            children
+        };
         m.key = key;
         m.memo = None;
         let old = std::mem::take(&mut m.children);
@@ -850,14 +886,33 @@ impl<Msg: 'static> Tree<Msg> {
     }
 }
 
-#[derive(Default)]
-pub struct Context {
+mod schedule;
+pub use schedule::{BATCH_SIZE, MESSAGE_CAPACITY, ScheduleError, Sender, TIMER_CAPACITY, TimerId};
+use std::time::{Duration, Instant};
+
+pub struct Context<Msg = ()> {
+    schedule: schedule::Schedule<Msg>,
     focus: Option<Option<String>>,
     close: bool,
     clipboard: Vec<ClipboardRequest>,
 }
 
-impl Context {
+impl<Msg> Default for Context<Msg> {
+    fn default() -> Self {
+        Self::new(Instant::now())
+    }
+}
+
+impl<Msg> Context<Msg> {
+    fn new(now: Instant) -> Self {
+        Self {
+            schedule: schedule::Schedule::new(now),
+            focus: None,
+            close: false,
+            clipboard: Vec::new(),
+        }
+    }
+
     pub fn focus(&mut self, id: &str) {
         self.focus = Some(Some(id.to_string()));
     }
@@ -892,21 +947,22 @@ pub trait Program {
 
     fn view(&self) -> El<Self::Msg>;
 
-    fn update(&mut self, msg: Self::Msg, cx: &mut Context);
+    fn update(&mut self, msg: Self::Msg, cx: &mut Context<Self::Msg>);
 
     fn resized(&mut self, _width: f32, _height: f32) -> bool {
         false
     }
 
-    fn close_requested(&mut self, cx: &mut Context) {
+    fn close_requested(&mut self, cx: &mut Context<Self::Msg>) {
         cx.close();
     }
 }
 
 pub struct Runtime<P: Program, M: TextMeasure> {
     pub program: P,
+    context: Context<P::Msg>,
     view: View<M>,
-    tree: Tree<P::Msg>,
+    tree: Rc<RefCell<Tree<P::Msg>>>,
     actions: Vec<Action>,
     clipboard: Vec<ClipboardRequest>,
     #[cfg(feature = "bench-metrics")]
@@ -919,7 +975,10 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         let mut tree = Tree::new(&doc, doc.root());
         let mut view = View::new(doc, stylist, measure);
         tree.patch(&mut view.doc, program.view());
+        let tree = Rc::new(RefCell::new(tree));
+        view.lists = Some(tree.clone());
         Runtime {
+            context: Context::new(view.origin()),
             program,
             view,
             tree,
@@ -932,7 +991,7 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
 
     #[cfg(feature = "bench-metrics")]
     pub fn track_element_class(&mut self, class: &str) {
-        self.tree.track_class(class);
+        self.tree.borrow_mut().track_class(class);
     }
 
     #[cfg(feature = "bench-metrics")]
@@ -953,8 +1012,8 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         &mut self.view
     }
 
-    pub fn warnings(&self) -> &[String] {
-        self.tree.warnings()
+    pub fn warnings(&self) -> std::cell::Ref<'_, [String]> {
+        std::cell::Ref::map(self.tree.borrow(), |tree| tree.warnings())
     }
 
     pub fn dispatch(&mut self, event: &platform::Event) -> Reply {
@@ -984,14 +1043,14 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
             let view_time = view_started.elapsed();
             #[cfg(feature = "bench-metrics")]
             let patch_started = std::time::Instant::now();
-            self.tree.patch(&mut self.view.doc, root);
+            self.tree.borrow_mut().patch(&mut self.view.doc, root);
             #[cfg(feature = "bench-metrics")]
             {
                 self.last_dispatch.view_build += view_time;
                 self.last_dispatch.patch += patch_started.elapsed();
                 self.last_dispatch
                     .patch_counts
-                    .accumulate(self.tree.last_patch_metrics());
+                    .accumulate(self.tree.borrow().last_patch_metrics());
                 self.last_dispatch.view_rebuilt = true;
             }
             more.redraw = true;
@@ -1013,9 +1072,26 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         let update_started = std::time::Instant::now();
         let mut reply = Reply::default();
         let mut messages = Vec::new();
-        for action in &actions {
+        let targets: Vec<_> = actions
+            .iter()
+            .map(|action| {
+                let target = match action {
+                    Action::Click(n) | Action::Input { target: n, .. } => Some(*n),
+                    Action::Key { target, .. } | Action::FocusChanged(target) => *target,
+                    Action::CloseRequested => None,
+                };
+                target.map(|n| self.view.doc.handle(n))
+            })
+            .collect();
+        for (action, target) in actions.iter().zip(targets) {
+            if let Some(handle) = target
+                && handle.and_then(|h| self.view.doc.resolve(h)).is_none()
+            {
+                continue;
+            }
             let found = self
                 .tree
+                .borrow()
                 .messages(&self.view.doc, std::slice::from_ref(action));
             let handled = !found.is_empty();
             messages.extend(found);
@@ -1029,24 +1105,67 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
             if self.view.edit_key(event, &mut inputs) || self.view.default_key(event) {
                 reply.redraw = true;
             }
-            messages.extend(self.tree.messages(&self.view.doc, &inputs));
+            messages.extend(self.tree.borrow().messages(&self.view.doc, &inputs));
         }
-        let mut cx = Context::default();
+        let cx = &mut self.context;
         if actions.contains(&Action::CloseRequested) {
-            self.program.close_requested(&mut cx);
+            self.program.close_requested(cx);
         }
         let changed = !messages.is_empty();
         #[cfg(feature = "bench-metrics")]
         let message_count = messages.len();
         for m in messages {
-            self.program.update(m, &mut cx);
+            self.program.update(m, cx);
         }
         #[cfg(feature = "bench-metrics")]
         {
             self.last_dispatch.update_messages += update_started.elapsed();
             self.last_dispatch.messages_dispatched += message_count;
         }
-        if changed {
+        self.finish_updates(reply, changed)
+    }
+
+    pub fn context(&mut self) -> &mut Context<P::Msg> {
+        &mut self.context
+    }
+
+    pub fn sender(&self) -> Sender<P::Msg> {
+        self.context.sender()
+    }
+
+    pub fn advance(&mut self, duration: Duration) -> Reply {
+        let now = self.context.schedule.now;
+        self.pump(now.checked_add(duration).unwrap_or(now))
+    }
+
+    pub fn pump(&mut self, now: Instant) -> Reply {
+        self.view.tick(now);
+        let cx = &mut self.context;
+        cx.schedule.now = cx.schedule.now.max(now);
+        let due = cx.schedule.due();
+        let mut changed = false;
+        for message in cx.schedule.drain() {
+            self.program.update(message, cx);
+            changed = true;
+            if cx.close {
+                break;
+            }
+        }
+        for key in due {
+            if cx.close {
+                break;
+            }
+            if let Some(message) = cx.schedule.fire(key) {
+                self.program.update(message, cx);
+                changed = true;
+            }
+        }
+        self.finish_updates(Reply::default(), changed)
+    }
+
+    fn finish_updates(&mut self, mut reply: Reply, changed: bool) -> Reply {
+        if changed && !self.context.close {
+            let revision = self.view.doc.revision();
             #[cfg(feature = "bench-metrics")]
             let view_started = std::time::Instant::now();
             let root = self.program.view();
@@ -1054,19 +1173,19 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
             let view_time = view_started.elapsed();
             #[cfg(feature = "bench-metrics")]
             let patch_started = std::time::Instant::now();
-            self.tree.patch(&mut self.view.doc, root);
+            self.tree.borrow_mut().patch(&mut self.view.doc, root);
             #[cfg(feature = "bench-metrics")]
             {
                 self.last_dispatch.view_build += view_time;
                 self.last_dispatch.patch += patch_started.elapsed();
                 self.last_dispatch
                     .patch_counts
-                    .accumulate(self.tree.last_patch_metrics());
+                    .accumulate(self.tree.borrow().last_patch_metrics());
                 self.last_dispatch.view_rebuilt = true;
             }
-            reply.redraw = true;
+            reply.redraw |= revision != self.view.doc.revision();
         }
-        match cx.focus {
+        match self.context.focus.take() {
             Some(Some(id)) => {
                 if let Some(n) = self.find_id(&id) {
                     self.view.focus(Some(n), true);
@@ -1089,9 +1208,12 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
             }
             None => {}
         }
-        reply.close |= cx.close;
+        reply.close |= std::mem::take(&mut self.context.close);
+        if reply.close {
+            self.context.schedule.shutdown();
+        }
         self.clipboard.extend(self.view.take_clipboard());
-        self.clipboard.append(&mut cx.clipboard);
+        self.clipboard.append(&mut self.context.clipboard);
         reply
     }
 
@@ -1132,12 +1254,31 @@ impl<P: Program, M: TextMeasure> platform::App for Runtime<P, M> {
         self.view.accessibility(title, full)
     }
 
-    fn tick(&mut self, now: std::time::Instant) {
-        self.view.tick(now);
+    fn connect(&mut self, waker: platform::Waker) {
+        self.context.schedule.connect(waker);
+    }
+
+    fn shutdown(&mut self) {
+        self.context.schedule.shutdown();
+    }
+
+    fn frame_deadline(&mut self) -> Option<std::time::Instant> {
+        self.view.wake()
+    }
+    fn task_deadline(&self) -> Option<Instant> {
+        self.context.schedule.deadline()
+    }
+
+    fn tick(&mut self, now: Instant) -> Reply {
+        self.pump(now)
     }
 
     fn wake(&mut self) -> Option<std::time::Instant> {
-        self.view.wake()
+        self.view
+            .wake()
+            .into_iter()
+            .chain(self.task_deadline())
+            .min()
     }
 
     fn text_input(&mut self) -> Option<platform::ime::TextInput> {

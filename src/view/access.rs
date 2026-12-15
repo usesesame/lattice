@@ -313,7 +313,12 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
                 }
             }
         }
-        self.tag_role(n, el)
+        self.tag_role(n, el).or_else(|| {
+            let doc = &self.view.doc;
+            doc.parent(n)
+                .and_then(|p| doc.virtual_window(p))
+                .map(|_| Role::ListItem)
+        })
     }
 
     fn tag_role(&self, n: NodeId, el: &Element) -> Option<Role> {
@@ -601,6 +606,14 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
     fn element_node(&self, n: NodeId, el: &Element, role: Role) -> ak::Node {
         let view = self.view;
         let mut node = ak::Node::new(role);
+        if let Some(parent) = view.doc.parent(n)
+            && let Some(window) = view.doc.virtual_window(parent)
+            && let Some(slot) = view.doc.children(parent).iter().position(|&id| id == n)
+        {
+            node.set_size_of_set(window.count);
+            node.set_position_in_set(window.range.start + slot + 1);
+            node.add_action(ak::Action::ScrollIntoView);
+        }
         if let Some((owner, b)) = view.placed_box(n) {
             node.set_bounds(self.bounds(owner, b));
         }

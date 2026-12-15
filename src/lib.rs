@@ -396,7 +396,7 @@ fn finish(
             layout::layout_skipping(doc, &styles, viewport, measure, &skips)?
         }
     };
-    scroll::apply(&mut layout, &styles, offsets);
+    scroll::apply_windows(Some(doc), &mut layout, &styles, offsets);
     scroll::hold(doc, &styles, &mut layout, offsets, &mut anchors);
     let mut relevance_pending = false;
     for pass in 1..=visibility::MAX_PASSES {
@@ -423,7 +423,7 @@ fn finish(
             layout = layout::layout_skipping(doc, &styles, viewport, measure, &skips)?;
             layout_reused = false;
         }
-        scroll::apply(&mut layout, &styles, offsets);
+        scroll::apply_windows(Some(doc), &mut layout, &styles, offsets);
         scroll::hold(doc, &styles, &mut layout, offsets, &mut anchors);
         relevance_pending = pass == visibility::MAX_PASSES;
     }
@@ -466,7 +466,7 @@ fn finish(
                 if let Some(orig) = &saved_anchors {
                     anchors = orig.clone();
                 }
-                scroll::apply(&mut layout, &styles, offsets);
+                scroll::apply_windows(Some(doc), &mut layout, &styles, offsets);
                 scroll::hold(doc, &styles, &mut layout, offsets, &mut anchors);
                 break;
             }
@@ -491,7 +491,7 @@ fn finish(
             }
             layout = layout::layout_skipping(doc, &styles, viewport, measure, &skips)?;
             layout_reused = false;
-            scroll::apply(&mut layout, &styles, offsets);
+            scroll::apply_windows(Some(doc), &mut layout, &styles, offsets);
             scroll::hold(doc, &styles, &mut layout, offsets, &mut anchors);
             relevance_pending = false;
             for pass in 1..=visibility::MAX_PASSES {
@@ -517,7 +517,7 @@ fn finish(
                     }
                     layout = layout::layout_skipping(doc, &styles, viewport, measure, &skips)?;
                 }
-                scroll::apply(&mut layout, &styles, offsets);
+                scroll::apply_windows(Some(doc), &mut layout, &styles, offsets);
                 scroll::hold(doc, &styles, &mut layout, offsets, &mut anchors);
                 relevance_pending = pass == visibility::MAX_PASSES;
             }

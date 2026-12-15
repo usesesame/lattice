@@ -297,6 +297,15 @@ pub fn select_presenter<G, C, E>(
     }
 }
 
+#[derive(Clone)]
+pub struct Waker(std::sync::Arc<dyn Fn() + Send + Sync>);
+
+impl Waker {
+    pub fn wake(&self) {
+        (self.0)()
+    }
+}
+
 pub trait App {
     fn event(&mut self, event: &Event) -> Reply;
     fn draw(&mut self, canvas: &mut Canvas) -> Vec<crate::raster::PixelRect>;
@@ -309,7 +318,15 @@ pub trait App {
     fn clipboard(&mut self) -> Vec<ClipboardRequest>;
     fn accessibility(&mut self, title: &str, full: bool) -> accesskit::TreeUpdate;
     fn text_input(&mut self) -> Option<ime::TextInput>;
-    fn tick(&mut self, now: std::time::Instant);
+    fn connect(&mut self, _waker: Waker) {}
+    fn shutdown(&mut self) {}
+    fn frame_deadline(&mut self) -> Option<std::time::Instant> {
+        self.wake()
+    }
+    fn task_deadline(&self) -> Option<std::time::Instant> {
+        None
+    }
+    fn tick(&mut self, now: std::time::Instant) -> Reply;
     fn wake(&mut self) -> Option<std::time::Instant>;
 }
 
@@ -335,7 +352,9 @@ impl std::error::Error for PlatformError {}
 pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformError> {
     #[cfg(target_os = "linux")]
     {
-        wayland::run(options, app)
+        let result = wayland::run(options, app);
+        app.shutdown();
+        result
     }
     #[cfg(not(target_os = "linux"))]
     {

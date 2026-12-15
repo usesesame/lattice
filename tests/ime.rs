@@ -115,7 +115,7 @@ impl Program for Form {
             }))
     }
 
-    fn update(&mut self, msg: Msg, cx: &mut Context) {
+    fn update(&mut self, msg: Msg, cx: &mut Context<Self::Msg>) {
         match msg {
             Msg::Plain(k, v) => {
                 self.plain.push((k.clone(), v.clone()));

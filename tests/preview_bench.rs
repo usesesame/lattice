@@ -286,7 +286,7 @@ fn row_construction_reuse_and_stage_metrics_match_expected_counts() {
         .expect("select_change succeeds");
     assert!(sel.dispatch.view_rebuilt);
     assert_eq!(sel.dispatch.patch_counts.tracked_elements_built, 2);
-    assert_eq!(sel.dispatch.patch_counts.tracked_elements_reused, 40);
+    assert_eq!(sel.dispatch.patch_counts.tracked_elements_reused, 14);
     assert_eq!(sel.dispatch.patch_counts.tracked_elements_created, 0);
     assert_eq!(sel.dispatch.patch_counts.tracked_elements_removed, 0);
     assert_eq!(sel.dispatch.patch_counts.tracked_elements_mutated, 2);
@@ -305,19 +305,24 @@ fn row_construction_reuse_and_stage_metrics_match_expected_counts() {
         .search_type_query("nor")
         .expect("search_type succeeds");
     assert!(typed.dispatch.view_rebuilt);
-    assert_eq!(typed.dispatch.patch_counts.tracked_elements_built, 0);
-    assert_eq!(typed.dispatch.patch_counts.tracked_elements_created, 0);
-    assert_eq!(typed.dispatch.patch_counts.tracked_elements_removed, 38);
+    assert_eq!(
+        typed.dispatch.patch_counts.tracked_elements_built,
+        typed.dispatch.patch_counts.tracked_elements_created
+    );
+    assert_eq!(
+        typed.dispatch.patch_counts.tracked_elements_removed,
+        12 + typed.dispatch.patch_counts.tracked_elements_created
+    );
     assert!(typed.dispatch.patch_counts.tracked_elements_reused > 0);
 
     let cleared = session
         .search_clear_active()
         .expect("search_clear succeeds");
     assert!(cleared.dispatch.view_rebuilt);
-    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_built, 38);
-    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_reused, 2);
-    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_created, 38);
-    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_removed, 0);
+    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_built, 14);
+    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_reused, 0);
+    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_created, 14);
+    assert_eq!(cleared.dispatch.patch_counts.tracked_elements_removed, 2);
 
     let (_, center, _) = session.list_scroller_info().unwrap();
     let scrolled = session
@@ -405,7 +410,7 @@ fn sesame_toggle_favourite_rebuilds_only_one_row() {
     });
     let counts = &rt.last_dispatch_metrics().patch_counts;
     assert_eq!(counts.tracked_elements_built, 1);
-    assert_eq!(counts.tracked_elements_reused, 40);
+    assert_eq!(counts.tracked_elements_reused, 14);
     assert_eq!(counts.tracked_elements_mutated, 1);
 }
 
@@ -471,7 +476,7 @@ fn gpu_and_compare_benchmark_suites_enforce_warmups_scale_and_output_hygiene() {
                     assert_eq!(gpu_action.last_render_counts.full_cascades, 0);
                 }
                 if gpu_action.name == "scroll_fixed" {
-                    assert_eq!(gpu_action.last_render_counts.layout_passes, 0);
+                    assert_eq!(gpu_action.last_render_counts.layout_passes, 1);
                 }
             }
         }
@@ -577,4 +582,28 @@ fn cpu_render_path_median_uses_per_sample_sums_not_sum_of_stage_medians() {
     assert_eq!(report.draw_damage.median_ms, 2.0);
     assert_eq!(report.draw_raster.median_ms, 2.0);
     assert_eq!(report.draw_render.median_ms, 41.0);
+}
+
+#[test]
+fn rejects_a_mounted_title_with_the_expected_prefix() {
+    let fixture = TempDir::new("title-prefix");
+    write_valid_fixture(fixture.path());
+    let (loaded, _) = load_verified_assets(fixture.path()).unwrap();
+    let mut session = BenchSession::new(loaded, 1360, 860, false, 40).unwrap();
+    let (list, point, _) = session.list_scroller_info().unwrap();
+    let doc = &mut session.runtime.view_mut().doc;
+    let title = doc
+        .descendants(list)
+        .into_iter()
+        .find(|&n| {
+            doc.element(n).is_some_and(|el| el.tag == "bdi")
+                && doc
+                    .parent(n)
+                    .and_then(|p| doc.element(p))
+                    .is_some_and(|el| el.tag == "strong")
+        })
+        .unwrap();
+    let text = doc.children(title)[0];
+    doc.set_text(text, &format!("{}0", doc.text(text).unwrap()));
+    assert!(matches!(session.scroll_fixed_at(point, 20.), Err(e) if e.contains("mounted entry")));
 }

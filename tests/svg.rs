@@ -1172,7 +1172,7 @@ impl Program for Rows {
                 ),
             )
     }
-    fn update(&mut self, msg: Msg, _: &mut Context) {
+    fn update(&mut self, msg: Msg, _: &mut Context<Self::Msg>) {
         match msg {
             Msg::Open(name) => self.opened.push(name),
             Msg::Toggle => self.open = !self.open,

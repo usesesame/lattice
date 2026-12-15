@@ -214,7 +214,7 @@ impl Program for Form {
             )
     }
 
-    fn update(&mut self, msg: Msg, _: &mut Context) {
+    fn update(&mut self, msg: Msg, _: &mut Context<Self::Msg>) {
         match msg {
             Msg::Secret(s) => self.secret = s,
             Msg::Plain(s) => self.plain = s,

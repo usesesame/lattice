@@ -6,7 +6,9 @@ use latticeui::raster::{Canvas, PixelRect};
 use latticeui::secret::Secret;
 use latticeui::style::cascade::Stylist;
 use latticeui::text::SystemText;
-use latticeui::ui::{Child, Context, El, Program, Runtime, el, memo};
+use latticeui::ui::{
+    Child, Context, El, Program, RowHeight, Runtime, TimerId, el, memo, virtual_list,
+};
 
 use std::rc::Rc;
 
@@ -60,6 +62,7 @@ h1 { margin: 0; font-size: 18px; font-weight: 700; }
 .btn { border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; background-color: var(--bg); color: var(--text); cursor: pointer; font-weight: 600; }
 .btn:hover { border-color: var(--accent); }
 .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 640px) { .shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; } .detail { padding: 12px 16px; max-height: 320px; overflow-y: auto; } }
 "#;
 
 const AREAS: [&str; 6] = ["Layout", "Style", "Paint", "Raster", "Access", "Input"];
@@ -76,6 +79,7 @@ struct Task {
 #[derive(Clone, Debug)]
 enum Msg {
     Query(String),
+    Filter,
     Select(usize),
     CycleStatus,
     Passphrase(Secret),
@@ -83,8 +87,9 @@ enum Msg {
 }
 
 struct TaskPicker {
-    tasks: Vec<Task>,
-    shown: Vec<usize>,
+    tasks: Rc<Vec<Task>>,
+    shown: Rc<Vec<usize>>,
+    debounce: Option<TimerId>,
     query: String,
     selected: usize,
     passphrase: Secret,
@@ -108,8 +113,9 @@ impl TaskPicker {
             .collect();
         let shown: Vec<usize> = (0..count).collect();
         TaskPicker {
-            tasks,
-            shown,
+            tasks: Rc::new(tasks),
+            shown: Rc::new(shown),
+            debounce: None,
             query: String::new(),
             selected: 0,
             passphrase: Secret::new(),
@@ -119,25 +125,24 @@ impl TaskPicker {
 
     fn refilter(&mut self) {
         let q = self.query.trim().to_ascii_lowercase();
-        self.shown.clear();
+        let mut shown = Vec::new();
         for (i, t) in self.tasks.iter().enumerate() {
             if q.is_empty()
                 || t.title.to_ascii_lowercase().contains(&q)
                 || t.area.to_ascii_lowercase().contains(&q)
             {
-                self.shown.push(i);
+                shown.push(i);
             }
         }
+        self.shown = Rc::new(shown);
         if !self.shown.is_empty() && !self.shown.contains(&self.selected) {
             self.selected = self.shown[0];
         }
     }
 
-    fn row(&self, idx: usize) -> Child<Msg> {
-        let task = &self.tasks[idx];
+    fn row(task: &Task, idx: usize, selected: bool) -> Child<Msg> {
         let id = task.id;
         let status_idx = task.status_idx;
-        let selected = self.selected == idx;
         let title = Rc::clone(&task.title);
         let key = format!("task-{id}");
         let dep = (id, status_idx, selected);
@@ -217,6 +222,11 @@ impl Program for TaskPicker {
                 .child(el("h2").text("No tasks"))
         };
 
+        let tasks = self.tasks.clone();
+        let selected = self.selected;
+        let shown = self.shown.clone();
+        let keys = shown.clone();
+        let positions = shown.clone();
         el("div")
             .class("shell")
             .child(
@@ -240,20 +250,37 @@ impl Program for TaskPicker {
                             .on_input(Msg::Query),
                     )
                     .child(
-                        el("div")
-                            .class("list")
-                            .attr("role", "list")
-                            .attr("aria-label", "Task list")
-                            .children(self.shown.iter().map(|&idx| self.row(idx))),
+                        virtual_list(shown.len(), RowHeight::Fixed(48.0), move |i| {
+                            let idx = shown[i];
+                            Self::row(&tasks[idx], idx, idx == selected)
+                        })
+                        .list_keys(
+                            move |i| keys[i],
+                            move |key| positions.binary_search(&key).ok(),
+                        )
+                        .class("list")
+                        .attr("aria-label", "Task list"),
                     ),
             )
             .child(detail)
     }
 
-    fn update(&mut self, msg: Msg, cx: &mut Context) {
+    fn update(&mut self, msg: Msg, cx: &mut Context<Self::Msg>) {
         match msg {
             Msg::Query(q) => {
                 self.query = q;
+                if let Some(old) = self.debounce.take() {
+                    cx.cancel(old);
+                }
+                self.debounce = cx
+                    .after(std::time::Duration::from_millis(150), Msg::Filter)
+                    .ok();
+                if self.debounce.is_none() {
+                    self.refilter();
+                }
+            }
+            Msg::Filter => {
+                self.debounce = None;
                 self.refilter();
             }
             Msg::Select(idx) => {
@@ -262,7 +289,7 @@ impl Program for TaskPicker {
                 }
             }
             Msg::CycleStatus => {
-                if let Some(t) = self.tasks.get_mut(self.selected) {
+                if let Some(t) = Rc::make_mut(&mut self.tasks).get_mut(self.selected) {
                     t.status_idx = (t.status_idx + 1) % STATUSES.len();
                 }
             }
@@ -307,7 +334,22 @@ impl App for PickerApp {
         self.runtime.text_input()
     }
 
-    fn tick(&mut self, now: std::time::Instant) {
+    fn connect(&mut self, waker: platform::Waker) {
+        self.runtime.connect(waker)
+    }
+
+    fn shutdown(&mut self) {
+        self.runtime.shutdown()
+    }
+
+    fn frame_deadline(&mut self) -> Option<std::time::Instant> {
+        self.runtime.frame_deadline()
+    }
+    fn task_deadline(&self) -> Option<std::time::Instant> {
+        self.runtime.task_deadline()
+    }
+
+    fn tick(&mut self, now: std::time::Instant) -> Reply {
         self.runtime.tick(now)
     }
 
@@ -385,7 +427,19 @@ mod tests {
         assert_eq!(rt.program.selected, 1);
         rt.program.update(Msg::CycleStatus, &mut cx);
         assert_eq!(rt.program.tasks[1].status_idx, 2);
-        rt.program.update(Msg::Query("raster".into()), &mut cx);
+        rt.sender().send(Msg::Query("paint".into())).unwrap();
+        rt.advance(std::time::Duration::ZERO);
+        rt.sender().send(Msg::Query("raster".into())).unwrap();
+        rt.advance(std::time::Duration::from_millis(100));
+        rt.advance(std::time::Duration::from_millis(50));
+        assert_eq!(rt.program.shown.len(), 200);
+        rt.advance(std::time::Duration::from_millis(100));
+        assert!(
+            rt.program
+                .shown
+                .iter()
+                .all(|&i| rt.program.tasks[i].area == "Raster")
+        );
         assert!(rt.program.shown.len() < 200 && !rt.program.shown.is_empty());
     }
 }

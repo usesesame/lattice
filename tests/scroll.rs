@@ -500,7 +500,7 @@ mod app {
                     )
             }))
         }
-        fn update(&mut self, _: Msg, cx: &mut Context) {
+        fn update(&mut self, _: Msg, cx: &mut Context<Self::Msg>) {
             if let Some(id) = self.focus.take() {
                 cx.focus(&id);
             }

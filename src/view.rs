@@ -648,10 +648,10 @@ impl<M: TextMeasure> View<M> {
         self.focused.and_then(|f| self.doc.resolve(f))
     }
 
-    fn prune(&mut self) {
+    pub(crate) fn sync_document(&mut self) {
         if self.gestures.document != self.doc.doc_id() {
-            if let Some(lists) = self.lists.take() {
-                lists.borrow_mut().detach();
+            if let Some(lists) = &self.lists {
+                lists.borrow_mut().reset_document();
             }
             self.active.clear();
             self.hovered.clear();
@@ -663,6 +663,10 @@ impl<M: TextMeasure> View<M> {
             self.access = Default::default();
             self.reset_inputs();
         }
+    }
+
+    fn prune(&mut self) {
+        self.sync_document();
         if self.focused.is_some() && self.focused().is_none() {
             self.focused = None;
             self.queued.push(Action::FocusChanged(None));
@@ -780,6 +784,7 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub fn update(&mut self) -> Result<(), crate::layout::LayoutError> {
+        self.sync_document();
         self.list_measurement_pending = false;
         let Some(lists) = self.lists.clone() else {
             return self.update_frame();

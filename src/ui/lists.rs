@@ -515,7 +515,7 @@ impl<Msg: 'static> List<Msg> {
 }
 
 pub(crate) trait ListDriver<M: TextMeasure> {
-    fn detach(&mut self);
+    fn reset_document(&mut self);
     fn sync(&mut self, view: &mut View<M>, measured: bool) -> bool;
     fn reveal(&mut self, list: NodeRef, index: usize) -> bool;
     fn scroll(&mut self, list: NodeRef, y: f32, relative: bool) -> Option<f32>;
@@ -532,12 +532,12 @@ fn mounted_path(doc: &Document, node: NodeId) -> Vec<NodeId> {
 }
 
 impl<Msg: 'static, M: TextMeasure> ListDriver<M> for Tree<Msg> {
-    fn detach(&mut self) {
+    fn reset_document(&mut self) {
         self.navigation = Default::default();
         self.lists.clear();
         self.handlers.clear();
         self.mounted.clear();
-        self.container = None;
+        self.root_unique_keys = true;
     }
 
     fn locate(&self, list: NodeRef, key: usize) -> Option<usize> {

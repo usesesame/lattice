@@ -57,7 +57,7 @@ pub(super) struct Navigation {
     saved: Option<(String, usize, lists::Position)>,
     container: Option<(NodeRef, ContainerSize)>,
     target: Option<Target>,
-    resolved: Option<Resolved>,
+    mounted: Option<(Target, Option<Resolved>)>,
     environment: Option<Environment>,
 }
 
@@ -68,9 +68,19 @@ impl Navigation {
         handle: NodeRef,
         id: Option<&str>,
     ) {
-        let Some(target) = self.target.as_ref().filter(|t| Some(t.list.as_str()) == id) else {
+        let Some(target) = self.target.take_if(|t| Some(t.list.as_str()) == id) else {
             return;
         };
+        let resolved = self.aim(list, handle, &target);
+        self.mounted = Some((target, resolved));
+    }
+
+    fn aim<Msg: 'static>(
+        &mut self,
+        list: &mut lists::List<Msg>,
+        handle: NodeRef,
+        target: &Target,
+    ) -> Option<Resolved> {
         let saved = self
             .saved
             .take()
@@ -81,13 +91,12 @@ impl Navigation {
         {
             self.container = None;
         }
-        self.resolved = list
-            .aim(target.key, saved.map(|(_, _, p)| p), self.environment)
+        list.aim(target.key, saved.map(|(_, _, p)| p), self.environment)
             .map(|(row, restored)| Resolved {
                 list: handle,
                 row,
                 restored,
-            });
+            })
     }
 }
 
@@ -101,31 +110,22 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         visible: bool,
     ) {
         self.view.cancel_press();
-        let handle = self.find_id(list).and_then(|n| self.view.doc.handle(n));
-        let mut tree = self.tree.borrow_mut();
-        let resolved = handle.and_then(|h| {
-            tree.lists
-                .get_mut(&h)?
-                .aim(key, None, Some(self.view.list_environment()))
-                .map(|(row, restored)| Resolved {
-                    list: h,
-                    row,
-                    restored,
-                })
-        });
-        tree.navigation.target = Some(Target {
-            list: list.to_owned(),
-            key,
-            control: control.to_owned(),
-            fallback: fallback.to_owned(),
-        });
-        tree.navigation.resolved = resolved;
-        tree.navigation.container = None;
-        drop(tree);
+        self.view.sync_document();
+        self.tree.borrow_mut().navigation = Navigation {
+            target: Some(Target {
+                list: list.to_owned(),
+                key,
+                control: control.to_owned(),
+                fallback: fallback.to_owned(),
+            }),
+            environment: Some(self.view.list_environment()),
+            ..Default::default()
+        };
         self.finish_navigation(visible);
     }
 
     pub(super) fn begin_navigation(&mut self) {
+        self.view.sync_document();
         let commands = std::mem::take(&mut self.context.navigation);
         let mut tree = self.tree.borrow_mut();
         let env = self.view.list_environment();
@@ -148,31 +148,30 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
                 Some((name, key, position))
             });
         }
-        if tree
-            .navigation
-            .environment
-            .is_some_and(|old| old.doc != env.doc)
-        {
-            tree.navigation.saved = None;
-            tree.navigation.container = None;
-        }
         tree.navigation.environment = Some(env);
         tree.navigation.target = commands.focus;
-        tree.navigation.resolved = None;
+        tree.navigation.mounted = None;
     }
 
     pub(super) fn finish_navigation(&mut self, visible: bool) -> bool {
         let (target, resolved, container) = {
             let mut tree = self.tree.borrow_mut();
-            let Some(target) = tree.navigation.target.take() else {
+            let Tree {
+                lists, navigation, ..
+            } = &mut *tree;
+            let (target, resolved) = if let Some(mounted) = navigation.mounted.take() {
+                mounted
+            } else if let Some(target) = navigation.target.take() {
+                let resolved = self
+                    .find_id(&target.list)
+                    .and_then(|n| self.view.doc.handle(n))
+                    .and_then(|handle| navigation.aim(lists.get_mut(&handle)?, handle, &target));
+                (target, resolved)
+            } else {
                 return false;
             };
-            tree.navigation.saved = None;
-            (
-                target,
-                tree.navigation.resolved.take(),
-                tree.navigation.container.take(),
-            )
+            navigation.saved = None;
+            (target, resolved, navigation.container.take())
         };
         let resolve = |doc: &Document| {
             let Resolved { list, row, .. } = resolved?;

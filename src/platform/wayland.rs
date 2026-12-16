@@ -562,6 +562,18 @@ struct Clip {
 }
 
 impl Clip {
+    fn touch_down(&mut self, local: bool, serial: u32, id: i32, x: f64, y: f64) -> Option<Event> {
+        if !local {
+            return None;
+        }
+        self.input_serial = Some(serial);
+        Some(Event::TouchDown {
+            id,
+            x: x as f32,
+            y: y as f32,
+        })
+    }
+
     fn forget_offers(&mut self) {
         let keep = |o: &wl_data_offer::WlDataOffer| {
             self.selection.as_ref() == Some(o) || self.dnd.as_ref() == Some(o)
@@ -1615,12 +1627,21 @@ impl Dispatch<wl_touch::WlTouch, ()> for State {
         }
         state.events.push(match event {
             wl_touch::Event::Down {
-                surface, id, x, y, ..
-            } if surface == state.surface => Event::TouchDown {
+                surface,
+                serial,
                 id,
-                x: x as f32,
-                y: y as f32,
-            },
+                x,
+                y,
+                ..
+            } => {
+                let Some(down) = state
+                    .clip
+                    .touch_down(surface == state.surface, serial, id, x, y)
+                else {
+                    return;
+                };
+                down
+            }
             wl_touch::Event::Motion { id, x, y, .. } => Event::TouchMoved {
                 id,
                 x: x as f32,
@@ -1858,6 +1879,23 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
 mod tests {
     use super::*;
     use crate::platform::Reply;
+
+    #[test]
+    fn touch_only_copy_uses_the_local_surface_serial() {
+        let mut clip = Clip::default();
+        assert!(clip.touch_down(false, 8, 1, 5., 6.).is_none());
+        assert!(copy_target(Some(()), Some(()), clip.input_serial, 3).is_err());
+        assert!(matches!(
+            clip.touch_down(true, 9, 2, 5., 6.),
+            Some(Event::TouchDown { id: 2, .. })
+        ));
+        assert_eq!(
+            copy_target(Some(()), Some(()), clip.input_serial, 3),
+            Ok(((), (), 9))
+        );
+        assert!(clip.touch_down(false, 10, 3, 5., 6.).is_none());
+        assert_eq!(clip.input_serial, Some(9));
+    }
 
     #[test]
     fn compositor_sizes_are_bounded() {

@@ -14,6 +14,7 @@ struct Shelf {
     cols: usize,
     first: usize,
     reverse: bool,
+    memo: bool,
     detail: Option<usize>,
     height: RowHeight,
     changed: Option<usize>,
@@ -102,9 +103,16 @@ impl Program for Shelf {
         })
         .overscan(2)
         .id("shelf");
-        el("main")
-            .child(el("button").id("search").text("Search"))
-            .child(list)
+        let main = el("main").child(el("button").id("search").text("Search"));
+        if self.memo {
+            main.child(latticeui::ui::memo(
+                "list",
+                (version, cols, changed),
+                move || list,
+            ))
+        } else {
+            main.child(list)
+        }
     }
     fn update(&mut self, msg: Msg, cx: &mut Context<Msg>) {
         match msg {
@@ -159,6 +167,7 @@ fn setup(count: usize, height: RowHeight) -> Test {
             cols: 2,
             first: 10,
             reverse: false,
+            memo: false,
             detail: None,
             height,
             changed: None,
@@ -624,4 +633,48 @@ fn a_replacement_document_rejects_access_ids_after_tree_refresh() {
     assert!(rt.view().focused().is_none());
     rt.dispatch(&focus(next));
     focused(&rt, "back");
+}
+
+#[test]
+fn queued_focus_reaches_a_reused_list() {
+    let mut rt = setup(2000, RowHeight::Fixed(24.));
+    rt.program.memo = true;
+    send(&mut rt, Msg::Go(10));
+    let list = rt.view().doc.handle(id(&rt, "shelf")).unwrap();
+    rt.program.builds.borrow_mut().clear();
+    send(&mut rt, Msg::Go(11));
+    focused(&rt, "item-11");
+    assert!(rt.program.builds.borrow().is_empty());
+    send(&mut rt, Msg::Go(1801));
+    focused(&rt, "item-1801");
+    assert_eq!(rt.view().doc.resolve(list), Some(id(&rt, "shelf")));
+    send(&mut rt, Msg::Go(5000));
+    focused(&rt, "search");
+}
+
+#[test]
+fn replacement_keeps_the_runtime_and_virtual_scrolling_live() {
+    for frame_first in [true, false] {
+        let mut rt = setup(2000, RowHeight::Fixed(24.));
+        send(&mut rt, Msg::Go(1801));
+        send(&mut rt, Msg::Open(1801));
+        rt.view_mut().doc = if frame_first {
+            latticeui::dom::Document::new()
+        } else {
+            rt.view().doc.clone()
+        };
+        if frame_first {
+            rt.view_mut().update().unwrap();
+        }
+        send(&mut rt, Msg::Go(10));
+        focused(&rt, "item-10");
+        let list = id(&rt, "shelf");
+        assert!(rt.view_mut().scroll_to_index(list, 895));
+        rt.view_mut().update().unwrap();
+        let card = id(&rt, "item-1801");
+        rt.apply(vec![latticeui::view::Action::Click(card)]);
+        assert_eq!(rt.program.detail, Some(1801));
+        send(&mut rt, Msg::Back);
+        focused(&rt, "item-1801");
+    }
 }

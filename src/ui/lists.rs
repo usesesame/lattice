@@ -11,6 +11,7 @@ const MAX_OVERSCAN: usize = 64;
 #[derive(Clone, Copy, PartialEq)]
 pub enum RowHeight {
     Fixed(f32),
+    Uniform(f32),
     Estimated(f32),
 }
 
@@ -22,7 +23,32 @@ fn bounded(value: f32) -> f32 {
     }
 }
 
+struct Items {
+    count: usize,
+    columns: usize,
+    revision: u64,
+    key: Rc<dyn Fn(usize) -> usize>,
+    locate: Rc<dyn Fn(usize) -> Option<usize>>,
+}
+
+pub(super) struct Position {
+    pub environment: Environment,
+    columns: usize,
+    revision: u64,
+    height: RowHeight,
+    uniform: Option<f32>,
+    measured: BTreeMap<usize, f32>,
+    gap: f32,
+    port: f32,
+    top: f32,
+    bottom: f32,
+    x: f32,
+    delta: f64,
+    fixed_range: Option<std::ops::Range<usize>>,
+}
+
 struct Geometry {
+    items: Option<Items>,
     count: usize,
     height: RowHeight,
     overscan: usize,
@@ -31,20 +57,37 @@ struct Geometry {
 }
 
 impl Geometry {
+    fn item_row(&self, key: usize) -> Option<usize> {
+        let Some(items) = &self.items else {
+            return self.index(key);
+        };
+        let i = (items.locate)(key)?;
+        if i >= items.count || (items.key)(i) != key {
+            return None;
+        }
+        let row = i / items.columns;
+        (row < self.count).then_some(row)
+    }
+    fn version(&self) -> (usize, u64) {
+        self.items
+            .as_ref()
+            .map_or((1, 0), |items| (items.columns, items.revision))
+    }
+
     fn index(&self, key: usize) -> Option<usize> {
         (self.locate)(key).filter(|&i| i < self.count && (self.key)(i) == key)
     }
 
     fn estimate(&self) -> f32 {
         match self.height {
-            RowHeight::Fixed(h) | RowHeight::Estimated(h) => h,
+            RowHeight::Fixed(h) | RowHeight::Uniform(h) | RowHeight::Estimated(h) => h,
         }
     }
 }
 
 pub(super) struct Spec<Msg> {
     geometry: Geometry,
-    build: Box<dyn Fn(usize) -> Child<Msg>>,
+    build: Rc<dyn Fn(usize) -> Child<Msg>>,
 }
 
 pub fn virtual_list<Msg: 'static, C: Into<Child<Msg>>>(
@@ -55,16 +98,18 @@ pub fn virtual_list<Msg: 'static, C: Into<Child<Msg>>>(
     let mut list = el("div").attr("role", "list");
     list.list = Some(Box::new(Spec {
         geometry: Geometry {
+            items: None,
             count: count.min(MAX_ROWS),
             height: match height {
                 RowHeight::Fixed(h) => RowHeight::Fixed(bounded(h)),
+                RowHeight::Uniform(h) => RowHeight::Uniform(bounded(h)),
                 RowHeight::Estimated(h) => RowHeight::Estimated(bounded(h)),
             },
             overscan: 4,
             key: Box::new(|i| i),
             locate: Box::new(Some),
         },
-        build: Box::new(move |i| row(i).into()),
+        build: Rc::new(move |i| row(i).into()),
     }));
     list
 }
@@ -77,12 +122,59 @@ impl<Msg: 'static> El<Msg> {
         self
     }
 
+    pub fn collection_keys(
+        mut self,
+        count: usize,
+        columns: usize,
+        revision: u64,
+        key: impl Fn(usize) -> usize + 'static,
+        locate: impl Fn(usize) -> Option<usize> + 'static,
+    ) -> Self {
+        if let Some(list) = &mut self.list {
+            let columns = columns.max(1);
+            let g = &mut list.geometry;
+            g.count = g.count.min(count.div_ceil(columns));
+            let items = Items {
+                count,
+                columns,
+                revision,
+                key: Rc::new(key),
+                locate: Rc::new(locate),
+            };
+            let keys = items.key.clone();
+            let positions = items.locate.clone();
+            g.key = Box::new(move |row| keys(row * columns));
+            g.locate = Box::new(move |key| positions(key).map(|i| i / columns));
+            g.items = Some(items);
+        }
+        self
+    }
+
+    pub fn memoize_rows<D: PartialEq + 'static>(
+        mut self,
+        dependency: impl Fn(usize) -> D + 'static,
+    ) -> Self {
+        if let Some(list) = &mut self.list {
+            let build = list.build.clone();
+            list.build = Rc::new(move |i| {
+                let build = build.clone();
+                memo(i, dependency(i), move || match build(i) {
+                    Child::Element(e) => *e,
+                    Child::Memo(m) => (m.build)(),
+                    Child::Text(t) => el("div").text(t),
+                })
+            });
+        }
+        self
+    }
+
     pub fn list_keys(
         mut self,
         key: impl Fn(usize) -> usize + 'static,
         locate: impl Fn(usize) -> Option<usize> + 'static,
     ) -> Self {
         if let Some(list) = &mut self.list {
+            list.geometry.items = None;
             list.geometry.key = Box::new(key);
             list.geometry.locate = Box::new(locate);
         }
@@ -94,13 +186,14 @@ impl<Msg: 'static> Spec<Msg> {
     pub fn map<B: 'static>(self, f: Rc<dyn Fn(Msg) -> B>) -> Spec<B> {
         Spec {
             geometry: self.geometry,
-            build: Box::new(move |i| (self.build)(i).map_rc(&f)),
+            build: Rc::new(move |i| (self.build)(i).map_rc(&f)),
         }
     }
 }
 
 pub(super) struct List<Msg> {
     spec: Spec<Msg>,
+    uniform: Option<f32>,
     measured: BTreeMap<usize, f32>,
     gap: f32,
     port: f32,
@@ -108,12 +201,17 @@ pub(super) struct List<Msg> {
     bottom: f32,
     offset: f64,
     pending: Option<f64>,
+    pending_x: Option<f32>,
+    environment: Option<Environment>,
+    aim: Option<(usize, Option<f64>)>,
+    fixed_range: Option<std::ops::Range<usize>>,
 }
 
 impl<Msg: 'static> List<Msg> {
     pub fn new(spec: Spec<Msg>) -> Self {
         Self {
             spec,
+            uniform: None,
             measured: BTreeMap::new(),
             gap: 0.0,
             port: 1.0,
@@ -121,11 +219,90 @@ impl<Msg: 'static> List<Msg> {
             bottom: 0.0,
             offset: 0.0,
             pending: None,
+            pending_x: None,
+            environment: None,
+            aim: None,
+            fixed_range: None,
         }
     }
 
+    pub fn position(&self, key: usize, x: f32, window: Option<&VirtualWindow>) -> Option<Position> {
+        let g = &self.spec.geometry;
+        let row = g.item_row(key)?;
+        let start = self.prefix(row) + f64::from(self.top);
+        let end = self.prefix(row + 1) + f64::from(self.top - self.gap);
+        if start >= self.offset + f64::from(self.port) || end <= self.offset {
+            return None;
+        }
+        let (columns, revision) = g.version();
+        Some(Position {
+            environment: self.environment?,
+            columns,
+            revision,
+            height: g.height,
+            uniform: self.uniform,
+            measured: self.measured.clone(),
+            gap: self.gap,
+            port: self.port,
+            top: self.top,
+            bottom: self.bottom,
+            x,
+            delta: self.offset - start,
+            fixed_range: window
+                .filter(|w| w.fixed.is_some())
+                .map(|w| w.range.clone()),
+        })
+    }
+
+    pub fn aim(
+        &mut self,
+        key: usize,
+        saved: Option<Position>,
+        env: Option<Environment>,
+    ) -> Option<(usize, bool)> {
+        let g = &self.spec.geometry;
+        let row = g.item_row(key)?;
+        let mut delta = None;
+        self.fixed_range = None;
+        if let Some(p) = saved.filter(|p| env.is_some_and(|e| e.doc == p.environment.doc)) {
+            self.pending_x = Some(p.x);
+            if Some(p.environment) == env
+                && (p.columns, p.revision) == g.version()
+                && p.height == g.height
+            {
+                self.uniform = p.uniform;
+                self.measured = p.measured;
+                self.gap = p.gap;
+                self.port = p.port;
+                self.top = p.top;
+                self.bottom = p.bottom;
+                self.environment = env;
+                delta = Some(p.delta);
+                self.fixed_range = p.fixed_range;
+            }
+        }
+        self.aim = Some((row, delta));
+        self.align();
+        Some((row, delta.is_some()))
+    }
+
+    fn align(&mut self) {
+        let Some((row, delta)) = self.aim else { return };
+        let start = self.prefix(row) + f64::from(self.top);
+        let end = self.prefix(row + 1) + f64::from(self.top - self.gap);
+        let port = f64::from(self.port);
+        let y = delta.map_or_else(
+            || self.offset.clamp((end - port).min(start), start),
+            |d| start + d,
+        );
+        self.offset = y.clamp(0., self.max_offset());
+        self.pending = Some(self.offset);
+    }
+
     fn prefix(&self, end: usize) -> f64 {
-        let estimate = self.spec.geometry.estimate() as f64;
+        let estimate = self
+            .uniform
+            .unwrap_or_else(|| self.spec.geometry.estimate()) as f64;
         let delta: f64 = self
             .measured
             .range(..end)
@@ -177,9 +354,13 @@ impl<Msg: 'static> List<Msg> {
     pub fn replace(&mut self, spec: Spec<Msg>) {
         let anchor = self.anchor().and_then(|(i, delta)| {
             let key = (self.spec.geometry.key)(i);
-            spec.geometry.index(key).map(|index| (index, delta))
+            spec.geometry.item_row(key).map(|index| (index, delta))
         });
-        if spec.geometry.height == self.spec.geometry.height {
+        self.aim = None;
+        self.pending_x = None;
+        if spec.geometry.height == self.spec.geometry.height
+            && spec.geometry.version() == self.spec.geometry.version()
+        {
             self.measured = self
                 .measured
                 .iter()
@@ -189,6 +370,7 @@ impl<Msg: 'static> List<Msg> {
                 })
                 .collect();
         } else {
+            self.uniform = None;
             self.measured.clear();
         }
         self.spec = spec;
@@ -224,7 +406,15 @@ impl<Msg: 'static> List<Msg> {
                 })
                 .clamp(0.0, 65536.0);
         }
-        if matches!(self.spec.geometry.height, RowHeight::Estimated(_)) {
+        if matches!(self.spec.geometry.height, RowHeight::Uniform(_)) {
+            if let Some(row) = doc
+                .children(node)
+                .first()
+                .and_then(|&id| frame.layout.get(id))
+            {
+                self.uniform = Some(bounded(row.border_box.height));
+            }
+        } else if matches!(self.spec.geometry.height, RowHeight::Estimated(_)) {
             for (i, &child) in window.range.clone().zip(doc.children(node)) {
                 if let Some(row) = frame.layout.get(child) {
                     self.measured.insert(i, bounded(row.border_box.height));
@@ -232,7 +422,9 @@ impl<Msg: 'static> List<Msg> {
             }
             self.trim(window.range.start);
         }
-        if let Some((i, delta)) = anchor {
+        if self.aim.is_some() {
+            self.align();
+        } else if let Some((i, delta)) = anchor {
             self.hold(i, delta);
         }
     }
@@ -257,7 +449,7 @@ impl<Msg: 'static> List<Msg> {
         let offset = self.offset.min(self.max_offset());
         let y = offset - f64::from(self.top);
         let first = self.at(y);
-        let start = first.saturating_sub(g.overscan);
+        let mut start = first.saturating_sub(g.overscan);
         let last = self.at(y + f64::from(self.port) - 0.001);
         let mut end = last + 1;
         if matches!(g.height, RowHeight::Estimated(_))
@@ -269,7 +461,17 @@ impl<Msg: 'static> List<Msg> {
             let missing = (y + f64::from(self.port) - self.prefix(last)).max(0.0) as f32;
             end = end.max(last + (missing / average.max(1.0)).ceil() as usize);
         }
-        let end = (end + g.overscan).min(g.count).min(start + MAX_MOUNTED);
+        end = (end + g.overscan).min(g.count).min(start + MAX_MOUNTED);
+        if let Some(range) = &self.fixed_range
+            && self.aim.is_some_and(|(row, _)| range.contains(&row))
+            && range.end <= g.count
+            && range.len() <= end - start
+            && range.start <= first
+            && range.end > last
+        {
+            start = range.start;
+            end = range.end;
+        }
         VirtualWindow {
             range: start..end,
             count: g.count,
@@ -313,6 +515,7 @@ impl<Msg: 'static> List<Msg> {
 }
 
 pub(crate) trait ListDriver<M: TextMeasure> {
+    fn reset_document(&mut self);
     fn sync(&mut self, view: &mut View<M>, measured: bool) -> bool;
     fn reveal(&mut self, list: NodeRef, index: usize) -> bool;
     fn scroll(&mut self, list: NodeRef, y: f32, relative: bool) -> Option<f32>;
@@ -329,6 +532,14 @@ fn mounted_path(doc: &Document, node: NodeId) -> Vec<NodeId> {
 }
 
 impl<Msg: 'static, M: TextMeasure> ListDriver<M> for Tree<Msg> {
+    fn reset_document(&mut self) {
+        self.navigation = Default::default();
+        self.lists.clear();
+        self.handlers.clear();
+        self.mounted.clear();
+        self.root_unique_keys = true;
+    }
+
     fn locate(&self, list: NodeRef, key: usize) -> Option<usize> {
         self.lists.get(&list)?.spec.geometry.index(key)
     }
@@ -375,6 +586,7 @@ impl<Msg: 'static, M: TextMeasure> ListDriver<M> for Tree<Msg> {
         if state.offset == next && state.pending.is_none() {
             return None;
         }
+        state.aim = None;
         state.pending = None;
         state.offset = next;
         Some(next as f32)
@@ -417,24 +629,40 @@ impl<Msg: 'static, M: TextMeasure> ListDriver<M> for Tree<Msg> {
                 continue;
             };
             let (x, y) = view.scroll_offset(node);
+            let env = view.list_environment();
+            if list.environment.replace(env).is_some_and(|old| old != env) {
+                let anchor = list.anchor();
+                list.measured.clear();
+                list.uniform = None;
+                if let Some((index, delta)) = anchor {
+                    list.hold(index, delta);
+                }
+                list.align();
+            }
             if list.pending.is_none() && list.offset as f32 != y {
                 list.offset = f64::from(y);
             }
             if measured && let Some(frame) = view.frame() {
                 list.measure(&view.doc, frame, node);
             }
-            if let Some(offset) = list.pending.take()
-                && offset as f32 != y
-            {
-                view.set_list_offset(handle, (x, offset as f32));
+            let next = (
+                list.pending_x.take().unwrap_or(x),
+                list.pending.take().map_or(y, |v| v as f32),
+            );
+            if next != (x, y) {
+                view.set_list_offset(handle, next);
                 changed = true;
             }
             let window = list.window();
             let old = view.doc.virtual_window(node);
             if old == Some(&window) {
+                if measured && next == (x, y) {
+                    list.aim = None;
+                }
                 continue;
             }
             if let Some(old) = old
+                && list.aim.is_none()
                 && old.fixed.is_some()
                 && window.height == old.height
                 && old.range.len() <= window.range.len()
@@ -471,5 +699,62 @@ impl<Msg: 'static, M: TextMeasure> ListDriver<M> for Tree<Msg> {
             changed = true;
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn shelf() -> List<()> {
+        let list = virtual_list(10000, RowHeight::Estimated(20.), |_| el("div")).collection_keys(
+            20000,
+            2,
+            1,
+            |i| i,
+            Some,
+        );
+        List::new(*list.list.unwrap())
+    }
+
+    #[test]
+    fn saved_measurements_are_bounded_and_invalidated_by_font_changes() {
+        let env = Environment {
+            doc: 1,
+            media: Default::default(),
+            style: 1,
+            fonts: 1,
+            scale: 1f32.to_bits(),
+        };
+        let mut list = shelf();
+        list.environment = Some(env);
+        list.port = 120.;
+        for i in 0..10000 {
+            list.measured.insert(i, 24.);
+            list.trim(i);
+        }
+        list.offset = list.prefix(9995);
+        let saved = list.position(19991, 0., None).unwrap();
+        assert_eq!(saved.measured.len(), MAX_MEASURED);
+        let mut next = shelf();
+        assert_eq!(next.aim(19991, Some(saved), Some(env)), Some((9995, true)));
+        assert_eq!(next.measured.len(), MAX_MEASURED);
+        let saved = next.position(19991, 0., None).unwrap();
+        let mut newer = shelf();
+        assert_eq!(
+            newer.aim(19991, Some(saved), Some(Environment { fonts: 2, ..env })),
+            Some((9995, false))
+        );
+        assert!(newer.measured.is_empty());
+        assert_eq!(newer.aim, Some((9995, None)));
+    }
+
+    #[test]
+    fn a_stale_reverse_lookup_cannot_focus_a_neighbour() {
+        let mut list = shelf();
+        list.spec.geometry.items.as_mut().unwrap().locate = Rc::new(|key| key.checked_add(1));
+        for key in [0, 1, 19999, usize::MAX] {
+            assert_eq!(list.aim(key, None, None), None);
+            assert!(list.aim.is_none());
+        }
     }
 }

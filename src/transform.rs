@@ -7,7 +7,7 @@ pub struct Matrix(pub [f64; 6]);
 
 impl Matrix {
     pub const ID: Self = Self([1., 0., 0., 1., 0., 0.]);
-    fn translate(x: f64, y: f64) -> Self {
+    pub(crate) fn translate(x: f64, y: f64) -> Self {
         Self([1., 0., 0., 1., x, y])
     }
     fn rotate(deg: f64) -> Self {

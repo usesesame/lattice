@@ -3,7 +3,7 @@ mod icons;
 #[path = "shared/sesame.rs"]
 mod sesame;
 
-use latticeui::platform::{self, App, ClipboardRequest, Event, Key, Reply, WindowOptions};
+use latticeui::platform::{self, App, ClipboardRequest, Event, Reply, WindowOptions};
 use latticeui::raster::{Canvas, PixelRect};
 use latticeui::text::SystemText;
 use latticeui::ui::Runtime;
@@ -16,19 +16,7 @@ struct Window {
 
 impl App for Window {
     fn event(&mut self, event: &Event) -> Reply {
-        if let Event::Key(key) = event
-            && key.pressed
-            && key.modifiers.ctrl
-            && matches!(key.key, Key::Char('t' | 'T'))
-        {
-            self.runtime.program.dark = !self.runtime.program.dark;
-            sesame::apply_theme(&mut self.runtime);
-            return Reply {
-                redraw: true,
-                ..Reply::default()
-            };
-        }
-        self.runtime.event(event)
+        sesame::dispatch(&mut self.runtime, event)
     }
 
     fn clipboard(&mut self) -> Vec<ClipboardRequest> {
@@ -68,6 +56,7 @@ impl App for Window {
 
     fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {
         let started = std::time::Instant::now();
+        sesame::selection::place_markers(&mut self.runtime);
         let areas = self.runtime.draw(canvas);
         let spent = started.elapsed().as_secs_f64() * 1000.0;
         if self.frame_log {
@@ -90,6 +79,7 @@ impl App for Window {
         &mut self,
         surface: latticeui::raster::SurfaceInfo,
     ) -> Option<latticeui::view::PreparedFrame<'_>> {
+        sesame::selection::place_markers(&mut self.runtime);
         self.runtime.prepare(surface)
     }
 }
@@ -152,3 +142,7 @@ fn main() {
         fail(format!("window failed: {e}"));
     }
 }
+
+#[cfg(test)]
+#[path = "shared/vault_tests.rs"]
+mod vault_tests;

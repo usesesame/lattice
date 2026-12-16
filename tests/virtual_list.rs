@@ -867,3 +867,78 @@ fn touch_pan_accumulates_deltas_before_the_next_frame() {
     v.update().unwrap();
     assert_eq!(v.scroll_offset(list).1, 9.);
 }
+
+#[test]
+fn interrupted_pointer_press_cannot_click_a_virtual_row() {
+    use latticeui::platform::Button;
+    for interrupt in 0..5 {
+        let (mut rt, _) = scene(|| {
+            virtual_list(100, RowHeight::Fixed(40.), |i| el("button").on_click(i))
+                .style("display:flex;flex-direction:column;height:120px;overflow:auto")
+        });
+        let button = |pressed| Event::PointerButton {
+            button: Button::Left,
+            pressed,
+        };
+        rt.dispatch(&Event::PointerMoved { x: 10., y: 18. });
+        rt.dispatch(&button(true));
+        match interrupt {
+            0 => {
+                rt.dispatch(&Event::Focus(false));
+                rt.dispatch(&Event::Focus(true));
+            }
+            1 => {
+                rt.dispatch(&Event::Scroll { dx: 0., dy: 2. });
+            }
+            2 => {
+                rt.view_mut().update().unwrap();
+                assert!(rt.view_mut().begin_touch_pan(10., 18.));
+                assert!(rt.view_mut().touch_pan_by(0., 2.));
+                rt.view_mut().end_touch_pan();
+            }
+            3 => {
+                rt.dispatch(&Event::Resized {
+                    width: 330.,
+                    height: 1200.,
+                    scale: 1.,
+                });
+            }
+            _ => {
+                rt.dispatch(&Event::PointerLeft);
+                rt.dispatch(&Event::PointerMoved { x: 10., y: 18. });
+            }
+        }
+        rt.view_mut().update().unwrap();
+        rt.dispatch(&button(false));
+        assert!(rt.program.1.is_empty(), "interrupt {interrupt}");
+        rt.dispatch(&button(true));
+        rt.dispatch(&button(false));
+        assert_eq!(rt.program.1, vec![0]);
+    }
+}
+
+#[test]
+fn uniform_rows_measure_the_css_height_for_the_whole_extent() {
+    let (mut rt, list) = setup(Rows {
+        size: RowHeight::Uniform(72.),
+        ..Rows::new(1_000)
+    });
+    let assert_extent = |rt: &Test, height: f32| {
+        let sc = rt
+            .view()
+            .scrollers()
+            .iter()
+            .find(|s| s.node == list)
+            .unwrap();
+        assert_eq!(sc.max.1, 1000. * (height + 2.) - 102.);
+        assert!(rt.view().doc.children(list).len() < 15);
+    };
+    rt.view_mut()
+        .stylist
+        .add_stylesheet(Stylesheet::parse("button{height:90px!important}"));
+    rt.view_mut().update().unwrap();
+    assert_extent(&rt, 90.);
+    assert!(rt.view_mut().scroll_to_index(list, 999));
+    assert_extent(&rt, 90.);
+    assert_eq!(rt.view().scroll_offset(list).1, 91898.);
+}

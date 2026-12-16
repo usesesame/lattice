@@ -24,6 +24,8 @@ pub struct Modifiers {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Key {
+    Menu,
+    F10,
     Enter,
     Tab,
     Backspace,
@@ -81,6 +83,10 @@ pub enum Event {
     Resized { width: f32, height: f32, scale: f32 },
     PointerMoved { x: f32, y: f32 },
     PointerLeft,
+    TouchDown { id: i32, x: f32, y: f32 },
+    TouchMoved { id: i32, x: f32, y: f32 },
+    TouchUp { id: i32 },
+    TouchCancel,
     PointerButton { button: Button, pressed: bool },
     Scroll { dx: f32, dy: f32 },
     Key(KeyEvent),
@@ -103,6 +109,7 @@ pub const MAX_ACCESS_VALUE: usize = 64 * 1024;
 
 #[derive(Clone, PartialEq)]
 pub enum AccessAction {
+    ShowContextMenu,
     Click,
     Focus,
     ScrollIntoView,
@@ -122,6 +129,7 @@ pub struct AccessRequest {
 impl std::fmt::Debug for AccessRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let action: &dyn std::fmt::Debug = match &self.action {
+            AccessAction::ShowContextMenu => &"ShowContextMenu",
             AccessAction::Click => &"Click",
             AccessAction::Focus => &"Focus",
             AccessAction::ScrollIntoView => &"ScrollIntoView",
@@ -176,6 +184,7 @@ pub fn access_request(request: accesskit::ActionRequest) -> Option<AccessRequest
         return None;
     }
     let action = match (action, value) {
+        (A::ShowContextMenu, None) => AccessAction::ShowContextMenu,
         (A::Click, None) => AccessAction::Click,
         (A::Focus, None) => AccessAction::Focus,
         (A::ScrollIntoView, None) => AccessAction::ScrollIntoView,

@@ -131,7 +131,7 @@ fn same_as_full(v: &mut V, c: &mut Canvas, scale: f32, what: &str) -> Vec<PixelR
 
 #[test]
 fn every_corpus_icon_builds_and_paints_its_features() {
-    assert_eq!(icons::ICONS.len(), 42);
+    assert_eq!(icons::ICONS.len(), 44);
     let mut doc = Document::new();
     let mut ids = Vec::new();
     for (i, (name, _)) in icons::ICONS.iter().enumerate() {

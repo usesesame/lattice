@@ -229,7 +229,7 @@ mod tests {
             data: Some(ActionData::NumericValue(1.0)),
         });
         s.request(ActionRequest {
-            action: Action::ShowContextMenu,
+            action: Action::Increment,
             target_tree: TreeId::ROOT,
             target_node: NodeId(3),
             data: None,

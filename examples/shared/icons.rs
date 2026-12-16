@@ -10,6 +10,16 @@ pub enum Part {
 
 pub const ICONS: &[(&str, &[Part])] = &[
     (
+        "grid",
+        &[
+            Part::Rect(3., 3., 7., 7., 1.),
+            Part::Rect(14., 3., 7., 7., 1.),
+            Part::Rect(3., 14., 7., 7., 1.),
+            Part::Rect(14., 14., 7., 7., 1.),
+        ],
+    ),
+    ("list", &[Part::Path("M4 5h16M4 12h16M4 19h16")]),
+    (
         "vault",
         &[
             Part::Rect(3.5, 4.0, 17.0, 16.0, 2.5),
@@ -291,7 +301,7 @@ pub const ICONS: &[(&str, &[Part])] = &[
 
 pub const FALLBACK: &[Part] = &[Part::Circle(12.0, 12.0, 8.0)];
 
-pub const CHEVRON_DOWN: &str = "m3 4.5 3 3 3-3";
+pub const CHEVRON_DOWN: &str = "M2.5 4.5 6 8l3.5-3.5";
 
 fn shape(part: &Part) -> Result<Shape, SvgError> {
     match *part {

@@ -1,0 +1,1384 @@
+use super::*;
+use latticeui::css::sheet::Stylesheet;
+use latticeui::layout::{FixedAdvance, Rect};
+use latticeui::platform::{Button, Key, KeyEvent};
+use latticeui::style::value::Rgba;
+use sesame::{Msg, Preview};
+
+type Test = Runtime<Preview, FixedAdvance>;
+fn setup(name: &str, width: f32) -> Test {
+    let css=Stylesheet::parse("
+    :root{--space-3:12px}
+    html,body{margin:0} .app-chrome,.sidebar,.sr-only,.panel-heading,.vault-list-tools,.security-summary-button,.add-item-menu,.entry-select-box{display:none}
+    .vault-view-header{height:48px} .vault-layout{display:grid;grid-template-columns:minmax(0,1fr)}
+    .entry-list{display:grid;grid-template-columns:minmax(0,1fr);height:400px;overflow:auto;align-content:start}
+    .entry-list.grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+    .entry-row{display:flex;height:56px;min-width:0} .grid .entry-row{height:72px}
+    .entry-row-main{flex:1;min-width:0;height:40px} .entry-title{overflow:hidden;white-space:nowrap} .entry-favourite{width:32px}
+    .login-card-area{height:400px;overflow:auto} @media(max-width:960px){.pane-detail .entry-list-panel{display:none}}");
+    let mut rt = Runtime::new(
+        Preview::scene(false, width > 960., name),
+        sesame::stylist(css, width, 600., false),
+        FixedAdvance,
+    );
+    sesame::start(&mut rt);
+    update(&mut rt);
+    rt
+}
+fn update(rt: &mut Test) {
+    sesame::selection::place_markers(rt);
+    rt.view_mut().update().unwrap();
+}
+fn nodes(rt: &Test, class: &str) -> Vec<usize> {
+    let d = &rt.view().doc;
+    d.descendants(d.root())
+        .into_iter()
+        .filter(|&n| d.element(n).is_some_and(|e| e.has_class(class)))
+        .collect()
+}
+fn id(rt: &Test, name: &str) -> usize {
+    let d = &rt.view().doc;
+    d.descendants(d.root())
+        .into_iter()
+        .find(|&n| d.element(n).is_some_and(|e| e.id.as_deref() == Some(name)))
+        .unwrap_or_else(|| panic!("missing {name}"))
+}
+fn rect(rt: &Test, n: usize) -> Rect {
+    rt.view().frame().unwrap().layout.get(n).unwrap().border_box
+}
+fn send(rt: &mut Test, event: Event) {
+    sesame::dispatch(rt, &event);
+    update(rt);
+}
+fn button(rt: &mut Test, pressed: bool) {
+    send(
+        rt,
+        Event::PointerButton {
+            button: Button::Left,
+            pressed,
+        },
+    );
+}
+fn key(rt: &mut Test, key: Key) {
+    send(
+        rt,
+        Event::Key(KeyEvent {
+            key,
+            pressed: true,
+            repeat: false,
+            text: None,
+            modifiers: Default::default(),
+        }),
+    );
+}
+fn message(rt: &mut Test, msg: Msg) {
+    rt.sender().send(msg).unwrap();
+    rt.advance(std::time::Duration::ZERO);
+    update(rt);
+}
+fn focus_search(rt: &mut Test) {
+    let n = id(rt, "vault-search");
+    rt.view_mut().focus(Some(n), true);
+    update(rt);
+}
+fn focused(rt: &Test, i: usize) {
+    assert_eq!(rt.view().focused(), Some(id(rt, &format!("account-{i}"))));
+    assert_eq!(rt.program.selected_index(), Some(i));
+}
+fn offset(rt: &Test) -> f32 {
+    rt.view().scroll_offset(nodes(rt, "entry-list")[0]).1
+}
+
+#[test]
+fn second_card_opens_the_second_account() {
+    let mut rt = setup("grid", 1260.);
+    let rows = nodes(&rt, "entry-row");
+    let a = rect(&rt, rows[0]);
+    let b = rect(&rt, rows[1]);
+    let second = rt.program.shown_indices()[1];
+    let port = rect(&rt, nodes(&rt, "entry-list")[0]);
+    send(
+        &mut rt,
+        Event::PointerMoved {
+            x: port.x + port.width * 0.65,
+            y: a.y + 25.,
+        },
+    );
+    button(&mut rt, true);
+    button(&mut rt, false);
+    assert_eq!(rt.program.selected_index(), Some(second), "{a:?} {b:?}");
+    assert_eq!((a.y, b.x - a.x - a.width), (b.y, 12.));
+    assert!(rt.program.detail_open());
+    assert_eq!(rt.program.selected_title(), Some("GitHub"));
+    assert!(
+        rt.accessibility("Preview", true)
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("GitHub, alex-example"))
+    );
+    key(&mut rt, Key::Escape);
+    focused(&rt, second);
+}
+
+#[test]
+fn keyboard_crosses_windows_and_restores_the_same_account() {
+    let mut rt = setup("long-grid", 1260.);
+    focus_search(&mut rt);
+    let shown = rt.program.shown_indices().to_vec();
+    for (keycode, index) in [
+        (Key::Down, 0),
+        (Key::Right, 1),
+        (Key::Right, 1),
+        (Key::Down, 3),
+        (Key::Left, 2),
+        (Key::Left, 2),
+        (Key::Up, 0),
+        (Key::End, 1999),
+        (Key::Home, 0),
+        (Key::End, 1999),
+    ] {
+        key(&mut rt, keycode);
+        focused(&rt, shown[index]);
+        assert!(!rt.program.detail_open());
+    }
+    assert!(nodes(&rt, "entry-row").len() < 40);
+    let y = offset(&rt);
+    assert!(y > 50000.);
+    key(&mut rt, Key::Enter);
+    assert!(rt.program.detail_open());
+    assert_eq!(
+        rt.view().focused(),
+        Some(nodes(&rt, "vault-back-button")[0])
+    );
+    key(&mut rt, Key::Enter);
+    focused(&rt, shown[1999]);
+    assert!((offset(&rt) - y).abs() <= 1.);
+    for width in [960., 961.] {
+        send(
+            &mut rt,
+            Event::Resized {
+                width,
+                height: 600.,
+                scale: 1.,
+            },
+        );
+        focused(&rt, shown[1999]);
+        let rows = nodes(&rt, "entry-row");
+        assert_eq!(rect(&rt, rows[0]).y == rect(&rt, rows[1]).y, width > 960.);
+        assert!(rect(&rt, rt.view().focused().unwrap()).y < 448.);
+    }
+}
+
+#[test]
+fn narrow_focus_is_not_activation_and_removed_accounts_cannot_open() {
+    let mut rt = setup("grid", 390.);
+    focus_search(&mut rt);
+    key(&mut rt, Key::Down);
+    key(&mut rt, Key::Down);
+    let second = rt.program.shown_indices()[1];
+    focused(&rt, second);
+    assert!(!rt.program.detail_open());
+    key(&mut rt, Key::Enter);
+    assert!(rt.program.detail_open());
+    key(&mut rt, Key::Escape);
+    focused(&rt, second);
+    message(&mut rt, Msg::Search("does not exist".into()));
+    assert_eq!(rt.program.selected_index(), None);
+    assert_eq!(rt.view().focused(), Some(id(&rt, "vault-search")));
+    message(&mut rt, Msg::Select(second));
+    assert!(!rt.program.detail_open());
+    message(&mut rt, Msg::ClearSearch);
+    key(&mut rt, Key::Enter);
+    message(&mut rt, Msg::Lock);
+    message(&mut rt, Msg::Select(second));
+    assert!(!rt.program.detail_open());
+    assert!(nodes(&rt, "entry-row").is_empty());
+}
+
+#[test]
+fn filters_keep_query_and_identity_through_empty_and_sort() {
+    use sesame::Collection::*;
+    let mut rt = setup("grid", 1260.);
+    message(&mut rt, Msg::Search("google studio.test".into()));
+    assert_eq!(rt.program.shown_indices(), [5]);
+    message(&mut rt, Msg::Collection(Folder("Personal")));
+    assert_eq!(rt.program.shown_count(), 0);
+    assert_eq!(nodes(&rt, "empty-vault").len(), 1);
+    message(&mut rt, Msg::ClearFilters);
+    message(&mut rt, Msg::Grid(false));
+    message(&mut rt, Msg::Sort(2));
+    assert_eq!(rt.program.query(), "google studio.test");
+    assert_eq!(rt.program.shown_indices(), [5]);
+    focus_search(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert_eq!(rt.program.selected_index(), Some(5));
+    let tree = rt.accessibility("Preview", true);
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("Google, alex@studio.test"))
+    );
+    let doc = &rt.view().doc;
+    let card = nodes(&rt, "login-card-area")[0];
+    assert!(
+        doc.descendants(card)
+            .iter()
+            .any(|&n| doc.text(n) == Some("alex@studio.test"))
+    );
+    key(&mut rt, Key::Escape);
+    key(&mut rt, Key::Escape);
+    assert!(rt.program.query().is_empty());
+    let by_date = rt.program.shown_indices().to_vec();
+    message(&mut rt, Msg::Sort(0));
+    assert_ne!(rt.program.shown_indices(), by_date);
+    message(&mut rt, Msg::Grid(true));
+    message(&mut rt, Msg::Collection(Favourites));
+    assert_eq!(rt.program.shown_count(), 3);
+    key(&mut rt, Key::Down);
+    key(&mut rt, Key::Right);
+    key(&mut rt, Key::Down);
+    let last = rt.program.shown_indices()[2];
+    focused(&rt, last);
+    key(&mut rt, Key::Right);
+    focused(&rt, last);
+    message(&mut rt, Msg::ToggleFavourite(last));
+    assert_eq!(rt.program.selected_index(), None);
+    assert_eq!(rt.view().focused(), Some(id(&rt, "vault-search")));
+    assert_eq!(rt.program.shown_count(), 2);
+    message(&mut rt, Msg::Select(last));
+    assert!(!rt.program.detail_open());
+}
+
+#[test]
+fn dragging_scrolling_and_recycling_keep_hits_bound_to_the_account() {
+    let mut rt = setup("long-grid", 1260.);
+    let list = nodes(&rt, "entry-list")[0];
+    let point = Event::PointerMoved { x: 800., y: 100. };
+    send(&mut rt, point.clone());
+    button(&mut rt, true);
+    send(&mut rt, Event::Scroll { dx: 0., dy: 4000. });
+    button(&mut rt, false);
+    assert!(offset(&rt) > 3000.);
+    assert!(!rt.program.detail_open());
+    assert!(rt.view_mut().begin_touch_pan(800., 100.));
+    assert!(rt.view_mut().touch_pan_by(0., 900.));
+    rt.view_mut().end_touch_pan();
+    update(&mut rt);
+    let before = offset(&rt);
+    let thumb = rt
+        .view()
+        .scrollers()
+        .iter()
+        .find(|s| s.node == list)
+        .unwrap()
+        .thumb(true, 5.)
+        .unwrap();
+    send(
+        &mut rt,
+        Event::PointerMoved {
+            x: thumb.x + 2.,
+            y: thumb.y + 3.,
+        },
+    );
+    button(&mut rt, true);
+    send(&mut rt, Event::PointerMoved { x: 800., y: 300. });
+    button(&mut rt, false);
+    assert!(offset(&rt) > before);
+    assert!(!rt.program.detail_open());
+    let window = rt.view().doc.virtual_window(list).unwrap();
+    let port = rect(&rt, list);
+    let (slot, target) = nodes(&rt, "entry-row-main")
+        .into_iter()
+        .enumerate()
+        .find(|(slot, n)| {
+            let r = rect(&rt, *n);
+            slot % 2 == 1 && r.y > port.y && r.y + r.height < port.y + port.height
+        })
+        .unwrap();
+    let account = rt.program.shown_indices()[window.range.start * 2 + slot];
+    let before = offset(&rt);
+    let r = rect(&rt, target);
+    send(
+        &mut rt,
+        Event::PointerMoved {
+            x: r.x + 10.,
+            y: r.y + 10.,
+        },
+    );
+    button(&mut rt, true);
+    button(&mut rt, false);
+    assert_eq!(rt.program.selected_index(), Some(account));
+    key(&mut rt, Key::Escape);
+    focused(&rt, account);
+    assert!((offset(&rt) - before).abs() <= 1.);
+}
+
+#[test]
+fn lock_and_result_changes_cancel_pending_activation() {
+    let mut rt = setup("grid", 1260.);
+    for msg in [
+        Msg::Search("studio".into()),
+        Msg::Sort(1),
+        Msg::Grid(false),
+        Msg::Lock,
+    ] {
+        send(&mut rt, Event::PointerMoved { x: 155., y: 76. });
+        button(&mut rt, true);
+        message(&mut rt, msg);
+        button(&mut rt, false);
+        assert!(!rt.program.detail_open());
+    }
+    assert!(rt.program.query().is_empty());
+    assert_eq!(rt.program.selected_index(), None);
+    assert!(nodes(&rt, "entry-row").is_empty());
+}
+
+#[test]
+fn slash_focus_and_typing_do_not_replay_a_shortcut() {
+    let mut rt = setup("grid", 1260.);
+    key(&mut rt, Key::Char('/'));
+    assert_eq!(rt.view().focused(), Some(id(&rt, "vault-search")));
+    send(
+        &mut rt,
+        Event::Key(KeyEvent {
+            key: Key::Char('/'),
+            pressed: true,
+            repeat: false,
+            text: Some("/".into()),
+            modifiers: Default::default(),
+        }),
+    );
+    assert_eq!(rt.program.query(), "/");
+}
+
+#[test]
+fn mounting_depends_on_viewport_and_incremental_layout_matches_fresh() {
+    let mut counts = Vec::new();
+    for count in [100, 2000] {
+        let mut rt = setup("long-grid", 1260.);
+        rt.program = Preview::overview(false, true, count);
+        message(&mut rt, Msg::Grid(true));
+        let list = nodes(&rt, "entry-list")[0];
+        let window = rt.view().doc.virtual_window(list).unwrap();
+        assert_eq!(window.count, count / 2);
+        counts.push(window.range.len());
+        assert!(window.range.len() <= 10);
+    }
+    assert_eq!(counts[0], counts[1]);
+    let mut rt = setup("grid", 1260.);
+    let mut fresh = setup("grid", 1260.);
+    let mut c = Canvas::new(1260, 600, 1., latticeui::style::value::Rgba::WHITE);
+    let mut other = Canvas::new(1260, 600, 1., latticeui::style::value::Rgba::WHITE);
+    fresh.draw(&mut other);
+    rt.draw(&mut c);
+    for width in [960., 961., 1260.] {
+        send(
+            &mut rt,
+            Event::Resized {
+                width,
+                height: 600.,
+                scale: 1.,
+            },
+        );
+        rt.draw(&mut c);
+    }
+    assert!(c.to_png() == other.to_png());
+}
+
+#[test]
+fn stale_copy_actions_cannot_cross_selection_or_lock() {
+    let mut rt = setup("grid", 1260.);
+    let first = id(&rt, "account-0");
+    click(&mut rt, first);
+    message(&mut rt, Msg::CopyPassword(1));
+    message(&mut rt, Msg::CopyUsername(usize::MAX));
+    assert!(rt.take_clipboard().is_empty());
+    message(&mut rt, Msg::CopyPassword(0));
+    assert!(rt.take_clipboard().is_empty());
+    let copy = rt
+        .view()
+        .doc
+        .descendants(rt.view().doc.root())
+        .into_iter()
+        .find(|&n| {
+            rt.view()
+                .doc
+                .element(n)
+                .is_some_and(|e| e.get_attr("aria-label") == Some("Copy password"))
+        })
+        .unwrap();
+    rt.apply(vec![latticeui::view::Action::Click(copy)]);
+    assert_eq!(rt.take_clipboard().len(), 1);
+    message(&mut rt, Msg::Lock);
+    message(&mut rt, Msg::CopyPassword(0));
+    assert!(rt.take_clipboard().is_empty());
+}
+
+#[test]
+fn resize_follows_the_focused_button_even_before_activation() {
+    let mut rt = setup("grid", 1260.);
+    let account = rt.program.shown_indices()[3];
+    let name = format!("account-{account}");
+    let target = id(&rt, &name);
+    rt.view_mut().focus(Some(target), true);
+    for width in [960., 961.] {
+        send(
+            &mut rt,
+            Event::Resized {
+                width,
+                height: 600.,
+                scale: 1.,
+            },
+        );
+        assert_eq!(rt.view().focused(), Some(id(&rt, &name)));
+        assert!(!rt.program.detail_open());
+    }
+    key(&mut rt, Key::Enter);
+    assert_eq!(rt.program.selected_index(), Some(account));
+}
+
+fn click(rt: &mut Test, n: usize) {
+    let r = rt
+        .view()
+        .frame()
+        .unwrap()
+        .layout
+        .matrix(n)
+        .bounds(rect(rt, n));
+    send(
+        rt,
+        Event::PointerMoved {
+            x: r.x + r.width / 2.,
+            y: r.y + r.height / 2.,
+        },
+    );
+    button(rt, true);
+    button(rt, false);
+}
+fn ring(rt: &Test) -> bool {
+    rt.view().focused().is_some_and(|n| {
+        rt.view()
+            .doc
+            .state(n)
+            .contains(latticeui::dom::State::FOCUS_VISIBLE)
+    })
+}
+fn controls() -> Test {
+    let mut rt = setup("grid", 1260.);
+    rt.view_mut().stylist.add_stylesheet(Stylesheet::parse(
+        "
+    .vault-list-tools{display:flex!important;gap:12px}
+    .vault-list-tools button{height:36px;width:90px}
+    .vault-segments{display:flex;position:relative;gap:4px;padding:3px}
+    .segment-marker{position:absolute;left:0;top:0;pointer-events:none}
+    .segment-marker[data-moving]{transition:transform .28s linear,width .28s linear}
+    .choice-menu{position:absolute;z-index:5;display:grid;align-content:start}
+    .choice-menu button{height:32px}
+    @media(prefers-reduced-motion:reduce){.segment-marker{transition:none!important}}
+    ",
+    ));
+    send(
+        &mut rt,
+        Event::Resized {
+            width: 1260.,
+            height: 600.,
+            scale: 1.,
+        },
+    );
+    rt
+}
+#[test]
+fn pointer_menu_and_back_keep_focus_without_keyboard_rings() {
+    let mut rt = controls();
+    let filter = id(&rt, "filter");
+    click(&mut rt, filter);
+    assert_eq!(rt.view().focused(), Some(id(&rt, "filter-0")));
+    assert!(!ring(&rt));
+    key(&mut rt, Key::Down);
+    assert_eq!(rt.view().focused(), Some(id(&rt, "filter-1")));
+    assert!(ring(&rt));
+    key(&mut rt, Key::Escape);
+    assert!(ring(&rt));
+    let sort = id(&rt, "sort");
+    click(&mut rt, sort);
+    assert!(!ring(&rt));
+    let option = id(&rt, "sort-1");
+    click(&mut rt, option);
+    assert_eq!(rt.view().focused(), Some(id(&rt, "sort")));
+    assert!(!ring(&rt));
+    key(&mut rt, Key::Enter);
+    assert!(ring(&rt));
+    key(&mut rt, Key::Escape);
+    let account = rt.program.shown_indices()[1];
+    let row = id(&rt, &format!("account-{account}"));
+    click(&mut rt, row);
+    let back = id(&rt, "back");
+    assert_eq!(rt.view().focused(), Some(back));
+    assert!(!ring(&rt));
+    click(&mut rt, back);
+    focused(&rt, account);
+    assert!(!ring(&rt));
+    key(&mut rt, Key::Left);
+    assert!(ring(&rt));
+}
+
+#[test]
+fn markers_follow_measured_buttons_and_leave_with_the_overview() {
+    let mut rt = controls();
+    assert_eq!(nodes(&rt, "segment-marker").len(), 3);
+    let n = nodes(&rt, "entry-row-main")[0];
+    click(&mut rt, n);
+    assert_eq!(nodes(&rt, "segment-marker").len(), 1);
+    message(&mut rt, Msg::Lock);
+    assert!(nodes(&rt, "segment-marker").is_empty());
+}
+#[test]
+fn opening_is_an_inert_sibling_of_the_live_masked_form() {
+    let mut rt = setup("locked", 1260.);
+    let scene = nodes(&rt, "opening-scene");
+    assert_eq!(scene.len(), 1);
+    assert_eq!(
+        rt.view()
+            .doc
+            .element(scene[0])
+            .unwrap()
+            .get_attr("aria-hidden"),
+        Some("true")
+    );
+    let input = id(&rt, "master-password");
+    assert_eq!(rt.view().focused(), Some(input));
+    let handle = rt.view().doc.handle(scene[0]).unwrap();
+    message(&mut rt, Msg::Unlock);
+    assert_eq!(rt.view().doc.resolve(handle), Some(scene[0]));
+    assert_eq!(rt.view().focused(), Some(input));
+    message(&mut rt, Msg::Password("fictional".into()));
+    assert_eq!(rt.view().doc.resolve(handle), Some(scene[0]));
+    assert_eq!(
+        rt.view().doc.element(input).unwrap().get_attr("value"),
+        None
+    );
+    key(&mut rt, Key::Enter);
+    assert!(rt.view().doc.resolve(handle).is_none());
+    assert_eq!(nodes(&rt, "entry-list").len(), 1);
+}
+
+fn draw_at(rt: &mut Test, canvas: &mut Canvas, ms: u64) {
+    let now = rt.view().origin() + std::time::Duration::from_millis(ms);
+    rt.view_mut().tick(now);
+    sesame::selection::place_markers(rt);
+    rt.draw(canvas);
+}
+
+fn painted(rt: &Test, n: usize) -> Rect {
+    let r = rect(rt, n);
+    let s = rt.view().frame().unwrap().styles.style(n).unwrap();
+    s.transform.at(r, s.transform_origin).bounds(r)
+}
+
+fn reduce_motion(rt: &mut Test) {
+    send(
+        rt,
+        Event::Settings(latticeui::platform::Settings {
+            reduced_motion: true,
+            ..Default::default()
+        }),
+    );
+}
+
+#[test]
+fn highlight_retargets_in_flight_and_snaps_on_mount_resize_and_reduced_motion() {
+    let mut rt = controls();
+    let mut c = Canvas::new(1260, 600, 1., Rgba::WHITE);
+    draw_at(&mut rt, &mut c, 0);
+    let mark = nodes(&rt, "segment-marker")[1];
+    let group = nodes(&rt, "collections")[0];
+    let buttons: Vec<_> = rt
+        .view()
+        .doc
+        .descendants(group)
+        .into_iter()
+        .filter(|&n| rt.view().doc.element(n).is_some_and(|e| e.tag == "button"))
+        .collect();
+    let first = rect(&rt, buttons[0]);
+    let second = rect(&rt, buttons[1]);
+    assert!(first.width > 0. && second.x > first.x);
+    assert_eq!(painted(&rt, mark), first);
+    click(&mut rt, buttons[1]);
+    draw_at(&mut rt, &mut c, 0);
+    assert_eq!(painted(&rt, mark), first);
+    draw_at(&mut rt, &mut c, 140);
+    let mid = painted(&rt, mark);
+    assert!((mid.x - (first.x + second.x) * 0.5).abs() < 0.1, "{mid:?}");
+    click(&mut rt, buttons[0]);
+    draw_at(&mut rt, &mut c, 140);
+    assert_eq!(painted(&rt, mark), mid);
+    draw_at(&mut rt, &mut c, 440);
+    assert_eq!(painted(&rt, mark), first);
+    reduce_motion(&mut rt);
+    click(&mut rt, buttons[1]);
+    draw_at(&mut rt, &mut c, 440);
+    assert_eq!(painted(&rt, mark), second);
+    for width in [960., 1260.] {
+        send(
+            &mut rt,
+            Event::Resized {
+                width,
+                height: 600.,
+                scale: 1.,
+            },
+        );
+        draw_at(&mut rt, &mut c, 450);
+        assert_eq!(
+            nodes(&rt, "segment-marker").len(),
+            if width > 960. { 3 } else { 1 }
+        );
+    }
+    let fresh = nodes(&rt, "segment-marker")[1];
+    assert_eq!(painted(&rt, fresh), second);
+    assert_eq!(
+        rt.view()
+            .doc
+            .element(fresh)
+            .unwrap()
+            .get_attr("data-moving"),
+        None
+    );
+}
+
+#[test]
+fn opening_moves_once_and_reduced_motion_starts_at_the_final_frame() {
+    let mut c = Canvas::new(1260, 600, 1., Rgba::WHITE);
+    for reduced in [false, true] {
+        let mut rt = setup("locked", 1260.);
+        rt.view_mut().stylist.add_stylesheet(Stylesheet::parse(":root{--space-5:24px;--space-7:40px;--t-slow:.7s;--t-fast:.16s;--t-mid:.28s;--ease-out:linear;--ease-inout:linear}"));
+        rt.view_mut()
+            .stylist
+            .add_stylesheet(Stylesheet::parse(include_str!("opening.css")));
+        if reduced {
+            reduce_motion(&mut rt);
+        }
+        let keyhole = nodes(&rt, "keyhole")[0];
+        let river = nodes(&rt, "river")[0];
+        draw_at(&mut rt, &mut c, 0);
+        let full = rect(&rt, keyhole);
+        assert!(full.width > 0.);
+        assert_eq!(painted(&rt, keyhole).width == full.width, reduced);
+        assert_eq!(rect(&rt, river).height == full.height, reduced);
+        draw_at(&mut rt, &mut c, 350);
+        let middle = painted(&rt, keyhole).width;
+        if !reduced {
+            assert!(middle > 0.9 * full.width && middle < full.width);
+            assert!((rect(&rt, river).height - full.height / 2.).abs() <= 1.);
+        }
+        message(&mut rt, Msg::Password("fictional".into()));
+        draw_at(&mut rt, &mut c, 350);
+        assert_eq!(painted(&rt, keyhole).width, middle);
+        draw_at(&mut rt, &mut c, 900);
+        assert_eq!(painted(&rt, keyhole), full);
+        assert_eq!(rect(&rt, river).height, full.height);
+        assert_eq!(rt.view().focused(), Some(id(&rt, "master-password")));
+    }
+}
+
+fn ctrl(rt: &mut Test, ch: char) {
+    send(
+        rt,
+        Event::Key(KeyEvent {
+            key: Key::Char(ch),
+            pressed: true,
+            repeat: false,
+            text: None,
+            modifiers: latticeui::platform::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        }),
+    );
+}
+
+#[test]
+fn settings_selection_changes_panel_and_lock_removes_every_moving_control() {
+    let mut rt = controls();
+    message(&mut rt, Msg::Navigate("settings"));
+    assert!(nodes(&rt, "entry-list").is_empty());
+    assert_eq!(nodes(&rt, "segment-marker").len(), 3);
+    let general = id(&rt, "settings-tab-general");
+    rt.view_mut().focus(Some(general), true);
+    key(&mut rt, Key::Down);
+    assert_eq!(rt.view().focused(), Some(id(&rt, "settings-tab-data")));
+    assert_eq!(nodes(&rt, "diagnostics-detail").len(), 1);
+    assert_eq!(nodes(&rt, "segment-marker").len(), 2);
+    key(&mut rt, Key::Home);
+    let dark = id(&rt, "theme-dark");
+    click(&mut rt, dark);
+    assert!(!ring(&rt));
+    assert!(rt.program.dark && rt.view().stylist.env.dark);
+    ctrl(&mut rt, 't');
+    assert!(!rt.program.dark && !rt.view().stylist.env.dark);
+    assert_eq!(
+        rt.view()
+            .doc
+            .element(dark)
+            .unwrap()
+            .get_attr("aria-pressed"),
+        Some("false")
+    );
+    ctrl(&mut rt, 'l');
+    assert!(nodes(&rt, "segment-marker").is_empty());
+    assert!(nodes(&rt, "settings-view").is_empty());
+    assert_eq!(rt.view().focused(), Some(id(&rt, "master-password")));
+    ctrl(&mut rt, 't');
+    assert!(rt.program.dark && rt.view().stylist.env.dark);
+    assert_eq!(rt.view().focused(), Some(id(&rt, "master-password")));
+}
+
+#[test]
+fn context_second_card() {
+    let mut rt = setup("long-grid", 1260.);
+    let list = id(&rt, "results");
+    assert!(rt.view_mut().scroll_to_index(list, 895));
+    update(&mut rt);
+    let account = rt.program.shown_indices()[1791];
+    let b = rect(&rt, id(&rt, &format!("account-{account}")));
+    send(
+        &mut rt,
+        Event::PointerMoved {
+            x: b.x + 15.,
+            y: b.y + 20.,
+        },
+    );
+    for pressed in [true, false] {
+        send(
+            &mut rt,
+            Event::PointerButton {
+                button: Button::Right,
+                pressed,
+            },
+        );
+    }
+    assert!(!rt.program.detail_open());
+    assert_eq!(nodes(&rt, "entry-context-menu").len(), 1);
+}
+
+fn context_at(rt: &mut Test, i: usize) {
+    let n = id(rt, &format!("account-{i}"));
+    let b = painted(rt, n);
+    send(
+        rt,
+        Event::PointerMoved {
+            x: b.x + 17.,
+            y: b.y + 19.,
+        },
+    );
+    for pressed in [true, false] {
+        send(
+            rt,
+            Event::PointerButton {
+                button: Button::Right,
+                pressed,
+            },
+        );
+    }
+    assert_eq!(rt.view().focused(), Some(id(rt, "account-open")));
+    assert!(!ring(rt));
+}
+#[test]
+fn keyboard_folders_and_favourite_actions() {
+    let mut rt = setup("grid", 1260.);
+    let i = rt.program.shown_indices()[1];
+    context_at(&mut rt, i);
+    let old = rt.view().doc.handle(id(&rt, "account-open")).unwrap();
+    key(&mut rt, Key::End);
+    assert_eq!(rt.view().focused(), Some(id(&rt, "account-move")));
+    key(&mut rt, Key::Right);
+    assert_eq!(rt.view().focused(), Some(id(&rt, "destination-0")));
+    key(&mut rt, Key::Escape);
+    assert_eq!(rt.view().focused(), Some(id(&rt, "account-move")));
+    key(&mut rt, Key::Escape);
+    assert_eq!(rt.view().focused(), Some(id(&rt, &format!("account-{i}"))));
+    assert!(rt.view().doc.resolve(old).is_none());
+    key(&mut rt, Key::Menu);
+    key(&mut rt, Key::Char('m'));
+    key(&mut rt, Key::Right);
+    key(&mut rt, Key::Char('w'));
+    assert_eq!(rt.view().focused(), Some(id(&rt, "destination-1")));
+    key(&mut rt, Key::Space);
+    assert!(nodes(&rt, "entry-context-menu").is_empty());
+    message(&mut rt, Msg::Collection(sesame::Collection::Folder("Work")));
+    assert!(rt.program.shown_indices().contains(&i));
+    context_at(&mut rt, i);
+    let star = id(&rt, "account-star");
+    let initial = rt
+        .view()
+        .doc
+        .element(star)
+        .unwrap()
+        .get_attr("aria-checked")
+        == Some("true");
+    key(&mut rt, Key::Down);
+    assert_eq!(rt.view().focused(), Some(star));
+    key(&mut rt, Key::Enter);
+    context_at(&mut rt, i);
+    let star = id(&rt, "account-star");
+    assert_eq!(
+        rt.view()
+            .doc
+            .element(star)
+            .unwrap()
+            .get_attr("aria-checked")
+            == Some("true"),
+        !initial
+    );
+    let tree = rt.accessibility("Preview", true);
+    assert!(tree.nodes.iter().any(|(_, n)| n.role()
+        == latticeui::accesskit::Role::MenuItemCheckBox
+        && n.toggled()
+            == Some(if initial {
+                latticeui::accesskit::Toggled::False
+            } else {
+                latticeui::accesskit::Toggled::True
+            })));
+    let count = rt.program.shown_count();
+    key(&mut rt, Key::End);
+    key(&mut rt, Key::Right);
+    assert!(
+        rt.accessibility("Preview", true)
+            .nodes
+            .into_iter()
+            .any(
+                |(_, n)| n.role() == latticeui::accesskit::Role::MenuItemRadio
+                    && n.label() == Some("Work")
+                    && n.toggled() == Some(latticeui::accesskit::Toggled::True)
+            )
+    );
+    key(&mut rt, Key::End);
+    key(&mut rt, Key::Enter);
+    assert_eq!(rt.program.shown_count(), count - 1);
+    assert!(!rt.program.shown_indices().contains(&i));
+    assert_eq!(rt.view().focused(), Some(id(&rt, "vault-search")));
+    assert!(rt.take_clipboard().is_empty());
+}
+#[test]
+fn replace_dismiss_lock_and_late_access() {
+    let mut rt = setup("grid", 1260.);
+    let a = rt.program.shown_indices()[0];
+    let b = rt.program.shown_indices()[1];
+    context_at(&mut rt, a);
+    let action = rt
+        .accessibility("test", true)
+        .nodes
+        .into_iter()
+        .find(|(_, n)| n.label() == Some("Open details"))
+        .unwrap()
+        .0;
+    context_at(&mut rt, b);
+    send(
+        &mut rt,
+        Event::Access(platform::AccessRequest {
+            target: action.0,
+            action: platform::AccessAction::Click,
+        }),
+    );
+    assert!(!rt.program.detail_open());
+    key(&mut rt, Key::Enter);
+    assert_eq!(rt.program.selected_index(), Some(b));
+    assert!(rt.program.detail_open());
+    key(&mut rt, Key::Escape);
+    context_at(&mut rt, b);
+    let n = id(&rt, &format!("account-{a}"));
+    click(&mut rt, n);
+    assert!(!rt.program.detail_open());
+    assert!(nodes(&rt, "entry-context-menu").is_empty());
+    let r = painted(&rt, n);
+    send(
+        &mut rt,
+        Event::TouchDown {
+            id: 4,
+            x: r.x + 15.,
+            y: r.y + 10.,
+        },
+    );
+    assert!(rt.task_deadline().is_some());
+    ctrl(&mut rt, 'l');
+    rt.advance(latticeui::view::HOLD_DELAY);
+    send(&mut rt, Event::TouchUp { id: 4 });
+    assert!(nodes(&rt, "entry-row").is_empty());
+    assert!(nodes(&rt, "entry-context-menu").is_empty());
+    assert!(rt.task_deadline().is_none());
+}
+#[test]
+fn keyboard_menu_is_modal_and_restores_the_deep_offset() {
+    let mut rt = setup("long-grid", 1260.);
+    let list = id(&rt, "results");
+    rt.view_mut().scroll_to_index(list, 895);
+    update(&mut rt);
+    let account = rt.program.shown_indices()[1791];
+    let row = id(&rt, &format!("account-{account}"));
+    let y = offset(&rt);
+    context_at(&mut rt, account);
+    send(&mut rt, Event::PointerMoved { x: 180., y: 170. });
+    send(&mut rt, Event::Scroll { dx: 0., dy: 120. });
+    key(&mut rt, Key::PageDown);
+    key(&mut rt, Key::Escape);
+    assert_eq!(rt.view().focused(), Some(row));
+    assert_eq!(offset(&rt), y);
+}
+
+#[test]
+fn recycled_anchor_rejects_late_keyboard_and_accessibility_commands() {
+    let mut rt = setup("long-grid", 1260.);
+    let i = rt.program.shown_indices()[1];
+    context_at(&mut rt, i);
+    let action = rt
+        .accessibility("Preview", true)
+        .nodes
+        .into_iter()
+        .find(|(_, n)| n.label() == Some("Open details"))
+        .unwrap()
+        .0;
+    let list = id(&rt, "results");
+    assert!(rt.view_mut().scroll_to_index(list, 945));
+    assert!(
+        !rt.accessibility("Preview", true)
+            .nodes
+            .into_iter()
+            .any(|(id, _)| id == action)
+    );
+    send(
+        &mut rt,
+        Event::Access(platform::AccessRequest {
+            target: action.0,
+            action: platform::AccessAction::Click,
+        }),
+    );
+    key(&mut rt, Key::Enter);
+    assert!(!rt.program.detail_open());
+    assert!(nodes(&rt, "entry-context-menu").is_empty());
+}
+#[test]
+fn tab_both_directions_and_partial_last_row() {
+    for shift in [false, true] {
+        let mut rt = setup("grid", 1260.);
+        let i = rt.program.shown_indices()[1];
+        context_at(&mut rt, i);
+        send(
+            &mut rt,
+            Event::Key(KeyEvent {
+                key: Key::Tab,
+                pressed: true,
+                repeat: false,
+                modifiers: platform::Modifiers {
+                    shift,
+                    ..Default::default()
+                },
+                text: None,
+            }),
+        );
+        assert!(nodes(&rt, "entry-context-menu").is_empty());
+        assert!(rt.view().focused().is_some());
+        assert!(!rt.program.detail_open());
+        message(&mut rt, Msg::Collection(sesame::Collection::Favourites));
+        let count = rt.program.shown_count();
+        assert_eq!(count, 3);
+        {
+            let last = rt.program.shown_indices()[count - 1];
+            context_at(&mut rt, last);
+            key(&mut rt, Key::Enter);
+            assert_eq!(rt.program.selected_index(), Some(last));
+        }
+    }
+}
+#[cfg(feature = "bench-metrics")]
+#[test]
+fn opening_and_dismissing_keep_virtual_rows_mounted() {
+    let mut rt = setup("long-grid", 1260.);
+    rt.track_element_class("entry-row");
+    let handles = |rt: &Test| {
+        nodes(rt, "entry-row")
+            .into_iter()
+            .map(|n| rt.view().doc.handle(n).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before = handles(&rt);
+    let i = rt.program.shown_indices()[1];
+    context_at(&mut rt, i);
+    assert_eq!(
+        rt.last_dispatch_metrics()
+            .patch_counts
+            .tracked_elements_built,
+        0
+    );
+    assert_eq!(handles(&rt), before);
+    key(&mut rt, Key::Escape);
+    assert_eq!(
+        rt.last_dispatch_metrics()
+            .patch_counts
+            .tracked_elements_built,
+        0
+    );
+    assert_eq!(handles(&rt), before);
+}
+
+#[test]
+fn lock_replaces_the_half_open_menu_on_the_next_frame() {
+    let mut rt = setup("grid", 1260.);
+    rt.view_mut().stylist.add_stylesheet(Stylesheet::parse("@keyframes enter{from{opacity:0;transform:translateY(-3px)}to{opacity:1;transform:none}}.entry-context-menu{background:red;width:280px;height:184px;animation:enter 160ms linear both}"));
+    let mut c = Canvas::new(1260, 600, 1., Rgba::WHITE);
+    draw_at(&mut rt, &mut c, 0);
+    let i = rt.program.shown_indices()[1];
+    context_at(&mut rt, i);
+    let menu = id(&rt, "account-actions");
+    draw_at(&mut rt, &mut c, 0);
+    draw_at(&mut rt, &mut c, 80);
+    let opacity = rt
+        .view()
+        .frame()
+        .unwrap()
+        .styles
+        .style(menu)
+        .unwrap()
+        .opacity;
+    assert!((opacity - 0.5).abs() < 0.01);
+    let old = rt.view().doc.handle(id(&rt, "account-open")).unwrap();
+    ctrl(&mut rt, 'l');
+    draw_at(&mut rt, &mut c, 81);
+    assert_eq!(rt.view().focused(), Some(id(&rt, "master-password")));
+    assert!(nodes(&rt, "entry-context-menu").is_empty() && nodes(&rt, "entry-row").is_empty());
+    assert!(rt.view().doc.resolve(old).is_none());
+    assert!(
+        rt.accessibility("locked", true)
+            .nodes
+            .into_iter()
+            .all(|(id, n)| id.0 != old.generation()
+                && !n.supports_action(latticeui::accesskit::Action::ShowContextMenu))
+    );
+    let mut full = Canvas::new(1260, 600, 1., Rgba::WHITE);
+    full.draw(&rt.view().frame().unwrap().display_list);
+    let (mut a, mut b) = (vec![], vec![]);
+    c.write_argb8888(&mut a);
+    full.write_argb8888(&mut b);
+    assert!(a == b);
+}
+
+#[test]
+fn queued_back_cannot_dismiss_a_new_detail() {
+    let mut rt = setup("long-grid", 1260.);
+    focus_search(&mut rt);
+    key(&mut rt, Key::Down);
+    key(&mut rt, Key::Enter);
+    rt.context()
+        .after(std::time::Duration::from_secs(1), Msg::Back)
+        .unwrap();
+    key(&mut rt, Key::Escape);
+    key(&mut rt, Key::Down);
+    key(&mut rt, Key::Enter);
+    let current = rt.program.selected_index();
+    rt.advance(std::time::Duration::from_secs(1));
+    assert!(rt.program.detail_open());
+    assert_eq!(rt.program.selected_index(), current);
+    assert_eq!(rt.view().focused(), Some(id(&rt, "back")));
+}
+
+#[test]
+fn narrow_detail_unmounts_the_inactive_collection() {
+    let mut rt = setup("long-grid", 390.);
+    focus_search(&mut rt);
+    key(&mut rt, Key::Down);
+    key(&mut rt, Key::End);
+    let last = rt.program.selected_index().unwrap();
+    let before = offset(&rt);
+    key(&mut rt, Key::Enter);
+    assert!(nodes(&rt, "entry-row").is_empty());
+    key(&mut rt, Key::Escape);
+    focused(&rt, last);
+    assert!((offset(&rt) - before).abs() <= 1.);
+}
+
+#[test]
+fn deep_second_card_returns_before_the_next_input() {
+    let mut rt = setup("long-grid", 1260.);
+    let list = id(&rt, "results");
+    assert!(rt.view_mut().scroll_to_index(list, 895));
+    update(&mut rt);
+    let i = rt.program.shown_indices()[1791];
+    let next = rt.program.shown_indices()[1793];
+    let before = offset(&rt);
+    let y = rect(&rt, id(&rt, &format!("account-{i}"))).y;
+    context_at(&mut rt, i);
+    key(&mut rt, Key::Enter);
+    for code in [Key::Escape, Key::Down, Key::Enter] {
+        let back = code == Key::Escape;
+        sesame::dispatch(
+            &mut rt,
+            &Event::Key(KeyEvent {
+                key: code,
+                pressed: true,
+                repeat: false,
+                text: None,
+                modifiers: Default::default(),
+            }),
+        );
+        if back {
+            focused(&rt, i);
+            assert!((offset(&rt) - before).abs() <= 1.);
+            assert!((rect(&rt, rt.view().focused().unwrap()).y - y).abs() <= 1.);
+        }
+    }
+    assert!(rt.program.detail_open());
+    assert_eq!(rt.program.selected_index(), Some(next));
+}
+
+fn accessible_click(rt: &mut Test, target: u64) {
+    send(
+        rt,
+        Event::Access(platform::AccessRequest {
+            target,
+            action: platform::AccessAction::Click,
+        }),
+    );
+}
+
+fn accessible_control(rt: &mut Test, label: &str) -> u64 {
+    rt.accessibility("Preview", true)
+        .nodes
+        .into_iter()
+        .find(|(_, n)| n.label() == Some(label))
+        .unwrap()
+        .0
+        .0
+}
+
+#[test]
+fn split_selection_retires_accessible_copy_actions() {
+    let mut rt = setup("long-grid", 1260.);
+    let first = rt.program.shown_indices()[0];
+    let second = rt.program.shown_indices()[1];
+    let mut retired = Vec::new();
+    for account in [first, second, first] {
+        let row = id(&rt, &format!("account-{account}"));
+        let target = rt.view().doc.handle(row).unwrap().generation();
+        rt.accessibility("Preview", true);
+        accessible_click(&mut rt, target);
+        assert!(rt.program.detail_open());
+        assert_eq!(rt.program.selected_index(), Some(account));
+        let username = accessible_control(&mut rt, "Copy username");
+        let password = accessible_control(&mut rt, "Copy password");
+        for &old in &retired {
+            accessible_click(&mut rt, old);
+            assert!(rt.take_clipboard().is_empty());
+        }
+        accessible_click(&mut rt, username);
+        assert!(matches!(
+            rt.take_clipboard().as_slice(),
+            [ClipboardRequest::Copy {
+                sensitive: false,
+                ..
+            }]
+        ));
+        accessible_click(&mut rt, password);
+        assert!(
+            matches!(rt.take_clipboard().as_slice(),[ClipboardRequest::Copy{sensitive:true,clear_after:Some(d),..}] if *d==std::time::Duration::from_secs(30))
+        );
+        retired.extend([username, password]);
+    }
+}
+
+#[test]
+fn accessibility_returns_to_the_second_card_and_revokes_old_copy_controls() {
+    let mut rt = setup("long-grid", 1260.);
+    let list = id(&rt, "results");
+    assert!(rt.view_mut().scroll_to_index(list, 895));
+    update(&mut rt);
+    let account = rt.program.shown_indices()[1791];
+    let row = id(&rt, &format!("account-{account}"));
+    let token = rt.view().doc.handle(row).unwrap().generation();
+    rt.accessibility("Preview", true);
+    send(
+        &mut rt,
+        Event::Access(platform::AccessRequest {
+            target: token,
+            action: platform::AccessAction::ShowContextMenu,
+        }),
+    );
+    let open = accessible_control(&mut rt, "Open details");
+    accessible_click(&mut rt, open);
+    assert_eq!(rt.program.selected_index(), Some(account));
+    let old = accessible_control(&mut rt, "Copy password");
+    accessible_click(&mut rt, old);
+    assert!(
+        matches!(rt.take_clipboard().as_slice(),[ClipboardRequest::Copy{sensitive:true,clear_after:Some(d),..}] if *d==std::time::Duration::from_secs(30))
+    );
+    let back = id(&rt, "back");
+    let back = rt.view().doc.handle(back).unwrap().generation();
+    accessible_click(&mut rt, back);
+    focused(&rt, account);
+    assert!(ring(&rt));
+    key(&mut rt, Key::Enter);
+    rt.accessibility("Preview", true);
+    accessible_click(&mut rt, old);
+    assert!(rt.take_clipboard().is_empty());
+    ctrl(&mut rt, 'l');
+    accessible_click(&mut rt, old);
+    assert!(rt.take_clipboard().is_empty());
+    assert_eq!(rt.view().focused(), Some(id(&rt, "master-password")));
+}
+
+#[test]
+fn discarded_detail_and_resized_return_cannot_survive_lock() {
+    use latticeui::view::PreparedFrame;
+    let mut rt = setup("long-grid", 1260.);
+    let list = id(&rt, "results");
+    rt.view_mut().scroll_to_index(list, 895);
+    update(&mut rt);
+    let key_id = rt.program.shown_indices()[1791];
+    context_at(&mut rt, key_id);
+    key(&mut rt, Key::Enter);
+    let c = Canvas::new(1260, 600, 1., Rgba::WHITE);
+    let Some(PreparedFrame::Ready {
+        frame_serial: detail,
+        ..
+    }) = rt.prepare(c.surface_info())
+    else {
+        panic!("detail")
+    };
+    let old = rt.view().doc.handle(id(&rt, "back")).unwrap();
+    key(&mut rt, Key::Escape);
+    send(
+        &mut rt,
+        Event::Resized {
+            width: 960.,
+            height: 600.,
+            scale: 1.25,
+        },
+    );
+    let mut resized = Canvas::new(1200, 750, 1.25, Rgba::WHITE);
+    let Some(PreparedFrame::Ready {
+        frame_serial: returned,
+        ..
+    }) = rt.prepare(resized.surface_info())
+    else {
+        panic!("return")
+    };
+    assert!(returned > detail);
+    focused(&rt, key_id);
+    assert!(rt.view().doc.resolve(old).is_none());
+    let card = rt.view().focused().unwrap();
+    let bounds = rt.view().visible_bounds(card).unwrap();
+    let (x, y) = (bounds.x + 5., bounds.y + 5.);
+    let old = rt.view().doc.handle(card).unwrap();
+    rt.accessibility("Preview", true);
+    send(&mut rt, Event::TouchDown { id: 31, x, y });
+    assert!(rt.task_deadline().is_some());
+    ctrl(&mut rt, 'l');
+    let Some(PreparedFrame::Ready {
+        frame_serial: locked,
+        ..
+    }) = rt.prepare(resized.surface_info())
+    else {
+        panic!("lock")
+    };
+    assert!(locked > returned);
+    rt.draw(&mut resized);
+    let mut reference = setup("locked", 960.);
+    send(
+        &mut reference,
+        Event::Resized {
+            width: 960.,
+            height: 600.,
+            scale: 1.25,
+        },
+    );
+    let password = id(&reference, "master-password");
+    reference.view_mut().scroll_into_view(password);
+    update(&mut reference);
+    assert!(reference.view().visible_bounds(password).is_some());
+    let mut expected = Canvas::new(1200, 750, 1.25, Rgba::WHITE);
+    reference.draw(&mut expected);
+    let (mut a, mut b) = (vec![], vec![]);
+    resized.write_argb8888(&mut a);
+    expected.write_argb8888(&mut b);
+    assert!(a == b);
+    assert!(rt.view().doc.resolve(old).is_none());
+    assert_eq!(rt.view().focused(), Some(id(&rt, "master-password")));
+    assert!(
+        !rt.accessibility("Preview", true)
+            .nodes
+            .into_iter()
+            .any(|(i, n)| i.0 == old.generation()
+                || n.supports_action(latticeui::accesskit::Action::ShowContextMenu))
+    );
+    rt.advance(latticeui::view::HOLD_DELAY);
+    send(&mut rt, Event::TouchUp { id: 31 });
+    assert!(rt.task_deadline().is_none() && rt.take_clipboard().is_empty());
+    assert!(nodes(&rt, "entry-row").is_empty());
+}
+
+#[cfg(feature = "bench-metrics")]
+#[test]
+fn returning_builds_only_the_final_window() {
+    for count in [100, 2000, 10000] {
+        let mut rt = setup("long-grid", 1260.);
+        rt.program = Preview::overview(false, true, count);
+        message(&mut rt, Msg::Grid(true));
+        rt.track_element_class("entry-row");
+        let list = id(&rt, "results");
+        let pos = count * 9 / 10 - 9;
+        rt.view_mut().scroll_to_index(list, pos / 2);
+        update(&mut rt);
+        let account = rt.program.shown_indices()[pos];
+        let before = nodes(&rt, "entry-row").len();
+        context_at(&mut rt, account);
+        key(&mut rt, Key::Enter);
+        let mut c = Canvas::new(1260, 600, 1., Rgba::WHITE);
+        rt.draw(&mut c);
+        key(&mut rt, Key::Escape);
+        let pre = rt.view_mut().take_render_metrics();
+        rt.draw(&mut c);
+        let d = rt.last_dispatch_metrics();
+        let passes = pre.layout_passes
+            + d.handle_render.layout_passes
+            + d.post_focus_render.layout_passes
+            + rt.last_draw_metrics().render.layout_passes;
+        assert!(passes <= 2, "{count} layouts {passes}");
+        assert_eq!(nodes(&rt, "entry-row").len(), before);
+        assert!(before <= 32);
+        assert_eq!(d.patch_counts.tracked_elements_built, before);
+        focused(&rt, account);
+    }
+}
+
+#[test]
+fn split_context_action_opens_the_advertised_account() {
+    let mut rt = setup("long-grid", 1260.);
+    let first = rt.program.shown_indices()[0];
+    let second = rt.program.shown_indices()[1];
+    let start = id(&rt, &format!("account-{first}"));
+    click(&mut rt, start);
+    assert!(rt.program.detail_open());
+    let control = id(&rt, &format!("account-{second}"));
+    let target = rt.view().doc.handle(control).unwrap().generation();
+    assert!(
+        rt.accessibility("Preview", true)
+            .nodes
+            .iter()
+            .any(|(id, node)| id.0 == target
+                && node.supports_action(latticeui::accesskit::Action::ShowContextMenu))
+    );
+    send(
+        &mut rt,
+        Event::Access(platform::AccessRequest {
+            target,
+            action: platform::AccessAction::ShowContextMenu,
+        }),
+    );
+    assert_eq!(nodes(&rt, "entry-context-menu").len(), 1);
+    assert_eq!(rt.program.selected_index(), Some(first));
+    let open = accessible_control(&mut rt, "Open details");
+    accessible_click(&mut rt, open);
+    assert_eq!(rt.program.selected_index(), Some(second));
+    assert!(rt.program.detail_open());
+    assert_eq!(rt.view().focused(), Some(id(&rt, "back")));
+    assert!(nodes(&rt, "entry-context-menu").is_empty());
+    key(&mut rt, Key::Escape);
+    focused(&rt, second);
+}

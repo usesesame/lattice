@@ -833,6 +833,9 @@ impl<'a> Painter<'a> {
             if cb.text.is_some() {
                 continue;
             }
+            if self.layout.overlay.is_some_and(|(n, _)| n == child) {
+                continue;
+            }
             let inherited = match cs.layout.position {
                 Position::Absolute => abs,
                 Position::Fixed => fixed,
@@ -1816,7 +1819,15 @@ pub fn paint_with_fields(
         .zip(styles.style(layout.root))
         .and_then(|(b, s)| positioned_clip(b, s, layout));
     let clips = with_clip(&none, root_clip);
-    p.paint_context(layout.root, clips.clone(), none, clips);
+    p.paint_context(layout.root, clips.clone(), none.clone(), clips);
+    if let Some((root, Some(_))) = layout.overlay {
+        let clip = layout
+            .get(root)
+            .zip(styles.style(root))
+            .and_then(|(b, s)| positioned_clip(b, s, layout));
+        let own = with_clip(&none, clip);
+        p.paint_context(root, own.clone(), own.clone(), own);
+    }
     p.out.warnings.sort();
     p.out.warnings.dedup();
     (p.out, p.field_scrolls)

@@ -1100,3 +1100,44 @@ fn surface_info_and_ink_metrics_summarize_matches_canvas_without_framebuffer() {
     );
     assert!(!latticeui::damage::diff(&sum_a_standalone, &sum_b_standalone, area).is_empty());
 }
+
+#[test]
+fn shared_fractional_clip_edge_has_ink_on_both_sides() {
+    for scale in [1., 1.25, 2.] {
+        let edge = 25.5 / scale;
+        let clip = Item::PushClip {
+            rect: rect(0., 0., 40., edge),
+            radii: Radii::default(),
+        };
+        let ink = list(vec![
+            clip,
+            fill(rect(5., edge, 30., 4.), Rgba::new(1., 0., 0., 1.)),
+            Item::PopClip,
+        ]);
+        let blank = list(vec![]);
+        for (old, new) in [(&blank, &ink), (&ink, &blank)] {
+            let mut canvas = Canvas::new(100, 100, scale, Rgba::WHITE);
+            canvas.draw(old);
+            let surface = canvas.surface_info();
+            let a = latticeui::damage::summarize(old, surface, &mut canvas.ink_metrics());
+            let b = latticeui::damage::summarize(new, surface, &mut canvas.ink_metrics());
+            let latticeui::damage::Damage::Rects(rects) =
+                latticeui::damage::diff(&a, &b, surface.logical_size())
+            else {
+                panic!("full repaint")
+            };
+            let areas: Vec<_> = rects
+                .into_iter()
+                .filter_map(|r| canvas.to_pixels(r))
+                .collect();
+            let mut expected = Canvas::new(100, 100, scale, Rgba::WHITE);
+            expected.draw(new);
+            assert!(pixels(&canvas) != pixels(&expected));
+            canvas.redraw(new, &areas);
+            assert!(
+                pixels(&canvas) == pixels(&expected),
+                "scale {scale} damage {areas:?}"
+            );
+        }
+    }
+}

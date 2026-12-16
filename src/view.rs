@@ -16,6 +16,8 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 mod access;
+mod gesture;
+pub use gesture::{ContextRequest, ContextSource, HOLD_DELAY, TOUCH_SLOP};
 
 pub use access::is_secret;
 
@@ -94,6 +96,8 @@ struct Drag {
 #[derive(Clone, PartialEq)]
 pub enum Action {
     Click(NodeId),
+    Context(ContextRequest),
+    Dismiss(NodeRef),
     Key {
         target: Option<NodeId>,
         event: KeyEvent,
@@ -109,6 +113,8 @@ pub enum Action {
 impl std::fmt::Debug for Action {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Action::Context(req) => req.fmt(f),
+            Action::Dismiss(h) => f.debug_tuple("Dismiss").field(h).finish(),
             Action::Click(n) => f.debug_tuple("Click").field(n).finish(),
             Action::Key { target, event } => f
                 .debug_struct("Key")
@@ -194,6 +200,7 @@ pub struct View<M: TextMeasure> {
     frame_revision: u64,
     viewport: (f32, f32),
     hovered: Vec<NodeRef>,
+    gestures: gesture::Gestures,
     pressed: Option<NodeRef>,
     focused: Option<NodeRef>,
     pointer: Option<(f32, f32)>,
@@ -240,6 +247,7 @@ pub struct View<M: TextMeasure> {
 impl<M: TextMeasure> View<M> {
     pub fn new(doc: Document, stylist: Stylist, measure: M) -> View<M> {
         let viewport = (stylist.env.width, stylist.env.height);
+        let doc_id = doc.doc_id();
         View {
             doc,
             lists: None,
@@ -251,6 +259,7 @@ impl<M: TextMeasure> View<M> {
             frame_revision: 0,
             viewport,
             hovered: Vec::new(),
+            gestures: gesture::Gestures::new(doc_id),
             pressed: None,
             focused: None,
             pointer: None,
@@ -345,6 +354,39 @@ impl<M: TextMeasure> View<M> {
         self.stylist.env.reduced_motion = settings.reduced_motion;
         self.blink_settings = settings.blink;
         changed
+    }
+
+    pub(crate) fn prime_container(
+        &mut self,
+        handle: NodeRef,
+        size: crate::css::sheet::ContainerSize,
+    ) {
+        let Some(node) = self.doc.resolve(handle) else {
+            return;
+        };
+        if self
+            .frame
+            .as_ref()
+            .and_then(|f| f.styles.container_sizes().get(&node))
+            == Some(&size)
+        {
+            return;
+        }
+        #[cfg(feature = "bench-metrics")]
+        let start = Instant::now();
+        let styles = self.stylist.compute_with_container(&self.doc, node, size);
+        #[cfg(feature = "bench-metrics")]
+        {
+            self.render_metrics.style += start.elapsed();
+            self.render_metrics.style_full_cascades += 1;
+            self.render_metrics.nodes_restyled += styles.restyled();
+        }
+        let key = (
+            self.doc.doc_id(),
+            self.stylist.env,
+            self.stylist.generation(),
+        );
+        self.base = Some((key, self.doc.revision(), styles));
     }
 
     fn base_styles(&mut self) -> StyleResult {
@@ -506,6 +548,12 @@ impl<M: TextMeasure> View<M> {
                     matrix = local.compose(matrix);
                 }
             }
+            if let Some((root, Some(offset))) = layout.overlay
+                && n == root
+            {
+                matrix = offset.compose(matrix);
+                break;
+            }
             current = layout.containing_block(n);
         }
         matrix.rounded_bounds(rect, radii)
@@ -600,7 +648,25 @@ impl<M: TextMeasure> View<M> {
         self.focused.and_then(|f| self.doc.resolve(f))
     }
 
+    pub(crate) fn sync_document(&mut self) {
+        if self.gestures.document != self.doc.doc_id() {
+            if let Some(lists) = &self.lists {
+                lists.borrow_mut().reset_document();
+            }
+            self.active.clear();
+            self.hovered.clear();
+            self.focused = None;
+            self.parked = None;
+            self.pointer = None;
+            self.pending_paste = None;
+            self.queued.clear();
+            self.access = Default::default();
+            self.reset_inputs();
+        }
+    }
+
     fn prune(&mut self) {
+        self.sync_document();
         if self.focused.is_some() && self.focused().is_none() {
             self.focused = None;
             self.queued.push(Action::FocusChanged(None));
@@ -616,6 +682,9 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
+        if !self.valid_point(x, y) {
+            return None;
+        }
         self.frame.as_ref()?.display_list.hit_test(x, y)
     }
 
@@ -653,6 +722,16 @@ impl<M: TextMeasure> View<M> {
             fields,
             scroll,
             bars,
+        }
+    }
+
+    pub(crate) fn list_environment(&self) -> crate::ui::Environment {
+        crate::ui::Environment {
+            doc: self.doc.doc_id(),
+            media: self.stylist.env,
+            style: self.stylist.generation(),
+            fonts: self.measure.generation(),
+            scale: self.scale.to_bits(),
         }
     }
 
@@ -705,6 +784,7 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub fn update(&mut self) -> Result<(), crate::layout::LayoutError> {
+        self.sync_document();
         self.list_measurement_pending = false;
         let Some(lists) = self.lists.clone() else {
             return self.update_frame();
@@ -1137,6 +1217,7 @@ impl<M: TextMeasure> View<M> {
         if pan == [false, false] {
             return false;
         }
+        self.pressed = None;
         self.touch_pan = Some((self.doc.doc_id(), handle, pan));
         true
     }
@@ -1165,12 +1246,22 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub fn end_touch_pan(&mut self) {
-        self.touch_pan = None;
+        if self.touch_pan.take().is_some() {
+            self.clear_active();
+        }
     }
 
     fn scroll_chain(&mut self, start: Option<NodeId>, dx: f32, dy: f32) -> bool {
         let mut chain = self.containers(start);
-        if let Some(root) = self.frame.as_ref().map(|f| f.layout.root)
+        if let Some(o) = self.doc.overlay() {
+            if let Some(i) = chain.iter().position(|&n| n == o.root.id()) {
+                chain.truncate(i + 1)
+            } else {
+                return false;
+            }
+        }
+        if self.doc.overlay().is_none()
+            && let Some(root) = self.frame.as_ref().map(|f| f.layout.root)
             && !chain.contains(&root)
         {
             chain.push(root);
@@ -1214,6 +1305,14 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub fn scroll_into_view(&mut self, node: NodeId) -> bool {
+        self.reveal_control(node, crate::scroll::MIN_INTERSECT_FOR_REVEAL, f32::INFINITY)
+    }
+
+    pub(crate) fn reveal_column(&mut self, node: NodeId) -> bool {
+        self.reveal_control(node, f32::INFINITY, 0.)
+    }
+
+    fn reveal_control(&mut self, node: NodeId, enough_x: f32, enough_y: f32) -> bool {
         let Some((mut rect, margin)) = self.frame.as_ref().and_then(|f| {
             let b = f.layout.get(node)?.border_box;
             let m = f.styles.style(node).map_or([0.0; 4], |s| s.scroll_margin);
@@ -1264,12 +1363,12 @@ impl<M: TextMeasure> View<M> {
             let dx = crate::scroll::reveal(
                 (r.x, r.width),
                 (sc.port.x + left, (sc.port.width - left - right).max(0.0)),
-                crate::scroll::MIN_INTERSECT_FOR_REVEAL,
+                enough_x,
             );
             let dy = crate::scroll::reveal(
                 (r.y, r.height),
                 (sc.port.y + top, (sc.port.height - top - bottom).max(0.0)),
-                f32::INFINITY,
+                enough_y,
             );
             let snap = |at: f32, d: f32| if d == 0.0 { 0.0 } else { (at + d).round() - at };
             let (dx, dy) = (snap(now.0, dx), snap(now.1, dy));
@@ -1308,6 +1407,9 @@ impl<M: TextMeasure> View<M> {
                 .filter(|n| Some(*n) != root),
         );
         candidates.extend(root);
+        if let Some(o) = self.doc.overlay() {
+            candidates.retain(|&n| crate::overlay::within(&self.doc, n, o.root.id()));
+        }
         let far = f32::MAX / 4.0;
         let known = matches!(
             key.key,
@@ -1488,6 +1590,9 @@ impl<M: TextMeasure> View<M> {
         let updated = self.update();
         self.drawing = false;
         if let Err(e) = updated {
+            self.frame = None;
+            self.prepared = None;
+            self.reset_inputs();
             eprintln!("lattice: layout failed: {}", e.0);
         }
         if self.frame.is_none() {
@@ -1625,6 +1730,12 @@ impl<M: TextMeasure> View<M> {
         }
     }
 
+    pub(crate) fn cancel_press(&mut self) {
+        self.cancel_gesture();
+        self.pressed = None;
+        self.clear_active();
+    }
+
     fn clear_active(&mut self) {
         for h in std::mem::take(&mut self.active) {
             if let Some(n) = self.doc.resolve(h) {
@@ -1748,6 +1859,11 @@ impl<M: TextMeasure> View<M> {
     }
 
     fn rendered(&self, node: NodeId) -> bool {
+        if let Some((root, None)) = self.frame.as_ref().and_then(|f| f.layout.overlay)
+            && crate::overlay::within(&self.doc, node, root)
+        {
+            return false;
+        }
         self.frame
             .as_ref()
             .is_some_and(|f| f.layout.get(node).is_some())
@@ -1954,7 +2070,7 @@ impl<M: TextMeasure> View<M> {
         target.is_some_and(|n| self.focus(Some(n), true))
     }
 
-    fn move_focus(&mut self, back: bool) -> bool {
+    pub(crate) fn move_focus(&mut self, back: bool) -> bool {
         if self.navigate_row(&Key::Tab, back) {
             return true;
         }
@@ -2026,15 +2142,26 @@ impl<M: TextMeasure> View<M> {
 
     pub fn handle(&mut self, event: &Event, actions: &mut Vec<Action>) -> Reply {
         self.prune();
-        if self.frame.is_some()
-            && self.frame_revision != self.doc.revision()
+        if (self.frame.is_none()
+            || self.frame_revision != self.doc.revision()
+            || self
+                .last_frame_key
+                .as_ref()
+                .is_none_or(|k| k.doc_id != self.doc.doc_id() || k.env != self.stylist.env))
             && needs_fresh_frame(event)
             && let Err(e) = self.update()
         {
+            self.frame = None;
+            self.reset_inputs();
             eprintln!("lattice: layout failed: {}", e.0);
+            return Reply::default();
         }
         actions.append(&mut self.queued);
         let mut reply = Reply::default();
+        if self.overlay_event(event, actions) || self.gesture(event, actions) {
+            reply.redraw = true;
+            return reply;
+        }
         match event {
             Event::Resized {
                 width,
@@ -2044,6 +2171,7 @@ impl<M: TextMeasure> View<M> {
                 if scale.is_finite() && *scale > 0.0 {
                     self.scale = *scale;
                 }
+                self.cancel_press();
                 self.viewport = (*width, *height);
                 self.stylist.env.width = *width;
                 self.stylist.env.height = *height;
@@ -2099,6 +2227,7 @@ impl<M: TextMeasure> View<M> {
                 reply.cursor = Some(self.cursor_at(hit));
             }
             Event::PointerLeft => {
+                self.cancel_press();
                 self.pointer = None;
                 self.drag = None;
                 self.resizing = None;
@@ -2109,14 +2238,7 @@ impl<M: TextMeasure> View<M> {
                 button: Button::Left,
                 pressed: true,
             } if let Some(hit) = self.pointer.and_then(|(x, y)| self.bar_at(x, y, true)) => {
-                match hit {
-                    BarHit::Track => {}
-                    BarHit::Thumb(d) => {
-                        self.drag = Some(d);
-                        reply.redraw = true;
-                    }
-                    BarHit::Page { node, dx, dy } => reply.redraw = self.scroll_by(node, dx, dy),
-                }
+                reply.redraw = self.press_bar(hit);
             }
             Event::PointerButton {
                 button: Button::Left,
@@ -2128,6 +2250,9 @@ impl<M: TextMeasure> View<M> {
             Event::Scroll { dx, dy } => {
                 let start = self.pointer.and_then(|(x, y)| self.hit_test(x, y));
                 reply.redraw = self.scroll_chain(start, *dx, *dy);
+                if reply.redraw {
+                    self.cancel_press();
+                }
             }
             Event::PointerButton {
                 button: Button::Left,
@@ -2146,7 +2271,7 @@ impl<M: TextMeasure> View<M> {
                     actions.push(Action::FocusChanged(self.focused()));
                 }
                 if let Some(t) = target.filter(|t| self.focused() == Some(*t)) {
-                    self.press_field(t);
+                    self.press_field(t, self.pointer.map_or(0., |p| p.0));
                 }
                 reply.redraw = true;
             }
@@ -2213,8 +2338,7 @@ impl<M: TextMeasure> View<M> {
                 self.drag = None;
                 self.resizing = None;
                 self.selecting = None;
-                self.pressed = None;
-                self.clear_active();
+                self.cancel_press();
                 reply.redraw = true;
             }
             Event::Settings(settings) => reply.redraw = self.set_settings(*settings),
@@ -2387,11 +2511,21 @@ impl<M: TextMeasure> View<M> {
         bounds.get(best).copied()
     }
 
-    fn press_field(&mut self, node: NodeId) {
+    fn press_bar(&mut self, hit: BarHit) -> bool {
+        match hit {
+            BarHit::Track => false,
+            BarHit::Thumb(d) => {
+                self.drag = Some(d);
+                true
+            }
+            BarHit::Page { node, dx, dy } => self.scroll_by(node, dx, dy),
+        }
+    }
+
+    fn press_field(&mut self, node: NodeId, x: f32) {
         if self.field_rules(node).is_none() {
             return;
         }
-        let x = self.pointer.map_or(0.0, |p| p.0);
         let extend = self.modifiers.shift;
         if let Some(at) = self.caret_at(node, x)
             && let Some(f) = self.field_at(node)
@@ -2661,10 +2795,10 @@ fn needs_fresh_frame(event: &Event) -> bool {
     matches!(
         event,
         Event::PointerMoved { .. }
-            | Event::PointerButton {
-                button: Button::Left,
-                ..
-            }
+            | Event::PointerButton { .. }
+            | Event::TouchDown { .. }
+            | Event::TouchMoved { .. }
+            | Event::TouchUp { .. }
             | Event::Scroll { .. }
             | Event::Access(_)
     ) || matches!(event, Event::Key(key) if key.pressed)

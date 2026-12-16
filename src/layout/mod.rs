@@ -146,6 +146,7 @@ impl LayoutBox {
 
 #[derive(Debug, Default)]
 pub struct LayoutResult {
+    pub(crate) overlay: Option<(NodeId, Option<crate::transform::Matrix>)>,
     pub boxes: Vec<Option<LayoutBox>>,
     pub root: NodeId,
     pub warnings: Vec<String>,
@@ -1409,6 +1410,7 @@ pub fn layout_skipping(
     );
 
     let mut result = LayoutResult {
+        overlay: None,
         boxes: vec![None; total],
         root: doc.root(),
         warnings: Vec::new(),

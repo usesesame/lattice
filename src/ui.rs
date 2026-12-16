@@ -1,10 +1,12 @@
 use crate::dom::{Document, Element, NodeId, NodeRef};
 use crate::layout::TextMeasure;
+pub use crate::overlay::Anchor;
 use crate::platform::{self, ClipboardRequest, KeyEvent, PlatformError, Reply, WindowOptions};
 use crate::raster::Canvas;
 use crate::secret::Secret;
 use crate::style::cascade::Stylist;
-use crate::view::{Action, View};
+use crate::view::{Action, ContextRequest, View};
+type ContextHandler<Msg> = Rc<dyn Fn(ContextRequest) -> Msg>;
 use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -45,8 +47,10 @@ pub enum Child<Msg> {
 }
 
 mod lists;
+mod navigation;
 pub(crate) use lists::ListDriver;
 pub use lists::{RowHeight, virtual_list};
+pub(crate) use navigation::Environment;
 use std::cell::RefCell;
 
 impl<Msg: 'static> Child<Msg> {
@@ -68,10 +72,13 @@ impl<Msg: 'static> Child<Msg> {
 }
 
 pub struct El<Msg> {
+    anchor: Option<Anchor>,
     list: Option<Box<lists::Spec<Msg>>>,
     element: Element,
     key: Option<String>,
     children: Vec<Child<Msg>>,
+    dismiss: Option<ClickHandler<Msg>>,
+    on_context: Option<ContextHandler<Msg>>,
     on_click: Option<ClickHandler<Msg>>,
     on_key: Option<KeyHandler<Msg>>,
     on_input: Option<InputHandler<Msg>>,
@@ -84,6 +91,9 @@ pub fn el<Msg>(tag: &str) -> El<Msg> {
         list: None,
         key: None,
         children: Vec::new(),
+        anchor: None,
+        dismiss: None,
+        on_context: None,
         on_click: None,
         on_key: None,
         on_input: None,
@@ -184,6 +194,21 @@ impl<Msg: 'static> El<Msg> {
         self.child(Child::Text(content.into()))
     }
 
+    pub fn overlay(mut self, anchor: Anchor, dismiss: Msg) -> Self
+    where
+        Msg: Clone + 'static,
+    {
+        self.anchor = Some(anchor);
+        self.dismiss = Some(Rc::new(move || dismiss.clone()));
+        let style = self.element.inline_style.get_or_insert_default();
+        style.push_str(";position:fixed;left:0;top:0;right:auto;bottom:auto;box-sizing:border-box;min-width:0;min-height:0;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);overflow:hidden auto;overscroll-behavior:contain");
+        self
+    }
+
+    pub fn on_context(mut self, f: impl Fn(ContextRequest) -> Msg + 'static) -> Self {
+        self.on_context = Some(Rc::new(f));
+        self
+    }
     pub fn on_click(mut self, msg: Msg) -> Self
     where
         Msg: Clone,
@@ -217,6 +242,14 @@ impl<Msg: 'static> El<Msg> {
     }
 
     fn map_rc<B: 'static>(self, f: &Rc<dyn Fn(Msg) -> B>) -> El<B> {
+        let dismiss = self.dismiss.map(|h| {
+            let f = f.clone();
+            Rc::new(move || f(h())) as ClickHandler<B>
+        });
+        let on_context = self.on_context.map(|h| {
+            let f = f.clone();
+            Rc::new(move |r| f(h(r))) as ContextHandler<B>
+        });
         let on_click = self.on_click.map(|h| {
             let f = f.clone();
             Rc::new(move || f(h())) as ClickHandler<B>
@@ -234,10 +267,13 @@ impl<Msg: 'static> El<Msg> {
             Rc::new(move |v: Secret| f(h(v))) as SecretInputHandler<B>
         });
         El {
+            anchor: self.anchor,
+            dismiss,
             element: self.element,
             list: self.list.map(|list| Box::new(list.map(f.clone()))),
             key: self.key,
             children: self.children.into_iter().map(|c| c.map_rc(f)).collect(),
+            on_context,
             on_click,
             on_key,
             on_input,
@@ -247,6 +283,8 @@ impl<Msg: 'static> El<Msg> {
 }
 
 struct Handlers<Msg> {
+    dismiss: Option<ClickHandler<Msg>>,
+    on_context: Option<ContextHandler<Msg>>,
     on_click: Option<ClickHandler<Msg>>,
     on_key: Option<KeyHandler<Msg>>,
     on_input: Option<InputHandler<Msg>>,
@@ -306,6 +344,7 @@ impl KeyBucket {
 
 pub struct Tree<Msg> {
     lists: HashMap<NodeRef, lists::List<Msg>>,
+    navigation: navigation::Navigation,
     container: Option<NodeRef>,
     mounted: Vec<Mounted>,
     root_unique_keys: bool,
@@ -322,6 +361,7 @@ pub struct Tree<Msg> {
 impl<Msg: 'static> Tree<Msg> {
     pub fn new(doc: &Document, container: NodeId) -> Self {
         Tree {
+            navigation: Default::default(),
             container: doc.handle(container),
             mounted: Vec::new(),
             lists: HashMap::new(),
@@ -729,10 +769,13 @@ impl<Msg: 'static> Tree<Msg> {
         #[cfg(feature = "bench-metrics")] reused: bool,
     ) -> Mounted {
         let El {
+            anchor,
+            dismiss,
             list,
             element,
             key,
             children,
+            on_context,
             on_click,
             on_key,
             on_input,
@@ -766,11 +809,20 @@ impl<Msg: 'static> Tree<Msg> {
         if reused && doc.revision() != subtree_rev_before {
             self.last_patch.dom_nodes_mutated += 1;
         }
-        if on_click.is_some() || on_key.is_some() || on_input.is_some() || on_secret_input.is_some()
+        doc.set_overlay(m.node, anchor);
+        doc.set_state(node, crate::dom::State::CONTEXT_MENU, on_context.is_some());
+        if dismiss.is_some()
+            || on_context.is_some()
+            || on_click.is_some()
+            || on_key.is_some()
+            || on_input.is_some()
+            || on_secret_input.is_some()
         {
             self.handlers.insert(
                 m.node,
                 Handlers {
+                    dismiss,
+                    on_context,
                     on_click,
                     on_key,
                     on_input,
@@ -791,6 +843,7 @@ impl<Msg: 'static> Tree<Msg> {
                     state
                 }
             };
+            self.navigation.mount(state, m.node, element.id.as_deref());
             let window = state.window();
             let children = state.children(&window);
             doc.set_window(node, Some(window));
@@ -828,6 +881,24 @@ impl<Msg: 'static> Tree<Msg> {
         let mut out = Vec::new();
         for action in actions {
             match action {
+                Action::Dismiss(root) => {
+                    if doc.overlay().is_some_and(|o| o.root == *root)
+                        && let Some(f) = self.handlers.get(root).and_then(|h| h.dismiss.as_ref())
+                    {
+                        out.push(f());
+                    }
+                }
+                Action::Context(req) => {
+                    if req.document == doc.doc_id()
+                        && doc.resolve(req.target).is_some()
+                        && let Some(h) = self
+                            .handlers
+                            .get(&req.target)
+                            .and_then(|h| h.on_context.as_ref())
+                    {
+                        out.push(h(*req));
+                    }
+                }
                 Action::Click(node) => {
                     if let Some(h) = self.innermost(doc, Some(*node), |h| h.on_click.is_some())
                         && let Some(f) = &h.on_click
@@ -891,8 +962,11 @@ pub use schedule::{BATCH_SIZE, MESSAGE_CAPACITY, ScheduleError, Sender, TIMER_CA
 use std::time::{Duration, Instant};
 
 pub struct Context<Msg = ()> {
+    navigation: navigation::Commands,
     schedule: schedule::Schedule<Msg>,
     focus: Option<Option<String>>,
+    from_input: bool,
+    cancel_press: bool,
     close: bool,
     clipboard: Vec<ClipboardRequest>,
 }
@@ -906,18 +980,31 @@ impl<Msg> Default for Context<Msg> {
 impl<Msg> Context<Msg> {
     fn new(now: Instant) -> Self {
         Self {
+            navigation: Default::default(),
             schedule: schedule::Schedule::new(now),
             focus: None,
+            from_input: false,
+            cancel_press: false,
             close: false,
             clipboard: Vec::new(),
         }
     }
 
     pub fn focus(&mut self, id: &str) {
+        self.navigation.focus = None;
         self.focus = Some(Some(id.to_string()));
     }
 
+    pub fn from_input(&self) -> bool {
+        self.from_input
+    }
+
+    pub fn cancel_press(&mut self) {
+        self.cancel_press = true;
+    }
+
     pub fn blur(&mut self) {
+        self.navigation.focus = None;
         self.focus = Some(None);
     }
 
@@ -1032,7 +1119,15 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         #[cfg(feature = "bench-metrics")]
         let handle_render = self.view.take_render_metrics();
         let actions = std::mem::take(&mut self.actions);
+        let tab = matches!(event,platform::Event::Key(k) if k.pressed && k.key==platform::Key::Tab)
+            && self.view.doc.overlay().is_some();
         let mut more = self.apply(actions);
+        if tab
+            && self.view.doc.overlay().is_none()
+            && let platform::Event::Key(k) = event
+        {
+            self.view.move_focus(k.modifiers.shift);
+        }
         if let platform::Event::Resized { width, height, .. } = *event
             && self.program.resized(width, height)
         {
@@ -1078,6 +1173,8 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
                 let target = match action {
                     Action::Click(n) | Action::Input { target: n, .. } => Some(*n),
                     Action::Key { target, .. } | Action::FocusChanged(target) => *target,
+                    Action::Dismiss(h) => self.view.doc.resolve(*h),
+                    Action::Context(r) => self.view.doc.resolve(r.target),
                     Action::CloseRequested => None,
                 };
                 target.map(|n| self.view.doc.handle(n))
@@ -1086,6 +1183,11 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         for (action, target) in actions.iter().zip(targets) {
             if let Some(handle) = target
                 && handle.and_then(|h| self.view.doc.resolve(h)).is_none()
+            {
+                continue;
+            }
+            if let Action::Context(r) = action
+                && (r.document != self.view.doc.doc_id() || !self.view.eligible(r.target.id()))
             {
                 continue;
             }
@@ -1101,6 +1203,20 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
             if handled {
                 continue;
             }
+            if let Some(o) = self.view.doc.overlay() {
+                if event.key == platform::Key::Escape {
+                    messages.extend(
+                        self.tree
+                            .borrow()
+                            .messages(&self.view.doc, &[Action::Dismiss(o.root)]),
+                    );
+                    continue;
+                }
+                if self.view.menu_key(event) {
+                    reply.redraw = true;
+                    continue;
+                }
+            }
             let mut inputs = Vec::new();
             if self.view.edit_key(event, &mut inputs) || self.view.default_key(event) {
                 reply.redraw = true;
@@ -1114,9 +1230,11 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         let changed = !messages.is_empty();
         #[cfg(feature = "bench-metrics")]
         let message_count = messages.len();
+        cx.from_input = true;
         for m in messages {
             self.program.update(m, cx);
         }
+        cx.from_input = false;
         #[cfg(feature = "bench-metrics")]
         {
             self.last_dispatch.update_messages += update_started.elapsed();
@@ -1160,10 +1278,24 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
                 changed = true;
             }
         }
-        self.finish_updates(Reply::default(), changed)
+        let mut reply = self.finish_updates(Reply::default(), changed);
+        if !reply.close
+            && let Some(action) = self.view.fire_hold(now)
+        {
+            let next = self.apply(vec![action]);
+            reply.close |= next.close;
+            reply.redraw = true;
+        }
+        reply
     }
 
     fn finish_updates(&mut self, mut reply: Reply, changed: bool) -> Reply {
+        if std::mem::take(&mut self.context.cancel_press) {
+            self.view.cancel_press();
+            reply.redraw = true;
+        }
+        self.begin_navigation();
+        let previous = self.view.doc.overlay().and_then(|o| o.trigger);
         if changed && !self.context.close {
             let revision = self.view.doc.revision();
             #[cfg(feature = "bench-metrics")]
@@ -1185,28 +1317,47 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
             }
             reply.redraw |= revision != self.view.doc.revision();
         }
-        match self.context.focus.take() {
-            Some(Some(id)) => {
-                if let Some(n) = self.find_id(&id) {
-                    self.view.focus(Some(n), true);
-                    #[cfg(feature = "bench-metrics")]
-                    let _ = self.view.take_render_metrics();
-                    if let Err(e) = self.view.update() {
-                        eprintln!("lattice: layout failed: {}", e.0);
+        if self.finish_navigation(self.view.focus_visible()) {
+            reply.redraw = true;
+        } else {
+            match self.context.focus.take() {
+                Some(Some(id)) => {
+                    if let Some(n) = self.find_id(&id) {
+                        self.view.focus(
+                            Some(n),
+                            self.view.focus_visible()
+                                || self
+                                    .view
+                                    .doc
+                                    .element(n)
+                                    .is_some_and(crate::field::is_text_field),
+                        );
+                        #[cfg(feature = "bench-metrics")]
+                        let _ = self.view.take_render_metrics();
+                        if let Err(e) = self.view.update() {
+                            eprintln!("lattice: layout failed: {}", e.0);
+                        }
+                        #[cfg(feature = "bench-metrics")]
+                        self.last_dispatch
+                            .post_focus_render
+                            .accumulate(&self.view.take_render_metrics());
+                        self.view.scroll_into_view(n);
+                        reply.redraw = true;
                     }
-                    #[cfg(feature = "bench-metrics")]
-                    self.last_dispatch
-                        .post_focus_render
-                        .accumulate(&self.view.take_render_metrics());
-                    self.view.scroll_into_view(n);
+                }
+                Some(None) => {
+                    self.view.focus(None, false);
                     reply.redraw = true;
                 }
+                None => {
+                    if self.view.doc.overlay().is_none()
+                        && let Some(n) = previous.and_then(|h| self.view.doc.resolve(h))
+                    {
+                        self.view.focus(Some(n), self.view.focus_visible());
+                        reply.redraw = true;
+                    }
+                }
             }
-            Some(None) => {
-                self.view.focus(None, false);
-                reply.redraw = true;
-            }
-            None => {}
         }
         reply.close |= std::mem::take(&mut self.context.close);
         if reply.close {
@@ -1266,7 +1417,12 @@ impl<P: Program, M: TextMeasure> platform::App for Runtime<P, M> {
         self.view.wake()
     }
     fn task_deadline(&self) -> Option<Instant> {
-        self.context.schedule.deadline()
+        self.context
+            .schedule
+            .deadline()
+            .into_iter()
+            .chain(self.view.hold_deadline())
+            .min()
     }
 
     fn tick(&mut self, now: Instant) -> Reply {

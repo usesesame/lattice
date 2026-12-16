@@ -72,7 +72,7 @@ pub enum Pseudo {
     NthChild(i32, i32),
     NthLastChild(i32, i32),
     NthOfType(i32, i32),
-    HasClass(String),
+    HasClass(Vec<String>),
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     Where(Vec<Selector>),
@@ -133,6 +133,7 @@ fn selector_cost_bounded(sel: &Selector, depth: usize) -> usize {
                 c.pseudos
                     .iter()
                     .map(|p| match p {
+                        Pseudo::HasClass(classes) => classes.len(),
                         Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) => l
                             .iter()
                             .map(|s| selector_cost_bounded(s, depth + 1))
@@ -416,10 +417,21 @@ fn functional_pseudo(
     depth: usize,
 ) -> Result<Pseudo, SelectorError> {
     Ok(match name {
-        "has" => match super::token::trim(args.to_vec()).as_slice() {
-            [Tok::Delim('.'), Tok::Ident(class)] => Pseudo::HasClass(class.clone()),
-            _ => return err("unsupported relative selector in :has()"),
-        },
+        "has" => {
+            let mut classes = Vec::new();
+            for part in args.split(|t| matches!(t, Tok::Comma)) {
+                if classes.len() == MAX_SELECTORS_PER_RULE {
+                    return err("too many relative selectors in :has()");
+                }
+                let part = part.strip_prefix(&[Tok::Ws]).unwrap_or(part);
+                let part = part.strip_suffix(&[Tok::Ws]).unwrap_or(part);
+                let [Tok::Delim('.'), Tok::Ident(class)] = part else {
+                    return err("unsupported relative selector in :has()");
+                };
+                classes.push(class.clone());
+            }
+            Pseudo::HasClass(classes)
+        }
         "not" => Pseudo::Not(parse_list_inner(args, parent, depth)?),
         "is" => Pseudo::Is(parse_list_inner(args, parent, depth)?),
         "where" => Pseudo::Where(parse_list_inner(args, parent, depth)?),
@@ -907,13 +919,14 @@ fn pseudo_matches(
             };
             nth_matches(*a, *b, pos as i32 + 1)
         }
-        Pseudo::HasClass(class) => match cache.as_deref_mut() {
-            Some(c) => c.has_descendant_class(doc, node, class),
-            None => doc
-                .descendants(node)
-                .into_iter()
-                .skip(1)
-                .any(|n| doc.element(n).is_some_and(|e| e.has_class(class))),
+        Pseudo::HasClass(classes) => match cache.as_deref_mut() {
+            Some(c) => classes
+                .iter()
+                .any(|class| c.has_descendant_class(doc, node, class)),
+            None => doc.descendants(node).into_iter().skip(1).any(|n| {
+                doc.element(n)
+                    .is_some_and(|e| classes.iter().any(|class| e.has_class(class)))
+            }),
         },
         Pseudo::Not(list) => !list
             .iter()

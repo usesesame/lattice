@@ -1618,3 +1618,85 @@ fn owner_pseudos_use_current_container_on_measurement_and_resize() {
         }
     }
 }
+
+#[test]
+fn descendant_alternatives_repaint_both_shells_and_count_once() {
+    let mut doc = Document::new();
+    let a = doc.append(doc.root(), Element::new("div").class("app-shell"));
+    let b = doc.append(doc.root(), Element::new("div").class("app-shell"));
+    let inner = doc.append(a, Element::new("section"));
+    let mut style = Stylist::new(MediaEnv {
+        width: 64.,
+        height: 64.,
+        ..Default::default()
+    });
+    let sheet = Stylesheet::parse(
+        "html {margin:0} .app-shell {height:32px;background:blue}
+      .app-shell:has(.vault-workspace, .tools-view, .settings-view, .activity-view) {background:red}
+      .app-shell.override {background:green} .app-shell {background:blue}",
+    );
+    assert!(sheet.warnings.is_empty(), "{:?}", sheet.warnings);
+    style.add_stylesheet(sheet);
+    let mut v = View::new(doc, style, FixedAdvance);
+    let mut c = Canvas::new(64, 64, 1., Rgba::WHITE);
+    let mut check = |v: &mut View<FixedAdvance>, x, y| {
+        v.draw(&mut c);
+        assert_eq!((c.pixel(8, 8), c.pixel(8, 40)), (x, y));
+        same_styles(&v.frame().unwrap().styles, &v.stylist.compute(&v.doc));
+    };
+    let red = [255, 0, 0, 255];
+    let blue = [0, 0, 255, 255];
+    check(&mut v, blue, blue);
+    let n = v
+        .doc
+        .append(inner, Element::new("i").class("vault-workspace"));
+    check(&mut v, red, blue);
+    v.doc
+        .set_classes(a, &["app-shell".into(), "override".into()]);
+    check(&mut v, [0, 128, 0, 255], blue);
+    v.doc.set_classes(a, &["app-shell".into()]);
+    v.doc.set_classes(n, &[]);
+    check(&mut v, blue, blue);
+    for class in ["tools-view", "settings-view", "activity-view"] {
+        v.doc.set_classes(n, &[class.into()]);
+        check(&mut v, red, blue);
+    }
+    let m = v.doc.append(a, Element::new("i").class("settings-view"));
+    v.doc.move_before(n, b, None).unwrap();
+    check(&mut v, red, red);
+    v.doc.remove(m).unwrap();
+    check(&mut v, blue, red);
+    v.doc.remove(n).unwrap();
+    check(&mut v, blue, blue);
+}
+
+#[test]
+fn descendant_alternatives_are_bounded_and_reject_invalid_branches() {
+    let list = vec![".x"; 128].join(",");
+    assert!(
+        Stylesheet::parse(&format!("a:has({list}){{color:red}}"))
+            .warnings
+            .is_empty()
+    );
+    for bad in [
+        ".a,",
+        ",.a",
+        ".a,,.b",
+        ".a, .b .c",
+        ".a, .b:hover",
+        ".a, > .b",
+        ".a, :has(.b)",
+        ".a, . b",
+        ".a, url(private.example)",
+        &format!("{list},.x"),
+    ] {
+        let sheet = Stylesheet::parse(&format!("a:has({bad}){{color:red}}"));
+        assert!(!sheet.warnings.is_empty(), "{bad}");
+        assert!(!format!("{:?}", sheet.warnings).contains("private.example"));
+    }
+    assert!(
+        !Stylesheet::parse(&format!("a:has({list}):has({list}){{color:red}}"))
+            .warnings
+            .is_empty()
+    );
+}

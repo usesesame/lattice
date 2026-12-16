@@ -606,6 +606,14 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
     fn element_node(&self, n: NodeId, el: &Element, role: Role) -> ak::Node {
         let view = self.view;
         let mut node = ak::Node::new(role);
+        if view.eligible(n)
+            && view
+                .doc
+                .overlay()
+                .is_none_or(|o| crate::overlay::within(&view.doc, n, o.root.id()))
+        {
+            node.add_action(ak::Action::ShowContextMenu);
+        }
         if let Some(parent) = view.doc.parent(n)
             && let Some(window) = view.doc.virtual_window(parent)
             && let Some(slot) = view.doc.children(parent).iter().position(|&id| id == n)
@@ -851,7 +859,13 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
             let Some(el) = self.el(n) else {
                 continue;
             };
-            if self.aria_hidden(el) {
+            if self
+                .view
+                .frame
+                .as_ref()
+                .is_some_and(|f| f.layout.overlay == Some((n, None)))
+                || self.aria_hidden(el)
+            {
                 continue;
             }
             let focusable = view.focusable(n) && self.rendered(n);
@@ -921,7 +935,12 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub fn accessibility(&mut self, title: &str, full: bool) -> ak::TreeUpdate {
-        if (self.frame.is_none() || self.frame_revision != self.doc.revision())
+        if (self.frame.is_none()
+            || self.frame_revision != self.doc.revision()
+            || self
+                .last_frame_key
+                .as_ref()
+                .is_none_or(|key| key.doc_id != self.doc.doc_id()))
             && let Err(e) = self.update()
         {
             eprintln!("lattice: layout failed: {}", e.0);
@@ -1002,16 +1021,31 @@ impl<M: TextMeasure> View<M> {
         let Some(node) = self.access_target(req.target) else {
             return false;
         };
-        if self.inert(Some(node)) {
+        if self
+            .doc
+            .overlay()
+            .is_some_and(|o| !crate::overlay::within(&self.doc, node, o.root.id()))
+            || self.inert(Some(node))
+        {
             return false;
         }
         match &req.action {
+            AccessAction::ShowContextMenu => {
+                self.eligible(node)
+                    && self.context_request(
+                        node,
+                        super::ContextSource::Accessibility,
+                        None,
+                        actions,
+                    )
+            }
             AccessAction::Click => {
                 let target = self
                     .chain(Some(node))
                     .into_iter()
                     .find(|n| self.focusable(*n));
-                if self.focus(target, false) {
+                self.gestures.keyboard = true;
+                if self.focus(target, true) {
                     actions.push(Action::FocusChanged(self.focused()));
                 }
                 actions.push(Action::Click(node));
@@ -1021,6 +1055,7 @@ impl<M: TextMeasure> View<M> {
                 if !self.focusable(node) {
                     return false;
                 }
+                self.gestures.keyboard = true;
                 if self.focus(Some(node), true) {
                     actions.push(Action::FocusChanged(self.focused()));
                 }

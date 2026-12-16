@@ -1,0 +1,8 @@
+@media (max-height: 320px) {
+  .workspace.vault-workspace {
+    margin-block: var(--space-1);
+    padding-block: var(--space-1);
+  }
+  .vault-view-header { padding-bottom: var(--space-1); }
+  .vault-layout .panel-heading { margin-top: 0; }
+}

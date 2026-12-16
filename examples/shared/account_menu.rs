@@ -180,7 +180,10 @@ impl Preview {
                     "account-move"
                 });
             }
-            Command::Open if !menu.folders => self.update(Msg::Select(i), cx),
+            Command::Open if !menu.folders => {
+                self.update(Msg::Select(i), cx);
+                cx.focus("back");
+            }
             Command::Favourite if !menu.folders => self.update(Msg::ToggleFavourite(i), cx),
             Command::Move(folder)
                 if menu.folders

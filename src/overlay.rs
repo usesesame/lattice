@@ -37,6 +37,25 @@ impl Overlay {
             trigger,
         }
     }
+    pub(crate) fn rebind(&self, source: &Document, copy: &Document) -> Option<Self> {
+        let handle = |h| copy.handle(source.resolve(h)?);
+        let root = handle(self.root)?;
+        let trigger = self.trigger.and_then(handle);
+        let mut anchor = self.anchor.clone();
+        if let Anchor::Context(request) = &mut anchor
+            && request.document == source.doc_id()
+            && let Some(target) = trigger
+        {
+            request.document = copy.doc_id();
+            request.target = target;
+        }
+        Some(Self {
+            root,
+            anchor,
+            trigger,
+        })
+    }
+
     fn place(
         &self,
         doc: &Document,

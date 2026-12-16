@@ -197,6 +197,11 @@ fn next_content_version() -> u64 {
     CONTENT_VERSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+fn next_node_generation() -> u64 {
+    static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn next_doc_id() -> u64 {
     DOC_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
@@ -231,8 +236,8 @@ pub struct Document {
 
 impl Clone for Document {
     fn clone(&self) -> Self {
-        Document {
-            overlay: self.overlay.clone(),
+        let mut copy = Document {
+            overlay: None,
             windows: self.windows.clone(),
             doc_id: next_doc_id(),
             nodes: self.nodes.clone(),
@@ -245,7 +250,14 @@ impl Clone for Document {
             text_fields: self.text_fields.clone(),
             focus_nodes: self.focus_nodes.clone(),
             reveal_nodes: self.reveal_nodes.clone(),
+        };
+        for node in copy.nodes.iter_mut().skip(1).filter(|n| n.live) {
+            node.generation = next_node_generation();
         }
+        copy.overlay = self
+            .overlay()
+            .and_then(|overlay| overlay.rebind(self, &copy));
+        copy
     }
 }
 
@@ -427,8 +439,7 @@ impl Document {
         before: Option<NodeId>,
     ) -> Result<NodeId, TreeError> {
         let at = self.slot_for(parent, before)?;
-        static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let generation = next_node_generation();
         let node = Node {
             kind,
             parent: Some(parent),
@@ -1030,6 +1041,41 @@ mod tests {
             .attr("type", "password");
         assert_eq!(e.get_attr("TYPE"), Some("password"));
         assert_eq!(e.attrs.len(), 1);
+    }
+
+    #[test]
+    fn cloned_context_anchors_follow_only_the_original_live_trigger() {
+        use crate::overlay::Anchor;
+        use crate::view::{ContextRequest, ContextSource};
+        let mut doc = Document::new();
+        let button = doc.append(doc.root(), Element::new("button"));
+        let menu = doc.append(doc.root(), Element::new("div"));
+        let request = ContextRequest {
+            target: doc.handle(button).unwrap(),
+            document: doc.doc_id(),
+            source: ContextSource::Keyboard,
+            x: 20.,
+            y: 30.,
+        };
+        doc.set_overlay(doc.handle(menu).unwrap(), Some(Anchor::Context(request)));
+        let copy = doc.clone();
+        let overlay = copy.overlay().unwrap();
+        assert_eq!(overlay.trigger, copy.handle(button));
+        assert_eq!(overlay.root, copy.handle(menu).unwrap());
+        assert_eq!(
+            overlay.anchor,
+            Anchor::Context(ContextRequest {
+                target: copy.handle(button).unwrap(),
+                document: copy.doc_id(),
+                ..request
+            })
+        );
+        assert!(copy.resolve(request.target).is_none());
+        doc.remove(button).unwrap();
+        let recycled = doc.append(doc.root(), Element::new("button"));
+        assert_eq!(recycled, button);
+        let copy = doc.clone();
+        assert!(copy.overlay().unwrap().trigger.is_none());
     }
 
     #[test]

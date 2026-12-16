@@ -45,12 +45,19 @@ impl<Msg> Context<Msg> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Resolved {
+    list: NodeRef,
+    row: usize,
+    restored: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Navigation {
     saved: Option<(String, usize, lists::Position)>,
     container: Option<(NodeRef, ContainerSize)>,
     target: Option<Target>,
-    resolved: Option<(NodeRef, usize)>,
+    resolved: Option<Resolved>,
     environment: Option<Environment>,
 }
 
@@ -76,7 +83,11 @@ impl Navigation {
         }
         self.resolved = list
             .aim(target.key, saved.map(|(_, _, p)| p), self.environment)
-            .map(|row| (handle, row));
+            .map(|(row, restored)| Resolved {
+                list: handle,
+                row,
+                restored,
+            });
     }
 }
 
@@ -96,7 +107,11 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
             tree.lists
                 .get_mut(&h)?
                 .aim(key, None, Some(self.view.list_environment()))
-                .map(|row| (h, row))
+                .map(|(row, restored)| Resolved {
+                    list: h,
+                    row,
+                    restored,
+                })
         });
         tree.navigation.target = Some(Target {
             list: list.to_owned(),
@@ -160,8 +175,8 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
             )
         };
         let resolve = |doc: &Document| {
-            let (handle, row) = resolved?;
-            let n = doc.resolve(handle)?;
+            let Resolved { list, row, .. } = resolved?;
+            let n = doc.resolve(list)?;
             let window = doc.virtual_window(n)?;
             let root = *doc.children(n).get(row.checked_sub(window.range.start)?)?;
             doc.descendants(root).into_iter().find(|&n| {
@@ -171,7 +186,7 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         };
         self.view.focus(resolve(&self.view.doc), visible);
         if let Some((handle, size)) = container
-            && let Some((list, _)) = resolved
+            && let Some(Resolved { list, .. }) = resolved
             && self
                 .view
                 .doc
@@ -180,7 +195,15 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         {
             self.view.prime_container(handle, size);
         }
-        let ready = self.view.update().is_ok();
+        let mut ready = self.view.update().is_ok();
+        if ready
+            && let Some(n) = resolve(&self.view.doc)
+            && self.view.focusable(n)
+            && (resolved.is_some_and(|r| !r.restored) || self.view.visible_bounds(n).is_none())
+            && self.view.reveal_column(n)
+        {
+            ready = self.view.update().is_ok();
+        }
         let item = resolve(&self.view.doc)
             .filter(|&n| ready && self.view.focusable(n) && self.view.visible_bounds(n).is_some());
         let next = item.or_else(|| self.find_id(&target.fallback));

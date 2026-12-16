@@ -259,7 +259,7 @@ impl<Msg: 'static> List<Msg> {
         key: usize,
         saved: Option<Position>,
         env: Option<Environment>,
-    ) -> Option<usize> {
+    ) -> Option<(usize, bool)> {
         let g = &self.spec.geometry;
         let row = g.item_row(key)?;
         let mut delta = None;
@@ -283,7 +283,7 @@ impl<Msg: 'static> List<Msg> {
         }
         self.aim = Some((row, delta));
         self.align();
-        Some(row)
+        Some((row, delta.is_some()))
     }
 
     fn align(&mut self) {
@@ -736,13 +736,13 @@ mod tests {
         let saved = list.position(19991, 0., None).unwrap();
         assert_eq!(saved.measured.len(), MAX_MEASURED);
         let mut next = shelf();
-        assert_eq!(next.aim(19991, Some(saved), Some(env)), Some(9995));
+        assert_eq!(next.aim(19991, Some(saved), Some(env)), Some((9995, true)));
         assert_eq!(next.measured.len(), MAX_MEASURED);
         let saved = next.position(19991, 0., None).unwrap();
         let mut newer = shelf();
         assert_eq!(
             newer.aim(19991, Some(saved), Some(Environment { fonts: 2, ..env })),
-            Some(9995)
+            Some((9995, false))
         );
         assert!(newer.measured.is_empty());
         assert_eq!(newer.aim, Some((9995, None)));

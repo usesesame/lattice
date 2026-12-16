@@ -1138,6 +1138,51 @@ fn accessible_click(rt: &mut Test, target: u64) {
     );
 }
 
+fn accessible_control(rt: &mut Test, label: &str) -> u64 {
+    rt.accessibility("Preview", true)
+        .nodes
+        .into_iter()
+        .find(|(_, n)| n.label() == Some(label))
+        .unwrap()
+        .0
+        .0
+}
+
+#[test]
+fn split_selection_retires_accessible_copy_actions() {
+    let mut rt = setup("long-grid", 1260.);
+    let first = rt.program.shown_indices()[0];
+    let second = rt.program.shown_indices()[1];
+    let mut retired = Vec::new();
+    for account in [first, second, first] {
+        let row = id(&rt, &format!("account-{account}"));
+        let target = rt.view().doc.handle(row).unwrap().generation();
+        rt.accessibility("Preview", true);
+        accessible_click(&mut rt, target);
+        assert!(rt.program.detail_open());
+        assert_eq!(rt.program.selected_index(), Some(account));
+        let username = accessible_control(&mut rt, "Copy username");
+        let password = accessible_control(&mut rt, "Copy password");
+        for &old in &retired {
+            accessible_click(&mut rt, old);
+            assert!(rt.take_clipboard().is_empty());
+        }
+        accessible_click(&mut rt, username);
+        assert!(matches!(
+            rt.take_clipboard().as_slice(),
+            [ClipboardRequest::Copy {
+                sensitive: false,
+                ..
+            }]
+        ));
+        accessible_click(&mut rt, password);
+        assert!(
+            matches!(rt.take_clipboard().as_slice(),[ClipboardRequest::Copy{sensitive:true,clear_after:Some(d),..}] if *d==std::time::Duration::from_secs(30))
+        );
+        retired.extend([username, password]);
+    }
+}
+
 #[test]
 fn accessibility_returns_to_the_second_card_and_revokes_old_copy_controls() {
     let mut rt = setup("long-grid", 1260.);
@@ -1155,19 +1200,10 @@ fn accessibility_returns_to_the_second_card_and_revokes_old_copy_controls() {
             action: platform::AccessAction::ShowContextMenu,
         }),
     );
-    let control = |rt: &mut Test, label: &str| {
-        rt.accessibility("Preview", true)
-            .nodes
-            .into_iter()
-            .find(|(_, n)| n.label() == Some(label))
-            .unwrap()
-            .0
-            .0
-    };
-    let open = control(&mut rt, "Open details");
+    let open = accessible_control(&mut rt, "Open details");
     accessible_click(&mut rt, open);
     assert_eq!(rt.program.selected_index(), Some(account));
-    let old = control(&mut rt, "Copy password");
+    let old = accessible_control(&mut rt, "Copy password");
     accessible_click(&mut rt, old);
     assert!(
         matches!(rt.take_clipboard().as_slice(),[ClipboardRequest::Copy{sensitive:true,clear_after:Some(d),..}] if *d==std::time::Duration::from_secs(30))
@@ -1309,4 +1345,40 @@ fn returning_builds_only_the_final_window() {
         assert_eq!(d.patch_counts.tracked_elements_built, before);
         focused(&rt, account);
     }
+}
+
+#[test]
+fn split_context_action_opens_the_advertised_account() {
+    let mut rt = setup("long-grid", 1260.);
+    let first = rt.program.shown_indices()[0];
+    let second = rt.program.shown_indices()[1];
+    let start = id(&rt, &format!("account-{first}"));
+    click(&mut rt, start);
+    assert!(rt.program.detail_open());
+    let control = id(&rt, &format!("account-{second}"));
+    let target = rt.view().doc.handle(control).unwrap().generation();
+    assert!(
+        rt.accessibility("Preview", true)
+            .nodes
+            .iter()
+            .any(|(id, node)| id.0 == target
+                && node.supports_action(latticeui::accesskit::Action::ShowContextMenu))
+    );
+    send(
+        &mut rt,
+        Event::Access(platform::AccessRequest {
+            target,
+            action: platform::AccessAction::ShowContextMenu,
+        }),
+    );
+    assert_eq!(nodes(&rt, "entry-context-menu").len(), 1);
+    assert_eq!(rt.program.selected_index(), Some(first));
+    let open = accessible_control(&mut rt, "Open details");
+    accessible_click(&mut rt, open);
+    assert_eq!(rt.program.selected_index(), Some(second));
+    assert!(rt.program.detail_open());
+    assert_eq!(rt.view().focused(), Some(id(&rt, "back")));
+    assert!(nodes(&rt, "entry-context-menu").is_empty());
+    key(&mut rt, Key::Escape);
+    focused(&rt, second);
 }

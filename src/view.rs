@@ -1300,6 +1300,14 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub fn scroll_into_view(&mut self, node: NodeId) -> bool {
+        self.reveal_control(node, crate::scroll::MIN_INTERSECT_FOR_REVEAL, f32::INFINITY)
+    }
+
+    pub(crate) fn reveal_column(&mut self, node: NodeId) -> bool {
+        self.reveal_control(node, f32::INFINITY, 0.)
+    }
+
+    fn reveal_control(&mut self, node: NodeId, enough_x: f32, enough_y: f32) -> bool {
         let Some((mut rect, margin)) = self.frame.as_ref().and_then(|f| {
             let b = f.layout.get(node)?.border_box;
             let m = f.styles.style(node).map_or([0.0; 4], |s| s.scroll_margin);
@@ -1350,12 +1358,12 @@ impl<M: TextMeasure> View<M> {
             let dx = crate::scroll::reveal(
                 (r.x, r.width),
                 (sc.port.x + left, (sc.port.width - left - right).max(0.0)),
-                crate::scroll::MIN_INTERSECT_FOR_REVEAL,
+                enough_x,
             );
             let dy = crate::scroll::reveal(
                 (r.y, r.height),
                 (sc.port.y + top, (sc.port.height - top - bottom).max(0.0)),
-                f32::INFINITY,
+                enough_y,
             );
             let snap = |at: f32, d: f32| if d == 0.0 { 0.0 } else { (at + d).round() - at };
             let (dx, dy) = (snap(now.0, dx), snap(now.1, dy));

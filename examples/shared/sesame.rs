@@ -1324,7 +1324,7 @@ impl Preview {
             );
         vec![
             title_row.key(format!("title-{i}")),
-            credentials.key("credentials"),
+            credentials.key(format!("credentials-{i}")),
             actions.key("actions"),
             recovery.key("recovery"),
             notes.key("notes"),
@@ -1345,6 +1345,10 @@ impl Preview {
             .get(i)
             .copied()
             .filter(|&p| p < self.shown_count())
+    }
+
+    fn shows_results(&self) -> bool {
+        self.unlocked && self.view == "vault" && (!self.detail || self.wide || self.pinned_list)
     }
 
     fn results(&self) -> El<Msg> {
@@ -1541,10 +1545,7 @@ impl Preview {
             } else {
                 "vault-layout pane-list"
             })
-            .children(
-                (!self.detail || self.wide || self.pinned_list)
-                    .then(|| panel.child(self.results())),
-            );
+            .children(self.shows_results().then(|| panel.child(self.results())));
         if self.detail {
             if self.wide {
                 layout = layout.style("grid-template-columns:340px auto minmax(0,1fr)");
@@ -2221,7 +2222,7 @@ impl Program for Preview {
                     .child(self.chrome())
                     .child(screen.key(if self.unlocked { "shell" } else { "unlock" })),
             );
-        if let Some(menu) = self.account_menu.filter(|_| vault && !detail) {
+        if let Some(menu) = self.account_menu.filter(|_| self.shows_results()) {
             root.child(self.account_actions(menu))
         } else {
             root
@@ -2262,8 +2263,7 @@ impl Program for Preview {
         if let Msg::Account(serial, command) = msg {
             if let Some(menu) = previous.filter(|m| {
                 m.serial == serial
-                    && self.view == "vault"
-                    && !self.detail
+                    && self.shows_results()
                     && self.result_position(m.index).is_some()
             }) {
                 self.run_command(menu, command, cx);
@@ -2281,7 +2281,7 @@ impl Program for Preview {
         match msg {
             Msg::Account(..) => unreachable!(),
             Msg::Context(index, request) => {
-                if self.view == "vault" && !self.detail && self.result_position(index).is_some() {
+                if self.shows_results() && self.result_position(index).is_some() {
                     self.menu_serial += 1;
                     self.account_menu = Some(AccountMenu {
                         index,

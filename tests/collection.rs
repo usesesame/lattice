@@ -576,3 +576,52 @@ fn mixed_navigation() {
         println!("seed {seed} events {counts:?}");
     }
 }
+
+#[test]
+fn horizontal_reflow_reveals_the_current_column_before_focus_falls_back() {
+    for width in [96., 156.] {
+        let mut rt = setup(2000, RowHeight::Fixed(24.));
+        send(&mut rt, Msg::Go(1801));
+        send(&mut rt, Msg::Open(1801));
+        rt.view_mut()
+            .stylist
+            .add_stylesheet(Stylesheet::parse(&format!("#shelf{{width:{width}px}}")));
+        send(&mut rt, Msg::Back);
+        let check = |rt: &Test, key| {
+            focused(rt, &name(key));
+            let bounds = rt.view().visible_bounds(id(rt, &name(key))).unwrap();
+            assert_eq!(bounds.width, 96.);
+            assert_eq!(bounds.height, 24.);
+        };
+        check(&rt, 1801);
+        send(&mut rt, Msg::Go(1800));
+        check(&rt, 1800);
+        rt.focus_item("shelf", 1801, "item-1801", "search", true);
+        check(&rt, 1801);
+    }
+}
+
+#[test]
+fn a_replacement_document_rejects_access_ids_after_tree_refresh() {
+    use latticeui::platform::{AccessAction, AccessRequest};
+    let mut rt = setup(2000, RowHeight::Fixed(24.));
+    send(&mut rt, Msg::Go(1801));
+    send(&mut rt, Msg::Open(1801));
+    let old = rt.accessibility("Shelf", true).focus.0;
+    assert_ne!(old, 0);
+    rt.view_mut().doc = rt.view().doc.clone();
+    let tree = rt.accessibility("Shelf", false);
+    assert_eq!(tree.focus.0, 0);
+    let next = rt.view().doc.handle(id(&rt, "back")).unwrap().generation();
+    assert!(tree.nodes.iter().any(|(id, _)| id.0 == next));
+    let focus = |target| {
+        Event::Access(AccessRequest {
+            target,
+            action: AccessAction::Focus,
+        })
+    };
+    rt.dispatch(&focus(old));
+    assert!(rt.view().focused().is_none());
+    rt.dispatch(&focus(next));
+    focused(&rt, "back");
+}

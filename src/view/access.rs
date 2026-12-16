@@ -935,7 +935,12 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub fn accessibility(&mut self, title: &str, full: bool) -> ak::TreeUpdate {
-        if (self.frame.is_none() || self.frame_revision != self.doc.revision())
+        if (self.frame.is_none()
+            || self.frame_revision != self.doc.revision()
+            || self
+                .last_frame_key
+                .as_ref()
+                .is_none_or(|key| key.doc_id != self.doc.doc_id()))
             && let Err(e) = self.update()
         {
             eprintln!("lattice: layout failed: {}", e.0);

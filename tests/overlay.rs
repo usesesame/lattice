@@ -330,3 +330,17 @@ fn element_anchor_remeasures_and_scrolls_past_disabled_choices() {
         assert_eq!(v.hit_test(b.x + 5., b.y + 10.), Some(n));
     }
 }
+
+#[test]
+fn clone_rebinds_overlay_without_reusing_live_handles() {
+    let mut rt = demo(Some((470., 319.)));
+    let mut c = Canvas::new(480, 320, 1., Rgba::WHITE);
+    rt.draw(&mut c);
+    let n = rt.view().hit_test(425., 290.).unwrap();
+    let original = rt.view().doc.handle(n).unwrap();
+    rt.view_mut().doc = rt.view().doc.clone();
+    rt.draw(&mut c);
+    assert_eq!(rt.view().hit_test(425., 290.), Some(n));
+    assert_eq!(c.pixel(425, 290), [255, 0, 0, 255]);
+    assert!(rt.view().doc.resolve(original).is_none());
+}

@@ -13,6 +13,7 @@ impl State {
     pub const FOCUS_VISIBLE: State = State(1 << 3);
     pub const DISABLED: State = State(1 << 4);
     pub const CHECKED: State = State(1 << 5);
+    pub const CONTEXT_MENU: State = State(1 << 7);
     pub(crate) const REVEAL: State = State(1 << 6);
 
     pub fn contains(self, other: State) -> bool {
@@ -177,6 +178,7 @@ pub(crate) enum ChangeKind {
     State(NodeId),
     InlineStyle(NodeId),
     Props(NodeId),
+    Classes(NodeId),
     Text(NodeId),
     Children(NodeId),
     Inserted(NodeId),
@@ -212,11 +214,12 @@ pub struct VirtualWindow {
 
 #[derive(Debug)]
 pub struct Document {
+    overlay: Option<crate::overlay::Overlay>,
     windows: std::collections::HashMap<NodeId, VirtualWindow>,
     doc_id: u64,
     nodes: Vec<Node>,
     free: Vec<NodeId>,
-    next_generation: u64,
+
     content_version: u64,
     revision: u64,
     change_log: VecDeque<Change>,
@@ -229,11 +232,12 @@ pub struct Document {
 impl Clone for Document {
     fn clone(&self) -> Self {
         Document {
+            overlay: self.overlay.clone(),
             windows: self.windows.clone(),
             doc_id: next_doc_id(),
             nodes: self.nodes.clone(),
             free: self.free.clone(),
-            next_generation: self.next_generation,
+
             content_version: self.content_version,
             revision: self.revision,
             change_log: self.change_log.clone(),
@@ -254,6 +258,7 @@ impl Default for Document {
 impl Document {
     pub fn new() -> Self {
         Document {
+            overlay: None,
             windows: Default::default(),
             doc_id: next_doc_id(),
             nodes: vec![Node {
@@ -266,7 +271,7 @@ impl Document {
                 live: true,
             }],
             free: Vec::new(),
-            next_generation: 1,
+
             content_version: next_content_version(),
             revision: 0,
             change_log: VecDeque::new(),
@@ -344,6 +349,28 @@ impl Document {
         });
     }
 
+    pub(crate) fn overlay(&self) -> Option<&crate::overlay::Overlay> {
+        self.overlay
+            .as_ref()
+            .filter(|o| self.resolve(o.root).is_some())
+    }
+    pub(crate) fn set_overlay(&mut self, root: NodeRef, anchor: Option<crate::overlay::Anchor>) {
+        if let Some(anchor) = anchor {
+            if self
+                .overlay
+                .as_ref()
+                .is_some_and(|o| o.root == root && o.anchor == anchor)
+            {
+                return;
+            }
+            self.overlay = Some(crate::overlay::Overlay::new(self, root, anchor));
+        } else if self.overlay.as_ref().is_some_and(|o| o.root == root) {
+            self.overlay = None;
+        } else {
+            return;
+        }
+        self.record_change(ChangeKind::NoStyle);
+    }
     pub fn root(&self) -> NodeId {
         0
     }
@@ -400,8 +427,8 @@ impl Document {
         before: Option<NodeId>,
     ) -> Result<NodeId, TreeError> {
         let at = self.slot_for(parent, before)?;
-        let generation = self.next_generation;
-        self.next_generation += 1;
+        static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let node = Node {
             kind,
             parent: Some(parent),
@@ -662,7 +689,7 @@ impl Document {
             return;
         }
         el.classes = classes.to_vec();
-        self.record_change(ChangeKind::Props(id));
+        self.record_change(ChangeKind::Classes(id));
     }
 
     pub fn set_id(&mut self, id: NodeId, value: Option<&str>) {

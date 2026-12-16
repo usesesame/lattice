@@ -269,6 +269,8 @@ pub fn key_of(sym: u32, utf32: u32) -> Key {
         keysyms::Tab | keysyms::ISO_Left_Tab => Key::Tab,
         keysyms::BackSpace => Key::Backspace,
         keysyms::Delete | keysyms::KP_Delete => Key::Delete,
+        keysyms::Menu => Key::Menu,
+        keysyms::F10 => Key::F10,
         keysyms::Escape => Key::Escape,
         keysyms::Left | keysyms::KP_Left => Key::Left,
         keysyms::Right | keysyms::KP_Right => Key::Right,

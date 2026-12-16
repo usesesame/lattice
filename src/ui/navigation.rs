@@ -1,0 +1,190 @@
+use super::*;
+use crate::css::sheet::{ContainerSize, MediaEnv};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Environment {
+    pub doc: u64,
+    pub media: MediaEnv,
+    pub style: u64,
+    pub fonts: u64,
+    pub scale: u32,
+}
+
+#[derive(Default)]
+pub(super) struct Commands {
+    pub save: Option<Option<(String, usize)>>,
+    pub focus: Option<Target>,
+}
+
+pub(super) struct Target {
+    list: String,
+    key: usize,
+    control: String,
+    fallback: String,
+}
+
+impl<Msg> Context<Msg> {
+    pub fn remember_item(&mut self, list: &str, key: usize) {
+        self.navigation.save = Some(Some((list.to_owned(), key)));
+    }
+
+    pub fn forget_item(&mut self) {
+        self.navigation.save = Some(None);
+        self.navigation.focus = None;
+    }
+
+    pub fn focus_item(&mut self, list: &str, key: usize, control: &str, fallback: &str) {
+        self.focus = None;
+        self.cancel_press();
+        self.navigation.focus = Some(Target {
+            list: list.to_owned(),
+            key,
+            control: control.to_owned(),
+            fallback: fallback.to_owned(),
+        });
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Navigation {
+    saved: Option<(String, usize, lists::Position)>,
+    container: Option<(NodeRef, ContainerSize)>,
+    target: Option<Target>,
+    resolved: Option<(NodeRef, usize)>,
+    environment: Option<Environment>,
+}
+
+impl Navigation {
+    pub fn mount<Msg: 'static>(
+        &mut self,
+        list: &mut lists::List<Msg>,
+        handle: NodeRef,
+        id: Option<&str>,
+    ) {
+        let Some(target) = self.target.as_ref().filter(|t| Some(t.list.as_str()) == id) else {
+            return;
+        };
+        let saved = self
+            .saved
+            .take()
+            .filter(|(name, key, _)| name == &target.list && *key == target.key);
+        if saved
+            .as_ref()
+            .is_none_or(|(_, _, p)| Some(p.environment) != self.environment)
+        {
+            self.container = None;
+        }
+        self.resolved = list
+            .aim(target.key, saved.map(|(_, _, p)| p), self.environment)
+            .map(|row| (handle, row));
+    }
+}
+
+impl<P: Program, M: TextMeasure> Runtime<P, M> {
+    pub fn focus_item(
+        &mut self,
+        list: &str,
+        key: usize,
+        control: &str,
+        fallback: &str,
+        visible: bool,
+    ) {
+        self.view.cancel_press();
+        let handle = self.find_id(list).and_then(|n| self.view.doc.handle(n));
+        let mut tree = self.tree.borrow_mut();
+        let resolved = handle.and_then(|h| {
+            tree.lists
+                .get_mut(&h)?
+                .aim(key, None, Some(self.view.list_environment()))
+                .map(|row| (h, row))
+        });
+        tree.navigation.target = Some(Target {
+            list: list.to_owned(),
+            key,
+            control: control.to_owned(),
+            fallback: fallback.to_owned(),
+        });
+        tree.navigation.resolved = resolved;
+        tree.navigation.container = None;
+        drop(tree);
+        self.finish_navigation(visible);
+    }
+
+    pub(super) fn begin_navigation(&mut self) {
+        let commands = std::mem::take(&mut self.context.navigation);
+        let mut tree = self.tree.borrow_mut();
+        let env = self.view.list_environment();
+        if let Some(save) = commands.save {
+            tree.navigation.container = None;
+            tree.navigation.saved = save.and_then(|(name, key)| {
+                let node = self.find_id(&name)?;
+                let list = tree.lists.get(&self.view.doc.handle(node)?)?;
+                let position = list.position(
+                    key,
+                    self.view.scroll_offset(node).0,
+                    self.view.doc.virtual_window(node),
+                )?;
+                tree.navigation.container = self.view.doc.ancestors(node).find_map(|n| {
+                    Some((
+                        self.view.doc.handle(n)?,
+                        *self.view.frame()?.styles.container_sizes().get(&n)?,
+                    ))
+                });
+                Some((name, key, position))
+            });
+        }
+        if tree
+            .navigation
+            .environment
+            .is_some_and(|old| old.doc != env.doc)
+        {
+            tree.navigation.saved = None;
+            tree.navigation.container = None;
+        }
+        tree.navigation.environment = Some(env);
+        tree.navigation.target = commands.focus;
+        tree.navigation.resolved = None;
+    }
+
+    pub(super) fn finish_navigation(&mut self, visible: bool) -> bool {
+        let (target, resolved, container) = {
+            let mut tree = self.tree.borrow_mut();
+            let Some(target) = tree.navigation.target.take() else {
+                return false;
+            };
+            tree.navigation.saved = None;
+            (
+                target,
+                tree.navigation.resolved.take(),
+                tree.navigation.container.take(),
+            )
+        };
+        let resolve = |doc: &Document| {
+            let (handle, row) = resolved?;
+            let n = doc.resolve(handle)?;
+            let window = doc.virtual_window(n)?;
+            let root = *doc.children(n).get(row.checked_sub(window.range.start)?)?;
+            doc.descendants(root).into_iter().find(|&n| {
+                doc.element(n)
+                    .is_some_and(|e| e.id.as_deref() == Some(&target.control))
+            })
+        };
+        self.view.focus(resolve(&self.view.doc), visible);
+        if let Some((handle, size)) = container
+            && let Some((list, _)) = resolved
+            && self
+                .view
+                .doc
+                .ancestors(list.id())
+                .any(|n| self.view.doc.handle(n) == Some(handle))
+        {
+            self.view.prime_container(handle, size);
+        }
+        let ready = self.view.update().is_ok();
+        let item = resolve(&self.view.doc)
+            .filter(|&n| ready && self.view.focusable(n) && self.view.visible_bounds(n).is_some());
+        let next = item.or_else(|| self.find_id(&target.fallback));
+        self.view.focus(next, visible);
+        true
+    }
+}

@@ -10,6 +10,7 @@ pub mod layout;
 #[cfg(feature = "bench-metrics")]
 pub mod metrics;
 pub mod motion;
+mod overlay;
 pub mod paint;
 pub mod platform;
 pub mod png;
@@ -522,6 +523,7 @@ fn finish(
             }
         }
     }
+    overlay::position(doc, &styles, &mut layout, viewport);
     let relevance_pending = visibility.settle(relevance_pending);
     #[cfg(feature = "bench-metrics")]
     if let Some(m) = metrics.as_deref_mut() {

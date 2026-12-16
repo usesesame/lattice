@@ -41,7 +41,7 @@ Both properties inherit. `word-wrap` is an alias of `overflow-wrap`. These rules
 
 ## Selectors and layout
 
-[Selector matching](src/css/selector.rs) includes structural and state tests, `:is`, `:where`, `:not`, generated before and after boxes and `:has(.class)` for a single descendant class. A class or tree change with this relational selector requires a full cascade. Relative combinators, lists and nested conditions inside `:has` are unsupported. Unsupported selectors can drop the entire rule. The audit reports these drops. Text fields accept color and opacity on `::placeholder`. Other properties on this pseudo-element produce a warning.
+[Selector matching](src/css/selector.rs) includes structural and state tests, `:is`, `:where`, `:not`, generated before and after boxes and `:has(.class, .other)` for up to 128 descendant class alternatives within the selector cost limits. A class or tree change with this relational selector requires a full cascade. Relative combinators, compound selectors and nested conditions inside `:has` are unsupported. Unsupported selectors can drop the entire rule. The audit reports these drops. Text fields accept color and opacity on `::placeholder`. Other properties on this pseudo-element produce a warning.
 
 [Modern CSS tests](tests/modern_css.rs) cover layers, nesting, importance, rollback, single-selector support checks and mixed arithmetic in size queries. For horizontal layout, `cqi` in a width expression uses one percent of the nearest size container's content width. Without a container it uses the viewport. Style queries and vertical writing modes are outside this subset. [Layout](src/lib.rs) limits container passes to eight. [Motion tests](tests/motion.rs) check a container-driven opacity transition, including its initial sample. Only the [listed properties](src/motion/value.rs) animate.
 
@@ -57,7 +57,9 @@ A [non-auto scrollbar width or color](https://drafts.csswg.org/css-scrollbars-1/
 
 Lattice draws no automatic disclosure marker. It accepts `::-webkit-details-marker` with `display: none` and warns about other styles. Use explicit content for a visible marker.
 
-The native host can call `View::begin_touch_pan`, `touch_pan_by` and `end_touch_pan` to honor auto, none and single-axis touch actions. The desktop backend does not supply these events itself.
+Wayland forwards touch contacts to the [gesture recognizer](src/view/gesture.rs). Panning honors auto, none and single-axis touch actions. Custom hosts can still call `View::begin_touch_pan`, `touch_pan_by` and `end_touch_pan` directly.
+
+A [viewport overlay](tests/overlay.rs) uses a fixed border box with an eight CSS pixel margin, a constrained width and internal vertical scrolling. Give it a preferred width and let its content determine height. Layout measures it before paint. The overlay paints last, outside ancestor clips and transforms. Its own transforms and rounded clips apply to paint and hit tests. Accessible rectangles are axis-aligned. The CPU canvas repaints changed ink including old shadows. Opening and closing can still require layout and a new display list. The GPU submits the scene for each changed frame.
 
 The native control subset includes appearance auto and none, accent color for checkboxes, radio buttons and range inputs, single light or dark color schemes and vertical resizing. Host code supplies control behavior. The native defaults counted by the audit are marker-free lists, instant scrolling and grayscale text rasterization. Only `list-style: none`, `list-style-type: none`, `scroll-behavior: auto`, `-webkit-font-smoothing: antialiased` and `-moz-osx-font-smoothing: grayscale` qualify. No other marker or smoothing mode follows from those defaults.
 

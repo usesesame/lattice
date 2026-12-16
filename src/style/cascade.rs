@@ -965,6 +965,15 @@ impl Stylist {
         self.cascade(doc, None, Rc::new(HashMap::new()))
     }
 
+    pub(crate) fn compute_with_container(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        size: ContainerSize,
+    ) -> StyleResult {
+        self.cascade(doc, None, Rc::new(HashMap::from([(node, size)])))
+    }
+
     pub(crate) fn restyle_containers(
         &self,
         doc: &Document,
@@ -1082,7 +1091,7 @@ impl Stylist {
             if self.reach.has_relational
                 && matches!(
                     kind,
-                    ChangeKind::Props(_)
+                    ChangeKind::Classes(_)
                         | ChangeKind::ElementMut(_)
                         | ChangeKind::Children(_)
                         | ChangeKind::Inserted(_)
@@ -1103,7 +1112,7 @@ impl Stylist {
                         dirty_nodes.insert(node);
                     }
                 }
-                ChangeKind::Props(node) => {
+                ChangeKind::Props(node) | ChangeKind::Classes(node) => {
                     if doc.is_live(node) {
                         dirty_trees.insert(node);
                         mark_following(&mut dirty_trees, node);

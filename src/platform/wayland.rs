@@ -23,6 +23,7 @@ use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
     wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_touch,
 };
 use wayland_client::{
     Connection, Dispatch, DispatchError, Proxy, QueueHandle, WEnum, delegate_noop,
@@ -480,6 +481,8 @@ struct State {
     surface: wl_surface::WlSurface,
     viewport: Option<wp_viewport::WpViewport>,
     cursor_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
+    touch: Option<wl_touch::WlTouch>,
+    seat_name: Option<u32>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     cursor_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
@@ -495,6 +498,7 @@ struct State {
     released_buffers: Vec<wl_buffer::WlBuffer>,
     frame_pending: bool,
     starved: bool,
+    input_blocked: bool,
     dirty: bool,
     settings: Option<super::settings::Watcher>,
     events: Vec<Event>,
@@ -796,7 +800,16 @@ impl State {
         presenter: &mut PresenterHost,
     ) -> Result<(), PlatformError> {
         let target = self.frame_target();
-        match presenter.present(target, &self.surface, self.viewport.as_ref(), &self.qh, app)? {
+        let outcome =
+            presenter.present(target, &self.surface, self.viewport.as_ref(), &self.qh, app)?;
+        self.input_blocked = !matches!(
+            outcome,
+            PresentOutcome::Presented { .. } | PresentOutcome::Skipped
+        );
+        if self.input_blocked {
+            app.event(&Event::TouchCancel);
+        }
+        match outcome {
             PresentOutcome::Starved => {
                 self.starved = true;
             }
@@ -952,6 +965,13 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         surface,
         viewport,
         cursor_manager,
+        touch: None,
+        seat_name: globals
+            .contents()
+            .clone_list()
+            .into_iter()
+            .find(|g| g.interface == "wl_seat")
+            .map(|g| g.name),
         pointer: None,
         keyboard: None,
         cursor_device: None,
@@ -967,6 +987,7 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         released_buffers: Vec::new(),
         frame_pending: false,
         starved: false,
+        input_blocked: false,
         settings: super::settings::Watcher::start(),
         dirty: true,
         events: Vec::new(),
@@ -1083,6 +1104,16 @@ impl WakeFd {
     }
 }
 
+fn requires_presented_target(e: &Event) -> bool {
+    matches!(
+        e,
+        Event::PointerButton { .. }
+            | Event::TouchDown { .. }
+            | Event::TouchUp { .. }
+            | Event::Access(_)
+    ) || matches!(e,Event::Key(k) if matches!(k.key,super::Key::Enter|super::Key::Space|super::Key::Menu|super::Key::F10))
+}
+
 fn event_loop(
     conn: &Connection,
     queue: &mut wayland_client::EventQueue<State>,
@@ -1124,6 +1155,9 @@ fn event_loop(
             }
             if reply.close {
                 break;
+            }
+            if state.input_blocked && requires_presented_target(&event) {
+                continue;
             }
             let r = app.event(&event);
             reply.redraw |= r.redraw;
@@ -1224,13 +1258,25 @@ fn event_loop(
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &wl_registry::WlRegistry,
-        _: wl_registry::Event,
+        event: wl_registry::Event,
         _: &GlobalListContents,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let wl_registry::Event::GlobalRemove { name } = event
+            && state.seat_name == Some(name)
+        {
+            state.stop_repeat();
+            state.seat_name = None;
+            state.touch = None;
+            state.pointer = None;
+            state.keyboard = None;
+            state
+                .events
+                .extend([Event::TouchCancel, Event::PointerLeft, Event::Focus(false)]);
+        }
     }
 }
 
@@ -1504,12 +1550,23 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        if state.seat_name.is_none() {
+            return;
+        }
         let wl_seat::Event::Capabilities {
             capabilities: WEnum::Value(caps),
         } = event
         else {
             return;
         };
+        if caps.contains(wl_seat::Capability::Touch) {
+            state.touch.get_or_insert_with(|| seat.get_touch(qh, ()));
+        } else if let Some(touch) = state.touch.take() {
+            state.events.push(Event::TouchCancel);
+            if seat_version(seat) >= 3 {
+                touch.release();
+            }
+        }
         let has_pointer = caps.contains(wl_seat::Capability::Pointer);
         if has_pointer && state.pointer.is_none() {
             let pointer = seat.get_pointer(qh, ());
@@ -1544,6 +1601,37 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
     }
 }
 
+impl Dispatch<wl_touch::WlTouch, ()> for State {
+    fn event(
+        state: &mut Self,
+        touch: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if state.touch.as_ref() != Some(touch) {
+            return;
+        }
+        state.events.push(match event {
+            wl_touch::Event::Down {
+                surface, id, x, y, ..
+            } if surface == state.surface => Event::TouchDown {
+                id,
+                x: x as f32,
+                y: y as f32,
+            },
+            wl_touch::Event::Motion { id, x, y, .. } => Event::TouchMoved {
+                id,
+                x: x as f32,
+                y: y as f32,
+            },
+            wl_touch::Event::Up { id, .. } => Event::TouchUp { id },
+            wl_touch::Event::Cancel => Event::TouchCancel,
+            _ => return,
+        });
+    }
+}
 fn seat_version(seat: &wl_seat::WlSeat) -> u32 {
     wayland_client::Proxy::version(seat)
 }
@@ -1551,12 +1639,15 @@ fn seat_version(seat: &wl_seat::WlSeat) -> u32 {
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
     fn event(
         state: &mut Self,
-        _: &wl_pointer::WlPointer,
+        device: &wl_pointer::WlPointer,
         event: wl_pointer::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if state.pointer.as_ref() != Some(device) {
+            return;
+        }
         match event {
             wl_pointer::Event::Enter {
                 serial,
@@ -1644,12 +1735,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     fn event(
         state: &mut Self,
-        _: &wl_keyboard::WlKeyboard,
+        device: &wl_keyboard::WlKeyboard,
         event: wl_keyboard::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if state.keyboard.as_ref() != Some(device) {
+            return;
+        }
         match event {
             wl_keyboard::Event::Keymap {
                 format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
@@ -2024,6 +2118,40 @@ mod tests {
         }
 
         fn update(&mut self, _msg: Self::Msg, _cx: &mut crate::ui::Context<Self::Msg>) {}
+    }
+
+    #[test]
+    fn deferred_content_cannot_receive_activation_but_lock_and_resize_are_delivered() {
+        assert!(requires_presented_target(&Event::PointerButton {
+            button: Button::Left,
+            pressed: false
+        }));
+        assert!(requires_presented_target(&Event::TouchDown {
+            id: 1,
+            x: 4.,
+            y: 8.
+        }));
+        let key = |key| {
+            Event::Key(KeyEvent {
+                key,
+                modifiers: super::super::Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+                pressed: true,
+                repeat: false,
+                text: None,
+            })
+        };
+        assert!(requires_presented_target(&key(super::super::Key::Enter)));
+        assert!(!requires_presented_target(&key(super::super::Key::Char(
+            'l'
+        ))));
+        assert!(!requires_presented_target(&Event::Resized {
+            width: 128.,
+            height: 86.,
+            scale: 2.
+        }));
     }
 
     #[test]

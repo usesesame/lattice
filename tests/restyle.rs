@@ -704,3 +704,25 @@ fn incremental_restyle_parity_with_pseudos_cv_nodes_and_slot_growth() {
     assert!(!r4.was_full_cascade());
     same(&r4, &s.compute(&p.doc));
 }
+
+#[test]
+fn attributes_do_not_invalidate_unrelated_class_queries() {
+    let Page {
+        mut doc,
+        rows,
+        inputs,
+    } = page();
+    let css = stylist(
+        ".row:has(.flag) {width:44px} [data-placed] + .label {color:red} #active {height:28px}",
+    );
+    let base = css.compute(&doc);
+    doc.set_attr(inputs[0], "data-placed", Some(""));
+    doc.set_id(inputs[0], Some("active"));
+    let next = css.restyle(&doc, &base);
+    same(&next, &css.compute(&doc));
+    assert!(next.restyled() < rows.len());
+    doc.set_classes(inputs[0], &["flag".to_string()]);
+    let changed = css.restyle(&doc, &next);
+    same(&changed, &css.compute(&doc));
+    assert_ne!(changed.style(rows[0]), next.style(rows[0]));
+}

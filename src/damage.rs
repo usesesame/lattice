@@ -278,7 +278,7 @@ fn finite(r: Rect) -> bool {
     [r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite())
 }
 
-fn intersect(a: Rect, b: Rect) -> Option<Rect> {
+pub(crate) fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     let x0 = a.x.max(b.x);
     let y0 = a.y.max(b.y);
     let x1 = (a.x + a.width).min(b.x + b.width);
@@ -343,6 +343,23 @@ pub fn summarize(
         }
         let clip = clips.last().copied().flatten();
         let visible = match reach(item, surface.scale, matrix, metrics) {
+            Some(r)
+                if finite(r)
+                    && matches!(item, Item::PushClip { .. })
+                    && surface.scale.is_finite()
+                    && surface.scale > 0. =>
+            {
+                surface.to_pixels(r).and_then(|p| {
+                    let scale = surface.scale;
+                    let bounds = Rect {
+                        x: p.x as f32 / scale,
+                        y: p.y as f32 / scale,
+                        width: p.width as f32 / scale,
+                        height: p.height as f32 / scale,
+                    };
+                    intersect(clip?, bounds)
+                })
+            }
             Some(r) if finite(r) => clip.and_then(|c| intersect(c, r)),
             Some(_) => clip,
             None => None,
@@ -413,7 +430,9 @@ pub fn diff(old: &Summary, new: &Summary, viewport: (f32, f32)) -> Damage {
             rects.push(r);
         }
     };
-    if let Some((gone, came)) = edits(a, b, MAX_EDITS) {
+    if a.is_empty() || b.is_empty() {
+        a.iter().chain(b).for_each(add);
+    } else if let Some((gone, came)) = edits(a, b, MAX_EDITS) {
         a.iter()
             .zip(gone)
             .filter(|(_, g)| *g)

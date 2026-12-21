@@ -39,6 +39,7 @@
 @container (max-width: 21rem) {
   .entry-row-main:is(:hover, :focus-visible) .needs-attention :is(.entry-subtitle, .entry-folder) { opacity: 0; }
 }
+.empty-workspace .add-item-menu { display: flex; justify-content: center; }
 .login-title-row h2, .login-meta bdi { overflow-wrap: anywhere; }
 
 @media (prefers-reduced-motion: no-preference) {

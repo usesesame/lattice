@@ -26,6 +26,36 @@ fn window(fixture: Fixture, dark: bool) -> (Window, host::Session) {
     (w, host)
 }
 
+#[test]
+fn first_item_action_is_centered_in_the_empty_vault() {
+    for width in [320., 390., 1260.] {
+        let assets = load(Path::new("desktop")).unwrap();
+        let desktop = sesame_native_ui::Desktop::overview(false, width > 960., 0);
+        let mut w = Application::new(desktop)
+            .window(stylist(assets.sheet, width, 844., false), assets.text);
+        w.runtime.view_mut().update().unwrap();
+        let button = node(&w, "add-item").unwrap();
+        let view = w.runtime.view();
+        let panel = view
+            .doc
+            .ancestors(button)
+            .find(|&n| {
+                view.doc
+                    .element(n)
+                    .is_some_and(|e| e.has_class("empty-workspace"))
+            })
+            .unwrap();
+        let center = |n| {
+            let rect = view.frame().unwrap().layout.get(n).unwrap().border_box;
+            rect.x + rect.width * 0.5
+        };
+        assert!(
+            (center(button) - center(panel)).abs() <= 1.,
+            "width {width}"
+        );
+    }
+}
+
 fn submit(w: &mut Window, pwd: Secret) {
     w.event(&Event::Key(KeyEvent {
         key: Key::Char('v'),

@@ -134,8 +134,8 @@ impl Program for Desktop {
             self.list.detail = false;
             self.logins = Rc::new(Vec::new());
             self.findings_count = 0;
-            self.refresh_shown();
         }
+        self.refresh_shown();
     }
 
     fn resized(&mut self, width: f32, _height: f32) -> bool {

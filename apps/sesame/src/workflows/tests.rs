@@ -2002,11 +2002,68 @@ fn vault_design_filter_recovery_keeps_the_search() {
 }
 
 #[test]
+fn vault_design_retired_preview_rebuilds_cleared_results() {
+    let mut rt = make_runtime(Desktop::scene(false, true, "grid"));
+    let expected = rt.program.list.order.keys().to_vec();
+    assert!(!expected.is_empty());
+    type_into(&mut rt, "vault-search", "google");
+    click(&mut rt, "filter");
+    click(&mut rt, "kind-filter-secure-note");
+    assert_eq!(rt.program.shown_count(), 0);
+    rt.program.document_retired();
+    assert!(rt.program.query().is_empty());
+    assert!(rt.program.list.kind_filter.is_none());
+    assert_eq!(rt.program.list.order.keys(), expected);
+}
+
+#[test]
+fn vault_design_retired_connected_vault_discards_rows() {
+    let (vault, snap, _state) = CapableVault::new();
+    let mut model = Desktop::with_records(false, snap, vault).unwrap();
+    assert_eq!(model.shown_count(), 2);
+    model.document_retired();
+    assert!(model.logins.is_empty());
+    assert_eq!(model.shown_count(), 0);
+}
+
+#[test]
+fn vault_design_empty_vault_saves_a_first_note() {
+    let mut rt = make_runtime(Desktop::overview(true, true, 0));
+    click(&mut rt, "add-item");
+    click(&mut rt, "add-secure-note");
+    type_into(&mut rt, "typed-title", "Archive");
+    type_into(&mut rt, "typed-primary", "Fictional note");
+    click(&mut rt, "typed-save");
+    assert_eq!(rt.program.shown_count(), 1);
+    let body = input::node(&rt, "secure-note-plain").unwrap();
+    let doc = &rt.view().doc;
+    assert!(
+        doc.descendants(body)
+            .into_iter()
+            .any(|n| doc.text(n) == Some("Fictional note"))
+    );
+}
+
+#[test]
+fn vault_design_empty_connected_vault_only_offers_login() {
+    let (vault, mut snap, state) = CapableVault::new();
+    state.lock().unwrap().records.clear();
+    snap.records.clear();
+    let model = Desktop::with_records(false, snap, vault).unwrap();
+    let (mut rt, _host) = make_monitored_runtime(model);
+    assert_eq!(vault_nodes(&rt, "empty-workspace").len(), 1);
+    assert!(input::node(&rt, "add-item").is_none());
+    click(&mut rt, "add-login");
+    assert!(rt.program.editing());
+}
+
+#[test]
 fn vault_design_empty_vault_offers_a_first_login() {
     let mut rt = make_runtime(Desktop::overview(false, false, 0));
     assert!(input::node(&rt, "vault-search").is_none());
     assert!(input::node(&rt, "filter").is_none());
     assert_eq!(vault_nodes(&rt, "empty-workspace").len(), 1);
+    click(&mut rt, "add-item");
     click(&mut rt, "add-login");
     assert!(rt.program.editing());
 }

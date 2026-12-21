@@ -322,19 +322,25 @@ impl Desktop {
             && !self.filtered()
             && self.logins.iter().all(|l| l.deleted)
         {
+            let (heading, action) = if self.store.backed_by_vault() {
+                (
+                    "Add your first login",
+                    el("button")
+                        .id("add-login")
+                        .class("primary-button")
+                        .on_click(Msg::BeginEdit(None))
+                        .child(icon("plus", 15, 2.2))
+                        .text("Add login"),
+                )
+            } else {
+                ("Add your first item", self.choices(VaultMenu::Add))
+            };
             return workspace.children(notice).child(
                 el("section")
                     .class("empty-workspace state-panel")
                     .child(brand_mark("empty-brand size-md"))
-                    .child(el("h2").text("Add your first login"))
-                    .child(
-                        el("button")
-                            .id("add-login")
-                            .class("primary-button")
-                            .on_click(Msg::BeginEdit(None))
-                            .child(icon("plus", 15, 2.2))
-                            .text("Add login"),
-                    ),
+                    .child(el("h2").text(heading))
+                    .child(action),
             );
         }
         let first = self.list.order.keys().first().copied();

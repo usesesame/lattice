@@ -37,6 +37,7 @@ pub mod shell_bridge;
 mod store;
 pub mod updater;
 mod vault;
+pub use vault::VaultMenu;
 mod views;
 mod widgets;
 mod window;
@@ -111,10 +112,11 @@ pub enum Msg {
     Move(Option<usize>, Key),
     Grid(bool),
     Collection(Collection),
+    KindFilter(Option<backend::RecordKind>),
     Context(usize, ContextRequest),
     Account(u64, Command),
-    ToggleFilter,
-    MenuFocus(bool, usize),
+    ToggleMenu(VaultMenu),
+    MenuFocus(VaultMenu, String),
     Dismiss,
     ClearFilters,
     Back,
@@ -123,7 +125,6 @@ pub enum Msg {
     CopyWebsite(usize),
     CopyResult(u64, bool),
     ClearCopy(u64),
-    ToggleSort,
     Sort(usize),
     ToggleFavourite(usize),
     ShowFlagged,

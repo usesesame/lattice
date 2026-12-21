@@ -646,3 +646,25 @@ fn attached_editor_refuses_clipboard_export_but_keeps_paste() {
 }
 
 mod unlock;
+
+#[test]
+fn vault_design_pending_search_does_not_report_a_missing_item() {
+    let mut model = Desktop::overview(false, true, 0);
+    model.list.query = "fictional".into();
+    model.store.searching = Some(1);
+    let mut rt = Application::new(model).into_runtime(
+        stylist(Stylesheet::parse(""), 1100., 800., false),
+        FixedAdvance,
+    );
+    rt.view_mut().update().unwrap();
+    let doc = &rt.view().doc;
+    let labels: Vec<_> = doc
+        .descendants(doc.root())
+        .into_iter()
+        .filter_map(|n| doc.text(n))
+        .collect();
+    assert!(labels.contains(&"Searching…"));
+    assert!(!labels.contains(&"No matching items"));
+    assert!(!labels.contains(&"0 items"));
+    assert!(input::node(&rt, "reset-results").is_none());
+}

@@ -451,6 +451,8 @@ fn capable_host_runs_folders_favourite_bulk_presence_release_recovery_and_passwo
     }
 
     click(&mut w, "back");
+    wait(&mut w, "filter");
+    click(&mut w, "filter");
     wait(&mut w, "toggle-folder-form");
     click(&mut w, "toggle-folder-form");
     wait(&mut w, "folder-name-input");

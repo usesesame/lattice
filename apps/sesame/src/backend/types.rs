@@ -26,14 +26,14 @@ pub enum RecordKind {
 impl RecordKind {
     pub const ALL: [RecordKind; 9] = [
         Self::Login,
-        Self::Identity,
         Self::Card,
+        Self::SecureNote,
+        Self::Identity,
         Self::Wifi,
         Self::SshKey,
         Self::SoftwareLicense,
-        Self::CustomRecord,
-        Self::SecureNote,
         Self::Document,
+        Self::CustomRecord,
     ];
 
     pub fn id(self) -> &'static str {
@@ -66,15 +66,15 @@ impl RecordKind {
 
     pub fn icon(self) -> &'static str {
         match self {
-            Self::Login => "key",
+            Self::Login => "globe",
             Self::Identity => "user",
-            Self::Card => "shield",
-            Self::Wifi => "globe",
+            Self::Card => "card",
+            Self::Wifi => "wifi",
             Self::SshKey => "key",
-            Self::SoftwareLicense => "star",
-            Self::CustomRecord => "folder",
-            Self::SecureNote => "lock",
-            Self::Document => "archive",
+            Self::SoftwareLicense => "license",
+            Self::CustomRecord => "custom",
+            Self::SecureNote => "note",
+            Self::Document => "id-card",
         }
     }
 }

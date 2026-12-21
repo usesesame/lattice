@@ -93,6 +93,8 @@ impl Desktop {
 
     pub(super) fn lock(&mut self, cx: &mut Context<Msg>) {
         cx.reset_session();
+        self.list.menu = None;
+        self.list.kind_filter = None;
         for secret in self.passwords.values_mut() {
             secret.wipe();
         }

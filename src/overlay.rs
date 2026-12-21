@@ -50,6 +50,26 @@ impl Overlay {
             trigger,
         }
     }
+    pub(crate) fn sibling_trigger(&self, doc: &Document, hit: NodeId) -> bool {
+        if !matches!(self.anchor, Anchor::Element(_)) {
+            return false;
+        }
+        let group = |n| {
+            doc.element(n)
+                .and_then(|el| el.get_attr("data-overlay-group"))
+                .filter(|g| !g.is_empty())
+        };
+        let Some(trigger) = self.trigger.and_then(|h| doc.resolve(h)) else {
+            return false;
+        };
+        let Some(name) = group(trigger) else {
+            return false;
+        };
+        std::iter::once(hit).chain(doc.ancestors(hit)).any(|n| {
+            n != trigger && group(n) == Some(name) && !doc.is_disabled(n) && available(doc, n)
+        })
+    }
+
     pub(crate) fn rebind(&self, source: &Document, copy: &Document) -> Option<Self> {
         let handle = |h| copy.handle(source.resolve(h)?);
         let root = handle(self.root)?;

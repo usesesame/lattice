@@ -80,8 +80,6 @@ impl SettingsTab {
 
 #[derive(Clone, Debug)]
 pub enum WorkflowMsg {
-    SetKindFilter(Option<RecordKind>),
-    ToggleKindPanel,
     ToggleFolderPanel,
     OpenTypedCreate(RecordKind),
     OpenTypedEdit(usize),
@@ -586,8 +584,6 @@ fn compute_backup_checksum(
 }
 
 pub(super) struct Workflows {
-    pub(super) kind_filter: Option<RecordKind>,
-    pub(super) kind_panel_open: bool,
     pub(super) folder_panel_open: bool,
     pub(super) typed_create: Option<TypedCreateForm>,
     pub(super) revealed: RevealedSecret,
@@ -629,8 +625,6 @@ pub(super) struct Workflows {
 impl Default for Workflows {
     fn default() -> Self {
         Self {
-            kind_filter: None,
-            kind_panel_open: false,
             folder_panel_open: false,
             typed_create: None,
             revealed: RevealedSecret::default(),
@@ -737,7 +731,6 @@ impl Workflows {
         }
         self.presence.clear();
         self.release_armed = false;
-        self.kind_panel_open = false;
         self.folder_panel_open = false;
         self.typed_create = None;
         self.auth.secret_input.wipe();
@@ -876,18 +869,20 @@ impl Desktop {
 
     pub(super) fn handle_workflow(&mut self, msg: WorkflowMsg, cx: &mut Context<Msg>) {
         match msg {
-            WorkflowMsg::SetKindFilter(kind) => {
-                self.workflows.kind_filter = kind;
-                self.workflows.kind_panel_open = false;
-                self.refresh_shown();
-            }
-            WorkflowMsg::ToggleKindPanel => {
-                self.workflows.kind_panel_open = !self.workflows.kind_panel_open;
-            }
             WorkflowMsg::ToggleFolderPanel => {
-                self.workflows.folder_panel_open = !self.workflows.folder_panel_open;
+                if self.store.allows_folders() && self.bulk.is_none() && !self.list.pinned_list {
+                    self.workflows.folder_panel_open = !self.workflows.folder_panel_open;
+                    cx.focus(if self.workflows.folder_panel_open {
+                        "folder-name-input"
+                    } else {
+                        "filter"
+                    });
+                }
             }
             WorkflowMsg::OpenTypedCreate(kind) => {
+                if self.bulk.is_some() {
+                    return;
+                }
                 if self.store.backed_by_vault() {
                     self.store.notice =
                         Some("Typed item creation is not connected to this vault yet.");

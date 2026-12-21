@@ -641,6 +641,12 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
         if let Some(d) = description {
             node.set_description(d);
         }
+        if let Some(shortcut) = attr(el, "aria-keyshortcuts")
+            .map(collapse)
+            .filter(|s| !s.is_empty())
+        {
+            node.set_keyboard_shortcut(shortcut);
+        }
         if view.inert(Some(n)) || flag(el, "aria-disabled") == Some(true) {
             node.set_disabled();
         }

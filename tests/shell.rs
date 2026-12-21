@@ -169,4 +169,11 @@ fn shortcut_blur_tray_and_window_shell_boundaries_hold() {
     let caps = capabilities();
     assert!(caps.single_instance);
     assert!(caps.minimized_startup);
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        assert!(caps.file_dialogs);
+        assert!(caps.autostart);
+        assert!(caps.system_tray);
+        assert!(caps.global_shortcuts);
+    }
 }

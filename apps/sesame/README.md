@@ -59,7 +59,7 @@ The host receives a `Draft<String, String>` with the original login ID and revis
 
 ## Connecting an existing disposable vault
 
-A separate host can depend on this package and implement [Vault](src/backend.rs). Pass the initial rows and the adapter to `Desktop::with_vault`, then build `Application::new(model)`. Pass a [session monitor](../../README.md#ending-a-session) to `watch_session` before calling `window` or `into_runtime`. Both paths bind the same monitor to the worker and the UI. Windows and Linux provide a system source. Other hosts must supply their own trusted source. The [session check](examples/session_check.rs) exercises the preview with fictional rows.
+A separate host can depend on this package and implement [Vault](src/backend.rs). Pass the initial rows and the adapter to `Desktop::with_vault`, then build `Application::new(model)`. Pass a [session monitor](../../README.md#ending-a-session) to `watch_session` before calling `window` or `into_runtime`. Both paths bind the same monitor to the worker and the UI. Linux, macOS and Windows provide a system source. Other hosts must supply their own trusted source. The [session check](examples/session_check.rs) exercises the preview with fictional rows.
 
 The [worker](src/worker.rs) serializes requests on one thread. Keep row indices stable until reopen. Return matching indices for search and a complete row with its new revision after save. The adapter owns authorization, revision checks and the write. Check the supplied `live` function again immediately before admitting a write. Lock can run more than once. A write already admitted can finish after lock. The old reply cannot update the reopened window.
 

@@ -14,6 +14,8 @@ pub mod transfer;
 #[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
+mod x11;
+#[cfg(target_os = "linux")]
 mod xkb;
 
 use crate::raster::Canvas;
@@ -581,9 +583,40 @@ fn requires_presented_target(e: &Event) -> bool {
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod desktop;
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinuxDisplayBackend {
+    Wayland,
+    X11,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn select_linux_backend(
+    wayland_available: bool,
+    x11_display: Option<&std::ffi::OsStr>,
+) -> LinuxDisplayBackend {
+    if wayland_available {
+        LinuxDisplayBackend::Wayland
+    } else if x11_display.is_some_and(|v| !v.is_empty()) {
+        LinuxDisplayBackend::X11
+    } else {
+        LinuxDisplayBackend::Wayland
+    }
+}
+
 pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformError> {
     #[cfg(target_os = "linux")]
-    let result = wayland::run(options, app);
+    let result = {
+        let wayland_socket = std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty());
+        let wayland_available = wayland_socket
+            || (std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+                && wayland_client::Connection::connect_to_env().is_ok());
+        let x11_display = std::env::var_os("DISPLAY");
+        match select_linux_backend(wayland_available, x11_display.as_deref()) {
+            LinuxDisplayBackend::Wayland => wayland::run(options, app),
+            LinuxDisplayBackend::X11 => x11::run(options, app),
+        }
+    };
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     let result = desktop::run(options, app);
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
@@ -759,5 +792,27 @@ mod tests {
         assert!(!opts.start_minimized);
         assert_eq!(opts.width, 960);
         assert_eq!(opts.height, 640);
+    }
+
+    #[test]
+    fn linux_backend_selection_prefers_wayland_and_falls_back_to_x11() {
+        use std::ffi::OsStr;
+
+        assert_eq!(
+            select_linux_backend(true, Some(OsStr::new(":0"))),
+            LinuxDisplayBackend::Wayland
+        );
+        assert_eq!(
+            select_linux_backend(false, Some(OsStr::new(":0"))),
+            LinuxDisplayBackend::X11
+        );
+        assert_eq!(
+            select_linux_backend(false, Some(OsStr::new(""))),
+            LinuxDisplayBackend::Wayland
+        );
+        assert_eq!(
+            select_linux_backend(false, None),
+            LinuxDisplayBackend::Wayland
+        );
     }
 }

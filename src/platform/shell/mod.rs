@@ -7,11 +7,13 @@ pub mod url;
 
 pub use autostart::{
     Autostart, AutostartSpec, MINIMIZED_LAUNCH_ARG, launched_minimized, render_macos_launch_agent,
-    render_xdg_desktop_entry,
+    render_windows_run_value, render_xdg_desktop_entry,
 };
 pub use file_dialog::{
-    FileFilter, OpenFileRequest, SaveFileRequest, decode_file_uri, open_file, save_file,
-    validate_filter, validate_open_request, validate_save_request, validate_suggested_name,
+    FileFilter, OpenFileRequest, SaveFileRequest, build_win32_filter_utf16,
+    collect_allowed_extensions, decode_file_uri, decode_win32_dialog_path, open_file, save_file,
+    validate_filter, validate_open_request, validate_posix_dialog_path, validate_save_request,
+    validate_suggested_name,
 };
 pub use quick_access::{
     BLUR_GRACE, BLUR_POINTER_LINGER, BlurStep, DEFAULT_QUICK_ACCESS_SHORTCUT, GlobalShortcutHandle,
@@ -110,9 +112,9 @@ pub fn capabilities() -> ShellCapabilities {
     {
         ShellCapabilities {
             external_url: true,
-            file_dialogs: false,
+            file_dialogs: true,
             single_instance: true,
-            autostart: false,
+            autostart: true,
             system_tray: true,
             global_shortcuts: true,
             minimized_startup: true,
@@ -122,11 +124,11 @@ pub fn capabilities() -> ShellCapabilities {
     {
         ShellCapabilities {
             external_url: std::path::Path::new("/usr/bin/open").is_file(),
-            file_dialogs: false,
+            file_dialogs: true,
             single_instance: true,
             autostart: true,
-            system_tray: false,
-            global_shortcuts: false,
+            system_tray: true,
+            global_shortcuts: true,
             minimized_startup: true,
         }
     }

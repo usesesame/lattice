@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(target_os = "macos", test))]
+mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
@@ -65,6 +67,8 @@ pub struct Monitor {
     gate: Gate,
     #[cfg(target_os = "linux")]
     listener: Option<linux::Listener>,
+    #[cfg(target_os = "macos")]
+    listener: Option<macos::Listener>,
     #[cfg(target_os = "windows")]
     listener: Option<windows::Listener>,
 }
@@ -92,7 +96,7 @@ impl Drop for HostSession {
 impl Drop for Monitor {
     fn drop(&mut self) {
         self.gate.close();
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         self.listener.take();
     }
 }
@@ -107,7 +111,7 @@ impl Monitor {
         (
             Self {
                 gate,
-                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 listener: None,
             },
             source,

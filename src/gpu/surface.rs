@@ -127,6 +127,26 @@ unsafe fn create_wayland_surface(
     .map_err(|e| GpuError::DeviceInit(e.to_string()))
 }
 
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+unsafe fn create_xlib_surface(
+    instance: &wgpu::Instance,
+    display: std::ptr::NonNull<std::ffi::c_void>,
+    screen: std::ffi::c_int,
+    window: std::ffi::c_ulong,
+) -> Result<wgpu::Surface<'static>, GpuError> {
+    let raw_display =
+        wgpu::rwh::RawDisplayHandle::Xlib(wgpu::rwh::XlibDisplayHandle::new(Some(display), screen));
+    let raw_window = wgpu::rwh::RawWindowHandle::Xlib(wgpu::rwh::XlibWindowHandle::new(window));
+    unsafe {
+        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(raw_display),
+            raw_window_handle: raw_window,
+        })
+    }
+    .map_err(|e| GpuError::DeviceInit(e.to_string()))
+}
+
 struct SurfacePlan {
     surface: wgpu::Surface<'static>,
     format: GpuFormat,
@@ -194,6 +214,27 @@ impl GpuSurface {
         };
         let instance = Self::instance()?;
         let surface = unsafe { create_wayland_surface(&instance, display, wl_surface)? };
+
+        Self::from_surface(instance, surface, initial_width, initial_height)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn xlib(
+        display_ptr: *mut std::ffi::c_void,
+        screen: std::ffi::c_int,
+        window: std::ffi::c_ulong,
+        initial_width: u32,
+        initial_height: u32,
+    ) -> Result<Self, GpuError> {
+        let Some(display) = std::ptr::NonNull::new(display_ptr) else {
+            return Err(GpuError::InvalidSurface("null X11 display pointer"));
+        };
+        if window == 0 {
+            return Err(GpuError::InvalidSurface("zero X11 window handle"));
+        }
+        let instance = Self::instance()?;
+        let surface = unsafe { create_xlib_surface(&instance, display, screen, window)? };
 
         Self::from_surface(instance, surface, initial_width, initial_height)
     }

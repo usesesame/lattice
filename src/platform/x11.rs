@@ -1,0 +1,1681 @@
+use super::{
+    App, Button, ClipboardRequest, Event, FrameBackend, KeyEvent, Modifiers, PlatformError,
+    RendererChoice, Waker, WindowCommand, WindowOptions, access, requires_presented_target,
+    settings, xkb,
+};
+use crate::raster::Canvas;
+use crate::secret::Secret;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
+use rustix::pipe::{PipeFlags, pipe_with};
+use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
+use std::ptr::{null, null_mut};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use zeroize::Zeroize;
+
+type Display = c_void;
+type Visual = c_void;
+type GC = *mut c_void;
+type Window = c_ulong;
+type Atom = c_ulong;
+type Time = c_ulong;
+type KeySym = c_ulong;
+type Bool = c_int;
+type XErrorHandler = Option<unsafe extern "C" fn(*mut Display, *mut c_void) -> c_int>;
+
+const RTLD_LAZY: c_int = 1;
+const RTLD_LOCAL: c_int = 0;
+
+const KEY_PRESS: c_int = 2;
+const KEY_RELEASE: c_int = 3;
+const BUTTON_PRESS: c_int = 4;
+const BUTTON_RELEASE: c_int = 5;
+const MOTION_NOTIFY: c_int = 6;
+const LEAVE_NOTIFY: c_int = 8;
+const FOCUS_IN: c_int = 9;
+const FOCUS_OUT: c_int = 10;
+const EXPOSE: c_int = 12;
+const CONFIGURE_NOTIFY: c_int = 22;
+const SELECTION_CLEAR: c_int = 29;
+const SELECTION_REQUEST: c_int = 30;
+const SELECTION_NOTIFY: c_int = 31;
+const CLIENT_MESSAGE: c_int = 33;
+
+const KEY_PRESS_MASK: c_long = 1 << 0;
+const KEY_RELEASE_MASK: c_long = 1 << 1;
+const BUTTON_PRESS_MASK: c_long = 1 << 2;
+const BUTTON_RELEASE_MASK: c_long = 1 << 3;
+const LEAVE_WINDOW_MASK: c_long = 1 << 5;
+const POINTER_MOTION_MASK: c_long = 1 << 6;
+const EXPOSURE_MASK: c_long = 1 << 15;
+const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
+const SUBSTRUCTURE_NOTIFY_MASK: c_long = 1 << 19;
+const SUBSTRUCTURE_REDIRECT_MASK: c_long = 1 << 20;
+const FOCUS_CHANGE_MASK: c_long = 1 << 21;
+
+const SHIFT_MASK: c_uint = 1 << 0;
+const LOCK_MASK: c_uint = 1 << 1;
+const CONTROL_MASK: c_uint = 1 << 2;
+const MOD1_MASK: c_uint = 1 << 3;
+const MOD4_MASK: c_uint = 1 << 6;
+
+const PROP_MODE_REPLACE: c_int = 0;
+const Z_PIXMAP: c_int = 2;
+const CURRENT_TIME: Time = 0;
+const ANY_PROPERTY_TYPE: Atom = 0;
+const XA_ATOM: Atom = 4;
+const XA_STRING: Atom = 31;
+
+const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
+const PASTE_TIMEOUT: Duration = Duration::from_secs(5);
+const FRAME_PACE_INTERVAL: Duration = Duration::from_micros(16_667);
+const MAX_DIM: u32 = 16_384;
+const MAX_PIXELS: u64 = 8_192 * 4_096;
+const SCROLL_STEP: f32 = 48.0;
+
+unsafe extern "C" fn ignore_x11_error(_display: *mut Display, _error: *mut c_void) -> c_int {
+    0
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XKeyEvent {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: Bool,
+    display: *mut Display,
+    window: Window,
+    root: Window,
+    subwindow: Window,
+    time: Time,
+    x: c_int,
+    y: c_int,
+    x_root: c_int,
+    y_root: c_int,
+    state: c_uint,
+    keycode: c_uint,
+    same_screen: Bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XButtonEvent {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: Bool,
+    display: *mut Display,
+    window: Window,
+    root: Window,
+    subwindow: Window,
+    time: Time,
+    x: c_int,
+    y: c_int,
+    x_root: c_int,
+    y_root: c_int,
+    state: c_uint,
+    button: c_uint,
+    same_screen: Bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XMotionEvent {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: Bool,
+    display: *mut Display,
+    window: Window,
+    root: Window,
+    subwindow: Window,
+    time: Time,
+    x: c_int,
+    y: c_int,
+    x_root: c_int,
+    y_root: c_int,
+    state: c_uint,
+    is_hint: c_char,
+    same_screen: Bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XConfigureEvent {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: Bool,
+    display: *mut Display,
+    event: Window,
+    window: Window,
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    border_width: c_int,
+    above: Window,
+    override_redirect: Bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XClientMessageEvent {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: Bool,
+    display: *mut Display,
+    window: Window,
+    message_type: Atom,
+    format: c_int,
+    data: [c_long; 5],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XSelectionRequestEvent {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: Bool,
+    display: *mut Display,
+    owner: Window,
+    requestor: Window,
+    selection: Atom,
+    target: Atom,
+    property: Atom,
+    time: Time,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XSelectionEvent {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: Bool,
+    display: *mut Display,
+    requestor: Window,
+    selection: Atom,
+    target: Atom,
+    property: Atom,
+    time: Time,
+}
+
+#[repr(C)]
+union XEvent {
+    type_: c_int,
+    key: XKeyEvent,
+    button: XButtonEvent,
+    motion: XMotionEvent,
+    configure: XConfigureEvent,
+    client: XClientMessageEvent,
+    selection_request: XSelectionRequestEvent,
+    selection: XSelectionEvent,
+    pad: [c_long; 24],
+}
+
+#[repr(C)]
+struct XClassHint {
+    res_name: *mut c_char,
+    res_class: *mut c_char,
+}
+
+#[repr(C)]
+struct XImage {
+    width: c_int,
+    height: c_int,
+    xoffset: c_int,
+    format: c_int,
+    data: *mut c_char,
+    byte_order: c_int,
+    bitmap_unit: c_int,
+    bitmap_bit_order: c_int,
+    bitmap_pad: c_int,
+    depth: c_int,
+    bytes_per_line: c_int,
+    bits_per_pixel: c_int,
+    red_mask: c_ulong,
+    green_mask: c_ulong,
+    blue_mask: c_ulong,
+}
+
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
+}
+
+struct X11Lib {
+    handle: *mut c_void,
+    init_threads: Option<unsafe extern "C" fn() -> c_int>,
+    set_error_handler: unsafe extern "C" fn(XErrorHandler) -> XErrorHandler,
+    open_display: unsafe extern "C" fn(*const c_char) -> *mut Display,
+    close_display: unsafe extern "C" fn(*mut Display) -> c_int,
+    connection_number: unsafe extern "C" fn(*mut Display) -> c_int,
+    default_screen: unsafe extern "C" fn(*mut Display) -> c_int,
+    root_window: unsafe extern "C" fn(*mut Display, c_int) -> Window,
+    default_visual: unsafe extern "C" fn(*mut Display, c_int) -> *mut Visual,
+    default_depth: unsafe extern "C" fn(*mut Display, c_int) -> c_int,
+    default_gc: unsafe extern "C" fn(*mut Display, c_int) -> GC,
+    create_simple_window: unsafe extern "C" fn(
+        *mut Display,
+        Window,
+        c_int,
+        c_int,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_ulong,
+        c_ulong,
+    ) -> Window,
+    destroy_window: unsafe extern "C" fn(*mut Display, Window) -> c_int,
+    map_window: unsafe extern "C" fn(*mut Display, Window) -> c_int,
+    unmap_window: unsafe extern "C" fn(*mut Display, Window) -> c_int,
+    raise_window: unsafe extern "C" fn(*mut Display, Window) -> c_int,
+    iconify_window: unsafe extern "C" fn(*mut Display, Window, c_int) -> c_int,
+    store_name: unsafe extern "C" fn(*mut Display, Window, *const c_char) -> c_int,
+    alloc_class_hint: unsafe extern "C" fn() -> *mut XClassHint,
+    set_class_hint: unsafe extern "C" fn(*mut Display, Window, *mut XClassHint) -> c_int,
+    free: unsafe extern "C" fn(*mut c_void) -> c_int,
+    intern_atom: unsafe extern "C" fn(*mut Display, *const c_char, Bool) -> Atom,
+    set_wm_protocols: unsafe extern "C" fn(*mut Display, Window, *mut Atom, c_int) -> c_int,
+    select_input: unsafe extern "C" fn(*mut Display, Window, c_long) -> c_int,
+    flush: unsafe extern "C" fn(*mut Display) -> c_int,
+    pending: unsafe extern "C" fn(*mut Display) -> c_int,
+    next_event: unsafe extern "C" fn(*mut Display, *mut XEvent) -> c_int,
+    send_event: unsafe extern "C" fn(*mut Display, Window, Bool, c_long, *mut XEvent) -> c_int,
+    lookup_keysym: unsafe extern "C" fn(*mut XKeyEvent, c_int) -> KeySym,
+    create_image: unsafe extern "C" fn(
+        *mut Display,
+        *mut Visual,
+        c_uint,
+        c_int,
+        c_int,
+        *mut c_char,
+        c_uint,
+        c_uint,
+        c_int,
+        c_int,
+    ) -> *mut XImage,
+    put_image: unsafe extern "C" fn(
+        *mut Display,
+        Window,
+        GC,
+        *mut XImage,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_uint,
+        c_uint,
+    ) -> c_int,
+    destroy_image: unsafe extern "C" fn(*mut XImage) -> c_int,
+    set_selection_owner: unsafe extern "C" fn(*mut Display, Atom, Window, Time) -> c_int,
+    get_selection_owner: unsafe extern "C" fn(*mut Display, Atom) -> Window,
+    convert_selection: unsafe extern "C" fn(*mut Display, Atom, Atom, Atom, Window, Time) -> c_int,
+    change_property: unsafe extern "C" fn(
+        *mut Display,
+        Window,
+        Atom,
+        Atom,
+        c_int,
+        c_int,
+        *const u8,
+        c_int,
+    ) -> c_int,
+    get_window_property: unsafe extern "C" fn(
+        *mut Display,
+        Window,
+        Atom,
+        c_long,
+        c_long,
+        Bool,
+        Atom,
+        *mut Atom,
+        *mut c_int,
+        *mut c_ulong,
+        *mut c_ulong,
+        *mut *mut u8,
+    ) -> c_int,
+    delete_property: unsafe extern "C" fn(*mut Display, Window, Atom) -> c_int,
+}
+
+unsafe fn load_sym<T>(handle: *mut c_void, name: &CStr) -> Result<T, PlatformError> {
+    let ptr = unsafe { dlsym(handle, name.as_ptr()) };
+    if ptr.is_null() {
+        return Err(PlatformError(format!(
+            "X11: missing libX11 symbol {}",
+            name.to_string_lossy()
+        )));
+    }
+    Ok(unsafe { std::mem::transmute_copy(&ptr) })
+}
+
+unsafe fn load_opt_sym<T>(handle: *mut c_void, name: &CStr) -> Option<T> {
+    let ptr = unsafe { dlsym(handle, name.as_ptr()) };
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute_copy(&ptr) })
+    }
+}
+
+impl X11Lib {
+    fn load() -> Result<Self, PlatformError> {
+        let handle = unsafe { dlopen(c"libX11.so.6".as_ptr(), RTLD_LAZY | RTLD_LOCAL) };
+        if handle.is_null() {
+            return Err(PlatformError(
+                "X11 fallback unavailable: could not load libX11.so.6".into(),
+            ));
+        }
+        let loaded = (|| unsafe {
+            Ok(Self {
+                handle,
+                init_threads: load_opt_sym(handle, c"XInitThreads"),
+                set_error_handler: load_sym(handle, c"XSetErrorHandler")?,
+                open_display: load_sym(handle, c"XOpenDisplay")?,
+                close_display: load_sym(handle, c"XCloseDisplay")?,
+                connection_number: load_sym(handle, c"XConnectionNumber")?,
+                default_screen: load_sym(handle, c"XDefaultScreen")?,
+                root_window: load_sym(handle, c"XRootWindow")?,
+                default_visual: load_sym(handle, c"XDefaultVisual")?,
+                default_depth: load_sym(handle, c"XDefaultDepth")?,
+                default_gc: load_sym(handle, c"XDefaultGC")?,
+                create_simple_window: load_sym(handle, c"XCreateSimpleWindow")?,
+                destroy_window: load_sym(handle, c"XDestroyWindow")?,
+                map_window: load_sym(handle, c"XMapWindow")?,
+                unmap_window: load_sym(handle, c"XUnmapWindow")?,
+                raise_window: load_sym(handle, c"XRaiseWindow")?,
+                iconify_window: load_sym(handle, c"XIconifyWindow")?,
+                store_name: load_sym(handle, c"XStoreName")?,
+                alloc_class_hint: load_sym(handle, c"XAllocClassHint")?,
+                set_class_hint: load_sym(handle, c"XSetClassHint")?,
+                free: load_sym(handle, c"XFree")?,
+                intern_atom: load_sym(handle, c"XInternAtom")?,
+                set_wm_protocols: load_sym(handle, c"XSetWMProtocols")?,
+                select_input: load_sym(handle, c"XSelectInput")?,
+                flush: load_sym(handle, c"XFlush")?,
+                pending: load_sym(handle, c"XPending")?,
+                next_event: load_sym(handle, c"XNextEvent")?,
+                send_event: load_sym(handle, c"XSendEvent")?,
+                lookup_keysym: load_sym(handle, c"XLookupKeysym")?,
+                create_image: load_sym(handle, c"XCreateImage")?,
+                put_image: load_sym(handle, c"XPutImage")?,
+                destroy_image: load_sym(handle, c"XDestroyImage")?,
+                set_selection_owner: load_sym(handle, c"XSetSelectionOwner")?,
+                get_selection_owner: load_sym(handle, c"XGetSelectionOwner")?,
+                convert_selection: load_sym(handle, c"XConvertSelection")?,
+                change_property: load_sym(handle, c"XChangeProperty")?,
+                get_window_property: load_sym(handle, c"XGetWindowProperty")?,
+                delete_property: load_sym(handle, c"XDeleteProperty")?,
+            })
+        })();
+        if loaded.is_err() {
+            unsafe {
+                dlclose(handle);
+            }
+        }
+        loaded
+    }
+}
+
+impl Drop for X11Lib {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                dlclose(self.handle);
+            }
+        }
+    }
+}
+
+struct X11Window {
+    lib: X11Lib,
+    prev_error_handler: XErrorHandler,
+    display: *mut Display,
+    conn_fd: c_int,
+    screen: c_int,
+    root: Window,
+    window: Window,
+    connection_lost: bool,
+    wm_protocols: Atom,
+    wm_delete_window: Atom,
+    net_wm_state: Atom,
+    net_wm_state_max_horz: Atom,
+    net_wm_state_max_vert: Atom,
+    clipboard: Atom,
+    targets: Atom,
+    utf8_string: Atom,
+    kde_password_hint: Atom,
+    paste_prop: Atom,
+}
+
+impl X11Window {
+    fn open(options: &WindowOptions) -> Result<(Self, u32, u32), PlatformError> {
+        let lib = X11Lib::load()?;
+        if let Some(init_threads) = lib.init_threads {
+            unsafe {
+                init_threads();
+            }
+        }
+        let prev_error_handler = unsafe { (lib.set_error_handler)(Some(ignore_x11_error)) };
+        let display = unsafe { (lib.open_display)(null()) };
+        if display.is_null() {
+            unsafe {
+                (lib.set_error_handler)(prev_error_handler);
+            }
+            return Err(PlatformError("X11: XOpenDisplay failed".into()));
+        }
+        let conn_fd = unsafe { (lib.connection_number)(display) };
+        if conn_fd < 0 {
+            unsafe {
+                (lib.close_display)(display);
+                (lib.set_error_handler)(prev_error_handler);
+            }
+            return Err(PlatformError("X11: invalid display file descriptor".into()));
+        }
+        let screen = unsafe { (lib.default_screen)(display) };
+        let root = unsafe { (lib.root_window)(display, screen) };
+        let (width, height) = clamp_x11_size(options.width, options.height);
+        let window =
+            unsafe { (lib.create_simple_window)(display, root, 0, 0, width, height, 0, 0, 0) };
+        if window == 0 {
+            unsafe {
+                (lib.close_display)(display);
+                (lib.set_error_handler)(prev_error_handler);
+            }
+            return Err(PlatformError("X11: XCreateSimpleWindow failed".into()));
+        }
+
+        let intern = |name: &CStr| unsafe { (lib.intern_atom)(display, name.as_ptr(), 0) };
+        let wm_protocols = intern(c"WM_PROTOCOLS");
+        let wm_delete_window = intern(c"WM_DELETE_WINDOW");
+        let net_wm_state = intern(c"_NET_WM_STATE");
+        let net_wm_state_max_horz = intern(c"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let net_wm_state_max_vert = intern(c"_NET_WM_STATE_MAXIMIZED_VERT");
+        let clipboard = intern(c"CLIPBOARD");
+        let targets = intern(c"TARGETS");
+        let utf8_string = intern(c"UTF8_STRING");
+        let kde_password_hint = intern(c"x-kde-passwordManagerHint");
+        let paste_prop = intern(c"LATTICE_PASTE");
+
+        let mut delete_atom = wm_delete_window;
+        unsafe {
+            (lib.set_wm_protocols)(display, window, &mut delete_atom, 1);
+            if let Ok(title) = CString::new(options.title.as_str()) {
+                (lib.store_name)(display, window, title.as_ptr());
+            }
+            if let Ok(class) = CString::new(options.app_id.as_str()) {
+                let hint = (lib.alloc_class_hint)();
+                if !hint.is_null() {
+                    (*hint).res_name = class.as_ptr().cast_mut();
+                    (*hint).res_class = class.as_ptr().cast_mut();
+                    (lib.set_class_hint)(display, window, hint);
+                    (lib.free)(hint.cast());
+                }
+            }
+            (lib.select_input)(
+                display,
+                window,
+                KEY_PRESS_MASK
+                    | KEY_RELEASE_MASK
+                    | BUTTON_PRESS_MASK
+                    | BUTTON_RELEASE_MASK
+                    | POINTER_MOTION_MASK
+                    | LEAVE_WINDOW_MASK
+                    | FOCUS_CHANGE_MASK
+                    | EXPOSURE_MASK
+                    | STRUCTURE_NOTIFY_MASK,
+            );
+            (lib.map_window)(display, window);
+            if options.start_minimized {
+                (lib.iconify_window)(display, window, screen);
+            }
+            (lib.flush)(display);
+        }
+
+        Ok((
+            Self {
+                lib,
+                prev_error_handler,
+                display,
+                conn_fd,
+                screen,
+                root,
+                window,
+                connection_lost: false,
+                wm_protocols,
+                wm_delete_window,
+                net_wm_state,
+                net_wm_state_max_horz,
+                net_wm_state_max_vert,
+                clipboard,
+                targets,
+                utf8_string,
+                kde_password_hint,
+                paste_prop,
+            },
+            width,
+            height,
+        ))
+    }
+
+    fn connection_fd(&self) -> BorrowedFd<'_> {
+        unsafe { BorrowedFd::borrow_raw(self.conn_fd) }
+    }
+
+    fn present_cpu(&self, canvas: &Canvas, scratch: &mut Vec<u8>) -> Result<(), PlatformError> {
+        let width = u32::try_from(canvas.width)
+            .map_err(|_| PlatformError("X11: canvas width overflow".into()))?;
+        let height = u32::try_from(canvas.height)
+            .map_err(|_| PlatformError("X11: canvas height overflow".into()))?;
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let depth = unsafe { (self.lib.default_depth)(self.display, self.screen) };
+        if depth != 24 && depth != 32 {
+            return Err(PlatformError(format!(
+                "X11: unsupported visual depth {depth}"
+            )));
+        }
+        canvas.write_argb8888(scratch);
+        let expected_stride = (width as usize)
+            .checked_mul(4)
+            .ok_or_else(|| PlatformError("X11: stride overflow".into()))?;
+        let expected_len = expected_stride
+            .checked_mul(height as usize)
+            .ok_or_else(|| PlatformError("X11: image size overflow".into()))?;
+        if scratch.len() != expected_len {
+            return Err(PlatformError("X11: canvas byte length mismatch".into()));
+        }
+        let visual = unsafe { (self.lib.default_visual)(self.display, self.screen) };
+        let gc = unsafe { (self.lib.default_gc)(self.display, self.screen) };
+        let img = unsafe {
+            (self.lib.create_image)(
+                self.display,
+                visual,
+                depth as c_uint,
+                Z_PIXMAP,
+                0,
+                scratch.as_mut_ptr().cast(),
+                width,
+                height,
+                32,
+                0,
+            )
+        };
+        if img.is_null() {
+            return Err(PlatformError("X11: XCreateImage failed".into()));
+        }
+        let layout_ok = unsafe {
+            (*img).bits_per_pixel == 32
+                && (*img).bytes_per_line >= 0
+                && (*img).bytes_per_line as usize == expected_stride
+                && ((*img).bytes_per_line as usize).checked_mul(height as usize)
+                    == Some(scratch.len())
+        };
+        if !layout_ok {
+            unsafe {
+                (*img).data = null_mut();
+                (self.lib.destroy_image)(img);
+            }
+            return Err(PlatformError("X11: unsupported XImage pixel layout".into()));
+        }
+        unsafe {
+            (self.lib.put_image)(
+                self.display,
+                self.window,
+                gc,
+                img,
+                0,
+                0,
+                0,
+                0,
+                width,
+                height,
+            );
+            (*img).data = null_mut();
+            (self.lib.destroy_image)(img);
+            (self.lib.flush)(self.display);
+        }
+        Ok(())
+    }
+
+    fn toggle_maximize(&self) {
+        if self.connection_lost {
+            return;
+        }
+        let mut ev = XEvent {
+            client: XClientMessageEvent {
+                type_: CLIENT_MESSAGE,
+                serial: 0,
+                send_event: 1,
+                display: self.display,
+                window: self.window,
+                message_type: self.net_wm_state,
+                format: 32,
+                data: [
+                    2,
+                    self.net_wm_state_max_horz as c_long,
+                    self.net_wm_state_max_vert as c_long,
+                    1,
+                    0,
+                ],
+            },
+        };
+        unsafe {
+            (self.lib.send_event)(
+                self.display,
+                self.root,
+                0,
+                SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK,
+                &mut ev,
+            );
+            (self.lib.flush)(self.display);
+        }
+    }
+
+    fn clear_clipboard_ownership(&self) {
+        if self.connection_lost {
+            return;
+        }
+        unsafe {
+            if (self.lib.get_selection_owner)(self.display, self.clipboard) == self.window {
+                (self.lib.set_selection_owner)(self.display, self.clipboard, 0, CURRENT_TIME);
+                (self.lib.flush)(self.display);
+            }
+        }
+    }
+
+    fn delete_paste_property(&self) {
+        if self.connection_lost {
+            return;
+        }
+        unsafe {
+            (self.lib.delete_property)(self.display, self.window, self.paste_prop);
+            (self.lib.flush)(self.display);
+        }
+    }
+}
+
+impl Drop for X11Window {
+    fn drop(&mut self) {
+        if !self.connection_lost {
+            self.delete_paste_property();
+            unsafe {
+                (self.lib.destroy_window)(self.display, self.window);
+                (self.lib.close_display)(self.display);
+            }
+        }
+        unsafe {
+            (self.lib.set_error_handler)(self.prev_error_handler);
+        }
+    }
+}
+
+struct X11Clipboard {
+    owned: Option<Secret>,
+    sensitive: bool,
+    expires_at: Option<Instant>,
+    paste_deadline: Option<Instant>,
+}
+
+impl X11Clipboard {
+    fn new() -> Self {
+        Self {
+            owned: None,
+            sensitive: false,
+            expires_at: None,
+            paste_deadline: None,
+        }
+    }
+
+    fn clear(&mut self, win: &X11Window) {
+        let had_owned = self.owned.take().is_some();
+        self.sensitive = false;
+        self.expires_at = None;
+        self.paste_deadline = None;
+        if had_owned {
+            win.clear_clipboard_ownership();
+        }
+        win.delete_paste_property();
+    }
+
+    fn cancel_paste(&mut self, win: &X11Window) {
+        if self.paste_deadline.take().is_some() {
+            win.delete_paste_property();
+        }
+    }
+
+    fn expire(&mut self, now: Instant, win: &X11Window) {
+        if self.expires_at.is_some_and(|deadline| now >= deadline) {
+            let had_owned = self.owned.take().is_some();
+            self.sensitive = false;
+            self.expires_at = None;
+            if had_owned {
+                win.clear_clipboard_ownership();
+            }
+        }
+        if self.paste_deadline.is_some_and(|deadline| now >= deadline) {
+            self.paste_deadline = None;
+            win.delete_paste_property();
+        }
+    }
+
+    fn set(
+        &mut self,
+        win: &X11Window,
+        text: Secret,
+        sensitive: bool,
+        clear_after: Option<Duration>,
+    ) -> bool {
+        if win.connection_lost
+            || text.expose().len() > MAX_CLIPBOARD_BYTES
+            || text.expose().contains('\0')
+        {
+            return false;
+        }
+        unsafe {
+            (win.lib.set_selection_owner)(win.display, win.clipboard, win.window, CURRENT_TIME);
+            (win.lib.flush)(win.display);
+        }
+        let owned =
+            unsafe { (win.lib.get_selection_owner)(win.display, win.clipboard) == win.window };
+        if !owned {
+            return false;
+        }
+        self.owned = Some(text);
+        self.sensitive = sensitive;
+        self.expires_at = clear_after.and_then(|d| Instant::now().checked_add(d));
+        true
+    }
+
+    fn request_paste(&mut self, win: &X11Window) -> Option<Secret> {
+        if let Some(owned) = &self.owned {
+            return Some(owned.clone());
+        }
+        if win.connection_lost {
+            return None;
+        }
+        self.paste_deadline = Instant::now().checked_add(PASTE_TIMEOUT);
+        unsafe {
+            (win.lib.delete_property)(win.display, win.window, win.paste_prop);
+            (win.lib.convert_selection)(
+                win.display,
+                win.clipboard,
+                win.utf8_string,
+                win.paste_prop,
+                win.window,
+                CURRENT_TIME,
+            );
+            (win.lib.flush)(win.display);
+        }
+        None
+    }
+
+    fn handle_selection_request(&self, win: &X11Window, req: XSelectionRequestEvent) {
+        if win.connection_lost || req.requestor == 0 {
+            return;
+        }
+        let property = if req.property != 0 {
+            req.property
+        } else {
+            req.target
+        };
+        if property == 0 {
+            return;
+        }
+        let mut reply_prop = 0;
+        if req.selection == win.clipboard
+            && let Some(secret) = &self.owned
+        {
+            if req.target == win.targets {
+                let mut supported = vec![win.targets, win.utf8_string, XA_STRING];
+                if self.sensitive && win.kde_password_hint != 0 {
+                    supported.push(win.kde_password_hint);
+                }
+                unsafe {
+                    (win.lib.change_property)(
+                        win.display,
+                        req.requestor,
+                        property,
+                        XA_ATOM,
+                        32,
+                        PROP_MODE_REPLACE,
+                        supported.as_ptr().cast(),
+                        supported.len() as c_int,
+                    );
+                }
+                reply_prop = property;
+            } else if self.sensitive
+                && win.kde_password_hint != 0
+                && req.target == win.kde_password_hint
+            {
+                let hint = b"secret";
+                unsafe {
+                    (win.lib.change_property)(
+                        win.display,
+                        req.requestor,
+                        property,
+                        win.utf8_string,
+                        8,
+                        PROP_MODE_REPLACE,
+                        hint.as_ptr(),
+                        hint.len() as c_int,
+                    );
+                }
+                reply_prop = property;
+            } else if req.target == win.utf8_string || req.target == XA_STRING {
+                let bytes = secret.expose().as_bytes();
+                if let Ok(len) = c_int::try_from(bytes.len()) {
+                    unsafe {
+                        (win.lib.change_property)(
+                            win.display,
+                            req.requestor,
+                            property,
+                            req.target,
+                            8,
+                            PROP_MODE_REPLACE,
+                            bytes.as_ptr(),
+                            len,
+                        );
+                    }
+                    reply_prop = property;
+                }
+            }
+        }
+        let mut response = XEvent {
+            selection: XSelectionEvent {
+                type_: SELECTION_NOTIFY,
+                serial: 0,
+                send_event: 1,
+                display: win.display,
+                requestor: req.requestor,
+                selection: req.selection,
+                target: req.target,
+                property: reply_prop,
+                time: req.time,
+            },
+        };
+        unsafe {
+            (win.lib.send_event)(win.display, req.requestor, 0, 0, &mut response);
+            (win.lib.flush)(win.display);
+        }
+    }
+
+    fn handle_selection_notify(
+        &mut self,
+        win: &X11Window,
+        notify: XSelectionEvent,
+        focused: bool,
+    ) -> Option<Secret> {
+        if notify.requestor != win.window || notify.selection != win.clipboard {
+            return None;
+        }
+        let pending = self.paste_deadline.take().is_some();
+        if notify.property != win.paste_prop {
+            return None;
+        }
+        if !pending || !focused || win.connection_lost {
+            win.delete_paste_property();
+            return None;
+        }
+        let mut actual_type: Atom = 0;
+        let mut actual_format: c_int = 0;
+        let mut nitems: c_ulong = 0;
+        let mut bytes_after: c_ulong = 0;
+        let mut data: *mut u8 = null_mut();
+        let max_words = (MAX_CLIPBOARD_BYTES / 4) as c_long;
+        let status = unsafe {
+            (win.lib.get_window_property)(
+                win.display,
+                win.window,
+                win.paste_prop,
+                0,
+                max_words,
+                1,
+                ANY_PROPERTY_TYPE,
+                &mut actual_type,
+                &mut actual_format,
+                &mut nitems,
+                &mut bytes_after,
+                &mut data,
+            )
+        };
+        if status != 0 || data.is_null() {
+            return None;
+        }
+        let byte_len = if actual_format == 8 {
+            (nitems as usize).min(MAX_CLIPBOARD_BYTES)
+        } else {
+            0
+        };
+        let result = if actual_format == 8
+            && bytes_after == 0
+            && (nitems as usize) <= MAX_CLIPBOARD_BYTES
+            && (actual_type == win.utf8_string || actual_type == XA_STRING)
+        {
+            let slice = unsafe { std::slice::from_raw_parts(data, byte_len) };
+            std::str::from_utf8(slice)
+                .ok()
+                .filter(|s| !s.is_empty() && !s.contains('\0'))
+                .map(Secret::from)
+        } else {
+            None
+        };
+        if byte_len > 0 {
+            let wipe_slice = unsafe { std::slice::from_raw_parts_mut(data, byte_len) };
+            wipe_slice.zeroize();
+        }
+        unsafe {
+            (win.lib.free)(data.cast());
+        }
+        result
+    }
+}
+
+pub(crate) fn clamp_x11_size(width: u32, height: u32) -> (u32, u32) {
+    let mut w = u64::from(width.clamp(1, MAX_DIM));
+    let mut h = u64::from(height.clamp(1, MAX_DIM));
+    let pixels = w.saturating_mul(h);
+    if pixels > MAX_PIXELS {
+        let ratio = (MAX_PIXELS as f64 / pixels as f64).sqrt();
+        w = ((w as f64 * ratio).floor() as u64).clamp(1, u64::from(MAX_DIM));
+        h = ((h as f64 * ratio).floor() as u64).clamp(1, MAX_PIXELS / w);
+    }
+    (w as u32, h as u32)
+}
+
+pub(crate) fn decode_x11_modifiers(state: c_uint) -> Modifiers {
+    Modifiers {
+        shift: state & SHIFT_MASK != 0,
+        ctrl: state & CONTROL_MASK != 0,
+        alt: state & MOD1_MASK != 0,
+        logo: state & MOD4_MASK != 0,
+    }
+}
+
+pub(crate) fn keysym_to_utf32(sym: u32) -> u32 {
+    if let Some(lib) = xkbcommon_dl::xkbcommon_option() {
+        let u = unsafe { (lib.xkb_keysym_to_utf32)(sym) };
+        if u != 0 {
+            return u;
+        }
+    }
+    if (0x0020..=0x007E).contains(&sym) || (0x00A0..=0x00FF).contains(&sym) {
+        return sym;
+    }
+    if (0x0100_0100..=0x0110_FFFF).contains(&sym) {
+        return sym - 0x0100_0000;
+    }
+    0
+}
+
+pub(crate) fn decode_x11_key(sym: u32, modifiers: Modifiers, pressed: bool) -> KeyEvent {
+    let utf32 = keysym_to_utf32(sym);
+    let key = xkb::key_of(sym, utf32);
+    let text = if pressed && !modifiers.ctrl && !modifiers.alt && !modifiers.logo {
+        char::from_u32(utf32).filter(|c| !c.is_control()).map(|c| {
+            let mut buf = [0u8; 4];
+            let s: &str = c.encode_utf8(&mut buf);
+            let secret = Secret::from(s);
+            buf.zeroize();
+            secret
+        })
+    } else {
+        None
+    };
+    KeyEvent {
+        key,
+        pressed,
+        repeat: false,
+        text,
+        modifiers,
+    }
+}
+
+fn wake_pipe() -> Result<(OwnedFd, OwnedFd), PlatformError> {
+    pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)
+        .map_err(|e| PlatformError(format!("X11: could not create wake pipe: {e}")))
+}
+
+fn drain_fd(fd: BorrowedFd<'_>) {
+    let mut buf = [0u8; 64];
+    while matches!(rustix::io::read(fd, &mut buf), Ok(n) if n > 0) {}
+}
+
+struct SessionState {
+    modifiers: Modifiers,
+    presented_once: bool,
+    awaiting_session: bool,
+    needs_redraw: bool,
+    redraw_retry: Option<Instant>,
+    last_present: Option<Instant>,
+}
+
+fn reset_session_host(
+    win: &X11Window,
+    clipboard: &mut X11Clipboard,
+    canvas: &mut Canvas,
+    cpu_scratch: &mut Vec<u8>,
+    #[cfg(feature = "gpu")] gpu_surface: &mut Option<crate::gpu::surface::GpuSurface>,
+    state: &mut SessionState,
+) {
+    clipboard.clear(win);
+    cpu_scratch.zeroize();
+    cpu_scratch.clear();
+    canvas.reset(1, 1, 1.0, crate::style::value::Rgba::WHITE);
+    canvas.glyphs.clear();
+    #[cfg(feature = "gpu")]
+    if let Some(gpu) = gpu_surface.as_mut() {
+        gpu.scrub_session();
+    }
+    state.modifiers = Modifiers::default();
+    state.presented_once = false;
+    state.awaiting_session = true;
+    state.needs_redraw = true;
+    state.redraw_retry = None;
+    state.last_present = None;
+}
+
+pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformError> {
+    let (mut win, mut width, mut height) = X11Window::open(&options)?;
+    let (wake_read, wake_write) = wake_pipe()?;
+    let wake_write = Arc::new(wake_write);
+    let waker = Waker(Arc::new(move || {
+        let _ = rustix::io::write(&*wake_write, &[1]);
+    }));
+
+    app.connect(waker.clone());
+    if let Some(monitor) = app.session_monitor() {
+        monitor.attach(waker);
+    }
+
+    let mut access = access::Access::new(&options.title);
+    let mut desktop_settings = settings::Watcher::start();
+    let mut clipboard = X11Clipboard::new();
+    let mut canvas = Canvas::new(
+        width as usize,
+        height as usize,
+        1.0,
+        crate::style::value::Rgba::WHITE,
+    );
+    let mut cpu_scratch: Vec<u8> = Vec::new();
+
+    #[cfg(feature = "gpu")]
+    let mut gpu_surface = match RendererChoice::from_env() {
+        RendererChoice::Cpu => None,
+        RendererChoice::Auto | RendererChoice::Gpu => unsafe {
+            crate::gpu::surface::GpuSurface::xlib(
+                win.display,
+                win.screen,
+                win.window,
+                width,
+                height,
+            )
+            .ok()
+        },
+    };
+    #[cfg(not(feature = "gpu"))]
+    let _ = RendererChoice::from_env();
+
+    let mut state = SessionState {
+        modifiers: Modifiers::default(),
+        presented_once: false,
+        awaiting_session: false,
+        needs_redraw: true,
+        redraw_retry: None,
+        last_present: None,
+    };
+    let mut focused = false;
+    let mut running = true;
+    let mut pending_events = Vec::new();
+
+    let resize_reply = app.event(&Event::Resized {
+        width: width as f32,
+        height: height as f32,
+        scale: 1.0,
+    });
+    if resize_reply.session_reset {
+        reset_session_host(
+            &win,
+            &mut clipboard,
+            &mut canvas,
+            &mut cpu_scratch,
+            #[cfg(feature = "gpu")]
+            &mut gpu_surface,
+            &mut state,
+        );
+    }
+    if resize_reply.close {
+        running = false;
+    }
+
+    while running {
+        let now = Instant::now();
+        clipboard.expire(now, &win);
+        if state.redraw_retry.is_some_and(|deadline| now >= deadline) {
+            state.redraw_retry = None;
+            state.needs_redraw = true;
+        }
+
+        if app.session_monitor().is_some_and(|m| m.pending()) {
+            let reply = app.tick(now);
+            state.needs_redraw |= reply.redraw;
+            if reply.session_reset {
+                reset_session_host(
+                    &win,
+                    &mut clipboard,
+                    &mut canvas,
+                    &mut cpu_scratch,
+                    #[cfg(feature = "gpu")]
+                    &mut gpu_surface,
+                    &mut state,
+                );
+            }
+            if reply.close {
+                break;
+            }
+        }
+
+        if let Some(watcher) = desktop_settings.as_mut()
+            && let Some(new_settings) = watcher.take()
+        {
+            let reply = app.event(&Event::Settings(new_settings));
+            state.needs_redraw |= reply.redraw;
+            if reply.session_reset {
+                reset_session_host(
+                    &win,
+                    &mut clipboard,
+                    &mut canvas,
+                    &mut cpu_scratch,
+                    #[cfg(feature = "gpu")]
+                    &mut gpu_surface,
+                    &mut state,
+                );
+            }
+            if reply.close {
+                break;
+            }
+        }
+
+        if let Some(acc) = access.as_mut() {
+            acc.drain(&mut pending_events);
+        }
+
+        while unsafe { (win.lib.pending)(win.display) } > 0 {
+            let mut raw = XEvent { pad: [0; 24] };
+            unsafe {
+                (win.lib.next_event)(win.display, &mut raw);
+            }
+            let ev_type = unsafe { raw.type_ };
+            match ev_type {
+                CLIENT_MESSAGE => {
+                    let cm = unsafe { raw.client };
+                    if cm.format == 32
+                        && cm.message_type == win.wm_protocols
+                        && cm.data[0] as Atom == win.wm_delete_window
+                    {
+                        pending_events.push(Event::CloseRequested);
+                    }
+                }
+                EXPOSE => {
+                    state.needs_redraw = true;
+                }
+                CONFIGURE_NOTIFY => {
+                    let cfg = unsafe { raw.configure };
+                    let (nw, nh) =
+                        clamp_x11_size(cfg.width.max(1) as u32, cfg.height.max(1) as u32);
+                    if nw != width || nh != height {
+                        width = nw;
+                        height = nh;
+                        canvas.ensure(
+                            width as usize,
+                            height as usize,
+                            1.0,
+                            crate::style::value::Rgba::WHITE,
+                        );
+                        pending_events.push(Event::Resized {
+                            width: width as f32,
+                            height: height as f32,
+                            scale: 1.0,
+                        });
+                        state.needs_redraw = true;
+                    }
+                }
+                FOCUS_IN => {
+                    focused = true;
+                    if let Some(acc) = access.as_mut() {
+                        acc.window_focus(true);
+                    }
+                    pending_events.push(Event::Focus(true));
+                }
+                FOCUS_OUT => {
+                    focused = false;
+                    clipboard.cancel_paste(&win);
+                    state.modifiers = Modifiers::default();
+                    if let Some(acc) = access.as_mut() {
+                        acc.window_focus(false);
+                    }
+                    pending_events.push(Event::Focus(false));
+                }
+                LEAVE_NOTIFY => {
+                    pending_events.push(Event::PointerLeft);
+                }
+                MOTION_NOTIFY => {
+                    let m = unsafe { raw.motion };
+                    let next_mods = decode_x11_modifiers(m.state);
+                    if next_mods != state.modifiers {
+                        state.modifiers = next_mods;
+                        pending_events.push(Event::Modifiers(state.modifiers));
+                    }
+                    pending_events.push(Event::PointerMoved {
+                        x: m.x as f32,
+                        y: m.y as f32,
+                    });
+                }
+                BUTTON_PRESS | BUTTON_RELEASE => {
+                    let b = unsafe { raw.button };
+                    let pressed = ev_type == BUTTON_PRESS;
+                    let next_mods = decode_x11_modifiers(b.state);
+                    if next_mods != state.modifiers {
+                        state.modifiers = next_mods;
+                        pending_events.push(Event::Modifiers(state.modifiers));
+                    }
+                    match b.button {
+                        1 => pending_events.push(Event::PointerButton {
+                            button: Button::Left,
+                            pressed,
+                        }),
+                        2 => pending_events.push(Event::PointerButton {
+                            button: Button::Middle,
+                            pressed,
+                        }),
+                        3 => pending_events.push(Event::PointerButton {
+                            button: Button::Right,
+                            pressed,
+                        }),
+                        4 if pressed => pending_events.push(Event::Scroll {
+                            dx: 0.0,
+                            dy: -SCROLL_STEP,
+                        }),
+                        5 if pressed => pending_events.push(Event::Scroll {
+                            dx: 0.0,
+                            dy: SCROLL_STEP,
+                        }),
+                        6 if pressed => pending_events.push(Event::Scroll {
+                            dx: -SCROLL_STEP,
+                            dy: 0.0,
+                        }),
+                        7 if pressed => pending_events.push(Event::Scroll {
+                            dx: SCROLL_STEP,
+                            dy: 0.0,
+                        }),
+                        4..=7 => {}
+                        other => pending_events.push(Event::PointerButton {
+                            button: Button::Other(other),
+                            pressed,
+                        }),
+                    }
+                }
+                KEY_PRESS | KEY_RELEASE => {
+                    let mut k = unsafe { raw.key };
+                    let pressed = ev_type == KEY_PRESS;
+                    let next_mods = decode_x11_modifiers(k.state);
+                    if next_mods != state.modifiers {
+                        state.modifiers = next_mods;
+                        pending_events.push(Event::Modifiers(state.modifiers));
+                    }
+                    let shift_index = i32::from((k.state & SHIFT_MASK) != 0);
+                    let mut sym = unsafe { (win.lib.lookup_keysym)(&mut k, shift_index) } as u32;
+                    if sym == 0 && shift_index != 0 {
+                        sym = unsafe { (win.lib.lookup_keysym)(&mut k, 0) } as u32;
+                    }
+                    if (k.state & LOCK_MASK) != 0 && (0x0061..=0x007A).contains(&sym) {
+                        sym -= 0x20;
+                    } else if (k.state & LOCK_MASK) != 0 && (0x0041..=0x005A).contains(&sym) {
+                        sym += 0x20;
+                    }
+                    if sym != 0 {
+                        pending_events.push(Event::Key(decode_x11_key(
+                            sym,
+                            state.modifiers,
+                            pressed,
+                        )));
+                    }
+                }
+                SELECTION_CLEAR => {
+                    clipboard.owned = None;
+                    clipboard.sensitive = false;
+                    clipboard.expires_at = None;
+                }
+                SELECTION_REQUEST => {
+                    let req = unsafe { raw.selection_request };
+                    clipboard.handle_selection_request(&win, req);
+                }
+                SELECTION_NOTIFY => {
+                    let notify = unsafe { raw.selection };
+                    if let Some(secret) = clipboard.handle_selection_notify(&win, notify, focused) {
+                        pending_events.push(Event::Pasted(secret));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let pre_tick = app.tick(Instant::now());
+        state.needs_redraw |= pre_tick.redraw;
+        if pre_tick.session_reset {
+            reset_session_host(
+                &win,
+                &mut clipboard,
+                &mut canvas,
+                &mut cpu_scratch,
+                #[cfg(feature = "gpu")]
+                &mut gpu_surface,
+                &mut state,
+            );
+        }
+        if pre_tick.close {
+            break;
+        }
+
+        for ev in pending_events.drain(..) {
+            if ev.interrupts_paste() {
+                clipboard.cancel_paste(&win);
+            }
+            let session_blocked = app
+                .session_monitor()
+                .is_some_and(|monitor| monitor.blocked());
+            if (session_blocked || state.awaiting_session) && ev.is_session_input() {
+                continue;
+            }
+            if !state.presented_once && requires_presented_target(&ev) {
+                continue;
+            }
+            let reply = if let Event::Key(ref key_event) = ev
+                && key_event.pressed
+                && crate::view::clipboard_key(key_event) == Some(crate::view::Clip::Cut)
+            {
+                let mut wrote = None;
+                let mut write_cb = |secret: &Secret| {
+                    let ok = clipboard.set(&win, secret.clone(), false, None);
+                    wrote = Some(ok);
+                    ok
+                };
+                let cut_reply = app.cut_selection(key_event, &mut write_cb);
+                if let Some(ok) = wrote {
+                    app.clipboard_written(ok);
+                }
+                cut_reply
+            } else {
+                app.event(&ev)
+            };
+            state.needs_redraw |= reply.redraw;
+            if reply.session_reset {
+                reset_session_host(
+                    &win,
+                    &mut clipboard,
+                    &mut canvas,
+                    &mut cpu_scratch,
+                    #[cfg(feature = "gpu")]
+                    &mut gpu_surface,
+                    &mut state,
+                );
+            }
+            if reply.close {
+                running = false;
+                break;
+            }
+        }
+        if !running {
+            break;
+        }
+
+        let tick_reply = app.tick(Instant::now());
+        state.needs_redraw |= tick_reply.redraw;
+        if tick_reply.session_reset {
+            reset_session_host(
+                &win,
+                &mut clipboard,
+                &mut canvas,
+                &mut cpu_scratch,
+                #[cfg(feature = "gpu")]
+                &mut gpu_surface,
+                &mut state,
+            );
+        }
+        if tick_reply.close {
+            break;
+        }
+
+        while let Some(cmd) = app.take_window_command() {
+            match cmd {
+                WindowCommand::Minimize => unsafe {
+                    (win.lib.iconify_window)(win.display, win.window, win.screen);
+                    (win.lib.flush)(win.display);
+                },
+                WindowCommand::ToggleMaximize => win.toggle_maximize(),
+                WindowCommand::Hide => unsafe {
+                    (win.lib.unmap_window)(win.display, win.window);
+                    (win.lib.flush)(win.display);
+                },
+                WindowCommand::ShowAndFocus => unsafe {
+                    (win.lib.map_window)(win.display, win.window);
+                    (win.lib.raise_window)(win.display, win.window);
+                    (win.lib.flush)(win.display);
+                },
+                WindowCommand::Close => {
+                    running = false;
+                    break;
+                }
+            }
+        }
+        if !running {
+            break;
+        }
+
+        for req in app.clipboard() {
+            match req {
+                ClipboardRequest::Copy {
+                    text,
+                    sensitive,
+                    clear_after,
+                } => {
+                    let ok = clipboard.set(&win, text, sensitive, clear_after);
+                    app.clipboard_written(ok);
+                }
+                ClipboardRequest::Paste => {
+                    if focused
+                        && !state.awaiting_session
+                        && let Some(owned) = clipboard.request_paste(&win)
+                    {
+                        pending_events.push(Event::Pasted(owned));
+                    }
+                }
+            }
+        }
+
+        if !state.needs_redraw
+            && let Some(dl) = app.frame_deadline()
+        {
+            let paced = state
+                .last_present
+                .and_then(|prev| prev.checked_add(FRAME_PACE_INTERVAL))
+                .map_or(dl, |floor| dl.max(floor));
+            if Instant::now() >= paced {
+                state.needs_redraw = true;
+            }
+        }
+
+        if state.needs_redraw {
+            state.needs_redraw = false;
+            #[cfg(feature = "gpu")]
+            let mut presented_gpu = false;
+            #[cfg(not(feature = "gpu"))]
+            let presented_gpu = false;
+            #[cfg(feature = "gpu")]
+            if let Some(gpu) = gpu_surface.as_mut() {
+                let surface_info = crate::raster::SurfaceInfo::new(
+                    width as usize,
+                    height as usize,
+                    1.0,
+                    crate::style::value::Rgba::WHITE,
+                );
+                let gate = app.session_monitor().map(|m| m.gate());
+                match super::prepare_for_gpu(app, surface_info, !state.presented_once) {
+                    super::GpuPrepareStep::Render(list) => {
+                        match gpu.render_and_present(list, surface_info, || {
+                            gate.as_ref().is_none_or(|g| !g.pending())
+                        }) {
+                            crate::gpu::surface::SurfacePresentResult::Presented => {
+                                presented_gpu = true;
+                                state.presented_once = true;
+                                state.redraw_retry = None;
+                                state.last_present = Some(Instant::now());
+                                if !app.session_monitor().is_some_and(|m| m.pending()) {
+                                    state.awaiting_session = false;
+                                }
+                                app.presented(FrameBackend::Vulkan);
+                            }
+                            crate::gpu::surface::SurfacePresentResult::Skipped => {
+                                presented_gpu = true;
+                                if app.session_monitor().is_some_and(|m| m.pending()) {
+                                    state.needs_redraw = true;
+                                } else {
+                                    state.redraw_retry =
+                                        Instant::now().checked_add(Duration::from_millis(32));
+                                }
+                            }
+                            crate::gpu::surface::SurfacePresentResult::FallbackToCpu(_) => {
+                                state.redraw_retry = None;
+                                gpu_surface = None;
+                            }
+                        }
+                    }
+                    super::GpuPrepareStep::Skip | super::GpuPrepareStep::Empty => {
+                        presented_gpu = true;
+                        state.redraw_retry = None;
+                    }
+                    super::GpuPrepareStep::Fallback => {
+                        state.redraw_retry = None;
+                        gpu_surface = None;
+                    }
+                }
+            }
+            if !presented_gpu {
+                canvas.ensure(
+                    width as usize,
+                    height as usize,
+                    1.0,
+                    crate::style::value::Rgba::WHITE,
+                );
+                let _ = app.draw(&mut canvas);
+                if app.session_monitor().is_some_and(|m| m.pending()) {
+                    state.needs_redraw = true;
+                } else {
+                    win.present_cpu(&canvas, &mut cpu_scratch)?;
+                    state.presented_once = true;
+                    state.awaiting_session = false;
+                    state.redraw_retry = None;
+                    state.last_present = Some(Instant::now());
+                    app.presented(FrameBackend::Cpu);
+                }
+            }
+        }
+
+        if state.presented_once
+            && !state.awaiting_session
+            && !app.session_monitor().is_some_and(|m| m.pending())
+            && let Some(acc) = access.as_mut()
+        {
+            acc.sync(app);
+        }
+
+        if !pending_events.is_empty() || state.needs_redraw {
+            continue;
+        }
+
+        let mut next_deadline = app.frame_deadline().map(|dl| {
+            state
+                .last_present
+                .and_then(|prev| prev.checked_add(FRAME_PACE_INTERVAL))
+                .map_or(dl, |floor| dl.max(floor))
+        });
+        if let Some(task_dl) = app.task_deadline() {
+            next_deadline = Some(next_deadline.map_or(task_dl, |cur| cur.min(task_dl)));
+        }
+        if let Some(clip_dl) = clipboard.expires_at {
+            next_deadline = Some(next_deadline.map_or(clip_dl, |cur| cur.min(clip_dl)));
+        }
+        if let Some(paste_dl) = clipboard.paste_deadline {
+            next_deadline = Some(next_deadline.map_or(paste_dl, |cur| cur.min(paste_dl)));
+        }
+        if let Some(retry_dl) = state.redraw_retry {
+            next_deadline = Some(next_deadline.map_or(retry_dl, |cur| cur.min(retry_dl)));
+        }
+        let timeout = next_deadline.map(|dl| {
+            let dur = dl.saturating_duration_since(Instant::now());
+            Timespec {
+                tv_sec: dur.as_secs() as i64,
+                tv_nsec: dur.subsec_nanos() as i64,
+            }
+        });
+
+        let x11_fd = win.connection_fd();
+        let wake_fd = wake_read.as_fd();
+        let acc_fd = access.as_ref().map(|acc| acc.fd());
+        let set_fd = desktop_settings.as_ref().map(|watcher| watcher.fd());
+        let mut fds = Vec::with_capacity(4);
+        fds.push(PollFd::new(&x11_fd, PollFlags::IN));
+        fds.push(PollFd::new(&wake_fd, PollFlags::IN));
+        if let Some(fd) = acc_fd.as_ref() {
+            fds.push(PollFd::new(fd, PollFlags::IN));
+        }
+        if let Some(fd) = set_fd.as_ref() {
+            fds.push(PollFd::new(fd, PollFlags::IN));
+        }
+
+        if unsafe { (win.lib.pending)(win.display) } == 0 {
+            let _ = poll(&mut fds, timeout.as_ref());
+            drain_fd(wake_read.as_fd());
+            if fds[0].revents().intersects(PollFlags::ERR | PollFlags::HUP) {
+                win.connection_lost = true;
+                break;
+            }
+        }
+    }
+
+    clipboard.clear(&win);
+    cpu_scratch.zeroize();
+    canvas.reset(1, 1, 1.0, crate::style::value::Rgba::WHITE);
+    canvas.glyphs.clear();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::Key;
+
+    #[test]
+    fn x11_size_clamping_modifiers_and_keysyms_behave_deterministically() {
+        assert_eq!(clamp_x11_size(0, 0), (1, 1));
+        assert_eq!(clamp_x11_size(1200, 800), (1200, 800));
+        let (w, h) = clamp_x11_size(30_000, 30_000);
+        assert!(u64::from(w) * u64::from(h) <= MAX_PIXELS);
+
+        let mods = decode_x11_modifiers(SHIFT_MASK | CONTROL_MASK | MOD1_MASK | MOD4_MASK);
+        assert!(mods.shift && mods.ctrl && mods.alt && mods.logo);
+        assert_eq!(decode_x11_modifiers(0), Modifiers::default());
+
+        let key = decode_x11_key(b'a' as u32, Modifiers::default(), true);
+        assert_eq!(key.key, Key::Char('a'));
+        assert_eq!(key.text.as_ref().map(|s| s.expose()), Some("a"));
+
+        let ctrl_a = decode_x11_key(b'a' as u32, decode_x11_modifiers(CONTROL_MASK), true);
+        assert_eq!(ctrl_a.key, Key::Char('a'));
+        assert!(ctrl_a.text.is_none());
+
+        let enter = decode_x11_key(xkbcommon_dl::keysyms::Return, Modifiers::default(), true);
+        assert_eq!(enter.key, Key::Enter);
+        assert!(enter.text.is_none());
+    }
+}

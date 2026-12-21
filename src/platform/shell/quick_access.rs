@@ -100,9 +100,85 @@ impl QuickAccessShortcut {
         let vk = match self.key {
             ShortcutKey::Letter(c) => u32::from(c.to_ascii_uppercase() as u8),
             ShortcutKey::Digit(d) => u32::from(d as u8),
-            ShortcutKey::Function(n) => 0x70 + u32::from(n - 1),
+            ShortcutKey::Function(n) => 0x70 + u32::from(n.clamp(1, 12) - 1),
         };
         (mods, vk)
+    }
+
+    pub fn to_macos_carbon_parts(self) -> Option<(u32, u32)> {
+        let mut mods = 0u32;
+        if self.modifiers.super_key {
+            mods |= 1 << 8;
+        }
+        if self.modifiers.shift {
+            mods |= 1 << 9;
+        }
+        if self.modifiers.alt {
+            mods |= 1 << 11;
+        }
+        if self.modifiers.ctrl {
+            mods |= 1 << 12;
+        }
+        let key_code = match self.key {
+            ShortcutKey::Letter(c) => match c.to_ascii_uppercase() {
+                'A' => 0x00,
+                'S' => 0x01,
+                'D' => 0x02,
+                'F' => 0x03,
+                'H' => 0x04,
+                'G' => 0x05,
+                'Z' => 0x06,
+                'X' => 0x07,
+                'C' => 0x08,
+                'V' => 0x09,
+                'B' => 0x0B,
+                'Q' => 0x0C,
+                'W' => 0x0D,
+                'E' => 0x0E,
+                'R' => 0x0F,
+                'Y' => 0x10,
+                'T' => 0x11,
+                'O' => 0x1F,
+                'U' => 0x20,
+                'I' => 0x22,
+                'P' => 0x23,
+                'L' => 0x25,
+                'J' => 0x26,
+                'K' => 0x28,
+                'N' => 0x2D,
+                'M' => 0x2E,
+                _ => return None,
+            },
+            ShortcutKey::Digit(d) => match d {
+                '1' => 0x12,
+                '2' => 0x13,
+                '3' => 0x14,
+                '4' => 0x15,
+                '6' => 0x16,
+                '5' => 0x17,
+                '9' => 0x19,
+                '7' => 0x1A,
+                '8' => 0x1C,
+                '0' => 0x1D,
+                _ => return None,
+            },
+            ShortcutKey::Function(n) => match n {
+                1 => 0x7A,
+                2 => 0x78,
+                3 => 0x63,
+                4 => 0x76,
+                5 => 0x60,
+                6 => 0x61,
+                7 => 0x62,
+                8 => 0x64,
+                9 => 0x65,
+                10 => 0x6D,
+                11 => 0x67,
+                12 => 0x6F,
+                _ => return None,
+            },
+        };
+        Some((mods, key_code))
     }
 }
 
@@ -546,10 +622,247 @@ where
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
+mod macos_carbon {
+    use super::{QuickAccessShortcut, ShellError};
+    use std::ffi::c_void;
+    use std::panic::AssertUnwindSafe;
+    use std::ptr::null_mut;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    type OSStatus = i32;
+    type EventTargetRef = *mut c_void;
+    type EventHandlerCallRef = *mut c_void;
+    type EventRef = *mut c_void;
+    type EventHandlerRef = *mut c_void;
+    type EventHotKeyRef = *mut c_void;
+    type EventHandlerProcPtr = unsafe extern "C" fn(
+        next_handler: EventHandlerCallRef,
+        event: EventRef,
+        user_data: *mut c_void,
+    ) -> OSStatus;
+
+    const NO_ERR: OSStatus = 0;
+    const EVENT_NOT_HANDLED_ERR: OSStatus = -9874;
+    const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
+    const K_EVENT_HOT_KEY_PRESSED: u32 = 5;
+    const K_EVENT_PARAM_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+    const TYPE_EVENT_HOT_KEY_ID: u32 = u32::from_be_bytes(*b"hkid");
+    const HOTKEY_SIGNATURE: u32 = u32::from_be_bytes(*b"LATS");
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct EventTypeSpec {
+        event_class: u32,
+        event_kind: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct EventHotKeyID {
+        signature: u32,
+        id: u32,
+    }
+
+    #[link(name = "Carbon", kind = "framework")]
+    unsafe extern "C" {
+        fn GetApplicationEventTarget() -> EventTargetRef;
+        fn InstallEventHandler(
+            in_target: EventTargetRef,
+            in_handler: EventHandlerProcPtr,
+            in_num_types: usize,
+            in_list: *const EventTypeSpec,
+            in_user_data: *mut c_void,
+            out_ref: *mut EventHandlerRef,
+        ) -> OSStatus;
+        fn RemoveEventHandler(in_handler_ref: EventHandlerRef) -> OSStatus;
+        fn RegisterEventHotKey(
+            in_hot_key_code: u32,
+            in_hot_key_modifiers: u32,
+            in_hot_key_id: EventHotKeyID,
+            in_target: EventTargetRef,
+            in_options: u32,
+            out_ref: *mut EventHotKeyRef,
+        ) -> OSStatus;
+        fn UnregisterEventHotKey(in_hot_key: EventHotKeyRef) -> OSStatus;
+        fn GetEventParameter(
+            in_event: EventRef,
+            in_name: u32,
+            in_desired_type: u32,
+            out_actual_type: *mut u32,
+            in_buffer_size: usize,
+            out_actual_size: *mut usize,
+            out_data: *mut c_void,
+        ) -> OSStatus;
+    }
+
+    struct HotKeyContext {
+        id: u32,
+        on_trigger: Box<dyn Fn() + Send + Sync>,
+    }
+
+    unsafe extern "C" fn hotkey_handler(
+        _next_handler: EventHandlerCallRef,
+        event: EventRef,
+        user_data: *mut c_void,
+    ) -> OSStatus {
+        if user_data.is_null() || event.is_null() {
+            return EVENT_NOT_HANDLED_ERR;
+        }
+        let mut hk_id = EventHotKeyID::default();
+        let mut actual_size: usize = 0;
+        let status = unsafe {
+            GetEventParameter(
+                event,
+                K_EVENT_PARAM_DIRECT_OBJECT,
+                TYPE_EVENT_HOT_KEY_ID,
+                null_mut(),
+                size_of::<EventHotKeyID>(),
+                &mut actual_size,
+                (&mut hk_id as *mut EventHotKeyID).cast(),
+            )
+        };
+        if status != NO_ERR || actual_size != size_of::<EventHotKeyID>() {
+            return EVENT_NOT_HANDLED_ERR;
+        }
+        let ptr = user_data as *const HotKeyContext;
+        let ctx = unsafe {
+            Arc::increment_strong_count(ptr);
+            Arc::from_raw(ptr)
+        };
+        if hk_id.signature == HOTKEY_SIGNATURE && hk_id.id == ctx.id {
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                (ctx.on_trigger)();
+            }));
+            return NO_ERR;
+        }
+        EVENT_NOT_HANDLED_ERR
+    }
+
+    pub struct MacGlobalShortcutHandle {
+        hot_key: EventHotKeyRef,
+        handler: EventHandlerRef,
+        context: *const HotKeyContext,
+    }
+
+    impl Drop for MacGlobalShortcutHandle {
+        fn drop(&mut self) {
+            if objc2_foundation::MainThreadMarker::new().is_none() {
+                return;
+            }
+            unsafe {
+                if !self.hot_key.is_null() {
+                    UnregisterEventHotKey(self.hot_key);
+                }
+                if !self.handler.is_null() {
+                    RemoveEventHandler(self.handler);
+                }
+                if !self.context.is_null() {
+                    drop(Arc::from_raw(self.context));
+                }
+            }
+        }
+    }
+
+    pub fn register<F>(
+        shortcut: QuickAccessShortcut,
+        on_trigger: F,
+    ) -> Result<MacGlobalShortcutHandle, ShellError>
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+        if objc2_foundation::MainThreadMarker::new().is_none() {
+            return Err(ShellError::Unavailable(
+                "macOS global shortcuts must be registered on the main thread".into(),
+            ));
+        }
+        let Some((mods, key_code)) = shortcut.to_macos_carbon_parts() else {
+            return Err(ShellError::InvalidInput(
+                "unsupported key in macOS global shortcut",
+            ));
+        };
+        let target = unsafe { GetApplicationEventTarget() };
+        if target.is_null() {
+            return Err(ShellError::Unavailable(
+                "macOS Carbon application event target is unavailable".into(),
+            ));
+        }
+
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let context = Arc::into_raw(Arc::new(HotKeyContext {
+            id,
+            on_trigger: Box::new(on_trigger),
+        }));
+        let spec = EventTypeSpec {
+            event_class: K_EVENT_CLASS_KEYBOARD,
+            event_kind: K_EVENT_HOT_KEY_PRESSED,
+        };
+        let mut handler: EventHandlerRef = null_mut();
+        let install_status = unsafe {
+            InstallEventHandler(
+                target,
+                hotkey_handler,
+                1,
+                &spec,
+                context.cast_mut().cast(),
+                &mut handler,
+            )
+        };
+        if install_status != NO_ERR || handler.is_null() {
+            unsafe {
+                drop(Arc::from_raw(context));
+            }
+            return Err(ShellError::Unavailable(format!(
+                "macOS InstallEventHandler failed with status {install_status}"
+            )));
+        }
+
+        let hk_id = EventHotKeyID {
+            signature: HOTKEY_SIGNATURE,
+            id,
+        };
+        let mut hot_key: EventHotKeyRef = null_mut();
+        let reg_status =
+            unsafe { RegisterEventHotKey(key_code, mods, hk_id, target, 0, &mut hot_key) };
+        if reg_status != NO_ERR || hot_key.is_null() {
+            unsafe {
+                RemoveEventHandler(handler);
+                drop(Arc::from_raw(context));
+            }
+            return Err(ShellError::Unavailable(format!(
+                "macOS RegisterEventHotKey failed with status {reg_status}"
+            )));
+        }
+        Ok(MacGlobalShortcutHandle {
+            hot_key,
+            handler,
+            context,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub type GlobalShortcutHandle = macos_carbon::MacGlobalShortcutHandle;
+
+#[cfg(target_os = "macos")]
+fn register_platform<F>(
+    _app_id: &str,
+    shortcut: QuickAccessShortcut,
+    on_trigger: F,
+) -> Result<GlobalShortcutHandle, ShellError>
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    macos_carbon::register(shortcut, on_trigger)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub struct GlobalShortcutHandle;
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn register_platform<F>(
     _app_id: &str,
     _shortcut: QuickAccessShortcut,
@@ -575,10 +888,54 @@ mod tests {
             parsed.to_win32_parts(),
             (0x4000 | 0x0002 | 0x0001, b'S' as u32)
         );
+        assert_eq!(
+            parsed.to_macos_carbon_parts(),
+            Some(((1 << 12) | (1 << 11), 0x01))
+        );
 
         let fn_key = parse_shortcut("Super+Shift+F9").unwrap();
         assert_eq!(fn_key.to_xdg_trigger(), "SHIFT+LOGO+F9");
         assert_eq!(fn_key.to_win32_parts(), (0x4000 | 0x0008 | 0x0004, 0x78));
+        assert_eq!(
+            fn_key.to_macos_carbon_parts(),
+            Some(((1 << 8) | (1 << 9), 0x65))
+        );
+
+        let mut seen_letters = std::collections::HashSet::new();
+        for ch in 'A'..='Z' {
+            let sc = parse_shortcut(&format!("Ctrl+{ch}")).unwrap();
+            let (mods, code) = sc.to_macos_carbon_parts().unwrap();
+            assert_eq!(mods, 1 << 12);
+            assert!(
+                seen_letters.insert(code),
+                "duplicate macOS keycode for {ch}"
+            );
+        }
+        let mut seen_digits = std::collections::HashSet::new();
+        for ch in '0'..='9' {
+            let sc = parse_shortcut(&format!("Alt+{ch}")).unwrap();
+            let (mods, code) = sc.to_macos_carbon_parts().unwrap();
+            assert_eq!(mods, 1 << 11);
+            assert!(seen_digits.insert(code), "duplicate macOS keycode for {ch}");
+        }
+        let mut seen_fn = std::collections::HashSet::new();
+        for n in 1..=12 {
+            let sc = parse_shortcut(&format!("Super+F{n}")).unwrap();
+            let (mods, code) = sc.to_macos_carbon_parts().unwrap();
+            assert_eq!(mods, 1 << 8);
+            assert!(seen_fn.insert(code), "duplicate macOS keycode for F{n}");
+        }
+        assert_eq!(
+            QuickAccessShortcut {
+                modifiers: ShortcutModifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+                key: ShortcutKey::Function(0),
+            }
+            .to_macos_carbon_parts(),
+            None
+        );
 
         for bad in [
             "",
@@ -621,5 +978,17 @@ mod tests {
             blur_step(BLUR_POINTER_LINGER, false, true, true),
             BlurStep::Hide
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_global_shortcut_fails_closed_off_main_thread() {
+        let shortcut = parse_shortcut(DEFAULT_QUICK_ACCESS_SHORTCUT).unwrap();
+        let err = std::thread::spawn(move || {
+            register_global_shortcut("dev.sesame.test", shortcut, || {}).err()
+        })
+        .join()
+        .unwrap();
+        assert!(matches!(err, Some(ShellError::Unavailable(_))));
     }
 }

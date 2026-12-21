@@ -22,7 +22,7 @@ pub struct AutostartSpec {
 }
 
 impl AutostartSpec {
-    pub fn validate(&self) -> Result<(), ShellError> {
+    fn validate_common(&self) -> Result<&str, ShellError> {
         validate_app_id(&self.app_id)?;
         if self.name.len() > 128
             || self.name.trim().is_empty()
@@ -30,11 +30,6 @@ impl AutostartSpec {
         {
             return Err(ShellError::InvalidInput(
                 "autostart name must be 1 to 128 printable characters",
-            ));
-        }
-        if !self.executable.is_absolute() {
-            return Err(ShellError::InvalidInput(
-                "autostart executable path must be absolute",
             ));
         }
         let exe_str = self.executable.to_str().ok_or(ShellError::InvalidInput(
@@ -52,7 +47,27 @@ impl AutostartSpec {
                 ));
             }
         }
+        Ok(exe_str)
+    }
+
+    pub fn validate(&self) -> Result<(), ShellError> {
+        self.validate_common()?;
+        if !self.executable.is_absolute() {
+            return Err(ShellError::InvalidInput(
+                "autostart executable path must be absolute",
+            ));
+        }
         Ok(())
+    }
+
+    fn validate_posix(&self) -> Result<&str, ShellError> {
+        let exe = self.validate_common()?;
+        if !exe.starts_with('/') {
+            return Err(ShellError::InvalidInput(
+                "autostart executable path must be absolute",
+            ));
+        }
+        Ok(exe)
     }
 }
 
@@ -85,11 +100,7 @@ fn escape_desktop_exec_arg(arg: &str) -> String {
 }
 
 pub fn render_xdg_desktop_entry(spec: &AutostartSpec) -> Result<String, ShellError> {
-    spec.validate()?;
-    let exe = spec
-        .executable
-        .to_str()
-        .ok_or(ShellError::InvalidInput("non-UTF-8 executable path"))?;
+    let exe = spec.validate_posix()?;
     let mut exec_parts = Vec::with_capacity(1 + spec.args.len());
     exec_parts.push(escape_desktop_exec_arg(exe));
     for arg in &spec.args {
@@ -118,11 +129,7 @@ fn escape_xml(input: &str) -> String {
 }
 
 pub fn render_macos_launch_agent(spec: &AutostartSpec) -> Result<String, ShellError> {
-    spec.validate()?;
-    let exe = spec
-        .executable
-        .to_str()
-        .ok_or(ShellError::InvalidInput("non-UTF-8 executable path"))?;
+    let exe = spec.validate_posix()?;
     let mut program_args = String::new();
     program_args.push_str(&format!("        <string>{}</string>\n", escape_xml(exe)));
     for arg in &spec.args {

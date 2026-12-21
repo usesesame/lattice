@@ -624,13 +624,18 @@ mod tests {
     use std::time::Duration;
 
     fn temp_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "lattice-si-{label}-{}-{}",
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let base = std::env::temp_dir();
+        let root = if base.as_os_str().len() <= 24 {
+            base
+        } else {
+            PathBuf::from("/tmp")
+        };
+        let dir = root.join(format!(
+            "lsi-{label}-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir

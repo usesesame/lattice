@@ -152,11 +152,10 @@ pub fn decode_file_uri(uri: &str) -> Result<PathBuf, ShellError> {
     }
     let path_str = String::from_utf8(decoded)
         .map_err(|_| ShellError::InvalidInput("file URI is not valid UTF-8"))?;
-    let path = PathBuf::from(path_str);
-    if !path.is_absolute() {
+    if !path_str.starts_with('/') {
         return Err(ShellError::Rejected("decoded file path is not absolute"));
     }
-    Ok(path)
+    Ok(PathBuf::from(path_str))
 }
 
 fn hex_nibble(b: u8) -> Result<u8, ShellError> {

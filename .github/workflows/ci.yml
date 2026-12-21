@@ -73,7 +73,7 @@ jobs:
 
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
-      - run: cargo test --locked --release --no-default-features --lib --test access --test clipboard --test editing --test secret --test secret_memory --test session --example task_picker --example sesame_preview
+      - run: cargo test --locked --release --no-default-features --lib --test access --test clipboard --test editing --test secret --test secret_memory --test session --test shell --example task_picker --example sesame_preview
       - run: cargo test --locked --release -p latticeui --lib -- platform::desktop platform::session gpu::surface
       - run: cargo test --locked --release -p sesame-native-ui --lib
       - run: cargo build --locked --release --example task_picker --example window_smoke --example sesame_preview

@@ -565,16 +565,164 @@ where
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
+mod macos_tray {
+    use super::{ShellError, TrayConfig, TrayMenuAction};
+    use objc2::exception::catch;
+    use objc2::rc::{Retained, autoreleasepool};
+    use objc2::runtime::{NSObject, NSObjectProtocol};
+    use objc2::{ClassType, DeclaredClass, declare_class, msg_send_id, mutability, sel};
+    use objc2_app_kit::{
+        NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    };
+    use objc2_foundation::{MainThreadMarker, NSString, ns_string};
+    use std::panic::AssertUnwindSafe;
+    use std::sync::Arc;
+
+    struct MacTrayTargetIvars {
+        on_action: Arc<dyn Fn(TrayMenuAction) + Send + Sync>,
+    }
+
+    declare_class!(
+        struct MacTrayTarget;
+
+        unsafe impl ClassType for MacTrayTarget {
+            type Super = NSObject;
+            type Mutability = mutability::InteriorMutable;
+            const NAME: &'static str = "LatticeMacTrayTarget";
+        }
+
+        impl DeclaredClass for MacTrayTarget {
+            type Ivars = MacTrayTargetIvars;
+        }
+
+        unsafe impl MacTrayTarget {
+            #[method(handleTrayMenuItem:)]
+            fn handle_tray_menu_item(&self, sender: Option<&NSMenuItem>) {
+                let Some(sender) = sender else {
+                    return;
+                };
+                autoreleasepool(|_| {
+                    let tag = unsafe { catch(AssertUnwindSafe(|| sender.tag())) };
+                    if let Ok(raw_tag) = tag
+                        && let Ok(id) = i32::try_from(raw_tag)
+                        && let Some(action) = TrayMenuAction::from_menu_id(id)
+                    {
+                        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            (self.ivars().on_action)(action);
+                        }));
+                    }
+                });
+            }
+        }
+
+        unsafe impl NSObjectProtocol for MacTrayTarget {}
+    );
+
+    impl MacTrayTarget {
+        fn new(on_action: Arc<dyn Fn(TrayMenuAction) + Send + Sync>) -> Retained<Self> {
+            let this = Self::alloc().set_ivars(MacTrayTargetIvars { on_action });
+            unsafe { msg_send_id![super(this), init] }
+        }
+    }
+
+    pub struct MacTrayHandle {
+        item: Retained<NSStatusItem>,
+        _menu: Retained<NSMenu>,
+        _target: Retained<MacTrayTarget>,
+    }
+
+    impl Drop for MacTrayHandle {
+        fn drop(&mut self) {
+            if MainThreadMarker::new().is_none() {
+                return;
+            }
+            autoreleasepool(|_| {
+                let _ = unsafe {
+                    catch(AssertUnwindSafe(|| {
+                        self.item.setMenu(None);
+                        self._menu.removeAllItems();
+                        NSStatusBar::systemStatusBar().removeStatusItem(&self.item);
+                    }))
+                };
+            });
+        }
+    }
+
+    pub fn create<F>(config: TrayConfig, on_action: F) -> Result<MacTrayHandle, ShellError>
+    where
+        F: Fn(TrayMenuAction) + Send + Sync + 'static,
+    {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return Err(ShellError::Unavailable(
+                "macOS system tray must be created on the main thread".into(),
+            ));
+        };
+        let on_action: Arc<dyn Fn(TrayMenuAction) + Send + Sync> = Arc::new(on_action);
+        autoreleasepool(|_| {
+            unsafe {
+                catch(AssertUnwindSafe(|| {
+                    let title = NSString::from_str(&config.title);
+                    let tooltip = NSString::from_str(&config.tooltip);
+                    let target = MacTrayTarget::new(on_action);
+                    let menu = NSMenu::initWithTitle(mtm.alloc(), &title);
+                    for action in [
+                        TrayMenuAction::Open,
+                        TrayMenuAction::QuickAccess,
+                        TrayMenuAction::Lock,
+                        TrayMenuAction::Quit,
+                    ] {
+                        let label = NSString::from_str(action.label());
+                        let menu_item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                            mtm.alloc(),
+                            &label,
+                            Some(sel!(handleTrayMenuItem:)),
+                            ns_string!(""),
+                        );
+                        menu_item.setTarget(Some(&target));
+                        menu_item.setTag(action.menu_id() as isize);
+                        menu.addItem(&menu_item);
+                    }
+                    let status_bar = NSStatusBar::systemStatusBar();
+                    let item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
+                    if let Some(button) = item.button(mtm) {
+                        button.setTitle(&title);
+                        button.setToolTip(Some(&tooltip));
+                    }
+                    item.setMenu(Some(&menu));
+                    MacTrayHandle {
+                        item,
+                        _menu: menu,
+                        _target: target,
+                    }
+                }))
+            }
+            .map_err(|_| ShellError::Io("macOS system tray threw an Objective-C exception".into()))
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub type TrayHandle = macos_tray::MacTrayHandle;
+
+#[cfg(target_os = "macos")]
+fn create_tray_platform<F>(config: TrayConfig, on_action: F) -> Result<TrayHandle, ShellError>
+where
+    F: Fn(TrayMenuAction) + Send + Sync + 'static,
+{
+    macos_tray::create(config, on_action)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub struct TrayHandle;
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn create_tray_platform<F>(_config: TrayConfig, _on_action: F) -> Result<TrayHandle, ShellError>
 where
     F: Fn(TrayMenuAction) + Send + Sync + 'static,
 {
     Err(ShellError::Unavailable(
-        "macOS system tray requires enabling NSStatusBar in objc2-app-kit".into(),
+        "system tray is unsupported on this platform".into(),
     ))
 }
 
@@ -635,5 +783,24 @@ mod tests {
             TrayMenuAction::Quit.into_shell_event(),
             ShellEvent::TrayQuit
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_tray_fails_closed_off_main_thread() {
+        let err = std::thread::spawn(|| {
+            create_tray(
+                TrayConfig {
+                    app_id: "dev.sesame.test".into(),
+                    title: "Sesame".into(),
+                    tooltip: "Sesame local vault".into(),
+                },
+                |_| {},
+            )
+            .err()
+        })
+        .join()
+        .unwrap();
+        assert!(matches!(err, Some(ShellError::Unavailable(_))));
     }
 }

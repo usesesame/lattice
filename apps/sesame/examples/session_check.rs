@@ -11,9 +11,9 @@ use sesame_native_ui::{Application, Desktop, Msg, stylist};
 use std::time::{Duration, Instant};
 
 fn system() -> Result<Monitor, String> {
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     return Monitor::system().map_err(|error| format!("Session monitoring unavailable: {error}"));
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     Err("This system needs a host session source.".into())
 }
 

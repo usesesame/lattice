@@ -10,9 +10,9 @@ pub fn run(
     count: Option<&str>,
     watch: bool,
 ) -> Result<(), String> {
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     if watch {
-        return Err("Session monitoring requires Windows or Linux".into());
+        return Err("Session monitoring requires Linux, macOS, or Windows".into());
     }
     let dark = theme == Some("dark");
     let loaded = sesame::load(checkout)?;
@@ -41,7 +41,7 @@ pub fn run(
         None => sesame::Desktop::new(dark),
     };
     let app = sesame::Application::new(model);
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let app = if watch {
         let monitor = platform::session::Monitor::system()
             .map_err(|error| format!("Session monitoring unavailable: {error}"))?;

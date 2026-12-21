@@ -18,13 +18,39 @@ pub struct GlyphMask {
     pub coverage: Vec<u8>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum FontCoords {
+    Inline([i16; 4], u8),
+    Heap(Box<[i16]>),
+}
+
+impl FontCoords {
+    pub(crate) fn from_slice(coords: &[i16]) -> Self {
+        if coords.len() <= 4 {
+            let mut buf = [0i16; 4];
+            buf[..coords.len()].copy_from_slice(coords);
+            Self::Inline(buf, coords.len() as u8)
+        } else {
+            Self::Heap(coords.to_vec().into_boxed_slice())
+        }
+    }
+}
+
+pub(crate) fn canonical_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct GlyphKey {
     font: u64,
     index: u32,
     glyph: u32,
     ppem: u32,
-    coords: Vec<i16>,
+    coords: FontCoords,
     skew: u32,
     embolden: bool,
     step: u8,
@@ -74,6 +100,10 @@ impl OutlinePen for ZenoPen {
 }
 
 impl GlyphCache {
+    pub fn clear(&mut self) {
+        self.masks.clear();
+    }
+
     pub fn mask(
         &mut self,
         run: &GlyphRun,
@@ -88,9 +118,9 @@ impl GlyphCache {
             font: run.font.data.id(),
             index: run.font.index,
             glyph,
-            ppem: ppem.to_bits(),
-            coords: run.coords.clone(),
-            skew: run.skew.unwrap_or(0.0).to_bits(),
+            ppem: canonical_f32_bits(ppem),
+            coords: FontCoords::from_slice(&run.coords),
+            skew: canonical_f32_bits(run.skew.unwrap_or(0.0)),
             embolden: run.embolden,
             step,
         };

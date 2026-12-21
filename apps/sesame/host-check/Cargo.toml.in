@@ -1,0 +1,26 @@
+[package]
+name = "disposable-login"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[dev-dependencies]
+latticeui = { path = "../..", default-features = false }
+sesame-native-ui = { path = "../../apps/sesame", default-features = false }
+zeroize = "=1.9.2"
+sesame-app = { path = "desktop/src-tauri/sesame-app", features = ["test-support"] }
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.latticeui]
+opt-level = 2
+
+[workspace]
+exclude = ["desktop"]

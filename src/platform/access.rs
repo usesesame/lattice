@@ -232,7 +232,7 @@ mod tests {
             action: Action::Increment,
             target_tree: TreeId::ROOT,
             target_node: NodeId(3),
-            data: None,
+            data: Some(ActionData::NumericValue(2.)),
         });
         let mut events = Vec::new();
         s.take(&mut events);

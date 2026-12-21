@@ -93,11 +93,10 @@ struct TaskPicker {
     query: String,
     selected: usize,
     passphrase: Secret,
-    dark: bool,
 }
 
 impl TaskPicker {
-    fn with_count(count: usize, dark: bool) -> Self {
+    fn with_count(count: usize) -> Self {
         let tasks: Vec<Task> = (0..count)
             .map(|i| Task {
                 id: i,
@@ -119,7 +118,6 @@ impl TaskPicker {
             query: String::new(),
             selected: 0,
             passphrase: Secret::new(),
-            dark,
         }
     }
 
@@ -302,24 +300,40 @@ impl Program for TaskPicker {
 }
 
 struct PickerApp {
+    follow_system: bool,
     runtime: Runtime<TaskPicker, SystemText>,
 }
 
 impl App for PickerApp {
+    fn system_theme_changed(&mut self, dark: bool) -> Reply {
+        if self.follow_system {
+            self.runtime.system_theme_changed(dark)
+        } else {
+            Reply::default()
+        }
+    }
+
     fn event(&mut self, event: &Event) -> Reply {
         if let Event::Key(key) = event
             && key.pressed
+            && !key.repeat
+            && !key.modifiers.alt
             && key.modifiers.ctrl
             && matches!(key.key, Key::Char('t' | 'T'))
         {
-            self.runtime.program.dark = !self.runtime.program.dark;
-            self.runtime.view_mut().stylist.env.dark = self.runtime.program.dark;
-            return Reply {
-                redraw: true,
-                ..Reply::default()
-            };
+            self.follow_system = false;
+            let dark = !self.runtime.view().stylist.env.dark;
+            return self.runtime.system_theme_changed(dark);
         }
         self.runtime.event(event)
+    }
+
+    fn cut_selection(
+        &mut self,
+        key: &platform::KeyEvent,
+        write: &mut dyn FnMut(&latticeui::secret::Secret) -> bool,
+    ) -> Reply {
+        self.runtime.cut_selection(key, write)
     }
 
     fn clipboard(&mut self) -> Vec<ClipboardRequest> {
@@ -370,7 +384,8 @@ impl App for PickerApp {
 }
 
 fn main() {
-    let dark = std::env::args().nth(1).as_deref() == Some("dark");
+    let theme = std::env::args().nth(1);
+    let dark = theme.as_deref() == Some("dark");
     let mut stylist = Stylist::new(MediaEnv {
         width: 960.0,
         height: 640.0,
@@ -383,18 +398,10 @@ fn main() {
     }
     stylist.add_stylesheet(sheet);
     let mut app = PickerApp {
-        runtime: Runtime::new(
-            TaskPicker::with_count(2_000, dark),
-            stylist,
-            SystemText::new(),
-        ),
+        follow_system: !matches!(theme.as_deref(), Some("light" | "dark")),
+        runtime: Runtime::new(TaskPicker::with_count(2_000), stylist, SystemText::new()),
     };
-    let options = WindowOptions {
-        title: "Lattice Tasks".into(),
-        app_id: "dev.lattice.tasks".into(),
-        width: 960,
-        height: 640,
-    };
+    let options = WindowOptions::new("Lattice Tasks", "dev.lattice.tasks", 960, 640);
     if let Err(e) = platform::run(options, &mut app) {
         eprintln!("window failed: {e}");
         std::process::exit(1);
@@ -408,6 +415,91 @@ mod tests {
     use latticeui::style::value::Rgba;
 
     #[test]
+    fn screen_reader_can_advance_a_task_and_identify_the_password_field() {
+        use latticeui::accesskit::Role;
+        use platform::{AccessAction, AccessRequest};
+
+        let mut stylist = Stylist::new(MediaEnv {
+            width: 960.,
+            height: 640.,
+            ..Default::default()
+        });
+        stylist.add_stylesheet(Stylesheet::parse(CSS));
+        let mut rt = Runtime::new(TaskPicker::with_count(10), stylist, FixedAdvance);
+        let mut canvas = Canvas::new(960, 640, 1.0, Rgba::WHITE);
+        rt.draw(&mut canvas);
+        let full = rt.accessibility("Lattice Tasks", true);
+        let named = |text| {
+            full.nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(text))
+                .unwrap()
+        };
+        let (_, password) = named("Test passphrase");
+        assert_eq!(password.role(), Role::PasswordInput);
+        assert!(password.value().is_none());
+        let (button, node) = named("Advance status");
+        assert_eq!(node.role(), Role::Button);
+        assert!(
+            full.nodes
+                .iter()
+                .any(|(_, n)| n.value() == Some("Status: Open"))
+        );
+        let reply = rt.event(&Event::Access(AccessRequest {
+            target: button.0,
+            action: AccessAction::Click,
+        }));
+        assert!(reply.redraw);
+        rt.draw(&mut canvas);
+        let changed = rt.accessibility("Lattice Tasks", false);
+        assert!(
+            changed
+                .nodes
+                .iter()
+                .any(|(_, n)| n.value() == Some("Status: Review"))
+        );
+    }
+
+    #[test]
+    fn native_theme_repaints_once_and_respects_a_manual_choice() {
+        let mut stylist = Stylist::new(MediaEnv {
+            width: 960.,
+            height: 640.,
+            ..Default::default()
+        });
+        stylist.add_stylesheet(Stylesheet::parse(CSS));
+        let mut app = PickerApp {
+            follow_system: true,
+            runtime: Runtime::new(TaskPicker::with_count(10), stylist, SystemText::new()),
+        };
+        let mut canvas = Canvas::new(960, 640, 1.0, Rgba::WHITE);
+        app.draw(&mut canvas);
+        let light = canvas.pixel(955, 635);
+        assert!(app.system_theme_changed(true).redraw);
+        assert!(!app.system_theme_changed(true).redraw);
+        app.draw(&mut canvas);
+        assert_ne!(canvas.pixel(955, 635), light);
+        let toggle = |repeat| {
+            Event::Key(KeyEvent {
+                key: Key::Char('t'),
+                pressed: true,
+                repeat,
+                text: None,
+                modifiers: platform::Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            })
+        };
+        assert!(app.event(&toggle(false)).redraw);
+        app.event(&toggle(true));
+        assert!(!app.system_theme_changed(true).redraw);
+        app.draw(&mut canvas);
+        assert_eq!(canvas.pixel(955, 635), light);
+        assert!(!app.runtime.view().stylist.env.dark);
+    }
+
+    #[test]
     fn task_picker_renders_filters_and_cycles_without_css_warnings() {
         let sheet = Stylesheet::parse(CSS);
         assert!(sheet.warnings.is_empty(), "{:?}", sheet.warnings);
@@ -417,7 +509,7 @@ mod tests {
             ..MediaEnv::default()
         });
         stylist.add_stylesheet(sheet);
-        let mut rt = Runtime::new(TaskPicker::with_count(200, false), stylist, FixedAdvance);
+        let mut rt = Runtime::new(TaskPicker::with_count(200), stylist, FixedAdvance);
         let mut canvas = Canvas::new(960, 640, 1.0, Rgba::WHITE);
         assert!(!rt.view_mut().draw(&mut canvas).is_empty());
         assert!(rt.view_mut().draw(&mut canvas).is_empty());

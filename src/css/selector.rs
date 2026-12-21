@@ -62,6 +62,7 @@ pub enum Pseudo {
     Disabled,
     Enabled,
     Checked,
+    Indeterminate,
     Root,
     Empty,
     FirstChild,
@@ -398,6 +399,7 @@ fn simple_pseudo(name: &str) -> Result<Pseudo, SelectorError> {
         "focus-within" => Pseudo::FocusWithin,
         "disabled" => Pseudo::Disabled,
         "enabled" => Pseudo::Enabled,
+        "indeterminate" => Pseudo::Indeterminate,
         "checked" => Pseudo::Checked,
         "root" => Pseudo::Root,
         "empty" => Pseudo::Empty,
@@ -887,6 +889,7 @@ fn pseudo_matches(
         },
         Pseudo::Disabled => is_disabled(doc, node),
         Pseudo::Enabled => is_form_control(doc, node) && !is_disabled(doc, node),
+        Pseudo::Indeterminate => doc.is_indeterminate(node),
         Pseudo::Checked => state.contains(State::CHECKED),
         Pseudo::Root => doc.parent(node).is_none(),
         Pseudo::Empty => doc

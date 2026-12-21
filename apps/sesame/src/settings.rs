@@ -1,0 +1,691 @@
+use super::*;
+use crate::workflows::{SettingsTab, WorkflowMsg};
+
+#[derive(Default)]
+pub(super) struct Panels {
+    pub(super) diagnostics_open: bool,
+    pub(super) data_tab: bool,
+}
+
+pub(super) fn settings_tab_id(data: bool) -> &'static str {
+    if data {
+        SettingsTab::Data.id()
+    } else {
+        SettingsTab::General.id()
+    }
+}
+
+impl Desktop {
+    fn diagnostics(&self) -> El<Msg> {
+        let mut detail = el("details")
+            .class("diagnostics-detail")
+            .attr_if("open", "", self.preferences.diagnostics_open)
+            .child(
+                el("summary")
+                    .on_click(Msg::ToggleDiagnostics)
+                    .child(icon("chevron-right", 14, 1.8))
+                    .text("Recent activity"),
+            );
+        if self.preferences.diagnostics_open {
+            let breakdown = |title: &str, rows: &[(&str, &str)]| {
+                el("div")
+                    .class("diagnostics-breakdown")
+                    .child(el("strong").text(title))
+                    .child(el("ul").children(rows.iter().map(|(name, count)| {
+                        el("li")
+                            .key(*name)
+                            .child(el("span").text(*name))
+                            .child(el("small").text(*count))
+                    })))
+            };
+            detail = detail.child(
+                el("div")
+                    .class("diagnostics-columns")
+                    .child(breakdown(
+                        "By area",
+                        &[("unlock", "4 events"), ("sync", "3 events · 1 flagged")],
+                    ))
+                    .child(breakdown(
+                        "Codes",
+                        &[("vault.opened", "4 times"), ("sync.retry", "1 time")],
+                    )),
+            );
+        }
+        el("section")
+            .class("settings-group")
+            .attr("aria-labelledby", "settings-group-data-diagnostics")
+            .child(
+                el("h3")
+                    .id("settings-group-data-diagnostics")
+                    .text("Diagnostics"),
+            )
+            .child(
+                el("div").class("settings-list").child(
+                    el("article")
+                        .class("settings-row-expandable")
+                        .child(
+                            el("div")
+                                .class("setting-copy")
+                                .child(el("strong").text("Local diagnostics"))
+                                .child(el("p").text(format!(
+                                    "{} events stored. Events record categories and timing only.",
+                                    self.workflows.data.diagnostics_count
+                                ))),
+                        )
+                        .child(
+                            el("div")
+                                .class("diagnostic-actions")
+                                .child(
+                                    el("button")
+                                        .id("diagnostics-export")
+                                        .attr("type", "button")
+                                        .class("secondary-button settings-manage")
+                                        .on_click(Msg::Workflow(WorkflowMsg::ExportDiagnostics))
+                                        .text("Export"),
+                                )
+                                .child(
+                                    el("button")
+                                        .id("diagnostics-clear")
+                                        .attr("type", "button")
+                                        .class("text-button")
+                                        .on_click(Msg::Workflow(WorkflowMsg::ClearDiagnostics))
+                                        .text("Clear"),
+                                ),
+                        )
+                        .child(detail),
+                ),
+            )
+    }
+
+    fn general_panel(&self) -> El<Msg> {
+        let prefs = &self.workflows.security_prefs;
+        let themes = el("div")
+            .class("theme-toggle")
+            .attr("role", "group")
+            .attr("aria-label", "Theme")
+            .child(marker())
+            .children(
+                [(false, "Light", "sun"), (true, "Dark", "moon")]
+                    .into_iter()
+                    .map(|(dark, label, glyph)| {
+                        el("button")
+                            .id(if dark { "theme-dark" } else { "theme-light" })
+                            .attr("type", "button")
+                            .class_if("active", dark == self.dark)
+                            .attr("aria-pressed", &(dark == self.dark).to_string())
+                            .attr("aria-label", label)
+                            .on_click(Msg::Theme(dark))
+                            .child(icon(glyph, 15, 1.8))
+                            .child(el("span").text(label))
+                    }),
+            );
+        el("div")
+            .class("settings-groups")
+            .key("general")
+            .child(
+                el("section")
+                    .class("settings-group")
+                    .child(el("h3").text("Appearance"))
+                    .child(
+                        el("div").class("settings-list").child(
+                            el("article")
+                                .child(
+                                    el("div")
+                                        .class("setting-copy")
+                                        .child(el("strong").text("Theme"))
+                                        .child(el("p").text("Choose a theme for Sesame.")),
+                                )
+                                .child(themes),
+                        ),
+                    ),
+            )
+            .child(
+                el("section")
+                    .class("settings-group")
+                    .child(el("h3").text("Website icons"))
+                    .child(
+                        el("div").class("settings-list").child(
+                            el("article")
+                                .child(
+                                    el("div")
+                                        .class("setting-copy")
+                                        .child(el("strong").text("Website icons"))
+                                        .child(el("p").text(format!(
+                                            "{} cached icons.",
+                                            prefs.icon_cache_count
+                                        ))),
+                                )
+                                .child(
+                                    el("div")
+                                        .class("workflow-actions")
+                                        .child(
+                                            el("button")
+                                                .id("toggle-website-icons")
+                                                .attr("type", "button")
+                                                .class("secondary-button")
+                                                .on_click(Msg::Workflow(
+                                                    WorkflowMsg::ToggleWebsiteIcons,
+                                                ))
+                                                .text(if prefs.website_icons {
+                                                    "Enabled"
+                                                } else {
+                                                    "Disabled"
+                                                }),
+                                        )
+                                        .child(
+                                            el("button")
+                                                .id("clear-icon-cache")
+                                                .attr("type", "button")
+                                                .class("text-button")
+                                                .on_click(Msg::Workflow(
+                                                    WorkflowMsg::ClearWebsiteIconCache,
+                                                ))
+                                                .text("Clear cache"),
+                                        ),
+                                ),
+                        ),
+                    ),
+            )
+    }
+
+    fn security_panel(&self) -> El<Msg> {
+        let prefs = &self.workflows.security_prefs;
+        let mut group = el("div").class("settings-groups").key("security");
+        if let Some(notice) = &prefs.notice {
+            group = group.child(
+                el("p")
+                    .class("workflow-notice")
+                    .attr("role", "status")
+                    .text(notice),
+            );
+        }
+        if let Some(err) = prefs.error {
+            group = group.child(
+                el("p")
+                    .class("workflow-notice danger")
+                    .attr("role", "alert")
+                    .text(err),
+            );
+        }
+        group = group
+            .child(
+                el("section")
+                    .class("settings-group")
+                    .child(el("h3").text("Session and clipboard"))
+                    .child(
+                        el("div")
+                            .class("settings-list")
+                            .child(
+                                el("article")
+                                    .child(
+                                        el("div")
+                                            .class("setting-copy")
+                                            .child(el("strong").text("Auto-lock"))
+                                            .child(el("p").text(format!(
+                                                "Locks after {} minutes of inactivity.",
+                                                prefs.auto_lock_minutes
+                                            ))),
+                                    )
+                                    .child(
+                                        el("div").class("workflow-actions").children(
+                                            [5u32, 15, 30].into_iter().map(|m| {
+                                                el("button")
+                                                    .key(m)
+                                                    .id(&format!("autolock-{m}"))
+                                                    .attr("type", "button")
+                                                    .class("workflow-tab")
+                                                    .class_if("active", prefs.auto_lock_minutes == m)
+                                                    .on_click(Msg::Workflow(
+                                                        WorkflowMsg::SetAutoLockMinutes(m),
+                                                    ))
+                                                    .text(format!("{m} min"))
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                el("article")
+                                    .child(
+                                        el("div")
+                                            .class("setting-copy")
+                                            .child(el("strong").text("Clipboard clear"))
+                                            .child(el("p").text(format!(
+                                                "Clears copied secrets after {} seconds.",
+                                                prefs.clipboard_seconds
+                                            ))),
+                                    )
+                                    .child(
+                                        el("div").class("workflow-actions").children(
+                                            [15u32, 30, 60].into_iter().map(|s| {
+                                                el("button")
+                                                    .key(s)
+                                                    .id(&format!("clipboard-{s}"))
+                                                    .attr("type", "button")
+                                                    .class("workflow-tab")
+                                                    .class_if("active", prefs.clipboard_seconds == s)
+                                                    .on_click(Msg::Workflow(
+                                                        WorkflowMsg::SetClipboardSeconds(s),
+                                                    ))
+                                                    .text(format!("{s} s"))
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                el("article")
+                                    .child(
+                                        el("div")
+                                            .class("setting-copy")
+                                            .child(el("strong").text("Presence confirmation"))
+                                            .child(el("p").text(
+                                                "Require confirmation before revealing or copying secrets.",
+                                            )),
+                                    )
+                                    .child(
+                                        el("button")
+                                            .id("toggle-strict-presence")
+                                            .attr("type", "button")
+                                            .class("secondary-button")
+                                            .on_click(Msg::Workflow(
+                                                WorkflowMsg::ToggleStrictPresence,
+                                            ))
+                                            .text(if prefs.strict_presence { "On" } else { "Off" }),
+                                    ),
+                            )
+                            .child(
+                                el("article")
+                                    .child(
+                                        el("div")
+                                            .class("setting-copy")
+                                            .child(el("strong").text("Screen capture preference"))
+                                            .child(el("p").text(
+                                                "Recorded for the native desktop shell host; preview mode does not enforce OS capture blocking.",
+                                            )),
+                                    )
+                                    .child(
+                                        el("button")
+                                            .id("toggle-screen-capture")
+                                            .attr("type", "button")
+                                            .class("secondary-button")
+                                            .on_click(Msg::Workflow(
+                                                WorkflowMsg::ToggleScreenCapture,
+                                            ))
+                                            .text(if prefs.screen_capture_allowed {
+                                                "Allowed"
+                                            } else {
+                                                "Blocked"
+                                            }),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                el("section")
+                    .class("settings-group")
+                    .child(el("h3").text("Master password and sign-in"))
+                    .child(
+                        el("div")
+                            .class("workflow-form")
+                            .child(
+                                el("div")
+                                    .class("workflow-form-row")
+                                    .child(
+                                        el("div")
+                                            .class("workflow-field")
+                                            .child(
+                                                el("label")
+                                                    .attr("for", "change-pass-current")
+                                                    .text("Current password or recovery kit"),
+                                            )
+                                            .child(
+                                                el("input")
+                                                    .id("change-pass-current")
+                                                    .attr("type", "password")
+                                                    .secret_value(&prefs.change_current)
+                                                    .on_secret_input(|s| {
+                                                        Msg::Workflow(
+                                                            WorkflowMsg::ChangePassCurrent(s),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        el("div")
+                                            .class("workflow-field")
+                                            .child(
+                                                el("label")
+                                                    .attr("for", "change-pass-next")
+                                                    .text("New password"),
+                                            )
+                                            .child(
+                                                el("input")
+                                                    .id("change-pass-next")
+                                                    .attr("type", "password")
+                                                    .secret_value(&prefs.change_next)
+                                                    .on_secret_input(|s| {
+                                                        Msg::Workflow(WorkflowMsg::ChangePassNext(
+                                                            s,
+                                                        ))
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        el("div")
+                                            .class("workflow-field")
+                                            .child(
+                                                el("label")
+                                                    .attr("for", "change-pass-confirm")
+                                                    .text("Confirm new password"),
+                                            )
+                                            .child(
+                                                el("input")
+                                                    .id("change-pass-confirm")
+                                                    .attr("type", "password")
+                                                    .secret_value(&prefs.change_confirm)
+                                                    .on_secret_input(|s| {
+                                                        Msg::Workflow(
+                                                            WorkflowMsg::ChangePassConfirm(s),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        el("button")
+                                            .id("submit-change-password")
+                                            .attr("type", "button")
+                                            .class("primary-button")
+                                            .on_click(Msg::Workflow(
+                                                WorkflowMsg::SubmitChangePassword,
+                                            ))
+                                            .text("Change password"),
+                                    ),
+                            )
+                            .child(
+                                el("div")
+                                    .class("workflow-form-row")
+                                    .child(
+                                        el("div")
+                                            .class("workflow-field")
+                                            .child(
+                                                el("label")
+                                                    .attr("for", "settings-pin-input")
+                                                    .text("Unlock PIN"),
+                                            )
+                                            .child(
+                                                el("input")
+                                                    .id("settings-pin-input")
+                                                    .attr("type", "password")
+                                                    .secret_value(&prefs.pin_draft)
+                                                    .on_secret_input(|s| {
+                                                        Msg::Workflow(WorkflowMsg::PinDraft(s))
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        el("button")
+                                            .id("settings-enable-pin")
+                                            .attr("type", "button")
+                                            .class("secondary-button")
+                                            .on_click(Msg::Workflow(WorkflowMsg::EnablePin))
+                                            .text(if prefs.pin_enabled {
+                                                "Update PIN"
+                                            } else {
+                                                "Enable PIN"
+                                            }),
+                                    )
+                                    .children(prefs.pin_enabled.then(|| {
+                                        el("button")
+                                            .id("settings-remove-pin")
+                                            .attr("type", "button")
+                                            .class("text-button")
+                                            .on_click(Msg::Workflow(WorkflowMsg::RemovePin))
+                                            .text("Remove PIN")
+                                    })),
+                            )
+                            .child(
+                                el("div")
+                                    .class("workflow-actions")
+                                    .child(el("span").class("workflow-meta").text(
+                                        if prefs.windows_hello_available {
+                                            "Windows Hello: available on Windows"
+                                        } else {
+                                            "Windows Hello: unavailable on this OS"
+                                        },
+                                    ))
+                                    .child(
+                                        el("button")
+                                            .id("settings-export-recovery")
+                                            .attr("type", "button")
+                                            .class("secondary-button")
+                                            .on_click(Msg::Workflow(
+                                                WorkflowMsg::ExportRecoveryKit,
+                                            ))
+                                            .text("Export recovery kit"),
+                                    )
+                                    .child(
+                                        el("button")
+                                            .id("settings-replace-recovery")
+                                            .attr("type", "button")
+                                            .class("text-button")
+                                            .on_click(Msg::Workflow(
+                                                WorkflowMsg::ReplaceRecoveryKit,
+                                            ))
+                                            .text("Replace recovery kit"),
+                                    ),
+                            ),
+                    ),
+            );
+        group
+    }
+
+    fn data_panel(&self) -> El<Msg> {
+        let data = &self.workflows.data;
+        let mut group = el("div").class("settings-groups").key("data");
+        if let Some(notice) = &data.notice {
+            group = group.child(
+                el("p")
+                    .class("workflow-notice")
+                    .attr("role", "status")
+                    .text(notice),
+            );
+        }
+        let mut import_section = el("div")
+            .class("workflow-form")
+            .child(
+                el("div")
+                    .class("workflow-field")
+                    .child(
+                        el("label")
+                            .attr("for", "import-csv-input")
+                            .text("CSV or JSON import"),
+                    )
+                    .child(
+                        el("textarea")
+                            .id("import-csv-input")
+                            .attr("value", &data.import_input)
+                            .on_input(|v| Msg::Workflow(WorkflowMsg::ImportInput(v))),
+                    ),
+            )
+            .child(
+                el("div")
+                    .class("workflow-actions")
+                    .child(
+                        el("button")
+                            .id("import-preview")
+                            .attr("type", "button")
+                            .class("secondary-button")
+                            .on_click(Msg::Workflow(WorkflowMsg::PreviewImport))
+                            .text("Preview import"),
+                    )
+                    .children(data.import_preview.as_ref().map(|rows| {
+                        el("button")
+                            .id("import-commit")
+                            .attr("type", "button")
+                            .class("primary-button")
+                            .on_click(Msg::Workflow(WorkflowMsg::CommitImport))
+                            .text(format!("Import {} items", rows.len()))
+                    }))
+                    .children(data.import_preview.is_some().then(|| {
+                        el("button")
+                            .attr("type", "button")
+                            .class("text-button")
+                            .on_click(Msg::Workflow(WorkflowMsg::CancelImport))
+                            .text("Cancel")
+                    })),
+            );
+        if let Some(err) = data.import_error {
+            import_section = import_section.child(
+                el("p")
+                    .class("workflow-notice danger")
+                    .attr("role", "alert")
+                    .text(err),
+            );
+        }
+        let mut danger_section = el("section")
+            .class("settings-group")
+            .child(el("h3").text("Local vault removal"))
+            .child(
+                el("div").class("workflow-actions").child(
+                    el("button")
+                        .id("delete-local-vault")
+                        .attr("type", "button")
+                        .class("secondary-button")
+                        .on_click(Msg::Workflow(WorkflowMsg::RequestDeleteVault))
+                        .text("Delete local vault"),
+                ),
+            );
+        if data.delete_confirm {
+            let mut box_el = el("div")
+                .class("workflow-confirm")
+                .child(el("strong").text("Confirm local vault deletion"))
+                .child(
+                    el("input")
+                        .id("delete-vault-proof")
+                        .attr("type", "password")
+                        .secret_value(&data.delete_proof)
+                        .on_secret_input(|s| Msg::Workflow(WorkflowMsg::DeleteVaultProof(s))),
+                );
+            if let Some(err) = data.delete_error {
+                box_el = box_el.child(
+                    el("p")
+                        .class("workflow-notice danger")
+                        .attr("role", "alert")
+                        .text(err),
+                );
+            }
+            box_el = box_el.child(
+                el("div")
+                    .class("workflow-actions")
+                    .child(
+                        el("button")
+                            .id("confirm-delete-vault")
+                            .attr("type", "button")
+                            .class("primary-button")
+                            .on_click(Msg::Workflow(WorkflowMsg::ConfirmDeleteVault))
+                            .text("Delete permanently"),
+                    )
+                    .child(
+                        el("button")
+                            .attr("type", "button")
+                            .class("text-button")
+                            .on_click(Msg::Workflow(WorkflowMsg::CancelDeleteVault))
+                            .text("Cancel"),
+                    ),
+            );
+            danger_section = danger_section.child(box_el);
+        }
+        group
+            .child(
+                el("section")
+                    .class("settings-group")
+                    .child(el("h3").text("Import and export"))
+                    .child(import_section)
+                    .child(
+                        el("div")
+                            .class("workflow-actions")
+                            .child(
+                                el("button")
+                                    .id("export-csv")
+                                    .attr("type", "button")
+                                    .class("secondary-button")
+                                    .on_click(Msg::Workflow(WorkflowMsg::ExportCsv))
+                                    .text("Export CSV"),
+                            )
+                            .child(
+                                el("button")
+                                    .id("export-json")
+                                    .attr("type", "button")
+                                    .class("secondary-button")
+                                    .on_click(Msg::Workflow(WorkflowMsg::ExportJson))
+                                    .text("Export JSON"),
+                            ),
+                    ),
+            )
+            .child(self.diagnostics())
+            .child(danger_section)
+    }
+
+    pub(super) fn settings(&self) -> El<Msg> {
+        let active = self.workflows.settings_tab;
+        let tabs = el("div")
+            .class("settings-sections")
+            .attr("role", "tablist")
+            .attr("aria-label", "Settings sections")
+            .attr("aria-orientation", "vertical")
+            .child(marker())
+            .children(SettingsTab::ALL.into_iter().map(|tab| {
+                let selected = active == tab;
+                el("button")
+                    .id(tab.id())
+                    .attr("type", "button")
+                    .attr("role", "tab")
+                    .class_if("active", selected)
+                    .attr("aria-selected", &selected.to_string())
+                    .attr("aria-controls", "settings-panel")
+                    .attr("tabindex", if selected { "0" } else { "-1" })
+                    .on_key(move |e| match e.key {
+                        Key::Down | Key::Right => {
+                            Some(Msg::Workflow(WorkflowMsg::SelectSettingsTab(tab.next())))
+                        }
+                        Key::Up | Key::Left => {
+                            Some(Msg::Workflow(WorkflowMsg::SelectSettingsTab(tab.prev())))
+                        }
+                        Key::Home => Some(Msg::Workflow(WorkflowMsg::SelectSettingsTab(
+                            SettingsTab::General,
+                        ))),
+                        Key::End => Some(Msg::Workflow(WorkflowMsg::SelectSettingsTab(
+                            SettingsTab::About,
+                        ))),
+                        _ => None,
+                    })
+                    .on_click(Msg::Workflow(WorkflowMsg::SelectSettingsTab(tab)))
+                    .child(el("span").text(tab.label()))
+            }));
+        let content = match active {
+            SettingsTab::General => self.general_panel(),
+            SettingsTab::Security => self.security_panel(),
+            SettingsTab::Account => self.account_panel(),
+            SettingsTab::Sync => self.sync_panel(),
+            SettingsTab::Browser => self.browser_panel(),
+            SettingsTab::Extras => self.extras_panel(),
+            SettingsTab::Data => self.data_panel(),
+            SettingsTab::About => self.about_panel(),
+        };
+        let panel = el("div")
+            .class("settings-panel")
+            .id("settings-panel")
+            .attr("role", "tabpanel")
+            .attr("aria-labelledby", active.id())
+            .child(content);
+        el("section").class("workspace utility-workspace").child(
+            el("section")
+                .class("settings-view")
+                .child(
+                    el("header")
+                        .class("view-header")
+                        .child(el("div").child(el("h2").text("Settings"))),
+                )
+                .child(el("div").class("settings-layout").child(tabs).child(panel)),
+        )
+    }
+}

@@ -1,4 +1,4 @@
-use super::{GpuError, GpuFormat, GpuRenderer, MAX_BUFFER_PIXELS, block_on, platform_backends};
+use super::{GpuError, GpuFormat, GpuRenderer, MAX_BUFFER_PIXELS, block_on};
 use crate::paint::DisplayList;
 use crate::raster::SurfaceInfo;
 
@@ -93,15 +93,13 @@ pub fn choose_alpha_mode(modes: &[wgpu::CompositeAlphaMode]) -> wgpu::CompositeA
         .unwrap_or(wgpu::CompositeAlphaMode::Auto)
 }
 
-#[cfg(target_os = "linux")]
 pub enum SurfacePresentResult {
     Presented,
     Skipped,
     FallbackToCpu(GpuError),
 }
 
-#[cfg(target_os = "linux")]
-pub struct WaylandGpuSurface {
+pub struct GpuSurface {
     surface: wgpu::Surface<'static>,
     renderer: GpuRenderer,
     config: wgpu::SurfaceConfiguration,
@@ -129,22 +127,80 @@ unsafe fn create_wayland_surface(
     .map_err(|e| GpuError::DeviceInit(e.to_string()))
 }
 
-#[cfg(target_os = "linux")]
-impl WaylandGpuSurface {
+struct SurfacePlan {
+    surface: wgpu::Surface<'static>,
+    format: GpuFormat,
+    present_mode: wgpu::PresentMode,
+    alpha_mode: wgpu::CompositeAlphaMode,
+}
+
+impl SurfacePlan {
+    fn new(surface: wgpu::Surface<'static>, adapter: &wgpu::Adapter) -> Result<Self, GpuError> {
+        if !adapter.is_surface_supported(&surface) {
+            return Err(GpuError::NoAdapter);
+        }
+        let caps = surface.get_capabilities(adapter);
+        let format = choose_surface_format(&caps.formats).ok_or(GpuError::InvalidSurface(
+            "no non-sRGB surface format supported",
+        ))?;
+        Ok(Self {
+            surface,
+            format,
+            present_mode: choose_present_mode(&caps.present_modes),
+            alpha_mode: choose_alpha_mode(&caps.alpha_modes),
+        })
+    }
+
+    fn attach(self, renderer: GpuRenderer, width: u32, height: u32) -> GpuSurface {
+        let max_dim = renderer.max_texture_dimension_2d();
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: self.format.texture_format(),
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: width.clamp(1, max_dim),
+            height: height.clamp(1, max_dim),
+            present_mode: self.present_mode,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: self.alpha_mode,
+            view_formats: Vec::new(),
+        };
+        GpuSurface {
+            surface: self.surface,
+            renderer,
+            config,
+            configured: false,
+            recovery: SwapchainRecovery::default(),
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) mod window;
+
+impl GpuSurface {
+    #[cfg(target_os = "linux")]
     #[allow(unsafe_code)]
-    pub(crate) unsafe fn new(
+    pub(crate) unsafe fn wayland(
         display_ptr: *mut std::ffi::c_void,
         surface_ptr: *mut std::ffi::c_void,
         initial_width: u32,
         initial_height: u32,
-    ) -> Result<WaylandGpuSurface, GpuError> {
+    ) -> Result<Self, GpuError> {
         let Some(display) = std::ptr::NonNull::new(display_ptr) else {
             return Err(GpuError::InvalidSurface("null wl_display pointer"));
         };
         let Some(wl_surface) = std::ptr::NonNull::new(surface_ptr) else {
             return Err(GpuError::InvalidSurface("null wl_surface pointer"));
         };
-        let backends = platform_backends();
+        let instance = Self::instance()?;
+        let surface = unsafe { create_wayland_surface(&instance, display, wl_surface)? };
+
+        Self::from_surface(instance, surface, initial_width, initial_height)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn instance() -> Result<wgpu::Instance, GpuError> {
+        let backends = super::platform_backends();
         if backends.is_empty() {
             return Err(GpuError::NoAdapter);
         }
@@ -152,8 +208,16 @@ impl WaylandGpuSurface {
             backends,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        let surface = unsafe { create_wayland_surface(&instance, display, wl_surface)? };
+        Ok(instance)
+    }
 
+    #[cfg(target_os = "linux")]
+    fn from_surface(
+        instance: wgpu::Instance,
+        surface: wgpu::Surface<'static>,
+        initial_width: u32,
+        initial_height: u32,
+    ) -> Result<Self, GpuError> {
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
@@ -170,41 +234,15 @@ impl WaylandGpuSurface {
         })
         .map_err(|_| GpuError::NoAdapter)?;
 
-        let caps = surface.get_capabilities(&adapter);
-        let format = choose_surface_format(&caps.formats).ok_or(GpuError::InvalidSurface(
-            "no non-sRGB surface format supported",
-        ))?;
-        let present_mode = choose_present_mode(&caps.present_modes);
-        let alpha_mode = choose_alpha_mode(&caps.alpha_modes);
+        let plan = SurfacePlan::new(surface, &adapter)?;
         let renderer = GpuRenderer::from_adapter(
             adapter,
-            format,
+            plan.format,
             super::ATLAS_SIZE,
             super::MAX_LAYER_VRAM_BYTES,
         )?;
 
-        let max_dim = renderer.max_texture_dimension_2d();
-        let width = initial_width.clamp(1, max_dim);
-        let height = initial_height.clamp(1, max_dim);
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: format.texture_format(),
-            color_space: wgpu::SurfaceColorSpace::Auto,
-            width,
-            height,
-            present_mode,
-            desired_maximum_frame_latency: 2,
-            alpha_mode,
-            view_formats: Vec::new(),
-        };
-
-        Ok(WaylandGpuSurface {
-            surface,
-            renderer,
-            config,
-            configured: false,
-            recovery: SwapchainRecovery::default(),
-        })
+        Ok(plan.attach(renderer, initial_width, initial_height))
     }
 
     fn configure(&mut self, width: u32, height: u32) -> Result<(), GpuError> {
@@ -244,11 +282,15 @@ impl WaylandGpuSurface {
         self.renderer.take_uncaptured_error()
     }
 
+    pub fn scrub_session(&mut self) {
+        self.renderer.scrub_session();
+    }
+
     pub fn render_and_present(
         &mut self,
         list: &DisplayList,
         surface_info: SurfaceInfo,
-        before_present: impl FnOnce(),
+        before_present: impl FnOnce() -> bool,
     ) -> SurfacePresentResult {
         let (width, height, _) = match self.renderer.validate_surface(surface_info) {
             Ok(v) => v,
@@ -301,33 +343,39 @@ impl WaylandGpuSurface {
                             "missing swapchain frame".into(),
                         ));
                     };
-                    let (view, view_err) = {
-                        let device = self.renderer.device();
-                        let validation_guard =
-                            device.push_error_scope(wgpu::ErrorFilter::Validation);
-                        let oom_guard = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                        let internal_guard = device.push_error_scope(wgpu::ErrorFilter::Internal);
-                        let view = frame
-                            .texture
-                            .create_view(&wgpu::TextureViewDescriptor::default());
-                        let scope_res =
-                            super::pop_error_scopes(internal_guard, oom_guard, validation_guard);
-                        let uncaptured_res = self.renderer.take_uncaptured_error();
-                        (view, scope_res.and(uncaptured_res).err())
-                    };
-                    if let Some(err) = view_err {
-                        drop(view);
-                        let _ = self.discard_frame(frame);
-                        return SurfacePresentResult::FallbackToCpu(err);
-                    }
-                    if let Err(err) = self.renderer.render_to_view(list, surface_info, &view) {
-                        drop(view);
-                        let _ = self.discard_frame(frame);
-                        return SurfacePresentResult::FallbackToCpu(err);
-                    }
+                    let validation_guard = self
+                        .renderer
+                        .device()
+                        .push_error_scope(wgpu::ErrorFilter::Validation);
+                    let oom_guard = self
+                        .renderer
+                        .device()
+                        .push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                    let internal_guard = self
+                        .renderer
+                        .device()
+                        .push_error_scope(wgpu::ErrorFilter::Internal);
+
+                    let view = frame
+                        .texture
+                        .create_view(&wgpu::TextureViewDescriptor::default());
+                    let render_res = self
+                        .renderer
+                        .render_to_view_inner(list, surface_info, &view);
                     drop(view);
-                    if let Some(hook) = before_present.take() {
-                        hook();
+                    let scope_res =
+                        super::pop_error_scopes(internal_guard, oom_guard, validation_guard);
+                    let uncaptured_res = self.renderer.take_uncaptured_error();
+                    if let Err(err) = render_res.and(scope_res).and(uncaptured_res) {
+                        self.renderer.clear_layer_pool();
+                        let _ = self.discard_frame(frame);
+                        return SurfacePresentResult::FallbackToCpu(err);
+                    }
+                    if let Some(hook) = before_present.take()
+                        && !hook()
+                    {
+                        let _ = self.discard_frame(frame);
+                        return SurfacePresentResult::Skipped;
                     }
                     let present_err = {
                         let device = self.renderer.device();
@@ -342,6 +390,7 @@ impl WaylandGpuSurface {
                         scope_res.and(uncaptured_res).err()
                     };
                     if let Some(err) = present_err {
+                        self.renderer.clear_layer_pool();
                         return SurfacePresentResult::FallbackToCpu(err);
                     }
                     return SurfacePresentResult::Presented;

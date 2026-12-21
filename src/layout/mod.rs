@@ -40,6 +40,16 @@ pub trait TextMeasure {
         input.fallback(self, max_width)
     }
 
+    fn grapheme_widths(&mut self, text: &str, style: &ComputedStyle, bounds: &[usize]) -> Vec<f32> {
+        bounds
+            .windows(2)
+            .map(|p| {
+                text.get(p[0]..p[1])
+                    .map_or(0., |s| self.measure(s, style, None).0)
+            })
+            .collect()
+    }
+
     fn caret_xs(&mut self, text: &str, style: &ComputedStyle, at: &[usize]) -> Vec<f32> {
         at.iter()
             .map(|&b| {

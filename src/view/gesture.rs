@@ -1,3 +1,4 @@
+use super::controls::RangeDrag;
 use super::*;
 
 pub const HOLD_DELAY: Duration = Duration::from_millis(500);
@@ -24,11 +25,21 @@ pub struct ContextRequest {
 pub(super) struct Gestures {
     pub keyboard: bool,
     pub document: u64,
+    prefix: Option<MenuPrefix>,
     buttons: u8,
     secondary: Option<(NodeRef, f32, f32)>,
     touch: Option<Contact>,
+    pub range: Option<RangeDrag>,
+    pub label: Option<NodeRef>,
     contacts: Vec<i32>,
     overflow: bool,
+}
+
+#[derive(Clone, Copy)]
+struct MenuPrefix {
+    option: NodeRef,
+    bytes: usize,
+    time: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -41,6 +52,7 @@ struct Contact {
 #[derive(Clone, Copy)]
 enum Mode {
     Pending(NodeRef, Option<Instant>),
+    Range(RangeDrag, bool),
     Pan,
     Drag,
 }
@@ -169,6 +181,8 @@ impl<M: TextMeasure> View<M> {
         let mode = if let Some(hit) = self.bar_at(x, y, true) {
             self.press_bar(hit);
             Mode::Drag
+        } else if let Some(drag) = self.range_drag(n, x, y) {
+            Mode::Range(drag, false)
         } else if let Some(field) = self
             .chain(Some(n))
             .into_iter()
@@ -177,9 +191,10 @@ impl<M: TextMeasure> View<M> {
             if self.focus(Some(field), true) {
                 actions.push(Action::FocusChanged(Some(field)));
             }
-            self.press_field(field, x);
+            self.press_field(field, x, y);
             Mode::Drag
         } else {
+            self.gestures.label = self.label_target(n).and_then(|t| self.doc.handle(t));
             let deadline = self.handler(n).and_then(|_| {
                 self.origin
                     .checked_add(Duration::from_secs_f64(self.now))?
@@ -195,7 +210,7 @@ impl<M: TextMeasure> View<M> {
         });
     }
 
-    fn touch_move(&mut self, id: i32, x: f32, y: f32) {
+    fn touch_move(&mut self, id: i32, x: f32, y: f32, actions: &mut Vec<Action>) {
         let Some(mut contact) = self.gestures.touch.filter(|t| t.id == id) else {
             return;
         };
@@ -204,6 +219,25 @@ impl<M: TextMeasure> View<M> {
             return;
         }
         let (sx, sy) = contact.start;
+        if let Mode::Range(h, false) = contact.mode {
+            let (dx, dy) = ((x - sx).abs(), (y - sy).abs());
+            if dx.hypot(dy) <= TOUCH_SLOP {
+                return;
+            }
+            if self.doc.resolve(h.handle) != self.hit_test(sx, sy) {
+                self.cancel_press();
+                return;
+            }
+            if dy > dx {
+                if !self.begin_touch_pan(sx, sy) {
+                    self.cancel_press();
+                    return;
+                }
+                contact.mode = Mode::Pan;
+            } else {
+                contact.mode = Mode::Range(h, true);
+            }
+        }
         if let Mode::Pending(h, _) = contact.mode {
             if (x - sx).hypot(y - sy) <= TOUCH_SLOP {
                 return;
@@ -214,11 +248,16 @@ impl<M: TextMeasure> View<M> {
             }
             contact.mode = Mode::Pan;
         }
-        if matches!(contact.mode, Mode::Drag) {
+        if let Mode::Range(h, true) = contact.mode {
+            if !self.touch_range(h, x, y, false, actions) {
+                self.cancel_press();
+                return;
+            }
+        } else if matches!(contact.mode, Mode::Drag) {
             if self.drag.is_some() {
                 self.drag_to(x, y);
             } else {
-                self.drag_field(x);
+                self.drag_field(x, y);
             }
         } else {
             self.touch_pan_by(contact.last.0 - x, contact.last.1 - y);
@@ -227,12 +266,38 @@ impl<M: TextMeasure> View<M> {
         self.gestures.touch = Some(contact);
     }
 
+    fn touch_range(
+        &mut self,
+        h: RangeDrag,
+        x: f32,
+        y: f32,
+        start: bool,
+        actions: &mut Vec<Action>,
+    ) -> bool {
+        let Some(n) = self.doc.resolve(h.handle) else {
+            return false;
+        };
+        if self.range_at(n).is_none() {
+            return false;
+        }
+        if self.focus(Some(n), false) {
+            actions.push(Action::FocusChanged(Some(n)));
+        }
+        self.track_range(h, x, y, start, actions)
+    }
+
     fn touch_up(&mut self, id: i32, actions: &mut Vec<Action>) {
         self.gestures.contacts.retain(|i| *i != id);
         let Some(t) = self.gestures.touch.filter(|t| t.id == id) else {
             return;
         };
+        let label = self.gestures.label;
         self.cancel_press();
+        if let Mode::Range(h, false) = t.mode
+            && self.doc.resolve(h.handle) == self.hit_test(t.start.0, t.start.1)
+        {
+            self.touch_range(h, t.start.0, t.start.1, true, actions);
+        }
         if let Mode::Pending(h, _) = t.mode
             && let Some(n) = self.doc.resolve(h)
             && self.hit_test(t.start.0, t.start.1) == Some(n)
@@ -242,20 +307,45 @@ impl<M: TextMeasure> View<M> {
             if self.focus(target, false) {
                 actions.push(Action::FocusChanged(target));
             }
-            actions.push(Action::Click(n));
+            self.click_control(n, label, actions);
         }
     }
 
     pub(super) fn reset_inputs(&mut self) {
         self.cancel_press();
         self.gestures.buttons = 0;
+        self.gestures.prefix = None;
         self.gestures.contacts.clear();
         self.gestures.overflow = false;
         self.gestures.document = self.doc.doc_id();
     }
 
+    pub(super) fn validate_controls(&mut self) {
+        let drag = self
+            .gestures
+            .range
+            .or_else(|| match self.gestures.touch?.mode {
+                Mode::Range(drag, _) => Some(drag),
+                _ => None,
+            });
+        if drag.is_some_and(|d| {
+            self.doc
+                .resolve(d.handle)
+                .and_then(|n| self.range_at(n))
+                .is_none()
+        }) || self.gestures.label.is_some_and(|h| {
+            self.doc
+                .resolve(h)
+                .is_none_or(|n| !self.available_control(n))
+        }) {
+            self.cancel_press();
+        }
+    }
+
     pub(super) fn cancel_gesture(&mut self) {
+        self.gestures.label = None;
         self.gestures.touch = None;
+        self.gestures.range = None;
         self.gestures.secondary = None;
         self.drag = None;
         self.resizing = None;
@@ -266,7 +356,7 @@ impl<M: TextMeasure> View<M> {
     pub(super) fn gesture(&mut self, event: &Event, actions: &mut Vec<Action>) -> bool {
         match *event {
             Event::TouchDown { id, x, y } => self.touch_down(id, x, y, actions),
-            Event::TouchMoved { id, x, y } => self.touch_move(id, x, y),
+            Event::TouchMoved { id, x, y } => self.touch_move(id, x, y, actions),
             Event::TouchUp { id } => self.touch_up(id, actions),
             Event::TouchCancel => self.reset_inputs(),
             Event::PointerMoved { x, y } => {
@@ -274,6 +364,13 @@ impl<M: TextMeasure> View<M> {
                     self.pointer = None;
                     self.reset_inputs();
                     self.set_hover(None);
+                    return true;
+                }
+                if let Some(h) = self.gestures.range {
+                    self.pointer = Some((x, y));
+                    if !self.track_range(h, x, y, false, actions) {
+                        self.cancel_press();
+                    }
                     return true;
                 }
                 if let Some((_, sx, sy)) = self.gestures.secondary
@@ -308,6 +405,10 @@ impl<M: TextMeasure> View<M> {
                     }
                 } else {
                     self.gestures.buttons &= !bit;
+                }
+                if !pressed && button == Button::Left && self.gestures.range.is_some() {
+                    self.cancel_press();
+                    return true;
                 }
                 if button != Button::Right {
                     return false;
@@ -419,6 +520,70 @@ impl<M: TextMeasure> View<M> {
         true
     }
 
+    fn option_label(&self, n: NodeId) -> String {
+        self.doc
+            .element(n)
+            .and_then(|el| el.get_attr("aria-label"))
+            .or_else(|| {
+                self.doc
+                    .descendants(n)
+                    .into_iter()
+                    .find_map(|k| self.doc.text(k))
+            })
+            .unwrap_or_default()
+            .trim_start()
+            .to_lowercase()
+    }
+
+    fn match_option(&mut self, order: &[NodeId], at: usize, c: char) -> Option<usize> {
+        let initial = c.to_lowercase().to_string();
+        let find = |prefix: &str, start: usize| {
+            (start..start + order.len())
+                .map(|i| i % order.len())
+                .find(|&i| self.option_label(order[i]).starts_with(prefix))
+        };
+        let longer = self
+            .gestures
+            .prefix
+            .filter(|p| self.now - p.time < 0.75 && self.doc.resolve(p.option) == self.focused())
+            .and_then(|p| {
+                let label = self.option_label(order[at]);
+                let prefix = label.get(..p.bytes)?;
+                if prefix == initial {
+                    return None;
+                }
+                let text = format!("{prefix}{initial}");
+                find(&text, at).map(|i| (i, text.len()))
+            });
+        let (i, bytes) = longer.or_else(|| find(&initial, at + 1).map(|i| (i, initial.len())))?;
+        self.gestures.prefix = Some(MenuPrefix {
+            option: self.doc.handle(order[i])?,
+            bytes,
+            time: self.now,
+        });
+        Some(i)
+    }
+
+    fn page_option(&self, root: NodeId, order: &[NodeId], at: usize, down: bool) -> usize {
+        let height = self
+            .scroller(root)
+            .map_or(self.viewport.1, |s| s.port.height);
+        let y = |i: usize| {
+            self.frame
+                .as_ref()
+                .and_then(|f| f.layout.get(order[i]))
+                .map_or(0., |b| b.border_box.y)
+        };
+        let start = y(at);
+        if down {
+            (at + 1..order.len())
+                .find(|&i| y(i) - start >= height)
+                .unwrap_or(order.len() - 1)
+        } else {
+            (0..at).rev().find(|&i| start - y(i) >= height).unwrap_or(0)
+        }
+    }
+
     pub(crate) fn menu_key(&mut self, key: &KeyEvent) -> bool {
         if key.modifiers.ctrl || key.modifiers.alt || key.modifiers.logo {
             return false;
@@ -451,26 +616,20 @@ impl<M: TextMeasure> View<M> {
             .iter()
             .position(|&n| Some(n) == self.focused())
             .unwrap_or(len - 1);
+        if !matches!(key.key, Key::Char(_)) {
+            self.gestures.prefix = None;
+        }
         let index = match key.key {
             Key::Down => (at + 1) % len,
             Key::Up => (at + len - 1) % len,
             Key::Home => 0,
             Key::End => len - 1,
+            Key::PageUp | Key::PageDown => {
+                self.page_option(root, &order, at, key.key == Key::PageDown)
+            }
             Key::Char(c) => {
-                let initial = c.to_lowercase().to_string();
-                let Some(i) = (1..=len).map(|d| (at + d) % len).find(|&i| {
-                    let n = order[i];
-                    self.doc
-                        .element(n)
-                        .and_then(|el| el.get_attr("aria-label"))
-                        .or_else(|| {
-                            self.doc
-                                .descendants(n)
-                                .into_iter()
-                                .find_map(|k| self.doc.text(k))
-                        })
-                        .is_some_and(|s| s.trim_start().to_lowercase().starts_with(&initial))
-                }) else {
+                let Some(i) = self.match_option(&order, at, c) else {
+                    self.gestures.prefix = None;
                     return true;
                 };
                 i

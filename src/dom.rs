@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 pub type NodeId = usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct State(u8);
+pub struct State(u16);
 
 impl State {
     pub const HOVER: State = State(1);
@@ -12,8 +12,10 @@ impl State {
     pub const FOCUS: State = State(1 << 2);
     pub const FOCUS_VISIBLE: State = State(1 << 3);
     pub const DISABLED: State = State(1 << 4);
+    pub const INDETERMINATE: State = State(1 << 8);
     pub const CHECKED: State = State(1 << 5);
     pub const CONTEXT_MENU: State = State(1 << 7);
+    pub(crate) const EDIT_HISTORY: State = State(1 << 9);
     pub(crate) const REVEAL: State = State(1 << 6);
 
     pub fn contains(self, other: State) -> bool {
@@ -217,8 +219,16 @@ pub struct VirtualWindow {
     pub(crate) keys: Vec<usize>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Modal {
+    pub root: NodeRef,
+    pub initial: String,
+    pub fallback: String,
+}
+
 #[derive(Debug)]
 pub struct Document {
+    modals: Vec<Modal>,
     overlay: Option<crate::overlay::Overlay>,
     windows: std::collections::HashMap<NodeId, VirtualWindow>,
     doc_id: u64,
@@ -237,6 +247,7 @@ pub struct Document {
 impl Clone for Document {
     fn clone(&self) -> Self {
         let mut copy = Document {
+            modals: Vec::new(),
             overlay: None,
             windows: self.windows.clone(),
             doc_id: next_doc_id(),
@@ -254,6 +265,16 @@ impl Clone for Document {
         for node in copy.nodes.iter_mut().skip(1).filter(|n| n.live) {
             node.generation = next_node_generation();
         }
+        copy.modals = self
+            .modals
+            .iter()
+            .filter_map(|m| {
+                Some(Modal {
+                    root: copy.handle(m.root.id())?,
+                    ..m.clone()
+                })
+            })
+            .collect();
         copy.overlay = self
             .overlay()
             .and_then(|overlay| overlay.rebind(self, &copy));
@@ -269,12 +290,17 @@ impl Default for Document {
 
 impl Document {
     pub fn new() -> Self {
+        Self::with_root(Element::new("root"))
+    }
+
+    pub(crate) fn with_root(root: Element) -> Self {
         Document {
+            modals: Vec::new(),
             overlay: None,
             windows: Default::default(),
             doc_id: next_doc_id(),
             nodes: vec![Node {
-                kind: NodeKind::Element(Element::new("root")),
+                kind: NodeKind::Element(root),
                 parent: None,
                 children: Vec::new(),
                 state: State::default(),
@@ -361,10 +387,47 @@ impl Document {
         });
     }
 
+    pub(crate) fn modals(&self) -> &[Modal] {
+        &self.modals
+    }
+
+    pub(crate) fn modal(&self) -> Option<&Modal> {
+        self.modals.last()
+    }
+
+    pub(crate) fn in_modal(&self, n: NodeId) -> bool {
+        self.modal()
+            .is_none_or(|m| crate::overlay::within(self, n, m.root.id()))
+    }
+
+    pub(crate) fn set_modal(&mut self, root: NodeRef, targets: Option<(String, String)>) {
+        let index = self.modals.iter().position(|m| m.root == root);
+        if let Some((initial, fallback)) = targets {
+            let next = Modal {
+                root,
+                initial,
+                fallback,
+            };
+            if let Some(i) = index {
+                if self.modals[i] == next {
+                    return;
+                }
+                self.modals[i] = next;
+            } else {
+                self.modals.push(next);
+            }
+        } else if let Some(i) = index {
+            self.modals.remove(i);
+        } else {
+            return;
+        }
+        self.record_change(ChangeKind::NoStyle);
+    }
+
     pub(crate) fn overlay(&self) -> Option<&crate::overlay::Overlay> {
         self.overlay
             .as_ref()
-            .filter(|o| self.resolve(o.root).is_some())
+            .filter(|o| self.resolve(o.root).is_some() && self.in_modal(o.root.id()))
     }
     pub(crate) fn set_overlay(&mut self, root: NodeRef, anchor: Option<crate::overlay::Anchor>) {
         if let Some(anchor) = anchor {
@@ -565,6 +628,7 @@ impl Document {
                 self.record_change(ChangeKind::Removed(n));
             }
         }
+        self.modals.retain(|m| self.nodes[m.root.id()].live);
         if overflow {
             self.invalidate_change_log();
         }
@@ -951,6 +1015,15 @@ impl Document {
                 "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset"
             )
         })
+    }
+
+    pub fn is_indeterminate(&self, id: NodeId) -> bool {
+        self.state(id).contains(State::INDETERMINATE)
+            && self.element(id).is_some_and(|e| {
+                e.tag == "input"
+                    && e.get_attr("type")
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("checkbox"))
+            })
     }
 
     pub fn is_disabled(&self, id: NodeId) -> bool {

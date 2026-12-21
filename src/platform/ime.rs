@@ -267,6 +267,12 @@ impl Session {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn reset_session(&mut self) -> Vec<Request> {
+        self.clear_pending();
+        self.sync(None)
+    }
+
     pub fn sync(&mut self, want: Option<TextInput>) -> Vec<Request> {
         let mut out = Vec::new();
         if !self.entered {
@@ -447,6 +453,28 @@ mod tests {
             &[Request::Disable, Request::Commit, Request::Enable]
         );
         assert!(next.contains(&Request::ContentType(Purpose::Email)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reset_rejects_stale_composition_for_a_reused_field() {
+        let mut s = Session::new();
+        s.enter();
+        s.sync(Some(want(1, "", 0)));
+        s.commit_string(Some("old".into()));
+        s.preedit_string(Some("old".into()), 0, 3);
+        s.delete_surrounding_text(1, 1);
+        assert_eq!(s.reset_session(), vec![Request::Disable, Request::Commit]);
+        s.sync(Some(want(1, "", 0)));
+        let blank = Some(ImeEvent::Done {
+            preedit: None,
+            commit: None,
+            delete: (0, 0),
+        });
+        assert_eq!(s.done(3), blank);
+        s.commit_string(Some("late".into()));
+        assert_eq!(s.done(1), None);
+        assert_eq!(s.done(3), blank);
     }
 
     #[test]

@@ -47,6 +47,10 @@ pub enum Child<Msg> {
 }
 
 mod lists;
+mod picker;
+pub use picker::{Choice, Picker, PickerEvent, PickerView};
+mod selection;
+pub use selection::{CollectionOrder, Selection, SelectionChange};
 mod navigation;
 pub(crate) use lists::ListDriver;
 pub use lists::{RowHeight, virtual_list};
@@ -72,7 +76,10 @@ impl<Msg: 'static> Child<Msg> {
 }
 
 pub struct El<Msg> {
+    history: bool,
+    checkbox: Option<(bool, bool)>,
     anchor: Option<Anchor>,
+    modal: Option<(String, String)>,
     list: Option<Box<lists::Spec<Msg>>>,
     element: Element,
     key: Option<String>,
@@ -87,11 +94,14 @@ pub struct El<Msg> {
 
 pub fn el<Msg>(tag: &str) -> El<Msg> {
     El {
+        history: false,
         element: Element::new(tag),
+        checkbox: None,
         list: None,
         key: None,
         children: Vec::new(),
         anchor: None,
+        modal: None,
         dismiss: None,
         on_context: None,
         on_click: None,
@@ -156,6 +166,29 @@ impl<Msg: 'static> El<Msg> {
         if on { self.class(names) } else { self }
     }
 
+    pub fn range(self, min: f64, max: f64, step: f64, value: f64) -> Self {
+        self.attr("type", "range")
+            .attr("min", &min.to_string())
+            .attr("max", &max.to_string())
+            .attr("step", &step.to_string())
+            .attr("value", &value.to_string())
+    }
+
+    pub fn radio(self, name: &str, checked: bool) -> Self {
+        self.attr("type", "radio")
+            .attr("name", name)
+            .attr_if("checked", "", checked)
+    }
+
+    pub fn switch(self, checked: bool) -> Self {
+        self.checkbox(checked, false).attr("role", "switch")
+    }
+
+    pub fn checkbox(mut self, checked: bool, indeterminate: bool) -> Self {
+        self.checkbox = Some((checked, indeterminate));
+        self.attr("type", "checkbox")
+    }
+
     pub fn attr(mut self, name: &str, value: &str) -> Self {
         self.element = self.element.attr(name, value);
         self
@@ -167,6 +200,11 @@ impl<Msg: 'static> El<Msg> {
 
     pub fn style(mut self, css: &str) -> Self {
         self.element = self.element.style(css);
+        self
+    }
+
+    pub fn edit_history(mut self) -> Self {
+        self.history = true;
         self
     }
 
@@ -194,14 +232,24 @@ impl<Msg: 'static> El<Msg> {
         self.child(Child::Text(content.into()))
     }
 
+    pub fn modal(mut self, title_id: &str, initial: &str, fallback: &str, dismiss: Msg) -> Self
+    where
+        Msg: Clone + 'static,
+    {
+        self.modal = Some((initial.into(), fallback.into()));
+        self.dismiss = Some(Rc::new(move || dismiss.clone()));
+        self.attr("role", "dialog")
+            .attr("aria-modal", "true")
+            .attr("aria-labelledby", title_id)
+            .attr("tabindex", "-1")
+    }
+
     pub fn overlay(mut self, anchor: Anchor, dismiss: Msg) -> Self
     where
         Msg: Clone + 'static,
     {
         self.anchor = Some(anchor);
         self.dismiss = Some(Rc::new(move || dismiss.clone()));
-        let style = self.element.inline_style.get_or_insert_default();
-        style.push_str(";position:fixed;left:0;top:0;right:auto;bottom:auto;box-sizing:border-box;min-width:0;min-height:0;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);overflow:hidden auto;overscroll-behavior:contain");
         self
     }
 
@@ -267,7 +315,10 @@ impl<Msg: 'static> El<Msg> {
             Rc::new(move |v: Secret| f(h(v))) as SecretInputHandler<B>
         });
         El {
+            history: self.history,
+            checkbox: self.checkbox,
             anchor: self.anchor,
+            modal: self.modal,
             dismiss,
             element: self.element,
             list: self.list.map(|list| Box::new(list.map(f.clone()))),
@@ -769,10 +820,13 @@ impl<Msg: 'static> Tree<Msg> {
         #[cfg(feature = "bench-metrics")] reused: bool,
     ) -> Mounted {
         let El {
+            history,
+            checkbox,
             anchor,
+            modal,
             dismiss,
             list,
-            element,
+            mut element,
             key,
             children,
             on_context,
@@ -802,6 +856,20 @@ impl<Msg: 'static> Tree<Msg> {
         doc.set_id(node, element.id.as_deref());
         doc.set_classes(node, &element.classes);
         doc.set_attrs(node, &element.attrs);
+        if element.tag == "input" {
+            let (checked, mixed) =
+                checkbox.unwrap_or((element.get_attr("checked").is_some(), false));
+            doc.set_state(node, crate::dom::State::CHECKED, checked);
+            doc.set_state(node, crate::dom::State::INDETERMINATE, mixed);
+        }
+        doc.set_state(
+            node,
+            crate::dom::State::EDIT_HISTORY,
+            history && on_secret_input.is_none() && on_input.is_some(),
+        );
+        if let Some(anchor) = &anchor {
+            anchor.style_popup(&mut element);
+        }
         doc.set_secret(node, element.secret);
         doc.set_graphic(node, element.graphic);
         doc.set_inline_style(node, element.inline_style.as_deref());
@@ -809,6 +877,7 @@ impl<Msg: 'static> Tree<Msg> {
         if reused && doc.revision() != subtree_rev_before {
             self.last_patch.dom_nodes_mutated += 1;
         }
+        doc.set_modal(m.node, modal);
         doc.set_overlay(m.node, anchor);
         doc.set_state(node, crate::dom::State::CONTEXT_MENU, on_context.is_some());
         if dismiss.is_some()
@@ -882,7 +951,11 @@ impl<Msg: 'static> Tree<Msg> {
         for action in actions {
             match action {
                 Action::Dismiss(root) => {
-                    if doc.overlay().is_some_and(|o| o.root == *root)
+                    if doc
+                        .overlay()
+                        .map(|o| o.root)
+                        .or_else(|| doc.modal().map(|m| m.root))
+                        == Some(*root)
                         && let Some(f) = self.handlers.get(root).and_then(|h| h.dismiss.as_ref())
                     {
                         out.push(f());
@@ -890,6 +963,7 @@ impl<Msg: 'static> Tree<Msg> {
                 }
                 Action::Context(req) => {
                     if req.document == doc.doc_id()
+                        && doc.in_modal(req.target.id())
                         && doc.resolve(req.target).is_some()
                         && let Some(h) = self
                             .handlers
@@ -907,7 +981,9 @@ impl<Msg: 'static> Tree<Msg> {
                     }
                 }
                 Action::Key { target, event } => {
-                    let start = target.or(self.root_node(doc));
+                    let start = target
+                        .or_else(|| doc.modal().map(|m| m.root.id()))
+                        .or(self.root_node(doc));
                     for n in self.path(doc, start) {
                         if let Some(f) = doc
                             .handle(n)
@@ -938,7 +1014,10 @@ impl<Msg: 'static> Tree<Msg> {
 
     fn path(&self, doc: &Document, start: Option<NodeId>) -> Vec<NodeId> {
         match start.filter(|n| doc.is_live(*n)) {
-            Some(n) => std::iter::once(n).chain(doc.ancestors(n)).collect(),
+            Some(n) => std::iter::once(n)
+                .chain(doc.ancestors(n))
+                .take_while(|&a| doc.in_modal(a))
+                .collect(),
             None => Vec::new(),
         }
     }
@@ -958,7 +1037,9 @@ impl<Msg: 'static> Tree<Msg> {
 }
 
 mod schedule;
-pub use schedule::{BATCH_SIZE, MESSAGE_CAPACITY, ScheduleError, Sender, TIMER_CAPACITY, TimerId};
+pub use schedule::{
+    BATCH_SIZE, MESSAGE_CAPACITY, ResetSender, ScheduleError, Sender, TIMER_CAPACITY, TimerId,
+};
 use std::time::{Duration, Instant};
 
 pub struct Context<Msg = ()> {
@@ -967,6 +1048,7 @@ pub struct Context<Msg = ()> {
     focus: Option<Option<String>>,
     from_input: bool,
     cancel_press: bool,
+    session_reset: bool,
     close: bool,
     clipboard: Vec<ClipboardRequest>,
 }
@@ -985,6 +1067,7 @@ impl<Msg> Context<Msg> {
             focus: None,
             from_input: false,
             cancel_press: false,
+            session_reset: false,
             close: false,
             clipboard: Vec::new(),
         }
@@ -997,6 +1080,18 @@ impl<Msg> Context<Msg> {
 
     pub fn from_input(&self) -> bool {
         self.from_input
+    }
+
+    pub fn reset_session(&mut self) {
+        if self.session_reset {
+            return;
+        }
+        self.schedule.restart();
+        self.session_reset = true;
+        self.navigation = Default::default();
+        self.focus = None;
+        self.clipboard.clear();
+        self.from_input = false;
     }
 
     pub fn cancel_press(&mut self) {
@@ -1029,6 +1124,21 @@ impl<Msg> Context<Msg> {
     }
 }
 
+fn user_activity(event: &platform::Event, redraw: bool, actions: &[Action]) -> bool {
+    use platform::Event;
+    match event {
+        Event::Key(key) => key.pressed && !key.repeat,
+        Event::PointerButton { pressed, .. } => *pressed,
+        Event::TouchDown { x, y, .. } => x.is_finite() && y.is_finite(),
+        Event::Scroll { dx, dy } => dx.is_finite() && dy.is_finite() && (*dx != 0. || *dy != 0.),
+        Event::Access(_) => redraw,
+        Event::Ime(platform::ime::ImeEvent::Done { .. }) => {
+            actions.iter().any(|a| matches!(a, Action::Input { .. }))
+        }
+        _ => false,
+    }
+}
+
 pub trait Program {
     type Msg: 'static;
 
@@ -1040,14 +1150,43 @@ pub trait Program {
         false
     }
 
+    fn document_root(&self) -> Element {
+        Element::new("root")
+    }
+
+    fn idle_reset(&self) -> Option<(Duration, Self::Msg)> {
+        None
+    }
+
+    fn allow_clipboard_export(&self) -> bool {
+        true
+    }
+
+    fn allow_view_clipboard_export(&self) -> bool {
+        self.allow_clipboard_export()
+    }
+
+    fn clipboard_drained(&mut self) {}
+
+    fn document_retired(&mut self) {}
+
     fn close_requested(&mut self, cx: &mut Context<Self::Msg>) {
         cx.close();
     }
 }
 
+struct SessionWatch<Msg> {
+    monitor: platform::session::Monitor,
+    reset: fn() -> Msg,
+}
+
 pub struct Runtime<P: Program, M: TextMeasure> {
     pub program: P,
+    document: u64,
     context: Context<P::Msg>,
+    idle: Option<(Duration, P::Msg)>,
+    active_at: Option<Instant>,
+    session: Option<SessionWatch<P::Msg>>,
     view: View<M>,
     tree: Rc<RefCell<Tree<P::Msg>>>,
     actions: Vec<Action>,
@@ -1058,14 +1197,18 @@ pub struct Runtime<P: Program, M: TextMeasure> {
 
 impl<P: Program, M: TextMeasure> Runtime<P, M> {
     pub fn new(program: P, stylist: Stylist, measure: M) -> Self {
-        let doc = Document::new();
+        let doc = Document::with_root(program.document_root());
         let mut tree = Tree::new(&doc, doc.root());
         let mut view = View::new(doc, stylist, measure);
         tree.patch(&mut view.doc, program.view());
         let tree = Rc::new(RefCell::new(tree));
         view.lists = Some(tree.clone());
         Runtime {
+            document: view.doc.doc_id(),
             context: Context::new(view.origin()),
+            idle: program.idle_reset(),
+            active_at: Some(view.origin()),
+            session: None,
             program,
             view,
             tree,
@@ -1079,6 +1222,16 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
     #[cfg(feature = "bench-metrics")]
     pub fn track_element_class(&mut self, class: &str) {
         self.tree.borrow_mut().track_class(class);
+    }
+
+    #[cfg(feature = "bench-metrics")]
+    pub fn pending_work(&self) -> usize {
+        self.context.schedule.pending()
+    }
+
+    #[cfg(feature = "bench-metrics")]
+    pub fn mounted_handlers(&self) -> usize {
+        self.tree.borrow().handlers.len()
     }
 
     #[cfg(feature = "bench-metrics")]
@@ -1103,7 +1256,86 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         std::cell::Ref::map(self.tree.borrow(), |tree| tree.warnings())
     }
 
+    fn sync_document(&mut self) {
+        if self.document != self.view.doc.doc_id() {
+            self.program.document_retired();
+            self.refresh_idle(true);
+            self.document = self.view.doc.doc_id();
+        }
+    }
+
+    fn refresh_idle(&mut self, retired: bool) {
+        let policy = self.program.idle_reset();
+        if retired {
+            self.active_at = None;
+        } else if self.idle.is_none() && policy.is_some() {
+            self.active_at = Some(self.context.schedule.now);
+        }
+        self.idle = policy;
+    }
+
+    fn idle_deadline(&self) -> Option<Instant> {
+        let since = self.active_at?;
+        let (limit, _) = self.idle.as_ref()?;
+        Some(since.checked_add(*limit).unwrap_or(since))
+    }
+
+    pub fn reset_sender(&self) -> ResetSender<P::Msg> {
+        self.context.reset_sender()
+    }
+
+    pub fn watch_session(&mut self, monitor: platform::session::Monitor, reset: fn() -> P::Msg) {
+        assert!(self.session.is_none());
+        self.session = Some(SessionWatch { monitor, reset });
+        if self.reset_requested() {
+            self.finish_updates(Reply::default(), true);
+        }
+    }
+
+    fn session_blocked(&self) -> bool {
+        if let Some(watch) = &self.session {
+            return watch.monitor.blocked();
+        }
+        false
+    }
+
+    fn reset_requested(&mut self) -> bool {
+        if !self.context.session_reset
+            && let Some(SessionWatch { monitor, reset }) = &self.session
+            && monitor.take()
+        {
+            self.context.reset_session();
+            self.program.update(reset(), &mut self.context);
+        }
+        if !self.context.session_reset
+            && let Some(message) = self.context.schedule.take_reset()
+        {
+            self.context.reset_session();
+            self.program.update(message, &mut self.context);
+        }
+        self.context.session_reset
+    }
+
     pub fn dispatch(&mut self, event: &platform::Event) -> Reply {
+        self.dispatch_with_cut(event, None)
+    }
+
+    fn dispatch_with_cut(
+        &mut self,
+        event: &platform::Event,
+        write: Option<&mut dyn FnMut(&Secret) -> bool>,
+    ) -> Reply {
+        self.sync_document();
+        let reset = self.reset_requested();
+        if reset {
+            let reply = self.finish_updates(Reply::default(), true);
+            if event.is_session_input() || reply.close {
+                return reply;
+            }
+        }
+        if event.is_session_input() && self.session_blocked() {
+            return Reply::default();
+        }
         #[cfg(feature = "bench-metrics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "bench-metrics")]
@@ -1118,11 +1350,15 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         let handle_time = handle_started.elapsed();
         #[cfg(feature = "bench-metrics")]
         let handle_render = self.view.take_render_metrics();
+        if self.idle.is_some() && user_activity(event, reply.redraw, &self.actions) {
+            self.active_at = Some(self.context.schedule.now);
+        }
         let actions = std::mem::take(&mut self.actions);
         let tab = matches!(event,platform::Event::Key(k) if k.pressed && k.key==platform::Key::Tab)
             && self.view.doc.overlay().is_some();
-        let mut more = self.apply(actions);
+        let mut more = self.apply_with_cut(actions, write);
         if tab
+            && !more.session_reset
             && self.view.doc.overlay().is_none()
             && let platform::Event::Key(k) = event
         {
@@ -1131,6 +1367,7 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         if let platform::Event::Resized { width, height, .. } = *event
             && self.program.resized(width, height)
         {
+            self.refresh_idle(false);
             #[cfg(feature = "bench-metrics")]
             let view_started = std::time::Instant::now();
             let root = self.program.view();
@@ -1156,16 +1393,32 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
             self.last_dispatch.handle_render = handle_render;
             self.last_dispatch.total = started.elapsed();
         }
-        more.redraw |= reply.redraw;
+        more.session_reset |= reset;
+        more.redraw |= reply.redraw || reset;
         more.cursor = reply.cursor;
         more.close |= reply.close;
         more
     }
 
     pub fn apply(&mut self, actions: Vec<Action>) -> Reply {
+        self.apply_with_cut(actions, None)
+    }
+
+    fn apply_with_cut(
+        &mut self,
+        actions: Vec<Action>,
+        mut write: Option<&mut dyn FnMut(&Secret) -> bool>,
+    ) -> Reply {
+        self.sync_document();
+        if self.reset_requested() {
+            return self.finish_updates(Reply::default(), true);
+        }
         #[cfg(feature = "bench-metrics")]
         let update_started = std::time::Instant::now();
         let mut reply = Reply::default();
+        if self.session_blocked() && !actions.iter().all(|a| matches!(a, Action::CloseRequested)) {
+            return reply;
+        }
         let mut messages = Vec::new();
         let targets: Vec<_> = actions
             .iter()
@@ -1181,6 +1434,12 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
             })
             .collect();
         for (action, target) in actions.iter().zip(targets) {
+            if target
+                .flatten()
+                .is_some_and(|h| !self.view.doc.in_modal(h.id()))
+            {
+                continue;
+            }
             if let Some(handle) = target
                 && handle.and_then(|h| self.view.doc.resolve(h)).is_none()
             {
@@ -1189,6 +1448,25 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
             if let Action::Context(r) = action
                 && (r.document != self.view.doc.doc_id() || !self.view.eligible(r.target.id()))
             {
+                continue;
+            }
+            if self.view.doc.modal().is_some()
+                && let Some(root) = self
+                    .view
+                    .doc
+                    .overlay()
+                    .map(|o| o.root)
+                    .or_else(|| self.view.doc.modal().map(|m| m.root))
+                && (matches!(action, Action::CloseRequested)
+                    || matches!(action, Action::Key{event,..} if event.key==platform::Key::Escape))
+            {
+                if !matches!(action, Action::Key{event,..} if event.repeat) {
+                    messages.extend(
+                        self.tree
+                            .borrow()
+                            .messages(&self.view.doc, &[Action::Dismiss(root)]),
+                    );
+                }
                 continue;
             }
             let found = self
@@ -1217,14 +1495,24 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
                     continue;
                 }
             }
+            if matches!(
+                crate::view::clipboard_key(event),
+                Some(crate::view::Clip::Copy | crate::view::Clip::Cut)
+            ) && !self.program.allow_view_clipboard_export()
+            {
+                continue;
+            }
             let mut inputs = Vec::new();
-            if self.view.edit_key(event, &mut inputs) || self.view.default_key(event) {
+            if let Some(writer) = write.take() {
+                self.view.cut_selection(writer, &mut inputs);
+                reply.redraw |= !inputs.is_empty();
+            } else if self.view.edit_key(event, &mut inputs) || self.view.default_key(event) {
                 reply.redraw = true;
             }
             messages.extend(self.tree.borrow().messages(&self.view.doc, &inputs));
         }
         let cx = &mut self.context;
-        if actions.contains(&Action::CloseRequested) {
+        if actions.contains(&Action::CloseRequested) && self.view.doc.modal().is_none() {
             self.program.close_requested(cx);
         }
         let changed = !messages.is_empty();
@@ -1232,9 +1520,12 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         let message_count = messages.len();
         cx.from_input = true;
         for m in messages {
-            self.program.update(m, cx);
+            if self.reset_requested() {
+                break;
+            }
+            self.program.update(m, &mut self.context);
         }
-        cx.from_input = false;
+        self.context.from_input = false;
         #[cfg(feature = "bench-metrics")]
         {
             self.last_dispatch.update_messages += update_started.elapsed();
@@ -1257,24 +1548,39 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
     }
 
     pub fn pump(&mut self, now: Instant) -> Reply {
+        self.sync_document();
         self.view.tick(now);
-        let cx = &mut self.context;
-        cx.schedule.now = cx.schedule.now.max(now);
-        let due = cx.schedule.due();
+        self.context.schedule.now = self.context.schedule.now.max(now);
+        if self
+            .idle_deadline()
+            .is_some_and(|at| at <= self.context.schedule.now)
+        {
+            if !self.reset_requested()
+                && let Some((_, message)) = self.idle.take()
+            {
+                self.context.reset_session();
+                self.program.update(message, &mut self.context);
+            }
+            return self.finish_updates(Reply::default(), true);
+        }
+        let due = self.context.schedule.due();
         let mut changed = false;
-        for message in cx.schedule.drain() {
-            self.program.update(message, cx);
-            changed = true;
-            if cx.close {
+        for message in self.context.schedule.drain() {
+            if self.context.close || self.reset_requested() {
                 break;
             }
+            self.program.update(message, &mut self.context);
+            changed = true;
         }
         for key in due {
-            if cx.close {
+            if self.context.close || self.reset_requested() {
                 break;
             }
-            if let Some(message) = cx.schedule.fire(key) {
-                self.program.update(message, cx);
+            if let Some(message) = self.context.schedule.fire(key) {
+                if self.reset_requested() {
+                    break;
+                }
+                self.program.update(message, &mut self.context);
                 changed = true;
             }
         }
@@ -1284,12 +1590,29 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         {
             let next = self.apply(vec![action]);
             reply.close |= next.close;
+            reply.session_reset |= next.session_reset;
             reply.redraw = true;
         }
         reply
     }
 
     fn finish_updates(&mut self, mut reply: Reply, changed: bool) -> Reply {
+        let reset = self.reset_requested();
+        if reset {
+            self.context.session_reset = false;
+            self.program.document_retired();
+            self.view
+                .reset_session(Document::with_root(self.program.document_root()));
+            self.document = self.view.doc.doc_id();
+            self.actions.clear();
+            self.clipboard.clear();
+            reply.session_reset = true;
+            reply.redraw = true;
+        }
+        let changed = changed || reset;
+        if changed {
+            self.refresh_idle(reset);
+        }
         if std::mem::take(&mut self.context.cancel_press) {
             self.view.cancel_press();
             reply.redraw = true;
@@ -1317,12 +1640,26 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
             }
             reply.redraw |= revision != self.view.doc.revision();
         }
+        let restore = previous
+            .filter(|_| self.view.doc.overlay().is_none() && self.context.focus.is_none())
+            .and_then(|h| self.view.doc.resolve(h))
+            .filter(|&n| self.view.focusable(n));
+        if self.view.doc.modal().is_some()
+            && changed
+            && restore.is_none()
+            && self
+                .view
+                .focused()
+                .is_none_or(|n| !self.view.doc.in_modal(n))
+        {
+            let _ = self.view.update();
+        }
         if self.finish_navigation(self.view.focus_visible()) {
             reply.redraw = true;
         } else {
             match self.context.focus.take() {
                 Some(Some(id)) => {
-                    if let Some(n) = self.find_id(&id) {
+                    if let Some(n) = self.find_id(&id).filter(|&n| self.view.doc.in_modal(n)) {
                         self.view.focus(
                             Some(n),
                             self.view.focus_visible()
@@ -1350,9 +1687,7 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
                     reply.redraw = true;
                 }
                 None => {
-                    if self.view.doc.overlay().is_none()
-                        && let Some(n) = previous.and_then(|h| self.view.doc.resolve(h))
-                    {
+                    if let Some(n) = restore {
                         self.view.focus(Some(n), self.view.focus_visible());
                         reply.redraw = true;
                     }
@@ -1361,6 +1696,7 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         }
         reply.close |= std::mem::take(&mut self.context.close);
         if reply.close {
+            self.idle = None;
             self.context.schedule.shutdown();
         }
         self.clipboard.extend(self.view.take_clipboard());
@@ -1370,7 +1706,13 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
 
     pub fn take_clipboard(&mut self) -> Vec<ClipboardRequest> {
         self.clipboard.extend(self.view.take_clipboard());
-        std::mem::take(&mut self.clipboard)
+        if !self.program.allow_clipboard_export() {
+            self.clipboard
+                .retain(|request| matches!(request, ClipboardRequest::Paste));
+        }
+        let drained = std::mem::take(&mut self.clipboard);
+        self.program.clipboard_drained();
+        drained
     }
 
     fn find_id(&self, id: &str) -> Option<NodeId> {
@@ -1382,6 +1724,15 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
 }
 
 impl<P: Program, M: TextMeasure> platform::App for Runtime<P, M> {
+    fn system_theme_changed(&mut self, dark: bool) -> Reply {
+        let redraw = self.view.stylist.env.dark != dark;
+        self.view.stylist.env.dark = dark;
+        Reply {
+            redraw,
+            ..Reply::default()
+        }
+    }
+
     fn event(&mut self, event: &platform::Event) -> Reply {
         self.dispatch(event)
     }
@@ -1397,6 +1748,16 @@ impl<P: Program, M: TextMeasure> platform::App for Runtime<P, M> {
         Some(self.view.prepare(surface))
     }
 
+    fn cut_selection(&mut self, key: &KeyEvent, write: &mut dyn FnMut(&Secret) -> bool) -> Reply {
+        if !key.pressed
+            || key.repeat
+            || crate::view::clipboard_key(key) != Some(crate::view::Clip::Cut)
+        {
+            return Reply::default();
+        }
+        self.dispatch_with_cut(&platform::Event::Key(key.clone()), Some(write))
+    }
+
     fn clipboard(&mut self) -> Vec<ClipboardRequest> {
         self.take_clipboard()
     }
@@ -1405,11 +1766,21 @@ impl<P: Program, M: TextMeasure> platform::App for Runtime<P, M> {
         self.view.accessibility(title, full)
     }
 
+    fn session_monitor(&self) -> Option<&platform::session::Monitor> {
+        self.session.as_ref().map(|watch| &watch.monitor)
+    }
+
     fn connect(&mut self, waker: platform::Waker) {
+        if let Some(watch) = &self.session {
+            watch.monitor.attach(waker.clone());
+        }
         self.context.schedule.connect(waker);
     }
 
     fn shutdown(&mut self) {
+        self.session.take();
+        self.idle = None;
+        self.program.document_retired();
         self.context.schedule.shutdown();
     }
 
@@ -1417,11 +1788,15 @@ impl<P: Program, M: TextMeasure> platform::App for Runtime<P, M> {
         self.view.wake()
     }
     fn task_deadline(&self) -> Option<Instant> {
+        if self.session_monitor().is_some_and(|m| m.pending()) {
+            return Some(self.context.schedule.now);
+        }
         self.context
             .schedule
             .deadline()
             .into_iter()
             .chain(self.view.hold_deadline())
+            .chain(self.idle_deadline())
             .min()
     }
 

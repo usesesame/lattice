@@ -82,6 +82,7 @@ impl Secret {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn extend_wiped(bytes: &mut Vec<u8>, more: &[u8]) {
     let need = bytes.len().saturating_add(more.len());
     if need > bytes.capacity() {

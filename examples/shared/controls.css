@@ -1,0 +1,62 @@
+:root {
+  --bg: #f6f4ee;
+  --surface: #fffefa;
+  --text: #334136;
+  --muted: #5d695e;
+  --line: #dedfd6;
+  --accent: #2e4735;
+  --focus: #27613a;
+  --button: #2e4735;
+  --on-button: #fffdf6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #131210;
+    --surface: #201f1a;
+    --text: #d2dac8;
+    --muted: #9aa595;
+    --line: #3a3b32;
+    --accent: #649c76;
+    --focus: #91c79d;
+    --button: #3d6a4b;
+    --on-button: #f1f7ec;
+  }
+}
+* {box-sizing:border-box;margin:0;padding:0}
+main {display:flex;height:100vh;background:var(--bg);color:var(--text);font:16px sans-serif}
+section,article {overflow:auto}
+section {width:340px;flex:none;padding:36px 32px;background:var(--surface);border-right:1px solid var(--line)}
+h1 {font:24px serif;margin-bottom:24px}
+.row,.choice {display:flex;align-items:center;gap:12px;min-height:44px}
+.row {justify-content:space-between}
+input,label,button {cursor:pointer}
+output {color:var(--muted)}
+strong,label[for] {font-size:15px;font-weight:600}
+input {display:block;flex:none;width:20px;height:20px;appearance:auto;accent-color:var(--accent)}
+input[type=range] {width:100%;height:34px}
+input[role=switch] {width:40px;height:24px}
+.group {padding:20px 0 12px;border-top:1px solid var(--line);margin-top:16px}
+strong {display:block;margin-bottom:4px}
+.line {border-top:1px solid var(--line);min-height:60px;padding-top:10px}
+button {border-radius:10px;margin-top:22px;min-height:44px;width:100%;color:var(--on-button);background:var(--button);font:15px sans-serif}
+button:disabled {background:var(--bg);color:var(--muted);cursor:default}
+:focus-visible {outline:2px solid var(--focus);outline-offset:3px}
+article {flex:1;min-width:0;padding:56px 52px;font-family:serif;overflow-wrap:anywhere}
+article.sans {font-family:sans-serif}
+article>* {max-width:560px;margin:0 auto}
+h2 {font-size:36px;line-height:1.2;font-weight:500}
+.author {font:15px sans-serif;color:var(--muted);padding-top:12px}
+.copy {border-top:1px solid var(--line);margin-top:24px;padding-top:24px}
+.copy p {margin-bottom:1em}
+@media (max-width:740px) {
+  main {display:block;overflow:auto}
+  section,article {width:100%;padding:22px;overflow:visible}
+  section {border-right:none;border-bottom:1px solid var(--line)}
+  h1 {margin-bottom:10px}
+  .group {display:flex;align-items:center;gap:20px;flex-wrap:wrap;padding:6px 0;margin-top:10px}
+  strong {display:none}
+  button {margin-top:12px}
+  h2 {font-size:29px}
+  .copy {margin-top:16px;padding-top:16px}
+}

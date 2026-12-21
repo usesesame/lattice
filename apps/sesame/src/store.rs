@@ -1,0 +1,691 @@
+use super::*;
+use backend::{
+    ActivityKind, BulkRequest, Draft, Failure, Folder, FolderOp, Indexed, Loaded, RecordVault,
+    ReleaseKind, Row, SecretField, Snapshot, UnlockMethod, Vault,
+};
+use std::time::Duration;
+use worker::{Request, ResultData, Worker};
+
+pub(super) const REFRESH_FAILED: &str = "Sesame couldn't refresh the vault. Refresh before saving.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MutationKind {
+    Folder,
+    Favourite,
+    Bulk,
+    ChangePassword,
+    DeleteVault,
+}
+
+#[derive(Default)]
+pub(super) struct Store {
+    next: u64,
+    pub(super) folders: Option<Vec<Arc<Folder>>>,
+    worker: Option<Worker>,
+    fail_next: bool,
+    pub(super) notice: Option<&'static str>,
+    pub(super) requires_password: bool,
+    reopening: Option<u64>,
+    refreshing: Option<u64>,
+    refresh_again: bool,
+    pub(super) refresh_required: bool,
+    searching: Option<u64>,
+    pub(super) matches: Option<Vec<usize>>,
+    releasing: Option<(u64, usize, SecretField, ReleaseKind, bool)>,
+    mutating: Option<(u64, MutationKind)>,
+}
+
+impl Store {
+    pub(super) fn backed_by_vault(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    pub(super) fn allows_folders(&self) -> bool {
+        !self.backed_by_vault()
+            || self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.capabilities.folders)
+    }
+
+    pub(super) fn allows_bulk_and_favourite(&self) -> bool {
+        !self.backed_by_vault()
+            || self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.capabilities.bulk_and_favourite)
+    }
+
+    pub(super) fn allows_secret_release(&self) -> bool {
+        !self.backed_by_vault()
+            || self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.capabilities.secret_release)
+    }
+
+    pub(super) fn allows_lifecycle(&self) -> bool {
+        !self.backed_by_vault()
+            || self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.capabilities.lifecycle)
+    }
+
+    pub(super) fn unlocking(&self) -> bool {
+        self.requires_password && self.reopening.is_some()
+    }
+
+    pub(super) fn bind_session(&mut self, monitor: &latticeui::platform::session::Monitor) {
+        if let Some(worker) = &mut self.worker {
+            worker.gate = Some(monitor.gate());
+        }
+    }
+
+    pub(super) fn save(
+        &mut self,
+        ticket: u64,
+        request: Draft<usize, Destination>,
+        proof: Option<Secret>,
+        cx: &mut Context<Msg>,
+    ) -> Result<(), Failure> {
+        if self.refresh_required {
+            return Err(Failure::Conflict);
+        }
+        if self.refreshing.is_some() {
+            return Err(Failure::Busy);
+        }
+        if let Some(worker) = self.worker.as_mut() {
+            worker.submit(ticket, Request::Save(request, proof), cx.sender())
+        } else {
+            let outcome = if std::mem::take(&mut self.fail_next) {
+                Err(Failure::Storage)
+            } else if !preview_website(&request.fields.website) {
+                Err(Failure::InvalidSite)
+            } else {
+                Ok(ResultData::Memory)
+            };
+            cx.after(
+                Duration::from_millis(32),
+                Msg::Finished(ReplyMessage(ticket, outcome)),
+            )
+            .map(|_| ())
+            .map_err(|_| Failure::Busy)
+        }
+    }
+
+    pub(super) fn submit_folder(
+        &mut self,
+        op: FolderOp,
+        cx: &mut Context<Msg>,
+    ) -> Result<(), Failure> {
+        if !self.allows_folders() {
+            return Err(Failure::Denied);
+        }
+        if self.mutating.is_some() {
+            return Err(Failure::Busy);
+        }
+        let ticket = self.ticket();
+        if let Some(worker) = self.worker.as_mut() {
+            worker.submit(ticket, Request::ManageFolder(op), cx.sender())?;
+            self.mutating = Some((ticket, MutationKind::Folder));
+            Ok(())
+        } else {
+            Err(Failure::Denied)
+        }
+    }
+
+    pub(super) fn submit_favourite(
+        &mut self,
+        key: usize,
+        favourite: bool,
+        cx: &mut Context<Msg>,
+    ) -> Result<(), Failure> {
+        if !self.allows_bulk_and_favourite() {
+            return Err(Failure::Denied);
+        }
+        if self.mutating.is_some() {
+            return Err(Failure::Busy);
+        }
+        let ticket = self.ticket();
+        if let Some(worker) = self.worker.as_mut() {
+            worker.submit(ticket, Request::SetFavourite(key, favourite), cx.sender())?;
+            self.mutating = Some((ticket, MutationKind::Favourite));
+            Ok(())
+        } else {
+            Err(Failure::Denied)
+        }
+    }
+
+    pub(super) fn submit_bulk(
+        &mut self,
+        request: BulkRequest,
+        cx: &mut Context<Msg>,
+    ) -> Result<(), Failure> {
+        if !self.allows_bulk_and_favourite() {
+            return Err(Failure::Denied);
+        }
+        if self.mutating.is_some() {
+            return Err(Failure::Busy);
+        }
+        let ticket = self.ticket();
+        if let Some(worker) = self.worker.as_mut() {
+            worker.submit(ticket, Request::BulkMutate(request), cx.sender())?;
+            self.mutating = Some((ticket, MutationKind::Bulk));
+            Ok(())
+        } else {
+            Err(Failure::Denied)
+        }
+    }
+
+    pub(super) fn submit_change_password(
+        &mut self,
+        current: Secret,
+        next: Secret,
+        cx: &mut Context<Msg>,
+    ) -> Result<(), Failure> {
+        if !self.allows_lifecycle() {
+            return Err(Failure::Denied);
+        }
+        if self.mutating.is_some() {
+            return Err(Failure::Busy);
+        }
+        let ticket = self.ticket();
+        if let Some(worker) = self.worker.as_mut() {
+            worker.submit(
+                ticket,
+                Request::ChangeMasterPassword(current, next),
+                cx.sender(),
+            )?;
+            self.mutating = Some((ticket, MutationKind::ChangePassword));
+            Ok(())
+        } else {
+            Err(Failure::Denied)
+        }
+    }
+
+    pub(super) fn submit_delete_vault(
+        &mut self,
+        proof: Secret,
+        cx: &mut Context<Msg>,
+    ) -> Result<(), Failure> {
+        if !self.allows_lifecycle() {
+            return Err(Failure::Denied);
+        }
+        if self.mutating.is_some() {
+            return Err(Failure::Busy);
+        }
+        let ticket = self.ticket();
+        if let Some(worker) = self.worker.as_mut() {
+            worker.submit(ticket, Request::DeleteLocalVault(proof), cx.sender())?;
+            self.mutating = Some((ticket, MutationKind::DeleteVault));
+            Ok(())
+        } else {
+            Err(Failure::Denied)
+        }
+    }
+
+    pub(super) fn queue_refresh(&mut self) {
+        self.refresh_again = true;
+    }
+
+    pub(super) fn ticket(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
+    pub(super) fn retire(&mut self) {
+        self.notice = None;
+        self.folders = None;
+        self.fail_next = false;
+        self.searching = None;
+        self.matches = None;
+        self.reopening = None;
+        self.refreshing = None;
+        self.refresh_again = false;
+        self.refresh_required = false;
+        self.releasing = None;
+        self.mutating = None;
+        if let Some(worker) = &mut self.worker {
+            worker.lock();
+        }
+    }
+}
+
+impl Desktop {
+    pub fn fail_next_save(&mut self) {
+        self.store.fail_next = true;
+    }
+
+    pub fn with_vault(dark: bool, rows: Vec<Row>, vault: impl Vault) -> Self {
+        Self::with_worker(dark, Loaded::legacy(rows), Worker::start(vault))
+    }
+
+    pub(super) fn locked_records(dark: bool, vault: impl RecordVault) -> Self {
+        let mut model = Self::from_logins(dark, Vec::new(), ["Personal", "Work"]);
+        model.integrations = crate::integrations::Integrations::attached();
+        model.store.requires_password = true;
+        model.store.worker = Some(Worker::start(Indexed::locked(vault)));
+        model
+    }
+
+    pub fn with_records(
+        dark: bool,
+        records: Snapshot,
+        vault: impl RecordVault,
+    ) -> Result<Self, Failure> {
+        let (indexed, rows) = Indexed::new(records, vault)?;
+        Ok(Self::with_worker(dark, rows, Worker::start(indexed)))
+    }
+
+    fn with_worker(dark: bool, loaded: Loaded, worker: Worker) -> Self {
+        let mut p = Self::from_logins(
+            dark,
+            loaded
+                .rows
+                .into_iter()
+                .flatten()
+                .map(|r| Rc::new(Login::from_row(r)))
+                .collect(),
+            ["Personal", "Work"],
+        );
+        p.page = Some(Page::Vault);
+        p.integrations = crate::integrations::Integrations::attached();
+        p.store.worker = Some(worker);
+        p.store.folders = loaded.folders;
+        p
+    }
+
+    pub(super) fn refresh_vault(&mut self, cx: &mut Context<Msg>) {
+        if self.page.is_none() || self.store.folders.is_none() {
+            return;
+        }
+        if self.store.refreshing.is_some() || self.saving() {
+            self.store.queue_refresh();
+            return;
+        }
+        let id = self.store.ticket();
+        if self
+            .store
+            .worker
+            .as_mut()
+            .unwrap()
+            .submit(id, Request::Refresh, cx.sender())
+            .is_ok()
+        {
+            self.store.refreshing = Some(id);
+        } else {
+            self.refresh_failed(cx);
+        }
+    }
+
+    fn refresh_failed(&mut self, cx: &mut Context<Msg>) {
+        self.store.refresh_required = true;
+        self.store.notice = Some(REFRESH_FAILED);
+        self.refresh_error(cx);
+    }
+
+    fn apply_snapshot(&mut self, loaded: Loaded, cx: &mut Context<Msg>) {
+        cx.cancel_press();
+        self.account_menu = None;
+        let Loaded { folders, rows } = loaded;
+        self.store.refresh_required = false;
+        self.store.folders = folders;
+        if let Collection::Stored(old) = &self.list.collection {
+            self.list.collection = self
+                .store
+                .folders
+                .iter()
+                .flatten()
+                .find(|f| f.id == old.id)
+                .cloned()
+                .map_or(Collection::All, Collection::Stored);
+        }
+        if self.list.filter_open {
+            self.list.filter_open = false;
+            cx.focus("filter");
+        }
+        let removed = Rc::new(Login {
+            deleted: true,
+            ..Default::default()
+        });
+        self.logins = Rc::new(
+            rows.into_iter()
+                .map(|row| match row {
+                    Some(row) => Rc::new(Login::from_row(row)),
+                    None => removed.clone(),
+                })
+                .collect(),
+        );
+        self.recompute_findings();
+        if self
+            .list
+            .selected
+            .is_some_and(|i| self.logins.get(i).is_none_or(|l| l.deleted))
+        {
+            self.list.selected = None;
+            self.list.detail = false;
+            cx.forget_item();
+        }
+        self.store.notice = None;
+        self.recompute_findings();
+        self.check_edit_after_refresh(cx);
+        self.search_vault(cx);
+        self.refresh_shown();
+    }
+
+    pub(super) fn request_attached_release(
+        &mut self,
+        key: usize,
+        field: SecretField,
+        kind: ReleaseKind,
+        proof: Option<Secret>,
+        cx: &mut Context<Msg>,
+    ) {
+        if !self.store.allows_secret_release() {
+            return;
+        }
+        let had_proof = proof.is_some();
+        let ticket = self.store.ticket();
+        if let Some(worker) = self.store.worker.as_mut() {
+            if worker
+                .submit(
+                    ticket,
+                    Request::ReleaseSecret(key, field, kind, proof),
+                    cx.sender(),
+                )
+                .is_ok()
+            {
+                self.store.releasing = Some((ticket, key, field, kind, had_proof));
+            } else {
+                self.store.notice = Some("The vault is busy. Try again.");
+            }
+        }
+    }
+
+    pub(super) fn submit_pin_unlock(&mut self, pin: Secret, cx: &mut Context<Msg>) {
+        if self.store.reopening.is_some() || self.page.is_some() {
+            return;
+        }
+        let id = self.store.ticket();
+        if let Some(worker) = self.store.worker.as_mut() {
+            if worker
+                .submit(id, Request::UnlockPin(pin), cx.sender())
+                .is_ok()
+            {
+                self.store.reopening = Some(id);
+                self.unlock.error = None;
+                cx.focus("cancel-unlock");
+            } else {
+                self.unlock.error = Some("The vault is busy. Try again.");
+            }
+        }
+    }
+
+    pub(super) fn submit_recovery_unlock(&mut self, kit: Secret, cx: &mut Context<Msg>) {
+        if self.store.reopening.is_some() || self.page.is_some() {
+            return;
+        }
+        let id = self.store.ticket();
+        if let Some(worker) = self.store.worker.as_mut() {
+            if worker
+                .submit(id, Request::UnlockRecovery(kit), cx.sender())
+                .is_ok()
+            {
+                self.store.reopening = Some(id);
+                self.unlock.error = None;
+                cx.focus("cancel-unlock");
+            } else {
+                self.unlock.error = Some("The vault is busy. Try again.");
+            }
+        }
+    }
+
+    pub(super) fn submit_hello_unlock(&mut self, cx: &mut Context<Msg>) {
+        if self.store.reopening.is_some() || self.page.is_some() {
+            return;
+        }
+        let id = self.store.ticket();
+        if let Some(worker) = self.store.worker.as_mut() {
+            if worker
+                .submit(id, Request::UnlockWindowsHello, cx.sender())
+                .is_ok()
+            {
+                self.store.reopening = Some(id);
+                self.unlock.error = None;
+                cx.focus("cancel-unlock");
+            } else {
+                self.unlock.error = Some("The vault is busy. Try again.");
+            }
+        }
+    }
+
+    pub(super) fn reopen_vault(&mut self, cx: &mut Context<Msg>) {
+        if self.store.reopening.is_some() || self.page.is_some() {
+            return;
+        }
+        let id = self.store.ticket();
+        if let Some(worker) = self.store.worker.as_mut() {
+            let request = if self.store.requires_password {
+                Request::Unlock(std::mem::take(&mut self.unlock.password))
+            } else {
+                Request::Reopen
+            };
+            if worker.submit(id, request, cx.sender()).is_ok() {
+                self.store.reopening = Some(id);
+                self.unlock.error = None;
+                if self.store.requires_password {
+                    cx.focus("cancel-unlock");
+                }
+            } else {
+                self.unlock.error = Some("The vault is busy. Try again.");
+                cx.focus(PASSWORD_ID);
+            }
+        }
+    }
+
+    pub(super) fn search_vault(&mut self, cx: &mut Context<Msg>) {
+        self.store.searching = None;
+        self.store.matches = None;
+        if !self.store.backed_by_vault() || self.list.query.is_empty() {
+            return;
+        }
+        let id = self.store.ticket();
+        if self
+            .store
+            .worker
+            .as_mut()
+            .unwrap()
+            .submit(id, Request::Search(self.list.query.clone()), cx.sender())
+            .is_ok()
+        {
+            self.store.searching = Some(id);
+        } else {
+            self.store.notice = Some("Search is busy. Try again.");
+        }
+    }
+
+    pub(super) fn finish_request(
+        &mut self,
+        ReplyMessage(ticket, result): ReplyMessage,
+        cx: &mut Context<Msg>,
+    ) {
+        if self.store.reopening == Some(ticket) {
+            self.store.reopening = None;
+            if let Ok(ResultData::Opened(rows)) = result {
+                self.workflows.security_prefs.pin_attempts = 0;
+                self.apply_snapshot(Arc::unwrap_or_clone(rows), cx);
+                self.enter_vault(cx);
+            } else if self.store.requires_password {
+                if self.workflows.unlock_method == UnlockMethod::Pin
+                    && matches!(result, Err(Failure::Denied))
+                {
+                    self.workflows.security_prefs.pin_attempts =
+                        self.workflows.security_prefs.pin_attempts.saturating_add(1);
+                    if self.workflows.security_prefs.pin_attempts >= workflows::MAX_PIN_ATTEMPTS {
+                        self.workflows.unlock_method = UnlockMethod::Password;
+                        self.unlock.error =
+                            Some("Too many PIN attempts. Enter your master password.");
+                        cx.focus(PASSWORD_ID);
+                        return;
+                    }
+                    self.unlock.error = Some("Incorrect PIN. Try again.");
+                    return;
+                }
+                self.unlock.error = Some(match result {
+                    Err(Failure::Denied)
+                        if self.workflows.unlock_method == UnlockMethod::RecoveryKit =>
+                    {
+                        "That recovery kit is invalid or obsolete."
+                    }
+                    Err(Failure::Denied)
+                        if self.workflows.unlock_method == UnlockMethod::WindowsHello =>
+                    {
+                        "Windows Hello is unavailable. Use your master password."
+                    }
+                    Err(Failure::Denied) => "Check your master password and try again.",
+                    Err(Failure::Busy) => "The vault is busy. Try again.",
+                    _ => "Sesame couldn't open the vault. Try again.",
+                });
+                if self.workflows.unlock_method == UnlockMethod::Password {
+                    cx.focus(PASSWORD_ID);
+                }
+            } else {
+                self.unlock.error = Some("The test vault couldn't reopen.");
+            }
+            return;
+        }
+        if let Some((pending, key, field, kind, had_proof)) = self.store.releasing
+            && pending == ticket
+        {
+            self.store.releasing = None;
+            if self.page != Some(Page::Vault)
+                || !self.list.detail
+                || self.list.selected != Some(key)
+            {
+                return;
+            }
+            match result {
+                Ok(ResultData::Released(reply))
+                    if reply.key == key && reply.field == field && reply.kind == kind =>
+                {
+                    match kind {
+                        ReleaseKind::Reveal => {
+                            self.install_revealed(key, field, reply.secret, cx);
+                        }
+                        ReleaseKind::Copy => {
+                            self.deliver_clipboard_release(key, field, reply.secret, cx);
+                        }
+                        ReleaseKind::AutoType => {
+                            if let Some(login) = self.logins.get(key) {
+                                let title = login.title.clone();
+                                self.workflows.last_autotype_target = Some(title.clone());
+                                self.workflows.log_activity(
+                                    ActivityKind::AutoTyped,
+                                    &title,
+                                    "Prepared",
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(Failure::Denied) => {
+                    self.workflows.presence.key = key;
+                    self.workflows.presence.field = Some(field);
+                    self.workflows.presence.kind = Some(kind);
+                    self.workflows.presence.proof.wipe();
+                    self.workflows.presence.error = had_proof.then_some(
+                        "Verification failed. Check your master password and try again.",
+                    );
+                    cx.focus("presence-proof");
+                }
+                _ => {
+                    self.store.notice = Some("Couldn't release secret. Try again.");
+                }
+            }
+            return;
+        }
+        if let Some((pending, kind)) = self.store.mutating
+            && pending == ticket
+        {
+            self.store.mutating = None;
+            match result {
+                Ok(ResultData::Refreshed(rows)) => {
+                    self.apply_snapshot(Arc::unwrap_or_clone(rows), cx);
+                }
+                Ok(ResultData::PasswordChanged) => {
+                    self.workflows.security_prefs.error = None;
+                    self.workflows.security_prefs.notice = Some("Master password updated.".into());
+                }
+                Ok(ResultData::VaultDeleted) => {
+                    self.workflows.data.vault_deleted = true;
+                    self.logins = Rc::new(Vec::new());
+                    self.lock(cx);
+                }
+                Err(Failure::Denied) => match kind {
+                    MutationKind::ChangePassword => {
+                        self.workflows.security_prefs.error =
+                            Some("Verification failed. Check your master password.");
+                    }
+                    MutationKind::DeleteVault => {
+                        self.workflows.data.delete_error =
+                            Some("Verification failed. Check your master password.");
+                    }
+                    MutationKind::Folder | MutationKind::Favourite | MutationKind::Bulk => {
+                        self.store.notice = Some("That action requires verification.");
+                    }
+                },
+                _ => {
+                    self.store.notice = Some("That vault change couldn't be saved. Try again.");
+                }
+            }
+            return;
+        }
+        if self.store.searching == Some(ticket) {
+            self.store.searching = None;
+            if let Ok(ResultData::Matches(keys)) = result {
+                self.store.matches = Some(keys);
+                self.refresh_shown();
+            } else {
+                self.store.notice = Some("Search failed. Try again.");
+            }
+            return;
+        }
+        if self.store.refreshing == Some(ticket) {
+            self.store.refreshing = None;
+            if let Ok(ResultData::Refreshed(rows)) = result {
+                self.apply_snapshot(Arc::unwrap_or_clone(rows), cx);
+            } else {
+                self.refresh_failed(cx);
+            }
+        } else {
+            self.finish_save(ticket, result, cx);
+        }
+        if !self.saving()
+            && self.store.refreshing.is_none()
+            && std::mem::take(&mut self.store.refresh_again)
+        {
+            self.refresh_vault(cx);
+        }
+    }
+}
+
+fn preview_website(site: &str) -> bool {
+    if site.is_empty() {
+        return true;
+    }
+    let host = site
+        .strip_prefix("https://")
+        .or_else(|| site.strip_prefix("http://"))
+        .unwrap_or(site)
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    !host.is_empty()
+        && !host.ends_with(':')
+        && !host.contains('@')
+        && !site.chars().any(char::is_whitespace)
+}
+
+#[cfg(test)]
+mod tests;

@@ -35,7 +35,10 @@ unsafe impl GlobalAlloc for Watch {
                 HITS.fetch_add(1, Ordering::SeqCst);
             }
         }
-        unsafe { System.dealloc(ptr, layout) }
+        unsafe {
+            std::ptr::write_bytes(ptr, 0, layout.size());
+            System.dealloc(ptr, layout);
+        }
     }
 }
 

@@ -377,7 +377,7 @@ struct StateReach {
     within_ancestors: Vec<Compound>,
     within_anywhere: bool,
     has_empty: bool,
-    has_relational: bool,
+    relational: Vec<Compound>,
     has_subsequent_sibling: bool,
     max_next_sibling_chain: usize,
 }
@@ -393,7 +393,7 @@ impl StateReach {
             within_ancestors: &'a mut Vec<Compound>,
             within_anywhere: bool,
             empty: bool,
-            relational: bool,
+            relational: &'a mut Vec<Compound>,
             subsequent_sibling: bool,
             next_sibling_count: usize,
         }
@@ -415,6 +415,18 @@ impl StateReach {
                     (0, Some(o)) => Some(o),
                     _ => Some(compound),
                 };
+                if compound
+                    .pseudos
+                    .iter()
+                    .any(|p| matches!(p, Pseudo::HasClass(_)))
+                {
+                    w.relational.push(Compound {
+                        tag: compound.tag.clone(),
+                        id: compound.id.clone(),
+                        classes: compound.classes.clone(),
+                        ..Default::default()
+                    });
+                }
                 for p in &compound.pseudos {
                     let bit = match p {
                         Pseudo::Hover => State::HOVER,
@@ -431,11 +443,8 @@ impl StateReach {
                             State::FOCUS
                         }
                         Pseudo::Disabled | Pseudo::Enabled => State::DISABLED,
+                        Pseudo::Indeterminate => State::INDETERMINATE,
                         Pseudo::Checked => State::CHECKED,
-                        Pseudo::HasClass(_) => {
-                            w.relational = true;
-                            continue;
-                        }
                         Pseudo::Empty => {
                             w.empty = true;
                             continue;
@@ -468,7 +477,7 @@ impl StateReach {
             within_ancestors: &mut self.within_ancestors,
             within_anywhere: false,
             empty: false,
-            relational: false,
+            relational: &mut self.relational,
             subsequent_sibling: false,
             next_sibling_count: 0,
         };
@@ -499,7 +508,7 @@ impl StateReach {
         self.focus_within |= within;
         self.within_anywhere |= within_anywhere;
         self.has_empty |= empty;
-        self.has_relational |= w.relational;
+
         self.has_subsequent_sibling |= subsequent_sibling;
         self.max_next_sibling_chain = self.max_next_sibling_chain.max(next_sibling_count);
     }
@@ -895,6 +904,13 @@ impl Stylist {
                     continue;
                 }
                 let rule = &self.sheets[e.sheet as usize].rules[e.rule as usize];
+                let sel = &rule.selectors[e.selector as usize];
+                let part_matches = sel.pseudo_element == pseudo
+                    || (pseudo == Some(PseudoElement::ScrollbarThumbHover)
+                        && sel.pseudo_element == Some(PseudoElement::ScrollbarThumb));
+                if !part_matches || !sel.matches_cached(doc, node, matcher) {
+                    continue;
+                }
                 if !rule.container_conditions.is_empty()
                     && !matches_containers(
                         doc,
@@ -912,13 +928,7 @@ impl Stylist {
                 {
                     continue;
                 }
-                let sel = &rule.selectors[e.selector as usize];
-                let part_matches = sel.pseudo_element == pseudo
-                    || (pseudo == Some(PseudoElement::ScrollbarThumbHover)
-                        && sel.pseudo_element == Some(PseudoElement::ScrollbarThumb));
-                if part_matches && sel.matches_cached(doc, node, matcher) {
-                    matched.push((e.sheet, e.rule, sel.specificity()));
-                }
+                matched.push((e.sheet, e.rule, sel.specificity()));
             }
         };
         if let Some(which) = pseudo {
@@ -1088,19 +1098,6 @@ impl Stylist {
         };
         let mut structural_change = false;
         for kind in doc.changes_since(prev.doc_revision) {
-            if self.reach.has_relational
-                && matches!(
-                    kind,
-                    ChangeKind::Classes(_)
-                        | ChangeKind::ElementMut(_)
-                        | ChangeKind::Children(_)
-                        | ChangeKind::Inserted(_)
-                        | ChangeKind::Removed(_)
-                )
-            {
-                dirty_trees.insert(doc.root());
-                break;
-            }
             match kind {
                 ChangeKind::State(node) => {
                     if doc.is_live(node) {
@@ -1145,6 +1142,29 @@ impl Stylist {
                     }
                 }
                 ChangeKind::NoStyle => {}
+            }
+        }
+        if !self.reach.relational.is_empty() {
+            let mut seen = HashSet::new();
+            for node in doc
+                .changes_since(prev.doc_revision)
+                .filter_map(|kind| match kind {
+                    ChangeKind::Children(n) => Some(n),
+                    ChangeKind::Classes(n) | ChangeKind::ElementMut(n) if doc.is_live(n) => {
+                        doc.parent(n)
+                    }
+                    _ => None,
+                })
+                .filter(|&n| doc.is_live(n))
+            {
+                if std::iter::once(node)
+                    .chain(doc.ancestors(node))
+                    .take_while(|&n| seen.insert(n))
+                    .any(|n| self.reach.relational.iter().any(|c| c.may_match(doc, n)))
+                {
+                    dirty_trees.insert(doc.root());
+                    break;
+                }
             }
         }
         removed_raw.sort_unstable();
@@ -2212,8 +2232,7 @@ impl Stylist {
             (a.tier, a.specificity, a.order).cmp(&(b.tier, b.specificity, b.order))
         });
 
-        let mut custom = (**parent_custom).clone();
-        let mut custom_changed = false;
+        let mut custom = parent_custom.clone();
         let has_custom_revert_layer = candidates.iter().any(|c| {
             c.decl.name.starts_with("--")
                 && matches!(
@@ -2229,7 +2248,7 @@ impl Stylist {
                 }
             }
             for prop in touched {
-                custom_changed = true;
+                let custom = Rc::make_mut(&mut custom);
                 let mut excluded: Vec<LayerId> = Vec::new();
                 let mut winner: Option<&Candidate> = None;
                 for c in candidates.iter().rev() {
@@ -2279,7 +2298,7 @@ impl Stylist {
         } else {
             for c in &candidates {
                 if c.decl.name.starts_with("--") {
-                    custom_changed = true;
+                    let custom = Rc::make_mut(&mut custom);
                     match words(&c.decl.value).as_slice() {
                         [Tok::Ident(k)] if k.eq_ignore_ascii_case("initial") => {
                             custom.remove(&c.decl.name);
@@ -2302,14 +2321,9 @@ impl Stylist {
                 }
             }
         }
-        if custom_changed {
-            resolve_custom_props(&mut custom);
+        if let Some(local) = Rc::get_mut(&mut custom) {
+            resolve_custom_props(local);
         }
-        let custom = if custom_changed {
-            Rc::new(custom)
-        } else {
-            parent_custom.clone()
-        };
 
         let mut style = inherit_from(parent);
         let mut resolved: Vec<(String, Option<Vec<Tok>>)> = Vec::new();
@@ -2676,25 +2690,20 @@ fn control(doc: &Document, node: NodeId) -> Option<super::computed::Control> {
     }
     let kind = element.get_attr("type")?.trim().to_ascii_lowercase();
     match kind.as_str() {
+        "checkbox"
+            if element
+                .get_attr("role")
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("switch")) =>
+        {
+            Some(Control::Switch(doc.state(node).contains(State::CHECKED)))
+        }
         "checkbox" | "radio" => Some(Control::Check {
+            mixed: doc.is_indeterminate(node),
             checked: doc.state(node).contains(State::CHECKED),
             radio: kind == "radio",
         }),
         "range" => {
-            let value = |key| {
-                element
-                    .get_attr(key)
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .filter(|v| v.is_finite() && v.abs() <= f32::MAX as f64)
-            };
-            let min = value("min").unwrap_or(0.);
-            let max = value("max").unwrap_or(100.);
-            let p = if max > min {
-                value("value").map_or(0.5, |v| ((v - min) / (max - min)).clamp(0., 1.))
-            } else {
-                0.
-            };
-            Some(Control::Range(p as f32))
+            crate::control::Range::from_element(element).map(|r| Control::Range(r.fraction()))
         }
         _ => None,
     }

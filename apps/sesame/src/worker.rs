@@ -1,0 +1,356 @@
+use super::{Msg, Secret, backend::*};
+use latticeui::platform::session::Gate;
+use latticeui::ui::{ScheduleError, Sender};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+    mpsc::{self, SyncSender},
+};
+use std::thread;
+use std::time::Duration;
+
+pub(super) enum Request {
+    Save(Draft<usize, Destination>, Option<Secret>),
+    Unlock(Secret),
+    UnlockPin(Secret),
+    UnlockRecovery(Secret),
+    UnlockWindowsHello,
+    Reopen,
+    Refresh,
+    Search(String),
+    ManageFolder(FolderOp),
+    SetFavourite(usize, bool),
+    BulkMutate(BulkRequest),
+    ReleaseSecret(usize, SecretField, ReleaseKind, Option<Secret>),
+    ChangeMasterPassword(Secret, Secret),
+    DeleteLocalVault(Secret),
+}
+
+#[derive(Clone)]
+pub(super) enum ResultData {
+    Memory,
+    Saved(Row<Destination>),
+    Opened(Arc<Loaded>),
+    Refreshed(Arc<Loaded>),
+    Matches(Vec<usize>),
+    Released(ReleaseReply),
+    PasswordChanged,
+    VaultDeleted,
+}
+
+pub(super) type Outcome = Result<ResultData, Failure>;
+
+#[derive(Clone)]
+pub struct ReplyMessage(pub(super) u64, pub(super) Outcome);
+
+impl std::fmt::Debug for ReplyMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Editor reply")
+    }
+}
+
+struct Job {
+    permit: Option<(Gate, u64)>,
+    epoch: u64,
+    ticket: u64,
+    sender: Sender<Msg>,
+    request: Request,
+}
+
+pub(super) struct Worker {
+    pub(super) capabilities: VaultCapabilities,
+    pub(super) gate: Option<Gate>,
+    tx: Option<SyncSender<Option<Job>>>,
+    epoch: Arc<AtomicU64>,
+    revoke: Option<Box<dyn Fn() + Send>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+fn deliver(sender: &Sender<Msg>, message: Msg, live: impl Fn() -> bool) -> bool {
+    while live() {
+        match sender.send(message.clone()) {
+            Ok(()) => return true,
+            Err(ScheduleError::Full) => thread::sleep(Duration::from_millis(2)),
+            Err(_) => break,
+        }
+    }
+    false
+}
+
+impl Worker {
+    pub(super) fn start(mut vault: impl Source) -> Self {
+        let capabilities = vault.capabilities();
+        let revoke = vault.session_revoker();
+        let (tx, rx) = mpsc::sync_channel::<Option<Job>>(16);
+        let epoch = Arc::new(AtomicU64::new(0));
+        let generation = epoch.clone();
+        let handle = thread::spawn(move || {
+            let mut active = 0;
+            while let Ok(job) = rx.recv() {
+                let now = generation.load(Ordering::SeqCst);
+                if active != now {
+                    vault.lock();
+                    active = now;
+                }
+                let Some(job) = job else { continue };
+                let live = || {
+                    if job
+                        .permit
+                        .as_ref()
+                        .is_some_and(|(gate, id)| gate.generation() != Some(*id))
+                    {
+                        return false;
+                    }
+                    generation.load(Ordering::SeqCst) == job.epoch
+                };
+                if !live() {
+                    continue;
+                }
+                let result = match job.request {
+                    Request::Save(draft, proof) => {
+                        vault.save(draft, proof, &live).map(ResultData::Saved)
+                    }
+                    Request::Refresh => vault.refresh().map(Arc::new).map(ResultData::Refreshed),
+                    Request::Unlock(password) => vault
+                        .unlock(password, &live)
+                        .map(Arc::new)
+                        .map(ResultData::Opened),
+                    Request::UnlockPin(pin) => vault
+                        .unlock_pin(pin, &live)
+                        .map(Arc::new)
+                        .map(ResultData::Opened),
+                    Request::UnlockRecovery(kit) => vault
+                        .unlock_recovery(kit, &live)
+                        .map(Arc::new)
+                        .map(ResultData::Opened),
+                    Request::UnlockWindowsHello => vault
+                        .unlock_windows_hello(&live)
+                        .map(Arc::new)
+                        .map(ResultData::Opened),
+                    Request::Reopen => vault.reopen().map(Arc::new).map(ResultData::Opened),
+                    Request::Search(query) => vault.search(&query).map(ResultData::Matches),
+                    Request::ManageFolder(op) => vault
+                        .manage_folder(op, &live)
+                        .map(Arc::new)
+                        .map(ResultData::Refreshed),
+                    Request::SetFavourite(key, favourite) => vault
+                        .set_favourite(key, favourite, &live)
+                        .map(Arc::new)
+                        .map(ResultData::Refreshed),
+                    Request::BulkMutate(op) => vault
+                        .bulk_mutate(op, &live)
+                        .map(Arc::new)
+                        .map(ResultData::Refreshed),
+                    Request::ReleaseSecret(key, field, kind, proof) => vault
+                        .release_secret(key, field, kind, proof, &live)
+                        .map(|secret| {
+                            ResultData::Released(ReleaseReply {
+                                key,
+                                field,
+                                kind,
+                                secret,
+                            })
+                        }),
+                    Request::ChangeMasterPassword(current, next) => vault
+                        .change_master_password(current, next, &live)
+                        .map(|()| ResultData::PasswordChanged),
+                    Request::DeleteLocalVault(proof) => vault
+                        .delete_local_vault(proof, &live)
+                        .map(|()| ResultData::VaultDeleted),
+                };
+                let opened = matches!(result, Ok(ResultData::Opened(_)));
+                let msg = Msg::Finished(ReplyMessage(job.ticket, result));
+                if !deliver(&job.sender, msg, live) && opened {
+                    vault.lock();
+                }
+            }
+            vault.lock();
+        });
+        Self {
+            capabilities,
+            epoch,
+            gate: None,
+            revoke,
+            tx: Some(tx),
+            handle: Some(handle),
+        }
+    }
+
+    pub(super) fn submit(
+        &mut self,
+        ticket: u64,
+        request: Request,
+        sender: Sender<Msg>,
+    ) -> Result<(), Failure> {
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        let needs_gate = matches!(
+            request,
+            Request::Unlock(_)
+                | Request::UnlockPin(_)
+                | Request::UnlockRecovery(_)
+                | Request::UnlockWindowsHello
+        );
+        let permit = match &self.gate {
+            Some(gate) => Some((gate.clone(), gate.generation().ok_or(Failure::Conflict)?)),
+            None if needs_gate => return Err(Failure::Denied),
+            None => None,
+        };
+        self.tx
+            .as_ref()
+            .unwrap()
+            .try_send(Some(Job {
+                permit,
+                ticket,
+                request,
+                sender,
+                epoch,
+            }))
+            .map_err(|_| Failure::Busy)
+    }
+    pub(super) fn lock(&mut self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        if let Some(revoke) = &self.revoke {
+            revoke();
+        }
+        let _ = self.tx.as_ref().unwrap().try_send(None);
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.lock();
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Application, Desktop, stylist};
+    use latticeui::{css::sheet::Stylesheet, layout::FixedAdvance};
+
+    struct PausedVault {
+        events: mpsc::Sender<&'static str>,
+        resume: mpsc::Receiver<()>,
+    }
+
+    impl Vault for PausedVault {
+        fn save(
+            &mut self,
+            _: Draft,
+            _: Option<Secret>,
+            live: &dyn Fn() -> bool,
+        ) -> Result<Row, Failure> {
+            assert!(live());
+            self.events.send("started").unwrap();
+            self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            self.events
+                .send(if live() { "admitted" } else { "cancelled" })
+                .unwrap();
+            Err(Failure::Conflict)
+        }
+        fn reopen(&mut self) -> Result<Vec<Row>, Failure> {
+            self.events.send("reopened").unwrap();
+            Ok(Vec::new())
+        }
+        fn search(&mut self, _: &str) -> Result<Vec<usize>, Failure> {
+            self.events.send("searched").unwrap();
+            Ok(Vec::new())
+        }
+        fn lock(&mut self) {
+            self.events.send("locked").unwrap();
+        }
+    }
+
+    #[test]
+    fn lock_revokes_a_paused_save_and_drops_a_full_queue_before_reopen() {
+        let (events, rx) = mpsc::channel();
+        let (tx, resume) = mpsc::channel();
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut worker = Worker::start(PausedVault { events, resume });
+        let rt = Application::new(Desktop::new(false)).into_runtime(
+            stylist(Stylesheet::parse(""), 1100., 800., false),
+            FixedAdvance,
+        );
+        let draft = Draft {
+            target: None,
+            fields: Fields::default(),
+            password: Password::Create(Secret::new()),
+        };
+        worker
+            .submit(1, Request::Save(draft, None), rt.sender())
+            .unwrap();
+        assert_eq!(next(), "started");
+        for ticket in 2..18 {
+            worker
+                .submit(ticket, Request::Search(String::new()), rt.sender())
+                .unwrap();
+        }
+        assert_eq!(
+            worker.submit(18, Request::Reopen, rt.sender()),
+            Err(Failure::Busy)
+        );
+        let (revoke, revoked) = mpsc::channel();
+        worker.revoke = Some(Box::new(move || {
+            let _ = revoke.send(());
+        }));
+        worker.lock();
+        revoked.try_recv().unwrap();
+        tx.send(()).unwrap();
+        assert_eq!(next(), "cancelled");
+        assert_eq!(next(), "locked");
+        worker.submit(19, Request::Reopen, rt.sender()).unwrap();
+        assert_eq!(next(), "reopened");
+        drop(worker);
+        assert_eq!(next(), "locked");
+    }
+
+    #[test]
+    fn host_revokes_a_paused_save_before_the_window_can_process_a_reset() {
+        use latticeui::platform::session::{HostState, Monitor};
+        use latticeui::view::Action;
+        let (monitor, mut host) = Monitor::from_host(HostState::Active);
+        let gate = monitor.gate();
+        let (events, rx) = mpsc::channel();
+        let (tx, resume) = mpsc::channel();
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let model = Desktop::with_vault(
+            false,
+            vec![Row {
+                has_password: false,
+                favourite: false,
+                revision: 1,
+                fields: Fields {
+                    name: "Harbor".to_owned(),
+                    ..Default::default()
+                },
+            }],
+            PausedVault { events, resume },
+        );
+        let mut rt = Application::new(model).watch_session(monitor).into_runtime(
+            stylist(Stylesheet::parse(""), 1100., 800., false),
+            FixedAdvance,
+        );
+        let prior = rt.sender();
+        for id in ["account-0", "edit-login", "save-login"] {
+            rt.view_mut().update().unwrap();
+            let button = crate::input::node(&rt, id).unwrap();
+            rt.apply(vec![Action::Click(button)]);
+        }
+        assert_eq!(next(), "started");
+        host.notify(HostState::Blocked);
+        host.notify(HostState::Active);
+        assert!(gate.generation().is_none());
+        tx.send(()).unwrap();
+        assert_eq!(next(), "cancelled");
+        assert!(rt.program.saving());
+        assert!(rt.advance(Duration::ZERO).session_reset);
+        assert!(gate.generation().is_some());
+        assert_eq!(next(), "locked");
+        assert_eq!(rt.program.entry_count(), 0);
+        assert!(rt.program.page.is_none() && !rt.program.editing());
+        assert!(prior.send(Msg::Refresh).is_err());
+    }
+}

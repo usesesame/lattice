@@ -383,10 +383,21 @@ impl Shape {
             return 0.;
         }
         let [a, b, c, d, ..] = inv.0.map(|v| v as f32);
+        if a == 1. && b == 0. && c == 0. && d == 1. {
+            return self.coverage(x, y);
+        }
         if b == 0. && c == 0. && self.r == [0.; 4] {
             let span = |pos: f32, start: f32, len: f32, step: f32| {
-                let left = (start - pos) / step.abs();
-                let right = (start + len - pos) / step.abs();
+                let abs_step = step.abs();
+                if abs_step <= 1e-12 {
+                    return if pos >= start && pos <= start + len {
+                        1.
+                    } else {
+                        0.
+                    };
+                }
+                let left = (start - pos) / abs_step;
+                let right = (start + len - pos) / abs_step;
                 (right.min(0.5) - left.max(-0.5)).max(0.)
             };
             return span(x, self.x, self.w, a) * span(y, self.y, self.h, d);
@@ -405,6 +416,15 @@ impl Shape {
             }
         }
         inside as f32 / 16.
+    }
+
+    fn has_flat_span(&self) -> bool {
+        self.w > self.h && self.h > 0. && self.r == [self.r[0]; 4] && self.r[0] <= self.h * 0.5
+    }
+
+    fn in_flat_span(&self, x: f32) -> bool {
+        let half = self.w * 0.5;
+        (x - (self.x + half)).abs() - half <= -self.h * 0.5
     }
 
     fn solid(&self) -> Area {
@@ -1143,14 +1163,32 @@ impl Canvas {
                 } else {
                     None
                 };
-                self.for_each(bounds, hole, |x, y| {
+                let sample = |x, y| {
                     let c = if inset {
                         (1.0 - soft(x, y)) * coverage(clip, x, y)
                     } else {
                         soft(x, y) * (1.0 - coverage(clip, x, y))
                     };
                     (c > 0.001).then(|| premul(color, c))
-                });
+                };
+                if m == Matrix::ID && shape.has_flat_span() && clip.has_flat_span() {
+                    let mut row = None;
+                    self.pixels(bounds, hole, |x, y| {
+                        if !shape.in_flat_span(x) || !clip.in_flat_span(x) {
+                            return sample(x, y);
+                        }
+                        if let Some((last, value)) = row
+                            && last == y
+                        {
+                            return value;
+                        }
+                        let value = sample(x, y);
+                        row = Some((y, value));
+                        value
+                    });
+                } else {
+                    self.for_each(bounds, hole, sample);
+                }
             }
             Item::Text { .. } => self.skipped_text += 1,
             Item::Graphic(d) => self.draw_graphic(d),
@@ -1283,6 +1321,7 @@ impl Canvas {
             }
             Item::PopLayer => {
                 if let Some(layer) = self.layers.pop() {
+                    self.clips.truncate(layer.clip_depth);
                     let w = layer.x1 - layer.x0;
                     for y in layer.y0..layer.y1 {
                         let row =
@@ -1456,6 +1495,14 @@ impl Canvas {
         self.stamp = next_stamp();
     }
 
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
+    pub(crate) fn write_xrgb8888(&self, out: &mut [u32]) {
+        let channel = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+        for (pixel, Px([r, g, b, _])) in out.iter_mut().zip(&self.data) {
+            *pixel = channel(*r) << 16 | channel(*g) << 8 | channel(*b);
+        }
+    }
+
     pub fn write_argb8888(&self, out: &mut Vec<u8>) {
         let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let len = self.data.len() * 4;
@@ -1529,6 +1576,14 @@ mod tests {
             width: w,
             height: h,
         }
+    }
+
+    #[test]
+    fn desktop_buffer_uses_opaque_rgb_with_zero_high_byte() {
+        let canvas = Canvas::new(2, 1, 1.0, Rgba::new(1.0, 0.5, 0.25, 1.0));
+        let mut pixels = [u32::MAX; 2];
+        canvas.write_xrgb8888(&mut pixels);
+        assert_eq!(pixels, [0x00ff8040; 2]);
     }
 
     #[test]

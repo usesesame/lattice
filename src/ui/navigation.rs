@@ -109,6 +109,9 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         fallback: &str,
         visible: bool,
     ) {
+        if self.view.doc.modal().is_some() {
+            return;
+        }
         self.view.cancel_press();
         self.view.sync_document();
         self.tree.borrow_mut().navigation = Navigation {
@@ -127,6 +130,9 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
     pub(super) fn begin_navigation(&mut self) {
         self.view.sync_document();
         let commands = std::mem::take(&mut self.context.navigation);
+        if self.view.doc.modal().is_some() && commands.focus.is_some() {
+            return;
+        }
         let mut tree = self.tree.borrow_mut();
         let env = self.view.list_environment();
         if let Some(save) = commands.save {

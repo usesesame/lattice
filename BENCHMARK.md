@@ -1,6 +1,6 @@
 # Sesame preview benchmark
 
-This benchmark measures the real `Preview` application in `examples/shared/sesame.rs` across 100, 2,000 and 10,000 fictional logins using pinned CSS and WOFF2 fonts from Sesame desktop commit `984cfa0`.
+This benchmark measures the [native desktop application](apps/sesame/src/lib.rs) across 100, 2,000 and 10,000 fictional logins using pinned CSS and WOFF2 fonts from Sesame desktop commit `984cfa0`.
 
 ## Prepare the pinned assets from a clean checkout
 
@@ -43,3 +43,18 @@ Every action drives the normal `Runtime::dispatch` and `Runtime::draw` event pat
 - `scroll_fixed`: sends a fixed vertical scroll event over `.entry-list` and verifies the actual vertical offset increase, mounted titles and nonempty draw damage.
 
 CPU timings cover event dispatch through completed CPU rasterization into `Canvas`. GPU timings cover event dispatch, `View::prepare`, headless GPU command encode and submit, and GPU completion wait, with CPU staging readback reported separately. Neither target includes Wayland upload, swapchain present, compositor compositing, or presentation on screen.
+
+## Interactive selection
+
+Point `SESAME_UI` at the local desktop checkout described in the [preview instructions](README.md). Keep this fixture separate from the historical benchmark. These commands exercise the interactive light grid at 1260 by 772 and scale 1. They require the checkout and its fonts.
+
+```sh
+CHECK_PIXELS=1 cargo run --locked --release --features bench-metrics --example selection_bench -- 2000 2
+for size in 100 2000 10000; do
+    cargo run --locked --release --features bench-metrics --example selection_bench -- "$size" 23
+done
+```
+
+The second argument counts complete rounds. Keep the first three as warmup samples. The driver scrolls near the end, sends wheel, small, burst and reversal events and exercises selection, cancellation, tagging, lock and unlock. It measures key enumeration independently on a prebuilt order. CPU time includes dispatch through the first draw. Update, patch and raster times are nested. The subsequent offscreen GPU pass reports encoding through submission and a separate device wait. These clocks exclude presentation. The build count tracks individual account elements. Rows, handlers, document and accessibility nodes count live objects. Linux supplies resident memory in KiB. Other platforms report zero for that field.
+
+Set `CHECK_PIXELS` for a separate correctness run. It compares each incremental frame with a new canvas and checks that damage covers all changed pixels. The extra draws and readbacks affect timings.

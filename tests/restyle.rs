@@ -726,3 +726,35 @@ fn attributes_do_not_invalidate_unrelated_class_queries() {
     same(&changed, &css.compute(&doc));
     assert_ne!(changed.style(rows[0]), next.style(rows[0]));
 }
+
+#[test]
+fn unrelated_relational_rules_leave_other_branches_alone() {
+    let Page {
+        mut doc,
+        rows,
+        inputs,
+    } = page();
+    let css =
+        stylist(".tools:has(.pending) + .row{color:red} .tools:has(.pending) .icon{height:15px}");
+    let base = css.compute(&doc);
+    let node = doc.append(rows[4], Element::new("span").class("pending"));
+    let next = css.restyle(&doc, &base);
+    same(&next, &css.compute(&doc));
+    assert!(!next.was_full_cascade());
+    doc.set_classes(rows[0], &["tools".into()]);
+    doc.move_before(node, rows[0], Some(inputs[0])).unwrap();
+    let changed = css.restyle(&doc, &next);
+    same(&changed, &css.compute(&doc));
+    assert_ne!(changed.style(rows[1]), next.style(rows[1]));
+    doc.remove(node).unwrap();
+    same(&css.restyle(&doc, &changed), &css.compute(&doc));
+}
+
+#[test]
+fn mixed_selector_syntax_preserves_other_diagnostics() {
+    let sheet = Stylesheet::parse(
+        "input:is(:checked,:indeterminate){color:red} input:indeterminate::before{content:''} input:unknown{opacity:0}",
+    );
+    assert_eq!(sheet.warnings.len(), 1, "{:?}", sheet.warnings);
+    assert!(sheet.warnings[0].contains("unknown"));
+}

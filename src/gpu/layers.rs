@@ -1,5 +1,11 @@
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
 pub const MAX_LAYER_DEPTH: usize = 16;
 pub const MAX_LAYER_VRAM_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -8,6 +14,7 @@ pub(crate) struct LayerTexture {
     pub height: u32,
     texture: wgpu::Texture,
     pub view: wgpu::TextureView,
+    in_use: Option<Arc<AtomicU64>>,
 }
 
 impl LayerTexture {
@@ -18,13 +25,17 @@ impl LayerTexture {
 
 impl Drop for LayerTexture {
     fn drop(&mut self) {
+        if let Some(in_use) = self.in_use.take() {
+            in_use.fetch_sub(self.byte_size(), Ordering::AcqRel);
+        }
         self.texture.destroy();
     }
 }
 
 pub(crate) struct LayerPool {
-    free: Vec<LayerTexture>,
-    allocated_bytes: u64,
+    free: VecDeque<LayerTexture>,
+    free_bytes: u64,
+    in_use_bytes: Arc<AtomicU64>,
     cap_bytes: u64,
 }
 
@@ -37,14 +48,17 @@ impl Drop for LayerPool {
 impl LayerPool {
     pub(crate) fn new(cap_bytes: u64) -> LayerPool {
         LayerPool {
-            free: Vec::new(),
-            allocated_bytes: 0,
+            free: VecDeque::new(),
+            free_bytes: 0,
+            in_use_bytes: Arc::new(AtomicU64::new(0)),
             cap_bytes: cap_bytes.min(MAX_LAYER_VRAM_BYTES),
         }
     }
 
     pub(crate) fn allocated_bytes(&self) -> u64 {
-        self.allocated_bytes
+        self.in_use_bytes
+            .load(Ordering::Acquire)
+            .saturating_add(self.free_bytes)
     }
 
     pub(crate) fn cap_bytes(&self) -> u64 {
@@ -53,7 +67,7 @@ impl LayerPool {
 
     pub(crate) fn clear(&mut self) {
         self.free.clear();
-        self.allocated_bytes = 0;
+        self.free_bytes = 0;
     }
 
     pub(crate) fn acquire(
@@ -79,7 +93,12 @@ impl LayerPool {
             .iter()
             .position(|t| t.width == width && t.height == height)
         {
-            return Some(self.free.swap_remove(idx));
+            let mut tex = self.free.remove(idx)?;
+            let bytes = tex.byte_size();
+            self.free_bytes = self.free_bytes.saturating_sub(bytes);
+            self.in_use_bytes.fetch_add(bytes, Ordering::AcqRel);
+            tex.in_use = Some(Arc::clone(&self.in_use_bytes));
+            return Some(tex);
         }
         let best_fit = self
             .free
@@ -94,11 +113,20 @@ impl LayerPool {
             .min_by_key(|(_, t)| t.byte_size())
             .map(|(i, _)| i);
         if let Some(idx) = best_fit {
-            return Some(self.free.swap_remove(idx));
+            let mut tex = self.free.remove(idx)?;
+            let bytes = tex.byte_size();
+            self.free_bytes = self.free_bytes.saturating_sub(bytes);
+            self.in_use_bytes.fetch_add(bytes, Ordering::AcqRel);
+            tex.in_use = Some(Arc::clone(&self.in_use_bytes));
+            return Some(tex);
         }
-        while self.allocated_bytes.saturating_add(need_bytes) > self.cap_bytes {
-            let old = self.free.pop()?;
-            self.allocated_bytes = self.allocated_bytes.saturating_sub(old.byte_size());
+        let in_use = self.in_use_bytes.load(Ordering::Acquire);
+        if in_use.checked_add(need_bytes)? > self.cap_bytes {
+            return None;
+        }
+        while self.allocated_bytes().saturating_add(need_bytes) > self.cap_bytes {
+            let old = self.free.pop_front()?;
+            self.free_bytes = self.free_bytes.saturating_sub(old.byte_size());
         }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("lattice-layer-target"),
@@ -116,16 +144,84 @@ impl LayerPool {
             texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.allocated_bytes = self.allocated_bytes.saturating_add(need_bytes);
+        self.in_use_bytes.fetch_add(need_bytes, Ordering::AcqRel);
         Some(LayerTexture {
             width,
             height,
             texture,
             view,
+            in_use: Some(Arc::clone(&self.in_use_bytes)),
         })
     }
 
-    pub(crate) fn release(&mut self, tex: LayerTexture) {
-        self.free.push(tex);
+    pub(crate) fn release(&mut self, mut tex: LayerTexture) {
+        let bytes = tex.byte_size();
+        if tex.in_use.take().is_some() {
+            self.in_use_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        }
+        if self.allocated_bytes().saturating_add(bytes) <= self.cap_bytes {
+            self.free_bytes = self.free_bytes.saturating_add(bytes);
+            self.free.push_back(tex);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::{GpuFormat, GpuRenderer};
+
+    #[test]
+    fn layer_pool_preserves_free_textures_on_impossible_acquire_and_evicts_lru() {
+        let renderer = GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU");
+        let device = renderer.device();
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let mut pool = LayerPool::new(1024);
+
+        let t1 = pool.acquire(device, format, 8, 8, true).unwrap();
+        let t2 = pool.acquire(device, format, 16, 4, true).unwrap();
+        let t3 = pool.acquire(device, format, 4, 16, true).unwrap();
+        assert_eq!(pool.allocated_bytes(), 768);
+
+        pool.release(t1);
+        pool.release(t2);
+        assert_eq!(pool.allocated_bytes(), 768);
+        assert_eq!(pool.free.len(), 2);
+
+        assert!(pool.acquire(device, format, 16, 16, true).is_none());
+        assert_eq!(pool.free.len(), 2);
+        assert_eq!(pool.allocated_bytes(), 768);
+
+        let t4 = pool.acquire(device, format, 12, 8, true).unwrap();
+        assert_eq!(pool.free.len(), 1);
+        assert_eq!((pool.free[0].width, pool.free[0].height), (16, 4));
+        assert_eq!(pool.allocated_bytes(), 256 + 384 + 256);
+
+        pool.clear();
+        assert_eq!(pool.free.len(), 0);
+        assert_eq!(pool.allocated_bytes(), 256 + 384);
+
+        pool.release(t3);
+        pool.release(t4);
+        pool.clear();
+        assert_eq!(pool.allocated_bytes(), 0);
+    }
+
+    #[test]
+    fn dropped_layer_texture_reclaims_in_use_bytes() {
+        let renderer = GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU");
+        let device = renderer.device();
+        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let mut pool = LayerPool::new(512);
+
+        let leaked = pool.acquire(device, format, 8, 8, true).unwrap();
+        assert_eq!(pool.allocated_bytes(), 256);
+        drop(leaked);
+        assert_eq!(pool.allocated_bytes(), 0);
+
+        let full = pool.acquire(device, format, 16, 8, true).unwrap();
+        assert_eq!(pool.allocated_bytes(), 512);
+        drop(full);
+        assert_eq!(pool.allocated_bytes(), 0);
     }
 }

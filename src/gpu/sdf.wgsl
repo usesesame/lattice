@@ -141,6 +141,9 @@ fn rounded_distance(rect: vec4<f32>, r: vec4<f32>, px: f32, py: f32) -> f32 {
 
 fn axis_span(pos: f32, start: f32, len: f32, step: f32) -> f32 {
     let abs_step = abs(step);
+    if (abs_step <= 1e-12) {
+        return select(0.0, 1.0, pos >= start && pos <= start + len);
+    }
     let left = (start - pos) / abs_step;
     let right = (start + len - pos) / abs_step;
     return max(min(right, 0.5) - max(left, -0.5), 0.0);
@@ -158,7 +161,7 @@ fn shape_coverage(
     if (rect.z <= 0.0 || rect.w <= 0.0) {
         return 0.0;
     }
-    if (is_identity) {
+    if (is_identity || (inv0.x == 1.0 && inv0.y == 0.0 && inv1.x == 0.0 && inv1.y == 1.0)) {
         return clamp(0.5 - rounded_distance(rect, r, lx, ly), 0.0, 1.0);
     }
     let a = inv0.x;
@@ -216,19 +219,24 @@ fn gradient_at(offset: u32, count: u32, t: f32) -> vec4<f32> {
     if (t >= last.stop_pos.x) {
         return last.premul_color;
     }
-    for (var i = 0u; i < count - 1u; i = i + 1u) {
-        let a = gradient_stops[offset + i];
-        let b = gradient_stops[offset + i + 1u];
-        if (t >= a.stop_pos.x && t <= b.stop_pos.x) {
-            let span = b.stop_pos.x - a.stop_pos.x;
-            if (span <= 0.0) {
-                return b.premul_color;
-            }
-            let k = (t - a.stop_pos.x) / span;
-            return mix(a.premul_color, b.premul_color, k);
+    var lo = 0u;
+    var hi = count - 1u;
+    while (lo + 1u < hi) {
+        let mid = (lo + hi) >> 1u;
+        if (t <= gradient_stops[offset + mid].stop_pos.x) {
+            hi = mid;
+        } else {
+            lo = mid;
         }
     }
-    return last.premul_color;
+    let a = gradient_stops[offset + lo];
+    let b = gradient_stops[offset + hi];
+    let span = b.stop_pos.x - a.stop_pos.x;
+    if (span <= 0.0) {
+        return b.premul_color;
+    }
+    let k = clamp((t - a.stop_pos.x) / span, 0.0, 1.0);
+    return mix(a.premul_color, b.premul_color, k);
 }
 
 fn eval_clips(offset: u32, count: u32, px: f32, py: f32) -> f32 {
@@ -298,7 +306,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let len = max(prim.aux_radii.x, 1e-3);
         var t = ((lx - cx) * dx + (ly - cy) * dy) / len + 0.5;
         if prim.aux_radii.y > 0.0 {
-            t = fract(atan2(lx - cx, cy - ly) / 6.28318530718 - prim.aux_radii.z);
+            let gx = lx - cx;
+            let gy = cy - ly;
+            if (gx == 0.0 && gy == 0.0) {
+                t = fract(-prim.aux_radii.z);
+            } else {
+                t = fract(atan2(gx, gy) / 6.28318530718 - prim.aux_radii.z);
+            }
         }
         let color = gradient_at(prim.meta1.x, prim.meta1.y, t);
         return color * (cov * clip_cov);

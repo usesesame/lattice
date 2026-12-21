@@ -1,4 +1,4 @@
-#[path = "../examples/shared/icons.rs"]
+#[path = "../apps/sesame/src/icons.rs"]
 #[allow(dead_code)]
 mod icons;
 
@@ -131,7 +131,7 @@ fn same_as_full(v: &mut V, c: &mut Canvas, scale: f32, what: &str) -> Vec<PixelR
 
 #[test]
 fn every_corpus_icon_builds_and_paints_its_features() {
-    assert_eq!(icons::ICONS.len(), 44);
+    assert_eq!(icons::ICONS.len(), 45);
     let mut doc = Document::new();
     let mut ids = Vec::new();
     for (i, (name, _)) in icons::ICONS.iter().enumerate() {
@@ -156,6 +156,8 @@ fn every_corpus_icon_builds_and_paints_its_features() {
         );
     }
     let find = |name: &str| *ids.iter().find(|i| i.0 == name).unwrap();
+    let (_, _, x, y) = find("tag");
+    assert!(ink(&c, x + 6, y + 6, x + 10, y + 10) > 3);
     let (_, _, x, y) = find("star-filled");
     assert_eq!(c.pixel(x + 12, y + 12)[3], 255);
     let (_, _, x, y) = find("star");

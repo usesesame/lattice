@@ -3,30 +3,34 @@ use crate::platform::ime::Preedit;
 use crate::secret::Secret;
 use icu_segmenter::GraphemeClusterSegmenter;
 
+pub(crate) mod area;
+mod history;
+
 pub const BULLET: char = '\u{2022}';
 
 pub fn is_text_field(el: &Element) -> bool {
-    el.tag == "input"
-        && el.get_attr("type").is_none_or(|t| {
-            !matches!(
-                t.trim().to_ascii_lowercase().as_str(),
-                "checkbox"
-                    | "radio"
-                    | "button"
-                    | "submit"
-                    | "reset"
-                    | "image"
-                    | "file"
-                    | "color"
-                    | "range"
-                    | "hidden"
-                    | "date"
-                    | "time"
-                    | "datetime-local"
-                    | "month"
-                    | "week"
-            )
-        })
+    el.tag == "textarea"
+        || el.tag == "input"
+            && el.get_attr("type").is_none_or(|t| {
+                !matches!(
+                    t.trim().to_ascii_lowercase().as_str(),
+                    "checkbox"
+                        | "radio"
+                        | "button"
+                        | "submit"
+                        | "reset"
+                        | "image"
+                        | "file"
+                        | "color"
+                        | "range"
+                        | "hidden"
+                        | "date"
+                        | "time"
+                        | "datetime-local"
+                        | "month"
+                        | "week"
+                )
+            })
 }
 
 pub fn is_masked(el: &Element) -> bool {
@@ -75,11 +79,15 @@ fn index_of(bounds: &[usize], at: usize) -> usize {
 }
 
 pub fn display(value: &str, masked: bool) -> String {
+    display_text(value, masked, false)
+}
+
+pub(crate) fn display_text(value: &str, masked: bool, multiline: bool) -> String {
     if masked {
         let n = boundaries(value).len().saturating_sub(1);
         std::iter::repeat_n(BULLET, n).collect()
     } else {
-        shown(value)
+        shown(value, multiline)
     }
 }
 
@@ -94,9 +102,9 @@ pub fn floor_char(text: &str, at: usize) -> usize {
 pub fn composed(value: &str, from: usize, to: usize, preedit: &str) -> String {
     let to = floor_char(value, to);
     let from = floor_char(value, from.min(to));
-    let mut out = shown(&value[..from]);
-    out.push_str(&shown(preedit));
-    out.push_str(&shown(&value[to..]));
+    let mut out = shown(&value[..from], false);
+    out.push_str(&shown(preedit, false));
+    out.push_str(&shown(&value[to..], false));
     out
 }
 
@@ -128,10 +136,11 @@ pub fn stops(value: &str, masked: bool) -> (Vec<usize>, Vec<usize>) {
     (bounds, shown)
 }
 
-fn shown(value: &str) -> String {
+fn shown(value: &str, multiline: bool) -> String {
     value
         .chars()
         .map(|c| match c {
+            '\n' if multiline => c,
             '\u{2028}' | '\u{2029}' => '\u{2007}',
             c if c.is_control() && c.len_utf8() == 1 => ' ',
             c if c.is_control() => '\u{a0}',
@@ -173,6 +182,7 @@ pub enum Edit {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rules {
+    pub multiline: bool,
     pub masked: bool,
     pub read_only: bool,
     pub max_units: Option<usize>,
@@ -185,6 +195,11 @@ pub struct Field {
     pub caret: usize,
     pub scroll: f32,
     pending: Option<(Secret, usize, usize)>,
+    paste_selection: Option<(usize, usize)>,
+    history: Option<Box<history::History>>,
+    pub(crate) preferred_x: Option<f32>,
+    pub(crate) upstream: bool,
+    pub(crate) area: Option<Box<area::Area>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -206,8 +221,12 @@ pub fn clean(text: &str) -> String {
 }
 
 pub fn clean_secret(text: &str) -> Secret {
+    clean_input(text, false)
+}
+
+fn clean_input(text: &str, multiline: bool) -> Secret {
     let mut out = Secret::with_capacity(text.len());
-    for c in text.chars().filter(|c| kept(*c)) {
+    for c in text.chars().filter(|c| kept(*c) || multiline && *c == '\n') {
         out.push(c);
     }
     out
@@ -281,7 +300,7 @@ impl Field {
             anchor: end,
             caret: end,
             scroll: 0.0,
-            pending: None,
+            ..Default::default()
         }
     }
 
@@ -298,6 +317,8 @@ impl Field {
     }
 
     pub fn select(&mut self, anchor: usize, caret: usize) {
+        self.boundary();
+        self.upstream = false;
         let bounds = boundaries(self.value.expose());
         self.anchor = floor(&bounds, anchor.min(self.value.len()));
         self.caret = floor(&bounds, caret.min(self.value.len()));
@@ -306,11 +327,25 @@ impl Field {
     pub fn sync(&mut self, dom: &str) {
         let pending = self.pending.take();
         if dom == self.value.expose() {
+            if pending.is_some() {
+                self.rejected();
+            }
             return;
+        }
+        self.paste_selection = None;
+        if let Some(area) = &mut self.area {
+            area.invalidate();
         }
         let caret = match pending {
             Some((value, anchor, caret)) if value.expose() == dom => {
-                self.value = value;
+                let previous = std::mem::replace(&mut self.value, value);
+                self.preferred_x = None;
+                if let Some(mut history) = self.history.take() {
+                    self.upstream = history.accepted(self, previous);
+                    self.history = Some(history);
+                } else {
+                    self.upstream = false;
+                }
                 self.anchor = anchor;
                 self.caret = caret;
                 return;
@@ -318,6 +353,9 @@ impl Field {
             Some((_, _, caret)) => caret,
             None => self.caret,
         };
+        if let Some(h) = &mut self.history {
+            h.clear();
+        }
         self.value = Secret::from(dom);
         let caret = caret.min(self.value.len());
         self.select(caret, caret);
@@ -357,7 +395,27 @@ impl Field {
         }
     }
 
+    pub(crate) fn request_paste(&mut self) {
+        self.paste_selection = Some(self.selection());
+    }
+
+    pub(crate) fn paste(&mut self, text: &Secret, rules: Rules) -> Option<Secret> {
+        if self.paste_selection.take()? != self.selection() {
+            return None;
+        }
+        self.apply_edit(&Edit::Insert(text.clone()), rules, false)
+    }
+
     pub fn apply(&mut self, edit: &Edit, rules: Rules) -> Option<Secret> {
+        self.apply_edit(edit, rules, true)
+    }
+
+    fn apply_edit(
+        &mut self,
+        edit: &Edit,
+        rules: Rules,
+        allow_empty_replacement: bool,
+    ) -> Option<Secret> {
         let bounds = boundaries(self.value.expose());
         let (start, end) = self.selection();
         let replace = |field: &Field, from: usize, to: usize, with: &str| {
@@ -370,6 +428,8 @@ impl Field {
                 } else {
                     self.target(&bounds, *to, rules.masked)
                 };
+                self.boundary();
+                self.upstream = false;
                 self.caret = at;
                 if !extend {
                     self.anchor = at;
@@ -377,6 +437,8 @@ impl Field {
                 return None;
             }
             Edit::SelectAll => {
+                self.boundary();
+                self.upstream = false;
                 self.anchor = 0;
                 self.caret = self.value.len();
                 return None;
@@ -385,8 +447,12 @@ impl Field {
             Edit::Insert(text) => {
                 let value = self.value.expose();
                 let used = units(value) - units(&value[start..end]);
-                let text = fit(clean_secret(text.expose()), rules.max_units, used);
-                if text.is_empty() && start == end {
+                let text = fit(
+                    clean_input(text.expose(), rules.multiline),
+                    rules.max_units,
+                    used,
+                );
+                if text.is_empty() && (start == end || !allow_empty_replacement) {
                     return None;
                 }
                 replace(self, start, end, text.expose())
@@ -403,7 +469,11 @@ impl Field {
                     return None;
                 }
                 let used = units(value) - units(&value[from..to]);
-                let text = fit(clean_secret(text.expose()), rules.max_units, used);
+                let text = fit(
+                    clean_input(text.expose(), rules.multiline),
+                    rules.max_units,
+                    used,
+                );
                 if text.is_empty() && from == to {
                     return None;
                 }
@@ -452,6 +522,8 @@ impl Field {
     }
 
     pub fn place(&mut self, at: usize, extend: bool) {
+        self.boundary();
+        self.upstream = false;
         let at = floor(&boundaries(self.value.expose()), at.min(self.value.len()));
         self.caret = at;
         if !extend {

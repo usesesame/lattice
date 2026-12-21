@@ -1622,3 +1622,459 @@ fn translated_backdrop_samples_and_covers_the_same_pixels() {
         assert!((80..150).contains(&result.pixel(50 * scale, 10 * scale)[0]));
     }
 }
+
+#[test]
+fn cached_sdf_bind_group_reuses_steady_buffers_and_rebuilds_on_growth() {
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let surface = SurfaceInfo::new(128, 96, 1.0, Rgba::WHITE);
+    let small = list(vec![Item::Fill {
+        rect: rect(8.0, 8.0, 40.0, 24.0),
+        radii: Radii([4.0; 4]),
+        color: Rgba::new(0.2, 0.5, 0.8, 1.0),
+    }]);
+
+    assert_parity(&mut renderer, &small, surface, 2, "initial steady draw");
+    assert_eq!(renderer.sdf_bind_group_rebuilds(), 1);
+
+    assert_parity(&mut renderer, &small, surface, 2, "second steady draw");
+    assert_eq!(renderer.sdf_bind_group_rebuilds(), 1);
+
+    let many_items: Vec<Item> = (0..100)
+        .map(|i| Item::Fill {
+            rect: rect((i % 10) as f32 * 12.0, (i / 10) as f32 * 9.0, 10.0, 7.0),
+            radii: Radii([2.0; 4]),
+            color: Rgba::new(0.15, 0.35 + (i % 5) as f32 * 0.1, 0.7, 0.9),
+        })
+        .collect();
+    let large = list(many_items);
+    assert_parity(&mut renderer, &large, surface, 2, "grown buffer draw");
+    assert_eq!(renderer.sdf_bind_group_rebuilds(), 2);
+
+    assert_parity(
+        &mut renderer,
+        &large,
+        surface,
+        2,
+        "steady after buffer growth",
+    );
+    assert_eq!(renderer.sdf_bind_group_rebuilds(), 2);
+}
+
+#[test]
+fn svg_fingerprint_and_quantized_keys_avoid_atlas_thrash_and_normalize_neg_zero() {
+    use latticeui::svg::{Drawing, Graphic, Paint, Shape, ShapePaint, ViewBox};
+    use std::sync::Arc;
+
+    let pos_g = Arc::new(
+        Graphic::new(ViewBox::new(0.0, 0.0, 24.0, 24.0).unwrap())
+            .with(
+                Shape::path("M4 12 L10 18 L20 6")
+                    .unwrap()
+                    .fill(Paint::None)
+                    .stroke(Paint::CurrentColor),
+            )
+            .unwrap(),
+    );
+    let neg_g = Arc::new(
+        Graphic::new(ViewBox::new(-0.0, -0.0, 24.0, 24.0).unwrap())
+            .with(
+                Shape::path("M4 12 L10 18 L20 6")
+                    .unwrap()
+                    .fill(Paint::None)
+                    .stroke(Paint::CurrentColor),
+            )
+            .unwrap(),
+    );
+    assert_eq!(pos_g.fingerprint(), neg_g.fingerprint());
+
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let surface = SurfaceInfo::new(96, 96, 1.0, Rgba::WHITE);
+    let paints = vec![ShapePaint {
+        fill: None,
+        stroke: Some(latticeui::svg::StrokePaint {
+            color: Rgba::new(0.1, 0.3, 0.7, 1.0),
+            width: 2.0,
+            cap: latticeui::svg::LineCap::Round,
+            join: latticeui::svg::LineJoin::Round,
+        }),
+    }];
+
+    let make_dl = |tx: f64, ty: f64, g: &Arc<Graphic>| {
+        list(vec![Item::Graphic(Box::new(Drawing {
+            graphic: g.clone(),
+            map: Matrix([1.0, 0.0, 0.0, 1.0, tx, ty]),
+            paints: paints.clone(),
+        }))])
+    };
+
+    assert_parity(
+        &mut renderer,
+        &make_dl(12.0, 14.0, &pos_g),
+        surface,
+        2,
+        "svg base",
+    );
+    let entries_after_first = renderer.atlas_entry_count();
+    assert_eq!(entries_after_first, 1);
+
+    for step in 0..20 {
+        let jitter = (step as f64 - 10.0) * 1e-4;
+        let g = if step % 2 == 0 { &pos_g } else { &neg_g };
+        let dl = make_dl(12.0 + step as f64 + jitter, 14.0 - 0.0 + jitter, g);
+        assert_parity(&mut renderer, &dl, surface, 2, "svg jittered integer shift");
+    }
+    assert_eq!(renderer.atlas_entry_count(), entries_after_first);
+    assert_eq!(renderer.atlas_evictions(), 0);
+}
+
+#[test]
+fn pure_translation_binary_gradient_and_shader_nan_guards_match_cpu() {
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let stops: Vec<GradientStop> = (0..100)
+        .map(|i| {
+            let at = if i == 50 { 0.5 } else { i as f32 / 99.0 };
+            GradientStop {
+                color: Rgba::new(at, 1.0 - at, 0.35, 0.85),
+                at,
+            }
+        })
+        .collect();
+    let dl = list(vec![
+        Item::SetTransform(Matrix([1.0, 0.0, 0.0, 1.0, 13.5, 9.25])),
+        Item::Fill {
+            rect: rect(4.0, 4.0, 44.0, 26.0),
+            radii: Radii([8.0, 4.0, 10.0, 6.0]),
+            color: Rgba::new(0.2, 0.65, 0.4, 0.9),
+        },
+        Item::Border {
+            rect: rect(54.0, 4.0, 40.0, 26.0),
+            radii: Radii([7.0; 4]),
+            widths: [3.0, 2.0, 4.0, 2.0],
+            colors: [
+                Rgba::new(0.8, 0.1, 0.1, 1.0),
+                Rgba::new(0.1, 0.8, 0.1, 1.0),
+                Rgba::new(0.1, 0.1, 0.8, 1.0),
+                Rgba::new(0.8, 0.6, 0.1, 1.0),
+            ],
+        },
+        Item::SetTransform(Matrix::ID),
+        Item::LinearGradient {
+            rect: rect(6.0, 46.0, 116.0, 20.0),
+            radii: Radii([5.0; 4]),
+            angle_deg: 90.0,
+            stops,
+        },
+        Item::ConicGradient {
+            rect: rect(10.0, 72.0, 21.0, 21.0),
+            radii: Radii::default(),
+            angle_deg: 23.0,
+            stops: vec![
+                GradientStop {
+                    color: Rgba::new(0.9, 0.2, 0.1, 1.0),
+                    at: 0.0,
+                },
+                GradientStop {
+                    color: Rgba::new(0.1, 0.3, 0.9, 1.0),
+                    at: 1.0,
+                },
+            ],
+        },
+    ]);
+    let surface = SurfaceInfo::new(129, 101, 1.0, Rgba::WHITE);
+    assert_parity(
+        &mut renderer,
+        &dl,
+        surface,
+        2,
+        "pure translate and binary gradient",
+    );
+
+    let underflow = list(vec![
+        Item::SetTransform(Matrix([1.0e14, 0.0, 0.0, 1.0e14, -0.5e14, -0.5e14])),
+        Item::Fill {
+            rect: rect(0.0, 0.0, 1.0, 1.0),
+            radii: Radii::default(),
+            color: Rgba::new(0.1, 0.2, 0.3, 1.0),
+        },
+    ]);
+    let underflow_frame = assert_parity(
+        &mut renderer,
+        &underflow,
+        SurfaceInfo::new(32, 32, 1.0, Rgba::WHITE),
+        2,
+        "underflowing inverse scale",
+    );
+    let px = underflow_frame.pixel(16, 16);
+    assert!(
+        px[0] < 40 && (40..=65).contains(&px[1]) && (65..=90).contains(&px[2]),
+        "expected dark fill at (16, 16), got {px:?}"
+    );
+}
+
+#[test]
+fn transformed_glyph_quantized_keys_avoid_atlas_thrash_and_match_cpu() {
+    use latticeui::text::SystemText;
+
+    let css = "html, body { margin: 0; font-family: sans-serif; font-size: 16px; color: #1b2230 }";
+    let mut doc = Document::new();
+    let div = doc.append(doc.root(), Element::new("div"));
+    doc.append_text(div, "Lattice 123");
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 240.0,
+        height: 80.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(css));
+    let mut text = SystemText::new();
+    let rendered = latticeui::render(&doc, &stylist, (240.0, 80.0), &mut text).expect("render");
+    let glyph_item = rendered
+        .display_list
+        .items
+        .into_iter()
+        .find(|item| matches!(item, Item::Glyphs { .. }))
+        .expect("shaped glyph item");
+
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let surface = SurfaceInfo::new(240, 80, 1.0, Rgba::WHITE);
+
+    let first = list(vec![
+        Item::SetTransform(Matrix([1.0, 0.0, 0.0, 1.0, 8.0, 12.0])),
+        glyph_item.clone(),
+    ]);
+    assert_parity(&mut renderer, &first, surface, 2, "transformed glyphs base");
+    let entries_after_first = renderer.atlas_entry_count();
+    assert!(entries_after_first > 0);
+
+    for step in 0..16 {
+        let zero = if step % 2 == 0 { -0.0 } else { 0.0 };
+        let dl = list(vec![
+            Item::SetTransform(Matrix([1.0, zero, zero, 1.0, 8.0 + step as f64, 12.0])),
+            glyph_item.clone(),
+        ]);
+        assert_parity(
+            &mut renderer,
+            &dl,
+            surface,
+            2,
+            "transformed glyphs integer shift",
+        );
+    }
+    assert_eq!(renderer.atlas_entry_count(), entries_after_first);
+    assert_eq!(renderer.atlas_evictions(), 0);
+
+    let single_glyph = match glyph_item {
+        Item::Glyphs {
+            color, mut runs, ..
+        } => {
+            runs.truncate(1);
+            let run = &mut runs[0];
+            run.glyphs.truncate(1);
+            run.glyphs[0].x = 0.0;
+            run.glyphs[0].y = 0.0;
+            Item::Glyphs {
+                x: 0.0,
+                y: 0.0,
+                color,
+                runs,
+            }
+        }
+        _ => unreachable!(),
+    };
+    let mut single_renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let base_single = list(vec![
+        Item::SetTransform(Matrix([1.0, 0.0, 0.0, 1.0, 20.0, 32.0])),
+        single_glyph.clone(),
+    ]);
+    assert_parity(
+        &mut single_renderer,
+        &base_single,
+        surface,
+        2,
+        "single transformed glyph base",
+    );
+    let single_entries = single_renderer.atlas_entry_count();
+    assert_eq!(single_entries, 1);
+
+    for step in 0..11 {
+        let jitter = (step as f64 - 5.0) * 1e-4;
+        let zero = if step % 2 == 0 { -0.0 } else { 0.0 };
+        let dl = list(vec![
+            Item::SetTransform(Matrix([
+                1.0,
+                zero,
+                zero,
+                1.0,
+                20.0 + step as f64 + jitter,
+                32.0 + jitter,
+            ])),
+            single_glyph.clone(),
+        ]);
+        assert_parity(
+            &mut single_renderer,
+            &dl,
+            surface,
+            2,
+            "single transformed glyph sub-bin jitter",
+        );
+    }
+    assert_eq!(single_renderer.atlas_entry_count(), single_entries);
+    assert_eq!(single_renderer.atlas_evictions(), 0);
+}
+
+#[test]
+fn offscreen_readback_staging_is_allocated_lazily() {
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let surface = SurfaceInfo::new(80, 60, 1.0, Rgba::WHITE);
+    let dl = list(vec![Item::Fill {
+        rect: rect(10.0, 10.0, 50.0, 30.0),
+        radii: Radii([6.0; 4]),
+        color: Rgba::new(0.3, 0.4, 0.85, 1.0),
+    }]);
+
+    let (no_frame, _) = renderer
+        .render_offscreen_profiled(&dl, surface, false)
+        .expect("no-readback render");
+    assert!(no_frame.is_none());
+    assert_eq!(renderer.offscreen_staging_bytes(), 0);
+
+    let (with_frame, _) = renderer
+        .render_offscreen_profiled(&dl, surface, true)
+        .expect("readback render");
+    assert!(renderer.offscreen_staging_bytes() > 0);
+    let expected = renderer
+        .render_offscreen(&dl, surface)
+        .expect("regular offscreen");
+    assert_eq!(with_frame.unwrap().bytes, expected.bytes);
+}
+
+#[test]
+fn oversized_effect_stops_and_backdrop_blur_clamp_within_blit_uniform() {
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let surface = SurfaceInfo::new(64, 64, 1.0, Rgba::WHITE);
+    let stop_list: Vec<String> = (0..32)
+        .map(|i| {
+            let pct = i * 100 / 31;
+            let alpha = if i % 2 == 0 { 1.0 } else { 0.2 };
+            format!("rgba(0,0,0,{alpha}) {pct}%")
+        })
+        .collect();
+    let css = format!(
+        "div{{width:64px;height:64px;background:red;mask-image:linear-gradient(90deg,{})}}",
+        stop_list.join(",")
+    );
+    let mut d = Document::new();
+    d.append(d.root(), Element::new("div"));
+    let mut sty = Stylist::new(MediaEnv::default());
+    sty.add_stylesheet(Stylesheet::parse(&css));
+    let mut dl = latticeui::render(&d, &sty, (64.0, 64.0), &mut FixedAdvance)
+        .unwrap()
+        .display_list;
+    dl.items.push(Item::Backdrop {
+        rect: rect(12.0, 12.0, 32.0, 32.0),
+        radii: Radii([6.0; 4]),
+        sigma: 250.0,
+        own_layer: false,
+    });
+    renderer.render_offscreen(&dl, surface).expect(
+        "clamped effect stops and huge backdrop blur must succeed without validation error",
+    );
+}
+
+#[test]
+fn unclosed_push_clip_inside_layer_does_not_leak_after_pop_layer() {
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let surface = SurfaceInfo::new(80, 40, 1.0, Rgba::WHITE);
+    let dl = list(vec![
+        Item::PushLayer { opacity: 0.6 },
+        Item::PushClip {
+            rect: rect(0.0, 0.0, 20.0, 40.0),
+            radii: Radii::default(),
+        },
+        Item::Fill {
+            rect: rect(0.0, 0.0, 40.0, 40.0),
+            radii: Radii::default(),
+            color: Rgba::new(0.1, 0.3, 0.8, 1.0),
+        },
+        Item::PopLayer,
+        Item::Fill {
+            rect: rect(45.0, 8.0, 24.0, 24.0),
+            radii: Radii::default(),
+            color: Rgba::new(0.85, 0.15, 0.15, 1.0),
+        },
+    ]);
+    let frame = assert_parity(
+        &mut renderer,
+        &dl,
+        surface,
+        2,
+        "unclosed clip inside layer does not leak",
+    );
+    let right_px = frame.pixel(55, 20);
+    assert!(
+        right_px[0] > 200 && right_px[1] < 60,
+        "expected unclipped red fill after PopLayer, got {right_px:?}"
+    );
+}
+
+#[test]
+fn session_scrub_clears_gpu_caches_layers_and_allows_clean_lock_screen() {
+    use latticeui::svg::{Drawing, Graphic, Paint, Shape, ShapePaint, ViewBox};
+    use std::sync::Arc;
+
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let surface = SurfaceInfo::new(96, 64, 1.0, Rgba::WHITE);
+    let icon = Arc::new(
+        Graphic::new(ViewBox::new(0.0, 0.0, 16.0, 16.0).unwrap())
+            .with(
+                Shape::circle(8.0, 8.0, 6.0)
+                    .unwrap()
+                    .fill(Paint::CurrentColor)
+                    .stroke(Paint::None),
+            )
+            .unwrap(),
+    );
+    let unlocked = list(vec![
+        Item::PushLayer { opacity: 0.7 },
+        Item::Fill {
+            rect: rect(4.0, 4.0, 48.0, 32.0),
+            radii: Radii([4.0; 4]),
+            color: Rgba::new(0.2, 0.5, 0.85, 1.0),
+        },
+        Item::Graphic(Box::new(Drawing {
+            graphic: icon,
+            map: Matrix([1.0, 0.0, 0.0, 1.0, 10.0, 10.0]),
+            paints: vec![ShapePaint {
+                fill: Some(Rgba::new(0.9, 0.2, 0.2, 1.0)),
+                stroke: None,
+            }],
+        })),
+        Item::PopLayer,
+    ]);
+    assert_parity(&mut renderer, &unlocked, surface, 2, "before scrub");
+    assert!(renderer.atlas_entry_count() > 0);
+    assert!(renderer.layer_pool_vram_bytes() > 0);
+    assert!(renderer.offscreen_staging_bytes() > 0);
+    let rebuilds_before = renderer.sdf_bind_group_rebuilds();
+
+    renderer.scrub_session();
+    assert_eq!(renderer.atlas_entry_count(), 0);
+    assert_eq!(renderer.layer_pool_vram_bytes(), 0);
+    assert_eq!(renderer.offscreen_staging_bytes(), 0);
+
+    let lock_screen = list(vec![Item::Fill {
+        rect: rect(12.0, 12.0, 72.0, 40.0),
+        radii: Radii([8.0; 4]),
+        color: Rgba::new(0.12, 0.14, 0.18, 1.0),
+    }]);
+    assert_parity(&mut renderer, &lock_screen, surface, 2, "after scrub");
+    assert!(renderer.sdf_bind_group_rebuilds() > rebuilds_before);
+}

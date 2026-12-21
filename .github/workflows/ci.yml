@@ -56,3 +56,48 @@ jobs:
 
       - name: Release tests bench-metrics
         run: cargo test --locked --release --features bench-metrics --no-fail-fast
+
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@f8be11a05b1d4f3fcebe6410cc16743212b999b0
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+      - run: cargo test --locked --release --no-default-features --lib --test access --test clipboard --test editing --test secret --test secret_memory --test session --example task_picker --example sesame_preview
+      - run: cargo test --locked --release -p latticeui --lib -- platform::desktop platform::session gpu::surface
+      - run: cargo test --locked --release -p sesame-native-ui --lib
+      - run: cargo build --locked --release --example task_picker --example window_smoke --example sesame_preview
+      - name: Build and test the Windows preview launcher
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --locked --release --example windows_preview
+          cargo test --locked --release --example windows_preview
+      - name: Check that session changes retire the preview and worker permits
+        timeout-minutes: 3
+        run: cargo run --locked --release --example session_check -- --simulate
+      - name: Check password semantics and invoke a button through UI Automation
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: powershell
+        run: .\.github\check-windows-access.ps1
+      - name: Open a window and check redraw and shutdown
+        timeout-minutes: 2
+        run: cargo run --locked --release --example window_smoke
+      - name: Check the CPU override in a GPU build
+        timeout-minutes: 2
+        env:
+          LATTICE_RENDERER: cpu
+        run: cargo run --locked --release --example window_smoke
+      - name: Check CPU presentation without the GPU feature
+        timeout-minutes: 5
+        run: cargo run --locked --release --no-default-features --example window_smoke

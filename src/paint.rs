@@ -122,6 +122,7 @@ const SELECTION: Rgba = Rgba::new(0.21, 0.52, 0.89, 0.4);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FieldPaint {
+    pub multiline: bool,
     pub text: String,
     pub placeholder: bool,
     pub caret: Option<usize>,
@@ -574,6 +575,7 @@ struct Painter<'a> {
     layout: &'a LayoutResult,
     measure: &'a mut dyn TextMeasure,
     fields: &'a HashMap<NodeId, FieldPaint>,
+    areas: &'a crate::field::area::Areas,
     field_scrolls: Vec<(NodeId, f32)>,
     out: DisplayList,
     matrix: crate::transform::Matrix,
@@ -1063,8 +1065,35 @@ impl<'a> Painter<'a> {
             color,
         };
         match control {
+            Control::Switch(checked) => {
+                let width = r.width.min(size * 2.);
+                let x = r.x + (r.width - width) * 0.5;
+                let y = r.y + (r.height - size) * 0.5;
+                let pad = (size * 0.125).min(3.);
+                let d = size - pad * 2.;
+                self.out.items.push(fill(
+                    Rect {
+                        x,
+                        y,
+                        width,
+                        height: size,
+                    },
+                    size * 0.5,
+                    if checked { accent } else { track },
+                ));
+                self.out.items.push(fill(
+                    Rect {
+                        x: x + pad + if checked { width - size } else { 0. },
+                        y: y + pad,
+                        width: d,
+                        height: d,
+                    },
+                    d * 0.5,
+                    Rgba::WHITE,
+                ));
+            }
             Control::Range(p) => {
-                let diameter = size.min(16.);
+                let diameter = size.min(crate::control::THUMB);
                 let h = diameter.min(4.);
                 let y = r.y + r.height / 2.;
                 let x = r.x + p * (r.width - diameter);
@@ -1094,7 +1123,12 @@ impl<'a> Painter<'a> {
                     accent,
                 ));
             }
-            Control::Check { checked, radio } => {
+            Control::Check {
+                checked,
+                radio,
+                mixed,
+            } => {
+                let checked = checked || mixed;
                 let radius = if radio { size / 2. } else { size * 0.15 };
                 self.out
                     .items
@@ -1112,20 +1146,40 @@ impl<'a> Painter<'a> {
                         width: mark,
                         height: mark,
                     };
-                    if radio {
+                    if mixed {
+                        self.out.items.push(fill(
+                            Rect {
+                                y: r.y + size * 0.44,
+                                height: size * 0.12,
+                                ..center
+                            },
+                            0.,
+                            ink,
+                        ));
+                    } else if radio {
                         self.out.items.push(fill(center, mark / 2., ink));
                     } else {
                         use crate::svg::{Graphic, Paint, Shape, ViewBox};
-                        let tick = Shape::path("M0 5 L2 3 L4 5 L8 0 L10 2 L4 9 Z")
-                            .unwrap()
-                            .fill(Paint::Color(ink))
-                            .stroke(Paint::None);
-                        let graphic = Graphic::new(ViewBox::new(0., 0., 10., 10.).unwrap())
-                            .with(tick)
-                            .unwrap();
-                        if let Some(d) =
-                            crate::svg::resolve(&std::sync::Arc::new(graphic), s, center)
-                        {
+                        use std::sync::{Arc, OnceLock};
+                        static WHITE_TICK: OnceLock<Arc<Graphic>> = OnceLock::new();
+                        static BLACK_TICK: OnceLock<Arc<Graphic>> = OnceLock::new();
+                        let cell = if ink == Rgba::BLACK {
+                            &BLACK_TICK
+                        } else {
+                            &WHITE_TICK
+                        };
+                        let graphic = cell.get_or_init(|| {
+                            let tick = Shape::path("M0 5 L2 3 L4 5 L8 0 L10 2 L4 9 Z")
+                                .unwrap()
+                                .fill(Paint::Color(ink))
+                                .stroke(Paint::None);
+                            Arc::new(
+                                Graphic::new(ViewBox::new(0., 0., 10., 10.).unwrap())
+                                    .with(tick)
+                                    .unwrap(),
+                            )
+                        });
+                        if let Some(d) = crate::svg::resolve(graphic, s, center) {
                             self.out.items.push(Item::Graphic(Box::new(d)));
                         }
                     }
@@ -1453,6 +1507,58 @@ impl<'a> Painter<'a> {
         if !s.visible || content.width <= 0.0 || content.height <= 0.0 {
             return;
         }
+        if !f.multiline {
+            self.paint_line(b.node, content, s, f, false);
+            return;
+        }
+        let area = &self.areas[&b.node];
+        let first = area.first;
+        let line = area.line;
+        for (index, range) in area.rows.iter().enumerate().skip(first).take(area.count) {
+            let (start, end) = (range.start, range.end);
+            let text = &f.text[range.clone()];
+            let part = |(a, z): (usize, usize)| {
+                let lo = a.min(z).max(start);
+                let hi = a.max(z).min(end);
+                (lo < hi).then(|| (lo - start, hi - start))
+            };
+            let row = FieldPaint {
+                text: text.into(),
+                placeholder: f.placeholder,
+                caret: f
+                    .caret
+                    .filter(|_| index == area.active)
+                    .map(|pos| pos - start),
+                selection: f.selection.and_then(part),
+                underline: f.underline.and_then(part),
+                scroll: if area.nowrap || index == area.active {
+                    f.scroll
+                } else {
+                    0.
+                },
+                caret_dim: f.caret_dim,
+                multiline: true,
+            };
+            let rect = Rect {
+                y: content.y + (index - first) as f32 * line,
+                height: line.min(content.height),
+                ..content
+            };
+            let newline = f.text.as_bytes().get(end) == Some(&b'\n')
+                && f.selection
+                    .is_some_and(|(a, z)| a.min(z) <= end && end < a.max(z));
+            self.paint_line(b.node, rect, s, &row, newline);
+        }
+    }
+
+    fn paint_line(
+        &mut self,
+        node: NodeId,
+        content: Rect,
+        s: &ComputedStyle,
+        f: &FieldPaint,
+        newline: bool,
+    ) {
         let shown: &str = if f.placeholder { "" } else { &f.text };
         let mut at: Vec<usize> = f.caret.into_iter().collect();
         let base = at.len();
@@ -1463,12 +1569,18 @@ impl<'a> Painter<'a> {
         if let Some((a, z)) = f.underline {
             at.extend([a, z]);
         }
+        let end = at.len();
+        if newline {
+            at.push(shown.len());
+        }
         let xs = self.measure.caret_xs(shown, s, &at);
         let x_of = |i: usize| xs.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
         let full = self.measure.measure(shown, s, None).0;
         let full = if full.is_finite() { full } else { 0.0 };
         let scroll = field_scroll(f.scroll, f.caret.map(|_| x_of(0)), full, content.width);
-        self.field_scrolls.push((b.node, scroll));
+        if !f.multiline || f.caret.is_some() {
+            self.field_scrolls.push((node, scroll));
+        }
         let (top, line) = field_line(content, s);
         let left = content.x - scroll;
         self.push_clip(ClipShape {
@@ -1476,6 +1588,19 @@ impl<'a> Painter<'a> {
             rect: content,
             radii: Radii::default(),
         });
+        if newline {
+            let width = (s.font_size * 0.35).max(1.).min(content.width);
+            self.out.items.push(Item::Fill {
+                rect: Rect {
+                    x: (left + x_of(end)).min(content.x + content.width - width),
+                    y: top,
+                    width,
+                    height: line,
+                },
+                radii: Radii::default(),
+                color: SELECTION,
+            });
+        }
         if f.selection.is_some() {
             let (x0, x1) = (x_of(base), x_of(base + 1));
             if x0 != x1 {
@@ -1801,7 +1926,29 @@ pub fn paint_with_fields(
     measure: &mut dyn TextMeasure,
     fields: &HashMap<NodeId, FieldPaint>,
 ) -> (DisplayList, Vec<(NodeId, f32)>) {
+    paint_with_areas(styles, layout, measure, fields, &mut HashMap::new())
+}
+
+pub(crate) fn paint_with_areas(
+    styles: &StyleResult,
+    layout: &LayoutResult,
+    measure: &mut dyn TextMeasure,
+    fields: &HashMap<NodeId, FieldPaint>,
+    areas: &mut crate::field::area::Areas,
+) -> (DisplayList, Vec<(NodeId, f32)>) {
+    for (&node, f) in fields {
+        if f.multiline
+            && let Some(b) = layout.get(node)
+            && let Some(s) = styles.style(node)
+        {
+            areas
+                .entry(node)
+                .or_default()
+                .layout(f, b.content_box(), s, measure);
+        }
+    }
     let mut p = Painter {
+        areas,
         styles,
         layout,
         measure,

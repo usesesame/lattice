@@ -1,0 +1,54 @@
+:root {
+  --bg: #f6f4ee;
+  --surface: #fffefa;
+  --text: #334136;
+  --muted: #5d695e;
+  --line: #dedfd6;
+  --accent: #2e4735;
+  --focus: #27613a;
+  --button: #2e4735;
+  --on-button: #fffdf6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #131210;
+    --surface: #201f1a;
+    --text: #d2dac8;
+    --muted: #9aa595;
+    --line: #3a3b32;
+    --accent: #649c76;
+    --focus: #91c79d;
+    --button: #3d6a4b;
+    --on-button: #f1f7ec;
+  }
+}
+* {box-sizing:border-box;margin:0;padding:0}
+main {height:100vh;overflow:auto;background:var(--bg);color:var(--text);font:16px sans-serif}
+article {width:100%;max-width:780px;margin:0 auto;padding:32px 38px}
+header,.caption,footer,.actions {display:flex;align-items:center;justify-content:space-between;gap:12px}
+header {padding-bottom:18px;border-bottom:1px solid var(--line);margin-bottom:20px}
+h1 {font:32px serif}
+label {display:block;font:600 15px sans-serif}
+output,span,p {color:var(--muted);font:14px sans-serif}
+input,textarea {display:block;width:100%;margin-top:8px;border:1px solid var(--line);border-radius:10px;background:var(--surface);color:var(--text);caret-color:var(--focus);cursor:text}
+input {height:46px;padding:0 14px;font:17px sans-serif}
+.caption {margin-top:20px}
+textarea {height:284px;padding:14px 16px;font:18px/1.5 serif}
+footer {margin-top:18px}
+button {border:1px solid var(--line);background:var(--surface);color:var(--text);cursor:pointer;padding:0 18px;height:42px;border-radius:10px;font:15px sans-serif}
+.primary {background:var(--button);border-color:var(--button);color:var(--on-button)}
+button:disabled {opacity:0.6;cursor:default}
+input:focus,textarea:focus {border-color:var(--focus)}
+:focus-visible {outline:2px solid var(--focus);outline-offset:2px}
+@media (max-width:650px) {
+  article {padding:22px 18px}
+  header,footer {flex-direction:column;align-items:flex-start;gap:8px}
+  header {padding-bottom:14px;margin-bottom:16px}
+  h1 {font-size:28px}
+  .caption,footer {margin-top:14px}
+  textarea {height:260px;padding:12px;font:17px/1.5 serif}
+  .actions {width:100%;margin-top:6px}
+  .actions button {flex:1;padding:0 8px}
+  p {font-size:13px}
+}

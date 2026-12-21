@@ -7,7 +7,7 @@ pub(crate) mod surface;
 pub use atlas::{ATLAS_SIZE, MAX_ATLAS_BYTES};
 pub use layers::{MAX_LAYER_DEPTH, MAX_LAYER_VRAM_BYTES};
 
-use crate::glyph::{GlyphCache, MAX_GLYPH_PPEM, SUBPIXEL_STEPS};
+use crate::glyph::{FontCoords, GlyphCache, MAX_GLYPH_PPEM, SUBPIXEL_STEPS, canonical_f32_bits};
 use crate::layout::Rect;
 use crate::paint::{DisplayList, GradientStop, Item, Radii};
 use crate::raster::{InkMetrics, SurfaceInfo};
@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
+use zeroize::Zeroize;
 
 pub const MAX_BUFFER_PIXELS: u64 = 8192 * 4096;
 pub const MAX_PRIMITIVES_PER_FRAME: usize = 65_536;
@@ -29,6 +30,8 @@ pub const MAX_GRADIENT_STOPS_PER_FRAME: usize = 131_072;
 pub const MAX_GRADIENT_STOPS_PER_ITEM: usize = 1_024;
 pub const MAX_CLIPS_PER_FRAME: usize = 65_536;
 pub const MAX_CLIP_DEPTH: usize = 64;
+const MAX_EFFECT_STOPS: usize = 16;
+const MAX_BLUR_WEIGHTS: usize = 100;
 
 const KIND_FILL: u32 = 0;
 const KIND_LINEAR_GRADIENT: u32 = 1;
@@ -144,8 +147,19 @@ impl GpuFrame {
     }
 
     pub fn pixel(&self, x: usize, y: usize) -> [u8; 4] {
-        let idx = (y * self.width as usize + x) * 4;
-        let px = &self.bytes[idx..idx + 4];
+        if x >= self.width as usize || y >= self.height as usize {
+            return [0, 0, 0, 0];
+        }
+        let Some(idx) = y
+            .checked_mul(self.width as usize)
+            .and_then(|row| row.checked_add(x))
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return [0, 0, 0, 0];
+        };
+        let Some(px) = self.bytes.get(idx..idx + 4) else {
+            return [0, 0, 0, 0];
+        };
         let (r, g, b, a) = match self.format {
             GpuFormat::Rgba8Unorm => (px[0], px[1], px[2], px[3]),
             GpuFormat::Bgra8Unorm => (px[2], px[1], px[0], px[3]),
@@ -317,34 +331,57 @@ impl PassBuffer {
         }
     }
 
-    fn encode_buffers(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-        let mut prim_bytes = Vec::with_capacity(self.primitives.len().max(1) * PRIMITIVE_STRIDE);
+    fn encode_into(
+        &self,
+        prim_bytes: &mut Vec<u8>,
+        stop_bytes: &mut Vec<u8>,
+        clip_bytes: &mut Vec<u8>,
+    ) {
+        prim_bytes.clear();
+        let prim_need = self.primitives.len().max(1) * PRIMITIVE_STRIDE;
+        if prim_bytes.capacity() < prim_need {
+            prim_bytes.reserve(prim_need - prim_bytes.capacity());
+        }
         if self.primitives.is_empty() {
-            PrimitiveGpu::dummy().write_bytes(&mut prim_bytes);
+            PrimitiveGpu::dummy().write_bytes(prim_bytes);
         } else {
             for p in &self.primitives {
-                p.write_bytes(&mut prim_bytes);
+                p.write_bytes(prim_bytes);
             }
         }
 
-        let mut stop_bytes = Vec::with_capacity(self.stops.len().max(1) * STOP_STRIDE);
+        stop_bytes.clear();
+        let stop_need = self.stops.len().max(1) * STOP_STRIDE;
+        if stop_bytes.capacity() < stop_need {
+            stop_bytes.reserve(stop_need - stop_bytes.capacity());
+        }
         if self.stops.is_empty() {
-            GradientStopGpu::dummy().write_bytes(&mut stop_bytes);
+            GradientStopGpu::dummy().write_bytes(stop_bytes);
         } else {
             for s in &self.stops {
-                s.write_bytes(&mut stop_bytes);
+                s.write_bytes(stop_bytes);
             }
         }
 
-        let mut clip_bytes = Vec::with_capacity(self.clips.len().max(1) * CLIP_STRIDE);
+        clip_bytes.clear();
+        let clip_need = self.clips.len().max(1) * CLIP_STRIDE;
+        if clip_bytes.capacity() < clip_need {
+            clip_bytes.reserve(clip_need - clip_bytes.capacity());
+        }
         if self.clips.is_empty() {
-            ClipShapeGpu::dummy().write_bytes(&mut clip_bytes);
+            ClipShapeGpu::dummy().write_bytes(clip_bytes);
         } else {
             for c in &self.clips {
-                c.write_bytes(&mut clip_bytes);
+                c.write_bytes(clip_bytes);
             }
         }
+    }
 
+    fn encode_buffers(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut prim_bytes = Vec::new();
+        let mut stop_bytes = Vec::new();
+        let mut clip_bytes = Vec::new();
+        self.encode_into(&mut prim_bytes, &mut stop_bytes, &mut clip_bytes);
         (prim_bytes, stop_bytes, clip_bytes)
     }
 }
@@ -395,14 +432,17 @@ struct OffscreenTarget {
     height: u32,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
-    staging: wgpu::Buffer,
+    staging: Option<wgpu::Buffer>,
+    staging_bytes: u64,
     bytes_per_row: u32,
 }
 
 impl Drop for OffscreenTarget {
     fn drop(&mut self) {
         self.texture.destroy();
-        self.staging.destroy();
+        if let Some(staging) = &self.staging {
+            staging.destroy();
+        }
     }
 }
 
@@ -413,6 +453,8 @@ pub struct GpuRenderer {
     adapter_name: String,
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
+    sdf_bind_group: Option<wgpu::BindGroup>,
+    sdf_bind_group_rebuilds: u64,
     blit_pipeline: wgpu::RenderPipeline,
     replace_pipeline: wgpu::RenderPipeline,
     blit_bind_group_layout: wgpu::BindGroupLayout,
@@ -420,10 +462,17 @@ pub struct GpuRenderer {
     blit_uniform_buffer: wgpu::Buffer,
     primitive_buffer: wgpu::Buffer,
     primitive_cap: u64,
+    primitive_written: u64,
     stop_buffer: wgpu::Buffer,
     stop_cap: u64,
+    stop_written: u64,
     clip_buffer: wgpu::Buffer,
     clip_cap: u64,
+    clip_written: u64,
+    prim_scratch: Vec<u8>,
+    stop_scratch: Vec<u8>,
+    clip_scratch: Vec<u8>,
+    blit_scratch: Vec<u8>,
     atlas: MaskAtlas,
     glyphs: GlyphCache,
     layer_pool: LayerPool,
@@ -434,6 +483,11 @@ pub struct GpuRenderer {
 
 impl Drop for GpuRenderer {
     fn drop(&mut self) {
+        self.prim_scratch.zeroize();
+        self.stop_scratch.zeroize();
+        self.clip_scratch.zeroize();
+        self.blit_scratch.zeroize();
+        self.sdf_bind_group = None;
         self.target = None;
         self.layer_pool.clear();
         self.viewport_buffer.destroy();
@@ -505,6 +559,16 @@ impl GpuRenderer {
         atlas_size: u32,
         layer_vram_cap: u64,
     ) -> Result<GpuRenderer, GpuError> {
+        let finish = Self::prepare_device(adapter, format, atlas_size, layer_vram_cap)?;
+        Ok(finish())
+    }
+
+    fn prepare_device(
+        adapter: wgpu::Adapter,
+        format: GpuFormat,
+        atlas_size: u32,
+        layer_vram_cap: u64,
+    ) -> Result<impl FnOnce() -> GpuRenderer + Send, GpuError> {
         let adapter_name = adapter.get_info().name;
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("lattice-gpu-device"),
@@ -532,6 +596,10 @@ impl GpuRenderer {
                 *guard = Some(mapped);
             }
         }));
+        let lost_sink = Arc::clone(&uncaptured_error);
+        device.set_device_lost_callback(move |reason, message| {
+            record_device_lost(&lost_sink, reason, message);
+        });
 
         let validation_guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let oom_guard = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -775,13 +843,15 @@ impl GpuRenderer {
             return Err(err);
         }
 
-        Ok(GpuRenderer {
+        Ok(move || GpuRenderer {
             device,
             queue,
             format,
             adapter_name,
             pipeline,
             bind_group_layout,
+            sdf_bind_group: None,
+            sdf_bind_group_rebuilds: 0,
             blit_pipeline,
             replace_pipeline,
             blit_bind_group_layout,
@@ -789,10 +859,17 @@ impl GpuRenderer {
             blit_uniform_buffer,
             primitive_buffer,
             primitive_cap,
+            primitive_written: 0,
             stop_buffer,
             stop_cap,
+            stop_written: 0,
             clip_buffer,
             clip_cap,
+            clip_written: 0,
+            prim_scratch: Vec::new(),
+            stop_scratch: Vec::new(),
+            clip_scratch: Vec::new(),
+            blit_scratch: Vec::new(),
             atlas,
             glyphs: GlyphCache::default(),
             layer_pool: LayerPool::new(layer_vram_cap),
@@ -811,6 +888,59 @@ impl GpuRenderer {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    pub fn scrub_session(&mut self) {
+        self.prim_scratch.zeroize();
+        self.prim_scratch.clear();
+        self.stop_scratch.zeroize();
+        self.stop_scratch.clear();
+        self.clip_scratch.zeroize();
+        self.clip_scratch.clear();
+        self.blit_scratch.zeroize();
+        self.blit_scratch.clear();
+
+        let validation_guard = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let oom_guard = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let internal_guard = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+
+        zero_gpu_buffer(&self.queue, &self.viewport_buffer, 16);
+        zero_gpu_buffer(&self.queue, &self.blit_uniform_buffer, BLIT_BYTES as u64);
+        zero_gpu_buffer(
+            &self.queue,
+            &self.primitive_buffer,
+            self.primitive_written.min(self.primitive_cap),
+        );
+        zero_gpu_buffer(
+            &self.queue,
+            &self.stop_buffer,
+            self.stop_written.min(self.stop_cap),
+        );
+        zero_gpu_buffer(
+            &self.queue,
+            &self.clip_buffer,
+            self.clip_written.min(self.clip_cap),
+        );
+        self.primitive_written = 0;
+        self.stop_written = 0;
+        self.clip_written = 0;
+
+        self.target = None;
+        self.layer_pool.clear();
+        self.atlas.reset_and_scrub(&self.device);
+        self.glyphs.clear();
+        self.sdf_bind_group = None;
+        self.last_submission = self.queue.submit(std::iter::empty());
+
+        let _ = pop_error_scopes(internal_guard, oom_guard, validation_guard);
+    }
+
+    pub fn sdf_bind_group_rebuilds(&self) -> u64 {
+        self.sdf_bind_group_rebuilds
+    }
+
+    pub fn offscreen_staging_bytes(&self) -> u64 {
+        self.target.as_ref().map_or(0, |t| t.staging_bytes)
     }
 
     pub(crate) fn device(&self) -> &wgpu::Device {
@@ -911,7 +1041,7 @@ impl GpuRenderer {
         let internal_guard = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
 
         let encode_started = Instant::now();
-        if let Err(err) = self.ensure_target(width, height) {
+        if let Err(err) = self.ensure_target(width, height, include_readback) {
             self.target = None;
             let _ = pop_error_scopes(internal_guard, oom_guard, validation_guard);
             let _ = self.take_uncaptured_error();
@@ -955,6 +1085,13 @@ impl GpuRenderer {
         let gpu_wait = wait_started.elapsed();
 
         let (frame, readback) = if include_readback {
+            let Some(staging) = target.staging.as_ref() else {
+                drop(target);
+                self.layer_pool.clear();
+                let _ = pop_error_scopes(internal_guard, oom_guard, validation_guard);
+                let _ = self.take_uncaptured_error();
+                return Err(GpuError::ReadbackFailed("missing readback staging buffer"));
+            };
             let readback_started = Instant::now();
             let mut encoder = self
                 .device
@@ -969,7 +1106,7 @@ impl GpuRenderer {
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::TexelCopyBufferInfo {
-                    buffer: &target.staging,
+                    buffer: staging,
                     layout: wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(target.bytes_per_row),
@@ -984,7 +1121,7 @@ impl GpuRenderer {
             );
             let submission = self.queue.submit(std::iter::once(encoder.finish()));
 
-            let slice = target.staging.slice(..);
+            let slice = staging.slice(..);
             let (tx, rx) = mpsc::channel();
             slice.map_async(wgpu::MapMode::Read, move |res| {
                 let _ = tx.send(res);
@@ -1021,7 +1158,7 @@ impl GpuRenderer {
             let mapped = match slice.get_mapped_range() {
                 Ok(m) => m,
                 Err(_) => {
-                    target.staging.unmap();
+                    staging.unmap();
                     drop(target);
                     self.layer_pool.clear();
                     pop_error_scopes(internal_guard, oom_guard, validation_guard)?;
@@ -1037,7 +1174,7 @@ impl GpuRenderer {
                 bytes.extend_from_slice(&mapped[start..start + row_bytes]);
             }
             drop(mapped);
-            target.staging.unmap();
+            staging.unmap();
             let frame = GpuFrame {
                 width: target.width,
                 height: target.height,
@@ -1092,7 +1229,7 @@ impl GpuRenderer {
         let oom_guard = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let internal_guard = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
 
-        if let Err(err) = self.ensure_target(scene.width, scene.height) {
+        if let Err(err) = self.ensure_target(scene.width, scene.height, true) {
             self.target = None;
             let _ = pop_error_scopes(internal_guard, oom_guard, validation_guard);
             let _ = self.take_uncaptured_error();
@@ -1105,6 +1242,12 @@ impl GpuRenderer {
                 let _ = self.take_uncaptured_error();
                 return Err(GpuError::ReadbackFailed("missing offscreen target"));
             }
+        };
+        let Some(staging) = target.staging.as_ref() else {
+            drop(target);
+            let _ = pop_error_scopes(internal_guard, oom_guard, validation_guard);
+            let _ = self.take_uncaptured_error();
+            return Err(GpuError::ReadbackFailed("missing readback staging buffer"));
         };
 
         let submit_res = self.submit_pass(
@@ -1135,7 +1278,7 @@ impl GpuRenderer {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &target.staging,
+                buffer: staging,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(target.bytes_per_row),
@@ -1150,7 +1293,7 @@ impl GpuRenderer {
         );
         let submission = self.queue.submit(std::iter::once(encoder.finish()));
 
-        let slice = target.staging.slice(..);
+        let slice = staging.slice(..);
         let (tx, rx) = mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -1178,7 +1321,7 @@ impl GpuRenderer {
         let mapped = match slice.get_mapped_range() {
             Ok(m) => m,
             Err(_) => {
-                target.staging.unmap();
+                staging.unmap();
                 drop(target);
                 pop_error_scopes(internal_guard, oom_guard, validation_guard)?;
                 self.take_uncaptured_error()?;
@@ -1193,7 +1336,7 @@ impl GpuRenderer {
             bytes.extend_from_slice(&mapped[start..start + row_bytes]);
         }
         drop(mapped);
-        target.staging.unmap();
+        staging.unmap();
         let frame = GpuFrame {
             width: target.width,
             height: target.height,
@@ -1210,7 +1353,11 @@ impl GpuRenderer {
         Ok(frame)
     }
 
-    fn render_to_view_inner(
+    pub(crate) fn clear_layer_pool(&mut self) {
+        self.layer_pool.clear();
+    }
+
+    pub(crate) fn render_to_view_inner(
         &mut self,
         list: &DisplayList,
         surface: SurfaceInfo,
@@ -1741,17 +1888,30 @@ impl GpuRenderer {
                                     if !tx.is_finite() || !ty.is_finite() {
                                         continue;
                                     }
-                                    m.0[4] = (tx - tx.floor()) as f64;
-                                    m.0[5] = (ty - ty.floor()) as f64;
+                                    let Some((base_x, step_x)) = quantize_256(f64::from(tx)) else {
+                                        continue;
+                                    };
+                                    let Some((base_y, step_y)) = quantize_256(f64::from(ty)) else {
+                                        continue;
+                                    };
+                                    m.0[4] = f64::from(step_x) / 256.0;
+                                    m.0[5] = f64::from(step_y) / 256.0;
+                                    let linear = [
+                                        canonical_f32_bits(m.0[0] as f32),
+                                        canonical_f32_bits(m.0[1] as f32),
+                                        canonical_f32_bits(m.0[2] as f32),
+                                        canonical_f32_bits(m.0[3] as f32),
+                                    ];
                                     let key = AtlasKey::TransformedGlyph {
                                         font: run.font.data.id(),
                                         index: run.font.index,
                                         glyph: g.id,
-                                        ppem: ppem.to_bits(),
-                                        coords: run.coords.clone(),
-                                        skew: run.skew.unwrap_or(0.0).to_bits(),
+                                        ppem: canonical_f32_bits(ppem),
+                                        coords: FontCoords::from_slice(&run.coords),
+                                        skew: canonical_f32_bits(run.skew.unwrap_or(0.0)),
                                         embolden: run.embolden,
-                                        matrix: m.0.map(|v| (v as f32).to_bits()),
+                                        linear,
+                                        frac: [step_x, step_y],
                                     };
                                     let entry = if let Some(entry) = self.atlas.get(&key) {
                                         Some(entry)
@@ -1776,9 +1936,8 @@ impl GpuRenderer {
                                     } else {
                                         None
                                     };
-                                    entry.map(|e| {
-                                        (tx.floor() + e.left as f32, ty.floor() + e.top as f32, e)
-                                    })
+                                    entry
+                                        .map(|e| (base_x + e.left as f32, base_y + e.top as f32, e))
                                 } else {
                                     let base_x = gx.floor();
                                     let step = ((gx - base_x) * SUBPIXEL_STEPS)
@@ -1790,9 +1949,9 @@ impl GpuRenderer {
                                         font: run.font.data.id(),
                                         index: run.font.index,
                                         glyph: g.id,
-                                        ppem: ppem.to_bits(),
-                                        coords: run.coords.clone(),
-                                        skew: run.skew.unwrap_or(0.0).to_bits(),
+                                        ppem: canonical_f32_bits(ppem),
+                                        coords: FontCoords::from_slice(&run.coords),
+                                        skew: canonical_f32_bits(run.skew.unwrap_or(0.0)),
                                         embolden: run.embolden,
                                         step,
                                     };
@@ -1865,16 +2024,33 @@ impl GpuRenderer {
                             continue;
                         }
                         let device = InkMetrics::graphic_device(scale, matrix, d);
-                        let e_frac = (device.0[4] - device.0[4].floor()) as f32;
-                        let f_frac = (device.0[5] - device.0[5].floor()) as f32;
+                        let Some((base_x, step_x)) = quantize_256(device.0[4]) else {
+                            i += 1;
+                            continue;
+                        };
+                        let Some((base_y, step_y)) = quantize_256(device.0[5]) else {
+                            i += 1;
+                            continue;
+                        };
+                        if base_x.abs() > 1_000_000.0 || base_y.abs() > 1_000_000.0 {
+                            i += 1;
+                            continue;
+                        }
                         let linear = [
-                            device.0[0] as f32,
-                            device.0[1] as f32,
-                            device.0[2] as f32,
-                            device.0[3] as f32,
-                        ]
-                        .map(f32::to_bits);
-                        let frac_xy = [e_frac.to_bits(), f_frac.to_bits()];
+                            canonical_f32_bits(device.0[0] as f32),
+                            canonical_f32_bits(device.0[1] as f32),
+                            canonical_f32_bits(device.0[2] as f32),
+                            canonical_f32_bits(device.0[3] as f32),
+                        ];
+                        let frac = [step_x, step_y];
+                        let local_device = Matrix([
+                            device.0[0],
+                            device.0[1],
+                            device.0[2],
+                            device.0[3],
+                            f64::from(step_x) / 256.0,
+                            f64::from(step_y) / 256.0,
+                        ]);
                         let fingerprint = d.graphic.fingerprint();
                         for (shape_index, shape, kind, color) in crate::svg::indexed_inks(d) {
                             let Some(rgba) = sanitize_color(color) else {
@@ -1883,24 +2059,10 @@ impl GpuRenderer {
                             if rgba[3] <= 0.0 {
                                 continue;
                             }
-                            let Some(prepared) = crate::svg::prepare(shape, kind, device) else {
-                                continue;
-                            };
-                            let Some(bounds) = prepared.bounds() else {
-                                continue;
-                            };
-                            if compute_quad(bounds, Matrix::ID, true, scissor).is_none() {
-                                continue;
-                            }
-                            let mw = (bounds.2 - bounds.0) as u32;
-                            let mh = (bounds.3 - bounds.1) as u32;
-                            if !self.atlas.fits_max_entry(mw, mh) {
-                                continue;
-                            }
                             let stroke_key = match kind {
                                 Ink::Fill => None,
                                 Ink::Stroke(s) => Some((
-                                    s.width.to_bits(),
+                                    canonical_f32_bits(s.width),
                                     line_cap_code(s.cap),
                                     line_join_code(s.join),
                                 )),
@@ -1910,14 +2072,52 @@ impl GpuRenderer {
                                 shape_index,
                                 stroke_key,
                                 linear,
-                                frac_xy,
-                                width: mw,
-                                height: mh,
+                                frac,
                             };
                             let entry = if let Some(entry) = self.atlas.get(&key) {
-                                Some(entry)
+                                let x0 = base_x + entry.left as f32;
+                                let y0 = base_y + entry.top as f32;
+                                if compute_quad(
+                                    (x0, y0, x0 + entry.width as f32, y0 + entry.height as f32),
+                                    Matrix::ID,
+                                    true,
+                                    scissor,
+                                )
+                                .is_none()
+                                {
+                                    continue;
+                                }
+                                Some((x0, y0, entry))
                             } else {
-                                let mask = prepared.mask(bounds);
+                                let Some(prepared) = crate::svg::prepare(shape, kind, local_device)
+                                else {
+                                    continue;
+                                };
+                                let Some(local_bounds) = prepared.bounds() else {
+                                    continue;
+                                };
+                                let x0 = base_x + local_bounds.0;
+                                let y0 = base_y + local_bounds.1;
+                                let x1 = base_x + local_bounds.2;
+                                let y1 = base_y + local_bounds.3;
+                                if x0.abs() > 1_000_000.0
+                                    || y0.abs() > 1_000_000.0
+                                    || x1.abs() > 1_000_000.0
+                                    || y1.abs() > 1_000_000.0
+                                {
+                                    continue;
+                                }
+                                if compute_quad((x0, y0, x1, y1), Matrix::ID, true, scissor)
+                                    .is_none()
+                                {
+                                    continue;
+                                }
+                                let mw = (local_bounds.2 - local_bounds.0) as u32;
+                                let mh = (local_bounds.3 - local_bounds.1) as u32;
+                                if !self.atlas.fits_max_entry(mw, mh) {
+                                    continue;
+                                }
+                                let mask = prepared.mask(local_bounds);
                                 self.insert_atlas_entry(
                                     key,
                                     mask.width as u32,
@@ -1933,8 +2133,9 @@ impl GpuRenderer {
                                     main_clear,
                                     &mut main_cleared,
                                 )?
+                                .map(|entry| (x0, y0, entry))
                             };
-                            let Some(entry) = entry else {
+                            let Some((x0, y0, entry)) = entry else {
                                 continue;
                             };
                             if needs_pass_flush(
@@ -1960,8 +2161,8 @@ impl GpuRenderer {
                                 &mut pass,
                                 &mut clip_stack,
                                 full_scissor,
-                                bounds.0,
-                                bounds.1,
+                                x0,
+                                y0,
                                 entry,
                                 rgba,
                                 max_primitives,
@@ -2048,7 +2249,7 @@ impl GpuRenderer {
     fn pop_layer(
         &mut self,
         pass: &mut PassBuffer,
-        clip_stack: &mut [ClipEntry],
+        clip_stack: &mut Vec<ClipEntry>,
         active_layers: &mut Vec<ActiveLayer>,
         main_view: &wgpu::TextureView,
         main_size: (u32, u32),
@@ -2058,6 +2259,7 @@ impl GpuRenderer {
         let Some(mut layer) = active_layers.pop() else {
             return Ok(());
         };
+        clip_stack.truncate(layer.clip_depth);
         let Some(tex) = layer.texture.take() else {
             return Ok(());
         };
@@ -2198,6 +2400,42 @@ impl GpuRenderer {
         Ok(())
     }
 
+    fn ensure_pass_buffers(
+        &mut self,
+        prim_bytes: u64,
+        stop_bytes: u64,
+        clip_bytes: u64,
+    ) -> Result<(), GpuError> {
+        if ensure_storage_buffer(
+            &self.device,
+            &mut self.primitive_buffer,
+            &mut self.primitive_cap,
+            prim_bytes,
+            "lattice-primitives",
+        )? {
+            self.sdf_bind_group = None;
+        }
+        if ensure_storage_buffer(
+            &self.device,
+            &mut self.stop_buffer,
+            &mut self.stop_cap,
+            stop_bytes,
+            "lattice-gradient-stops",
+        )? {
+            self.sdf_bind_group = None;
+        }
+        if ensure_storage_buffer(
+            &self.device,
+            &mut self.clip_buffer,
+            &mut self.clip_cap,
+            clip_bytes,
+            "lattice-clip-shapes",
+        )? {
+            self.sdf_bind_group = None;
+        }
+        Ok(())
+    }
+
     fn submit_pass(
         &mut self,
         pass: &PassBuffer,
@@ -2208,73 +2446,74 @@ impl GpuRenderer {
         clear_color: Option<[f64; 4]>,
     ) -> Result<(), GpuError> {
         self.atlas.flush_uploads(&self.queue);
-        let (prim_bytes, stop_bytes, clip_bytes) = pass.encode_buffers();
-
-        ensure_storage_buffer(
-            &self.device,
-            &mut self.primitive_buffer,
-            &mut self.primitive_cap,
-            prim_bytes.len() as u64,
-            "lattice-primitives",
-        )?;
-        ensure_storage_buffer(
-            &self.device,
-            &mut self.stop_buffer,
-            &mut self.stop_cap,
-            stop_bytes.len() as u64,
-            "lattice-gradient-stops",
-        )?;
-        ensure_storage_buffer(
-            &self.device,
-            &mut self.clip_buffer,
-            &mut self.clip_cap,
-            clip_bytes.len() as u64,
-            "lattice-clip-shapes",
-        )?;
-
-        let mut viewport_bytes = Vec::with_capacity(16);
-        write_f32s(
-            &mut viewport_bytes,
-            &[
-                target_tex_size.0 as f32,
-                target_tex_size.1 as f32,
-                target_origin.0 as f32,
-                target_origin.1 as f32,
-            ],
+        pass.encode_into(
+            &mut self.prim_scratch,
+            &mut self.stop_scratch,
+            &mut self.clip_scratch,
         );
+
+        self.ensure_pass_buffers(
+            self.prim_scratch.len() as u64,
+            self.stop_scratch.len() as u64,
+            self.clip_scratch.len() as u64,
+        )?;
+
+        if self.sdf_bind_group.is_none() {
+            self.sdf_bind_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("lattice-sdf-bind-group"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.viewport_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.primitive_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.stop_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.clip_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(self.atlas.view()),
+                    },
+                ],
+            }));
+            self.sdf_bind_group_rebuilds = self.sdf_bind_group_rebuilds.saturating_add(1);
+        }
+
+        let mut viewport_bytes = [0u8; 16];
+        let viewport_vals = [
+            target_tex_size.0 as f32,
+            target_tex_size.1 as f32,
+            target_origin.0 as f32,
+            target_origin.1 as f32,
+        ];
+        for (idx, val) in viewport_vals.iter().enumerate() {
+            viewport_bytes[idx * 4..idx * 4 + 4].copy_from_slice(&val.to_le_bytes());
+        }
         self.queue
             .write_buffer(&self.viewport_buffer, 0, &viewport_bytes);
         self.queue
-            .write_buffer(&self.primitive_buffer, 0, &prim_bytes);
-        self.queue.write_buffer(&self.stop_buffer, 0, &stop_bytes);
-        self.queue.write_buffer(&self.clip_buffer, 0, &clip_bytes);
+            .write_buffer(&self.primitive_buffer, 0, &self.prim_scratch);
+        self.queue
+            .write_buffer(&self.stop_buffer, 0, &self.stop_scratch);
+        self.queue
+            .write_buffer(&self.clip_buffer, 0, &self.clip_scratch);
+        self.primitive_written = self.primitive_written.max(self.prim_scratch.len() as u64);
+        self.stop_written = self.stop_written.max(self.stop_scratch.len() as u64);
+        self.clip_written = self.clip_written.max(self.clip_scratch.len() as u64);
 
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lattice-sdf-bind-group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.viewport_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.primitive_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.stop_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.clip_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(self.atlas.view()),
-                },
-            ],
-        });
+        let bind_group = self
+            .sdf_bind_group
+            .as_ref()
+            .expect("sdf bind group initialized");
 
         let load = match clear_color {
             Some(c) => wgpu::LoadOp::Clear(wgpu::Color {
@@ -2310,7 +2549,7 @@ impl GpuRenderer {
             });
             if !pass.batches.is_empty() {
                 rpass.set_pipeline(&self.pipeline);
-                rpass.set_bind_group(0, &bind_group, &[]);
+                rpass.set_bind_group(0, bind_group, &[]);
                 for batch in &pass.batches {
                     let [gx0, gy0, gx1, gy1] = batch.scissor;
                     let sx0 = gx0
@@ -2349,15 +2588,16 @@ impl GpuRenderer {
         dst_origin: (u32, u32),
         dst_logical_size: (u32, u32),
     ) {
-        let mut params = Vec::with_capacity(336);
+        self.blit_scratch.clear();
         let (opacity, effect, kind) = match mode {
             Blit::Layer(op, e) => (op, e, 0.),
             Blit::Copy => (1., None, 0.),
             Blit::Horizontal(..) => (1., None, 1.),
             Blit::Vertical(..) => (1., None, 2.),
         };
+        let clamped_stops = effect.map_or(0, |e| e.stops.len().min(MAX_EFFECT_STOPS));
         write_f32s(
-            &mut params,
+            &mut self.blit_scratch,
             &[
                 dst_tex_size.0 as f32,
                 dst_tex_size.1 as f32,
@@ -2369,17 +2609,17 @@ impl GpuRenderer {
                 src_size.1 as f32,
                 opacity,
                 effect.map_or(1., |e| e.brightness),
-                effect.map_or(0., |e| e.stops.len() as f32),
+                clamped_stops as f32,
                 kind,
             ],
         );
         if let Some(e) = effect {
-            write_f32s(&mut params, &e.u);
-            write_f32s(&mut params, &[e.axis[0]]);
-            write_f32s(&mut params, &e.v);
-            write_f32s(&mut params, &[e.axis[1]]);
-            for &[pos, a] in &e.stops {
-                write_f32s(&mut params, &[pos, a, 0., 0.]);
+            write_f32s(&mut self.blit_scratch, &e.u);
+            write_f32s(&mut self.blit_scratch, &[e.axis[0]]);
+            write_f32s(&mut self.blit_scratch, &e.v);
+            write_f32s(&mut self.blit_scratch, &[e.axis[1]]);
+            for &[pos, a] in e.stops.iter().take(MAX_EFFECT_STOPS) {
+                write_f32s(&mut self.blit_scratch, &[pos, a, 0., 0.]);
             }
         }
         if let Blit::Horizontal(_, weights) | Blit::Vertical(_, weights) = mode {
@@ -2388,8 +2628,10 @@ impl GpuRenderer {
                 Blit::Vertical(clips, _) => ((0, 0), clips),
                 _ => unreachable!(),
             };
+            let weights = &weights[..weights.len().min(MAX_BLUR_WEIGHTS)];
+            let clips = &clips[..clips.len().min(MAX_CLIP_DEPTH)];
             write_f32s(
-                &mut params,
+                &mut self.blit_scratch,
                 &[
                     offset.0 as f32,
                     offset.1 as f32,
@@ -2397,15 +2639,16 @@ impl GpuRenderer {
                     clips.len() as f32,
                 ],
             );
-            params.resize(336, 0);
-            write_f32s(&mut params, weights);
-            params.resize(736, 0);
+            self.blit_scratch.resize(336, 0);
+            write_f32s(&mut self.blit_scratch, weights);
+            self.blit_scratch.resize(736, 0);
             for shape in clips {
-                shape.write_bytes(&mut params);
+                shape.write_bytes(&mut self.blit_scratch);
             }
         }
+        self.blit_scratch.truncate(BLIT_BYTES);
         self.queue
-            .write_buffer(&self.blit_uniform_buffer, 0, &params);
+            .write_buffer(&self.blit_uniform_buffer, 0, &self.blit_scratch);
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("lattice-blit-bind-group"),
             layout: &self.blit_bind_group_layout,
@@ -2597,7 +2840,12 @@ impl GpuRenderer {
         }
     }
 
-    fn ensure_target(&mut self, width: u32, height: u32) -> Result<(), GpuError> {
+    fn ensure_target(
+        &mut self,
+        width: u32,
+        height: u32,
+        need_staging: bool,
+    ) -> Result<(), GpuError> {
         let max_dim = self.device.limits().max_texture_dimension_2d;
         if width == 0 || height == 0 {
             return Err(GpuError::InvalidSurface(
@@ -2617,23 +2865,32 @@ impl GpuRenderer {
                 "target pixel count exceeds MAX_BUFFER_PIXELS",
             ));
         }
-        if self
-            .target
-            .as_ref()
-            .is_some_and(|t| t.width == width && t.height == height)
-        {
-            return Ok(());
-        }
-        self.target = None;
         let bytes_per_row = align_bytes_per_row(width)?;
         let staging_size = u64::from(bytes_per_row)
             .checked_mul(u64::from(height))
             .ok_or(GpuError::InvalidSurface("readback buffer size overflow"))?;
-        if staging_size > self.device.limits().max_buffer_size {
+        if need_staging && staging_size > self.device.limits().max_buffer_size {
             return Err(GpuError::InvalidSurface(
                 "readback buffer exceeds device limit",
             ));
         }
+        if let Some(target) = self
+            .target
+            .as_mut()
+            .filter(|t| t.width == width && t.height == height)
+        {
+            if need_staging && target.staging.is_none() {
+                target.staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("lattice-readback-staging"),
+                    size: staging_size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }));
+                target.staging_bytes = staging_size;
+            }
+            return Ok(());
+        }
+        self.target = None;
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("lattice-offscreen-target"),
             size: wgpu::Extent3d {
@@ -2650,18 +2907,26 @@ impl GpuRenderer {
             texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lattice-readback-staging"),
-            size: staging_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let (staging, staging_bytes) = if need_staging {
+            (
+                Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("lattice-readback-staging"),
+                    size: staging_size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })),
+                staging_size,
+            )
+        } else {
+            (None, 0)
+        };
         self.target = Some(OffscreenTarget {
             width,
             height,
             texture,
             view,
             staging,
+            staging_bytes,
             bytes_per_row,
         });
         Ok(())
@@ -3558,15 +3823,53 @@ fn create_storage_buffer(device: &wgpu::Device, label: &'static str, size: u64) 
     })
 }
 
+fn quantize_256(v: f64) -> Option<(f32, u8)> {
+    let q = (v * 256.0).round();
+    if !q.is_finite() {
+        return None;
+    }
+    let base = (q / 256.0).floor();
+    let step = (q - base * 256.0).clamp(0.0, 255.0) as u8;
+    Some((base as f32, step))
+}
+
+fn zero_gpu_buffer(queue: &wgpu::Queue, buffer: &wgpu::Buffer, len: u64) {
+    let aligned = (len.saturating_add(3) & !3).min(buffer.size());
+    if aligned == 0 {
+        return;
+    }
+    let zeros = [0u8; 16_384];
+    let mut offset = 0u64;
+    while offset < aligned {
+        let chunk = (aligned - offset).min(zeros.len() as u64) as usize;
+        queue.write_buffer(buffer, offset, &zeros[..chunk]);
+        offset += chunk as u64;
+    }
+}
+
+fn record_device_lost(
+    sink: &Mutex<Option<GpuError>>,
+    reason: wgpu::DeviceLostReason,
+    message: String,
+) {
+    if matches!(reason, wgpu::DeviceLostReason::Destroyed) {
+        return;
+    }
+    let mut guard = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.is_none() {
+        *guard = Some(GpuError::Internal(format!("GPU device lost: {message}")));
+    }
+}
+
 fn ensure_storage_buffer(
     device: &wgpu::Device,
     buffer: &mut wgpu::Buffer,
     capacity: &mut u64,
     needed: u64,
     label: &'static str,
-) -> Result<(), GpuError> {
+) -> Result<bool, GpuError> {
     if needed <= *capacity {
-        return Ok(());
+        return Ok(false);
     }
     let limits = device.limits();
     let max_size = limits
@@ -3578,10 +3881,18 @@ fn ensure_storage_buffer(
         ));
     }
     let next = needed.next_power_of_two().min(max_size);
-    buffer.destroy();
-    *buffer = create_storage_buffer(device, label, next);
+    let validation_guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let oom_guard = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let internal_guard = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let replacement = create_storage_buffer(device, label, next);
+    if let Err(err) = pop_error_scopes(internal_guard, oom_guard, validation_guard) {
+        replacement.destroy();
+        return Err(err);
+    }
+    let old = std::mem::replace(buffer, replacement);
+    old.destroy();
     *capacity = next;
-    Ok(())
+    Ok(true)
 }
 
 fn needs_pass_flush(
@@ -3634,7 +3945,7 @@ pub(crate) fn platform_backends() -> wgpu::Backends {
     }
     #[cfg(target_os = "windows")]
     {
-        wgpu::Backends::DX12
+        wgpu::Backends::VULKAN | wgpu::Backends::DX12
     }
     #[cfg(target_os = "macos")]
     {
@@ -3765,5 +4076,240 @@ mod tests {
         assert!(needs_pass_flush(&pass, &clip_stack, 4, 10, 2, 0));
         clip_stack[0].encoded = Some((0, 2));
         assert!(!needs_pass_flush(&pass, &clip_stack, 4, 10, 2, 0));
+    }
+
+    #[test]
+    fn gpu_frame_pixel_out_of_bounds_returns_transparent_zero() {
+        let frame = GpuFrame {
+            width: 2,
+            height: 2,
+            format: GpuFormat::Bgra8Unorm,
+            bytes: vec![255; 16],
+        };
+        assert_eq!(frame.pixel(2, 0), [0, 0, 0, 0]);
+        assert_eq!(frame.pixel(0, 2), [0, 0, 0, 0]);
+        assert_eq!(frame.pixel(usize::MAX, 0), [0, 0, 0, 0]);
+        assert_eq!(frame.pixel(1, 1), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn device_lost_callback_records_non_destroyed_loss_without_panicking() {
+        let sink = Mutex::new(None);
+        record_device_lost(&sink, wgpu::DeviceLostReason::Destroyed, "shutdown".into());
+        assert!(sink.lock().unwrap().is_none());
+
+        record_device_lost(&sink, wgpu::DeviceLostReason::Unknown, "gpu reset".into());
+        let recorded = sink.lock().unwrap().take();
+        assert!(
+            matches!(recorded, Some(GpuError::Internal(ref msg)) if msg.contains("gpu reset")),
+            "expected device lost error, got {recorded:?}"
+        );
+
+        let renderer = GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU");
+        record_device_lost(
+            &renderer.uncaptured_error,
+            wgpu::DeviceLostReason::Unknown,
+            "gpu reset".into(),
+        );
+        assert!(matches!(
+            renderer.take_uncaptured_error(),
+            Err(GpuError::Internal(ref msg)) if msg.contains("gpu reset")
+        ));
+        assert!(renderer.take_uncaptured_error().is_ok());
+    }
+
+    #[test]
+    fn partial_storage_buffer_growth_failure_invalidates_cached_bind_group() {
+        let mut renderer = GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU");
+        let dl = DisplayList {
+            items: vec![Item::Fill {
+                rect: Rect {
+                    x: 2.0,
+                    y: 2.0,
+                    width: 12.0,
+                    height: 12.0,
+                },
+                radii: Radii::default(),
+                color: Rgba::new(0.2, 0.6, 0.3, 1.0),
+            }],
+            hits: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let surface = SurfaceInfo::new(24, 24, 1.0, Rgba::WHITE);
+        renderer
+            .render_offscreen(&dl, surface)
+            .expect("initial render");
+        let rebuilds_before = renderer.sdf_bind_group_rebuilds();
+        let orig_prim_cap = renderer.primitive_cap;
+        let limits = renderer.device().limits();
+        let max_size = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+
+        let err = renderer.ensure_pass_buffers(
+            orig_prim_cap.saturating_add(1),
+            max_size.saturating_add(1),
+            0,
+        );
+        assert!(matches!(err, Err(GpuError::OutOfMemory(_))));
+        assert!(renderer.primitive_cap > orig_prim_cap);
+        assert!(renderer.sdf_bind_group.is_none());
+
+        let frame = renderer
+            .render_offscreen(&dl, surface)
+            .expect("renderer must rebuild bind group after partial growth failure");
+        assert_eq!(renderer.sdf_bind_group_rebuilds(), rebuilds_before + 1);
+        assert!(frame.pixel(6, 6)[1] > 120);
+    }
+
+    #[test]
+    fn storage_buffer_limit_failure_preserves_existing_buffer_and_capacity() {
+        let mut renderer = GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU");
+        let limits = renderer.device().limits();
+        let max_size = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        let original_cap = renderer.primitive_cap;
+        let err = ensure_storage_buffer(
+            &renderer.device,
+            &mut renderer.primitive_buffer,
+            &mut renderer.primitive_cap,
+            max_size.saturating_add(1),
+            "lattice-primitives",
+        );
+        assert!(matches!(err, Err(GpuError::OutOfMemory(_))));
+        assert_eq!(renderer.primitive_cap, original_cap);
+
+        let dl = DisplayList {
+            items: vec![Item::Fill {
+                rect: Rect {
+                    x: 2.0,
+                    y: 2.0,
+                    width: 12.0,
+                    height: 12.0,
+                },
+                radii: Radii::default(),
+                color: Rgba::new(0.2, 0.6, 0.3, 1.0),
+            }],
+            hits: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let frame = renderer
+            .render_offscreen(&dl, SurfaceInfo::new(24, 24, 1.0, Rgba::WHITE))
+            .expect("renderer must keep working after rejected buffer growth");
+        assert!(frame.pixel(6, 6)[1] > 120);
+    }
+
+    #[test]
+    fn blit_layer_clamps_oversized_effect_stops_and_blur_weights() {
+        let mut renderer = GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU");
+        let stops: Vec<[f32; 2]> = (0..320)
+            .map(|i| [i as f32 / 319.0, (i % 2) as f32])
+            .collect();
+        let effect = crate::paint::Effect {
+            brightness: 1.0,
+            u: [1.0 / 32.0, 0.0, 0.0],
+            v: [0.0, 1.0 / 32.0, 0.0],
+            axis: [1.0, 0.0],
+            stops,
+        };
+        let dl = DisplayList {
+            items: vec![
+                Item::PushEffect {
+                    opacity: 0.9,
+                    effect: Box::new(effect.clone()),
+                },
+                Item::Fill {
+                    rect: Rect {
+                        x: 2.0,
+                        y: 2.0,
+                        width: 24.0,
+                        height: 24.0,
+                    },
+                    radii: Radii::default(),
+                    color: Rgba::new(0.8, 0.2, 0.2, 1.0),
+                },
+                Item::PopLayer,
+                Item::Backdrop {
+                    rect: Rect {
+                        x: 4.0,
+                        y: 4.0,
+                        width: 20.0,
+                        height: 20.0,
+                    },
+                    radii: Radii([4.0; 4]),
+                    sigma: 250.0,
+                    own_layer: false,
+                },
+            ],
+            hits: Vec::new(),
+            warnings: Vec::new(),
+        };
+        renderer
+            .render_offscreen(&dl, SurfaceInfo::new(32, 32, 1.0, Rgba::WHITE))
+            .expect("clamped blit uniform must succeed without validation error");
+
+        let src = renderer
+            .layer_pool
+            .acquire(
+                &renderer.device,
+                renderer.format.texture_format(),
+                16,
+                16,
+                false,
+            )
+            .expect("source layer");
+        let dst = renderer
+            .layer_pool
+            .acquire(
+                &renderer.device,
+                renderer.format.texture_format(),
+                16,
+                16,
+                false,
+            )
+            .expect("destination layer");
+
+        renderer.blit_layer(
+            &src.view,
+            (0, 0),
+            (16, 16),
+            Blit::Layer(0.9, Some(&effect)),
+            &dst.view,
+            (16, 16),
+            (0, 0),
+            (16, 16),
+        );
+        assert!(renderer.blit_scratch.len() <= BLIT_BYTES);
+        let stop_count = f32::from_le_bytes(renderer.blit_scratch[40..44].try_into().unwrap());
+        assert_eq!(stop_count, MAX_EFFECT_STOPS as f32);
+
+        let oversized_weights = vec![0.01f32; MAX_BLUR_WEIGHTS + 20];
+        let clip_shape = ClipShapeGpu {
+            rect: [0.0, 0.0, 16.0, 16.0],
+            radii: [0.0; 4],
+            inv0: [1.0, 0.0, 0.0, 0.0],
+            inv1: [0.0, 1.0, 0.0, 0.0],
+        };
+        let oversized_clips = vec![clip_shape; MAX_CLIP_DEPTH + 10];
+        renderer.blit_layer(
+            &src.view,
+            (0, 0),
+            (16, 16),
+            Blit::Vertical(&oversized_clips, &oversized_weights),
+            &dst.view,
+            (16, 16),
+            (0, 0),
+            (16, 16),
+        );
+        assert!(renderer.blit_scratch.len() <= BLIT_BYTES);
+        let weight_count = f32::from_le_bytes(renderer.blit_scratch[56..60].try_into().unwrap());
+        let clip_count = f32::from_le_bytes(renderer.blit_scratch[60..64].try_into().unwrap());
+        assert_eq!(weight_count, MAX_BLUR_WEIGHTS as f32);
+        assert_eq!(clip_count, MAX_CLIP_DEPTH as f32);
+
+        renderer.layer_pool.release(dst);
+        renderer.layer_pool.release(src);
+        assert!(renderer.take_uncaptured_error().is_ok());
     }
 }

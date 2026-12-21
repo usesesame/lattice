@@ -124,8 +124,13 @@ pub enum TextTransform {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Control {
-    Check { checked: bool, radio: bool },
+    Check {
+        checked: bool,
+        radio: bool,
+        mixed: bool,
+    },
     Range(f32),
+    Switch(bool),
 }
 
 #[derive(Clone, Debug, PartialEq)]

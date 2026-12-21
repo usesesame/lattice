@@ -10,14 +10,31 @@ use latticeui::ui::Runtime;
 use std::time::Instant;
 
 struct Timed {
+    follow_system: bool,
     runtime: Runtime<vault::Vault, SystemText>,
     frames: u32,
     slowest_ms: f64,
 }
 
 impl App for Timed {
+    fn system_theme_changed(&mut self, dark: bool) -> Reply {
+        if self.follow_system {
+            self.runtime.system_theme_changed(dark)
+        } else {
+            Reply::default()
+        }
+    }
+
     fn event(&mut self, event: &Event) -> Reply {
         self.runtime.event(event)
+    }
+
+    fn cut_selection(
+        &mut self,
+        key: &platform::KeyEvent,
+        write: &mut dyn FnMut(&latticeui::secret::Secret) -> bool,
+    ) -> Reply {
+        self.runtime.cut_selection(key, write)
     }
 
     fn clipboard(&mut self) -> Vec<ClipboardRequest> {
@@ -83,7 +100,8 @@ impl App for Timed {
 }
 
 fn main() {
-    let dark = std::env::args().nth(1).as_deref() == Some("dark");
+    let theme = std::env::args().nth(1);
+    let dark = theme.as_deref() == Some("dark");
     let mut text = SystemText::new();
     vault::load_fonts(&mut text);
     let mut stylist = Stylist::new(MediaEnv {
@@ -94,6 +112,7 @@ fn main() {
     });
     stylist.add_stylesheet(Stylesheet::parse(vault::CSS));
     let mut app = Timed {
+        follow_system: !matches!(theme.as_deref(), Some("light" | "dark")),
         runtime: Runtime::new(vault::Vault::default(), stylist, text),
         frames: 0,
         slowest_ms: 0.0,
@@ -103,12 +122,7 @@ fn main() {
     for w in view.accessibility_warnings() {
         eprintln!("warning: {w}");
     }
-    let options = WindowOptions {
-        title: "Lattice vault".into(),
-        app_id: "dev.lattice.vault".into(),
-        width: 960,
-        height: 640,
-    };
+    let options = WindowOptions::new("Lattice vault", "dev.lattice.vault", 960, 640);
     if let Err(e) = platform::run(options, &mut app) {
         eprintln!("window failed: {e}");
         std::process::exit(1);

@@ -69,6 +69,7 @@ fn aria_role(token: &str) -> Option<Option<Role>> {
         "link" => Role::Link,
         "checkbox" => Role::CheckBox,
         "radio" => Role::RadioButton,
+        "radiogroup" => Role::RadioGroup,
         "switch" => Role::Switch,
         "heading" => Role::Heading,
         "list" => Role::List,
@@ -99,6 +100,7 @@ fn aria_role(token: &str) -> Option<Option<Role>> {
         "menuitem" => Role::MenuItem,
         "menuitemcheckbox" => Role::MenuItemCheckBox,
         "menuitemradio" => Role::MenuItemRadio,
+        "combobox" => Role::ComboBox,
         "listbox" => Role::ListBox,
         "option" => Role::ListBoxOption,
         "status" => Role::Status,
@@ -645,7 +647,28 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
         let text = field::is_text_field(el) || is_text_role(role);
         let read_only =
             el.get_attr("readonly").is_some() || flag(el, "aria-readonly") == Some(true);
-        if text && read_only {
+        if role == Role::Slider
+            && let Some(range) = crate::control::Range::from_element(el)
+        {
+            node.set_orientation(ak::Orientation::Horizontal);
+            node.set_min_numeric_value(range.min);
+            node.set_max_numeric_value(range.max);
+            node.set_numeric_value(range.value);
+            if let Some(step) = range.step {
+                node.set_numeric_value_step(step);
+            }
+            if range.max > range.min && view.range_at(n).is_some() {
+                node.set_numeric_value_jump(range.jump());
+                node.add_action(ak::Action::SetValue);
+                if range.value < range.max {
+                    node.add_action(ak::Action::Increment);
+                }
+                if range.value > range.min {
+                    node.add_action(ak::Action::Decrement);
+                }
+            }
+        }
+        if (text || role == Role::Slider) && read_only {
             node.set_read_only();
         }
         if el.get_attr("required").is_some() || flag(el, "aria-required") == Some(true) {
@@ -659,6 +682,7 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
                 Some("true") => ak::Toggled::True,
                 Some("mixed") => ak::Toggled::Mixed,
                 Some("false") => ak::Toggled::False,
+                _ if view.doc.is_indeterminate(n) => ak::Toggled::Mixed,
                 _ if view.doc.state(n).contains(crate::dom::State::CHECKED)
                     || el.get_attr("checked").is_some() =>
                 {
@@ -683,6 +707,9 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
         if let Some(c) = current {
             node.set_aria_current(c);
         }
+        if view.doc.modal().is_some_and(|m| m.root.id() == n) {
+            node.set_modal();
+        }
         match attr(el, "aria-invalid")
             .map(str::to_ascii_lowercase)
             .as_deref()
@@ -691,6 +718,14 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
             Some("spelling") => node.set_invalid(ak::Invalid::Spelling),
             Some("false") | None => {}
             Some(_) => node.set_invalid(ak::Invalid::True),
+        }
+        if role == Role::ComboBox {
+            if let Some(value) = attr(el, "aria-valuetext") {
+                node.set_value(value);
+            }
+            if attr(el, "aria-haspopup") == Some("listbox") {
+                node.set_has_popup(ak::HasPopup::Listbox);
+            }
         }
         if let Some(e) = flag(el, "aria-expanded") {
             node.set_expanded(e);
@@ -772,7 +807,7 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
         let view = self.view;
         let secret = is_secret(el);
         let value = field::value_of(el);
-        let shown = field::display(value, secret);
+        let shown = field::display_text(value, secret, el.tag == "textarea");
         let lengths = char_lengths(&shown);
         let run_id = handle.generation() | RUN_BIT;
         let mut run = ak::Node::new(Role::TextRun);
@@ -836,6 +871,9 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
             .rev()
             .map(|c| (*c, root_at, false))
             .collect();
+        if let Some(m) = doc.modal() {
+            stack = vec![(m.root.id(), root_at, false)];
+        }
         while let Some((n, parent, fold)) = stack.pop() {
             let Some(handle) = doc.handle(n) else {
                 continue;
@@ -920,6 +958,21 @@ impl<'a, M: TextMeasure> Builder<'a, M> {
             for c in doc.children(n).iter().rev() {
                 stack.push((*c, at, fold));
             }
+        }
+        if let Some(overlay) = doc.overlay()
+            && let Some(trigger) = overlay.trigger.and_then(|h| doc.resolve(h))
+            && let Some(&from) = self.emitted.get(&trigger)
+            && let Some(&to) = self.emitted.get(&overlay.root.id())
+            && let Some(id) = doc
+                .element(overlay.root.id())
+                .and_then(|el| el.id.as_deref())
+            && doc
+                .element(trigger)
+                .and_then(|el| attr(el, "aria-controls"))
+                == Some(id)
+        {
+            let target = self.nodes[to].0;
+            self.nodes[from].1.push_controlled(target);
         }
         Built {
             nodes: self.nodes,
@@ -1040,6 +1093,13 @@ impl<M: TextMeasure> View<M> {
                     )
             }
             AccessAction::Click => {
+                if self
+                    .doc
+                    .element(node)
+                    .is_some_and(|el| crate::control::input(el, "range"))
+                {
+                    return false;
+                }
                 let target = self
                     .chain(Some(node))
                     .into_iter()
@@ -1047,6 +1107,15 @@ impl<M: TextMeasure> View<M> {
                 self.gestures.keyboard = true;
                 if self.focus(target, true) {
                     actions.push(Action::FocusChanged(self.focused()));
+                }
+                if let Some(trigger) = target
+                    && self
+                        .doc
+                        .element(trigger)
+                        .and_then(|el| attr(el, "aria-haspopup"))
+                        == Some("listbox")
+                {
+                    self.bring_into_view(trigger);
                 }
                 actions.push(Action::Click(node));
                 true
@@ -1063,6 +1132,20 @@ impl<M: TextMeasure> View<M> {
                 true
             }
             AccessAction::ScrollIntoView => self.bring_into_view(node),
+            AccessAction::Increment
+            | AccessAction::Decrement
+            | AccessAction::SetNumericValue(_) => {
+                let Some(r) = self.range_at(node) else {
+                    return false;
+                };
+                let value = match req.action {
+                    AccessAction::Increment => r.value + r.increment(),
+                    AccessAction::Decrement => r.value - r.increment(),
+                    AccessAction::SetNumericValue(v) => v,
+                    _ => unreachable!(),
+                };
+                self.range_change(node, r, value, actions)
+            }
             AccessAction::SetValue(value) => {
                 if value.len() > MAX_ACCESS_VALUE {
                     return false;
@@ -1103,7 +1186,8 @@ impl<M: TextMeasure> View<M> {
                 };
                 let secret = is_secret(el);
                 let value = field::value_of(el);
-                let lengths = char_lengths(&field::display(value, secret));
+                let lengths =
+                    char_lengths(&field::display_text(value, secret, el.tag == "textarea"));
                 let (Some(a), Some(c)) = (
                     char_offset(&lengths, anchor.1),
                     char_offset(&lengths, focus.1),

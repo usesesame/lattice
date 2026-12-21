@@ -95,12 +95,7 @@ fn main() {
         Notes::default(),
         stylist,
         SystemText::new(),
-        WindowOptions {
-            title: "Notes".into(),
-            app_id: "dev.lattice.notes".into(),
-            width: 560,
-            height: 360,
-        },
+        WindowOptions::new("Notes", "dev.lattice.notes", 560, 360),
     )
     .expect("Wayland window");
 }

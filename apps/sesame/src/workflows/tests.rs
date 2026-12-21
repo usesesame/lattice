@@ -1,0 +1,1776 @@
+use super::*;
+use crate::backend::{
+    BulkMutation, Draft, Failure, Fields, Folder, FolderOp, Record, RecordVault, ReleaseKind, Row,
+    SecretField, Snapshot, VaultCapabilities,
+};
+use latticeui::platform::session::{HostSession, HostState, Monitor};
+use latticeui::platform::{App, ClipboardRequest, Event, Key, KeyEvent, Modifiers};
+use latticeui::view::Action;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+type TestRt = Runtime<Desktop, latticeui::layout::FixedAdvance>;
+
+fn make_runtime(model: Desktop) -> TestRt {
+    let mut rt = Application::new(model).into_runtime(
+        stylist(Stylesheet::parse(""), 1120., 760., false),
+        latticeui::layout::FixedAdvance,
+    );
+    rt.view_mut().update().unwrap();
+    rt
+}
+
+fn make_monitored_runtime(model: Desktop) -> (TestRt, HostSession) {
+    let (monitor, host) = Monitor::from_host(HostState::Active);
+    let mut rt = Application::new(model).watch_session(monitor).into_runtime(
+        stylist(Stylesheet::parse(""), 1120., 760., false),
+        latticeui::layout::FixedAdvance,
+    );
+    rt.view_mut().update().unwrap();
+    (rt, host)
+}
+
+fn click(rt: &mut TestRt, id: &str) {
+    rt.view_mut().update().unwrap();
+    let node = input::node(rt, id).unwrap_or_else(|| panic!("missing node id `{id}`"));
+    rt.apply(vec![Action::Click(node)]);
+    rt.view_mut().update().unwrap();
+}
+
+fn type_into(rt: &mut TestRt, id: &str, text: &str) {
+    rt.view_mut().update().unwrap();
+    let node = input::node(rt, id).unwrap_or_else(|| panic!("missing node id `{id}`"));
+    rt.view_mut().focus(Some(node), true);
+    let mut value = Secret::with_capacity(text.len());
+    value.push_str(text);
+    rt.apply(vec![Action::Input {
+        target: node,
+        value,
+    }]);
+    rt.view_mut().update().unwrap();
+}
+
+fn type_secret(rt: &mut TestRt, id: &str, value: &str) {
+    type_into(rt, id, value);
+}
+
+fn pump_worker(rt: &mut TestRt) {
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(5));
+        rt.advance(Duration::ZERO);
+        rt.view_mut().update().unwrap();
+    }
+}
+
+fn send_key(rt: &mut TestRt, key: Key) {
+    rt.event(&Event::Key(KeyEvent {
+        key,
+        pressed: true,
+        repeat: false,
+        text: None,
+        modifiers: Modifiers::default(),
+    }));
+    rt.view_mut().update().unwrap();
+}
+
+struct CapableVaultState {
+    folders: Vec<Folder>,
+    records: Vec<Record>,
+    secrets: HashMap<String, String>,
+    next_id: usize,
+    require_presence: bool,
+    master_password: String,
+    pin: String,
+    recovery_kit: String,
+    password_changed: bool,
+    deleted_vault: bool,
+    pause_release: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+}
+
+struct CapableVault {
+    state: Arc<Mutex<CapableVaultState>>,
+}
+
+impl CapableVault {
+    fn new() -> (Self, Snapshot, Arc<Mutex<CapableVaultState>>) {
+        let folders = vec![
+            Folder {
+                id: "f-work".into(),
+                name: "Work".into(),
+            },
+            Folder {
+                id: "f-home".into(),
+                name: "Home".into(),
+            },
+        ];
+        let records = vec![
+            Record {
+                id: "rec-1".into(),
+                row: Row {
+                    has_password: true,
+                    favourite: false,
+                    revision: 1,
+                    fields: Fields {
+                        name: "Harbor".into(),
+                        website: "harbor.test".into(),
+                        username: "alex@harbor.test".into(),
+                        folder: Some("f-work".into()),
+                        tags: "ops".into(),
+                        notes: "Primary console".into(),
+                    },
+                },
+            },
+            Record {
+                id: "rec-2".into(),
+                row: Row {
+                    has_password: true,
+                    favourite: false,
+                    revision: 1,
+                    fields: Fields {
+                        name: "Studio".into(),
+                        website: "studio.test".into(),
+                        username: "alex@studio.test".into(),
+                        folder: None,
+                        tags: String::new(),
+                        notes: String::new(),
+                    },
+                },
+            },
+        ];
+        let mut secrets = HashMap::new();
+        secrets.insert("rec-1".into(), "fictional-harbor-secret-99".into());
+        secrets.insert("rec-2".into(), "fictional-studio-secret-88".into());
+        let snap = Snapshot {
+            folders: folders.clone(),
+            records: records
+                .iter()
+                .map(|r| Record {
+                    id: r.id.clone(),
+                    row: r.row.clone(),
+                })
+                .collect(),
+        };
+        let state = Arc::new(Mutex::new(CapableVaultState {
+            folders,
+            records,
+            secrets,
+            next_id: 3,
+            require_presence: true,
+            master_password: "correct-horse-master-pass".into(),
+            pin: "246810".into(),
+            recovery_kit: "SESAME-RK-VALID-0001".into(),
+            password_changed: false,
+            deleted_vault: false,
+            pause_release: None,
+        }));
+        (
+            Self {
+                state: state.clone(),
+            },
+            snap,
+            state,
+        )
+    }
+
+    fn snapshot_from(state: &CapableVaultState) -> Snapshot {
+        Snapshot {
+            folders: state.folders.clone(),
+            records: state
+                .records
+                .iter()
+                .map(|r| Record {
+                    id: r.id.clone(),
+                    row: r.row.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl RecordVault for CapableVault {
+    fn capabilities(&self) -> VaultCapabilities {
+        VaultCapabilities {
+            folders: true,
+            bulk_and_favourite: true,
+            secret_release: true,
+            lifecycle: true,
+            extended_records: true,
+        }
+    }
+
+    fn save(
+        &mut self,
+        draft: Draft<String, String>,
+        _proof: Option<Secret>,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Record, Failure> {
+        if !live() {
+            return Err(Failure::Conflict);
+        }
+        let mut st = self.state.lock().unwrap();
+        if let Some((id, rev)) = draft.target {
+            let rec = st
+                .records
+                .iter_mut()
+                .find(|r| r.id == id && r.row.revision == rev)
+                .ok_or(Failure::Conflict)?;
+            rec.row.fields = draft.fields;
+            rec.row.revision += 1;
+            return Ok(Record {
+                id: rec.id.clone(),
+                row: rec.row.clone(),
+            });
+        }
+        let id = format!("rec-{}", st.next_id);
+        st.next_id += 1;
+        let rec = Record {
+            id: id.clone(),
+            row: Row {
+                has_password: true,
+                favourite: false,
+                revision: 1,
+                fields: draft.fields,
+            },
+        };
+        st.records.push(Record {
+            id,
+            row: rec.row.clone(),
+        });
+        Ok(rec)
+    }
+
+    fn refresh(&mut self) -> Result<Snapshot, Failure> {
+        Ok(Self::snapshot_from(&self.state.lock().unwrap()))
+    }
+
+    fn unlock(&mut self, password: Secret, live: &dyn Fn() -> bool) -> Result<Snapshot, Failure> {
+        if !live() {
+            return Err(Failure::Conflict);
+        }
+        let st = self.state.lock().unwrap();
+        if password.expose() == st.master_password {
+            Ok(Self::snapshot_from(&st))
+        } else {
+            Err(Failure::Denied)
+        }
+    }
+
+    fn unlock_pin(&mut self, pin: Secret, live: &dyn Fn() -> bool) -> Result<Snapshot, Failure> {
+        if !live() {
+            return Err(Failure::Conflict);
+        }
+        let st = self.state.lock().unwrap();
+        if pin.expose() == st.pin {
+            Ok(Self::snapshot_from(&st))
+        } else {
+            Err(Failure::Denied)
+        }
+    }
+
+    fn unlock_recovery(
+        &mut self,
+        kit: Secret,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Snapshot, Failure> {
+        if !live() {
+            return Err(Failure::Conflict);
+        }
+        let st = self.state.lock().unwrap();
+        if kit.expose() == st.recovery_kit {
+            Ok(Self::snapshot_from(&st))
+        } else {
+            Err(Failure::Denied)
+        }
+    }
+
+    fn unlock_windows_hello(&mut self, live: &dyn Fn() -> bool) -> Result<Snapshot, Failure> {
+        if !live() {
+            return Err(Failure::Conflict);
+        }
+        Err(Failure::Denied)
+    }
+
+    fn search(&mut self, query: &str) -> Result<Vec<String>, Failure> {
+        let q = query.to_lowercase();
+        let st = self.state.lock().unwrap();
+        Ok(st
+            .records
+            .iter()
+            .filter(|r| r.row.fields.name.to_lowercase().contains(&q))
+            .map(|r| r.id.clone())
+            .collect())
+    }
+
+    fn lock(&mut self) {}
+
+    fn manage_folder(
+        &mut self,
+        op: FolderOp,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Snapshot, Failure> {
+        if !live() {
+            return Err(Failure::Conflict);
+        }
+        let mut st = self.state.lock().unwrap();
+        match op {
+            FolderOp::Create(name) => {
+                let id = format!("f-{}", st.next_id);
+                st.next_id += 1;
+                st.folders.push(Folder { id, name });
+            }
+            FolderOp::Rename { id, name } => {
+                if let Some(f) = st.folders.iter_mut().find(|f| f.id == id) {
+                    f.name = name;
+                }
+            }
+            FolderOp::Delete(id) => {
+                st.folders.retain(|f| f.id != id);
+                for rec in &mut st.records {
+                    if rec.row.fields.folder.as_deref() == Some(id.as_str()) {
+                        rec.row.fields.folder = None;
+                    }
+                }
+            }
+        }
+        Ok(Self::snapshot_from(&st))
+    }
+
+    fn set_favourite(
+        &mut self,
+        id: &str,
+        favourite: bool,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Snapshot, Failure> {
+        if !live() {
+            return Err(Failure::Conflict);
+        }
+        let mut st = self.state.lock().unwrap();
+        if let Some(rec) = st.records.iter_mut().find(|r| r.id == id) {
+            rec.row.favourite = favourite;
+            rec.row.revision += 1;
+        }
+        Ok(Self::snapshot_from(&st))
+    }
+
+    fn bulk_mutate(
+        &mut self,
+        op: BulkMutation,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Snapshot, Failure> {
+        if !live() {
+            return Err(Failure::Conflict);
+        }
+        let mut st = self.state.lock().unwrap();
+        match op {
+            BulkMutation::SetFavourite { ids, favourite } => {
+                for rec in &mut st.records {
+                    if ids.contains(&rec.id) {
+                        rec.row.favourite = favourite;
+                        rec.row.revision += 1;
+                    }
+                }
+            }
+            BulkMutation::MoveFolder { ids, folder_id } => {
+                for rec in &mut st.records {
+                    if ids.contains(&rec.id) {
+                        rec.row.fields.folder = folder_id.clone();
+                        rec.row.revision += 1;
+                    }
+                }
+            }
+            BulkMutation::AddTag { ids, tag } => {
+                for rec in &mut st.records {
+                    if ids.contains(&rec.id) {
+                        if rec.row.fields.tags.is_empty() {
+                            rec.row.fields.tags = tag.clone();
+                        } else if !rec.row.fields.tags.contains(&tag) {
+                            rec.row.fields.tags.push_str(", ");
+                            rec.row.fields.tags.push_str(&tag);
+                        }
+                        rec.row.revision += 1;
+                    }
+                }
+            }
+            BulkMutation::Delete { ids } => {
+                st.records.retain(|r| !ids.contains(&r.id));
+            }
+        }
+        Ok(Self::snapshot_from(&st))
+    }
+
+    fn release_secret(
+        &mut self,
+        id: &str,
+        field: SecretField,
+        _kind: ReleaseKind,
+        proof: Option<Secret>,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Secret, Failure> {
+        let paused = self.state.lock().unwrap().pause_release.take();
+        if let Some((started, resume)) = paused {
+            let _ = started.send(());
+            let _ = resume.recv_timeout(Duration::from_secs(5));
+        }
+        if !live() {
+            return Err(Failure::Conflict);
+        }
+        let st = self.state.lock().unwrap();
+        if st.require_presence {
+            let Some(p) = proof else {
+                return Err(Failure::Denied);
+            };
+            if p.expose() != st.master_password {
+                return Err(Failure::Denied);
+            }
+        }
+        let rec = st
+            .records
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or(Failure::Conflict)?;
+        let raw = match field {
+            SecretField::Username => rec.row.fields.username.clone(),
+            SecretField::Website => rec.row.fields.website.clone(),
+            _ => st.secrets.get(id).cloned().unwrap_or_default(),
+        };
+        let mut secret = Secret::with_capacity(raw.len());
+        secret.push_str(&raw);
+        Ok(secret)
+    }
+
+    fn change_master_password(
+        &mut self,
+        current: Secret,
+        next: Secret,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), Failure> {
+        if !live() {
+            return Err(Failure::Conflict);
+        }
+        let mut st = self.state.lock().unwrap();
+        if current.expose() != st.master_password {
+            return Err(Failure::Denied);
+        }
+        st.master_password = next.expose().to_owned();
+        st.password_changed = true;
+        Ok(())
+    }
+
+    fn delete_local_vault(
+        &mut self,
+        proof: Secret,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), Failure> {
+        if !live() {
+            return Err(Failure::Conflict);
+        }
+        let mut st = self.state.lock().unwrap();
+        if proof.expose() != st.master_password {
+            return Err(Failure::Denied);
+        }
+        st.records.clear();
+        st.deleted_vault = true;
+        Ok(())
+    }
+}
+
+#[test]
+fn attached_capable_vault_routes_folders_bulk_favourite_and_presence_gated_release() {
+    let (vault, snap, state) = CapableVault::new();
+    let model = Desktop::with_records(false, snap, vault).unwrap();
+    let (mut rt, _host) = make_monitored_runtime(model);
+
+    assert!(input::node(&rt, "folder-name-input").is_none());
+    assert!(input::node(&rt, "kind-filter-all").is_none());
+    click(&mut rt, "toggle-folder-form");
+    type_into(&mut rt, "folder-name-input", "Finance");
+    click(&mut rt, "create-folder");
+    pump_worker(&mut rt);
+    assert!(
+        rt.program
+            .store
+            .folders
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|f| f.name == "Finance")
+    );
+
+    click(&mut rt, "account-0");
+    assert_eq!(rt.program.favourite(0), Some(false));
+    let fav_node = rt
+        .view()
+        .doc
+        .descendants(rt.view().doc.root())
+        .into_iter()
+        .find(|&n| {
+            rt.view()
+                .doc
+                .element(n)
+                .is_some_and(|e| e.has_class("card-favourite"))
+        })
+        .unwrap();
+    rt.apply(vec![Action::Click(fav_node)]);
+    pump_worker(&mut rt);
+    assert_eq!(rt.program.favourite(0), Some(true));
+
+    click(&mut rt, "copy-password");
+    pump_worker(&mut rt);
+    assert!(rt.clipboard().is_empty());
+    assert!(rt.program.workflows.presence.active());
+
+    type_secret(&mut rt, "presence-proof", "wrong-password");
+    click(&mut rt, "presence-submit");
+    pump_worker(&mut rt);
+    assert!(rt.clipboard().is_empty());
+    assert!(rt.program.workflows.presence.error.is_some());
+
+    type_secret(&mut rt, "presence-proof", "correct-horse-master-pass");
+    click(&mut rt, "presence-submit");
+    pump_worker(&mut rt);
+    let clips = rt.clipboard();
+    assert!(matches!(
+        clips.as_slice(),
+        [ClipboardRequest::Copy {
+            text,
+            sensitive: true,
+            clear_after: Some(d)
+        }] if text.expose() == "fictional-harbor-secret-99" && *d == Duration::from_secs(30)
+    ));
+    assert!(!rt.program.workflows.release_armed);
+    type_into(&mut rt, SEARCH_ID, "harbor");
+    let search = input::node(&rt, SEARCH_ID).unwrap();
+    rt.view_mut().focus(Some(search), true);
+    let ctrl_key = |ch| KeyEvent {
+        key: Key::Char(ch),
+        pressed: true,
+        repeat: false,
+        text: None,
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    };
+    rt.event(&Event::Key(ctrl_key('a')));
+    rt.event(&Event::Key(ctrl_key('c')));
+    rt.event(&Event::Key(ctrl_key('x')));
+    assert!(rt.clipboard().is_empty());
+    type_into(&mut rt, SEARCH_ID, "");
+    pump_worker(&mut rt);
+    assert!(!rt.program.workflows.release_armed);
+    click(&mut rt, "account-0");
+
+    click(&mut rt, "edit-login");
+    let title = input::node(&rt, "login-title").unwrap();
+    rt.view_mut().focus(Some(title), true);
+    let ctrl_c = KeyEvent {
+        key: Key::Char('c'),
+        pressed: true,
+        repeat: false,
+        text: None,
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    };
+    rt.event(&Event::Key(ctrl_c));
+    rt.context().copy_text("should-be-blocked");
+    rt.advance(Duration::ZERO);
+    assert!(rt.clipboard().is_empty());
+    click(&mut rt, "cancel-login");
+
+    click(&mut rt, "reveal-password");
+    pump_worker(&mut rt);
+    type_secret(&mut rt, "presence-proof", "correct-horse-master-pass");
+    click(&mut rt, "presence-submit");
+    pump_worker(&mut rt);
+    assert_eq!(
+        rt.program.revealed_secret_for(0, SecretField::Password),
+        Some("fictional-harbor-secret-99")
+    );
+    rt.advance(REVEAL_TIMEOUT);
+    assert_eq!(
+        rt.program.revealed_secret_for(0, SecretField::Password),
+        None
+    );
+
+    state.lock().unwrap().require_presence = false;
+    click(&mut rt, "autotype-login");
+    pump_worker(&mut rt);
+    assert_eq!(
+        rt.program.workflows.last_autotype_target.as_deref(),
+        Some("Harbor")
+    );
+    assert!(
+        rt.program
+            .activity_entries()
+            .iter()
+            .all(|e| !e.target.contains("fictional-harbor-secret-99")
+                && !e.outcome.contains("fictional-harbor-secret-99"))
+    );
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    state.lock().unwrap().pause_release = Some((started_tx, resume_rx));
+    click(&mut rt, "copy-password");
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    click(&mut rt, "account-1");
+    resume_tx.send(()).unwrap();
+    pump_worker(&mut rt);
+    assert!(rt.clipboard().is_empty());
+    assert!(!rt.program.has_revealed_secret());
+
+    click(&mut rt, "back");
+    click(&mut rt, "select");
+    click(&mut rt, "check-0");
+    click(&mut rt, "tag");
+    type_into(&mut rt, "tag-name", "critical");
+    click(&mut rt, "submit");
+    pump_worker(&mut rt);
+    assert!(rt.program.tags(0).unwrap().iter().any(|t| t == "critical"));
+
+    let account1 = input::node(&rt, "account-1").unwrap();
+    rt.view_mut().focus(Some(account1), true);
+    rt.event(&Event::Key(KeyEvent {
+        key: Key::F10,
+        pressed: true,
+        repeat: false,
+        text: None,
+        modifiers: Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    }));
+    rt.view_mut().update().unwrap();
+    click(&mut rt, "account-move");
+    click(&mut rt, "destination-0");
+    pump_worker(&mut rt);
+    assert_eq!(rt.program.folder(1), Some("Work"));
+    assert_eq!(
+        state.lock().unwrap().records[1]
+            .row
+            .fields
+            .folder
+            .as_deref(),
+        Some("f-work")
+    );
+
+    click(&mut rt, "new-typed-item");
+    assert!(rt.program.workflows.typed_create.is_none());
+    assert_eq!(rt.program.entry_count(), 2);
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    state.lock().unwrap().pause_release = Some((started_tx, resume_rx));
+    click(&mut rt, "account-0");
+    click(&mut rt, "reveal-password");
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    rt.sender().send(Msg::Lock).unwrap();
+    rt.advance(Duration::ZERO);
+    resume_tx.send(()).unwrap();
+    pump_worker(&mut rt);
+    assert!(rt.program.page.is_none());
+    assert!(!rt.program.has_revealed_secret());
+    assert!(rt.clipboard().is_empty());
+}
+
+#[test]
+fn all_nine_record_types_and_locked_note_and_document_attachments() {
+    let mut rt = make_runtime(Desktop::overview(false, true, 4));
+    let kinds: [(RecordKind, &str, &str, &str, &str, &str); 8] = [
+        (
+            RecordKind::Identity,
+            "Alex Identity",
+            "Alex Rivera",
+            "alex@example.test",
+            "+1-555-0100",
+            "",
+        ),
+        (
+            RecordKind::Card,
+            "Travel Card",
+            "Alex Rivera",
+            "Visa",
+            "09/29",
+            "4111111111114242",
+        ),
+        (
+            RecordKind::Wifi,
+            "Home WiFi",
+            "CedarNet-5G",
+            "WPA3",
+            "",
+            "fictional-wifi-pass-77",
+        ),
+        (
+            RecordKind::SshKey,
+            "Build Host Key",
+            "Ed25519",
+            "ssh-ed25519 AAAA-fictional",
+            "SHA256:fictional",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nfictional",
+        ),
+        (
+            RecordKind::SoftwareLicense,
+            "Design Studio Pro",
+            "Design Studio",
+            "alex@example.test",
+            "2028-01-01",
+            "LIC-FICTIONAL-2026-9999",
+        ),
+        (
+            RecordKind::CustomRecord,
+            "Router Recovery",
+            "Hardware",
+            "PIN",
+            "Router cabinet",
+            "custom-secret-555",
+        ),
+        (
+            RecordKind::SecureNote,
+            "Safe Combination",
+            "Safe summary",
+            "",
+            "",
+            "Top shelf code 42-18-99",
+        ),
+        (
+            RecordKind::Document,
+            "Lease Agreement",
+            "Apartment lease copy",
+            "lease-2026.pdf",
+            "",
+            "",
+        ),
+    ];
+
+    for (kind, title, primary, secondary, extra, secret) in kinds {
+        click(&mut rt, "new-typed-item");
+        click(&mut rt, &format!("create-kind-{}", kind.id()));
+        type_into(&mut rt, "typed-title", title);
+        type_into(&mut rt, "typed-primary", primary);
+        if !secondary.is_empty() {
+            type_into(&mut rt, "typed-secondary", secondary);
+        }
+        if !extra.is_empty() {
+            type_into(&mut rt, "typed-extra", extra);
+        }
+        if kind == RecordKind::SecureNote {
+            click(&mut rt, "typed-note-lock");
+        }
+        if !secret.is_empty() {
+            type_secret(&mut rt, "typed-secret", secret);
+        }
+        click(&mut rt, "typed-save");
+        assert!(rt.program.detail_open());
+        let selected = rt.program.list.selected.unwrap();
+        assert_eq!(rt.program.logins[selected].kind, kind);
+        click(&mut rt, "back");
+    }
+
+    click(&mut rt, "toggle-kind-filter");
+    click(&mut rt, "kind-filter-secure-note");
+    assert_eq!(rt.program.shown_count(), 1);
+    let note_idx = rt.program.shown_indices()[0];
+    click(&mut rt, &format!("account-{note_idx}"));
+    assert_eq!(
+        rt.program
+            .revealed_secret_for(note_idx, SecretField::SecureNoteBody),
+        None
+    );
+    click(&mut rt, "toggle-note-lock");
+    if let ItemPayload::SecureNote { locked, body } = &rt.program.logins[note_idx].payload {
+        assert!(*locked);
+        assert!(body.is_empty());
+    }
+    click(&mut rt, "reveal-secure-note-body");
+    assert_eq!(
+        rt.program
+            .revealed_secret_for(note_idx, SecretField::SecureNoteBody),
+        Some("Top shelf code 42-18-99")
+    );
+    rt.sender().send(Msg::Lock).unwrap();
+    rt.advance(Duration::ZERO);
+    assert!(!rt.program.has_revealed_secret());
+
+    type_secret(&mut rt, PASSWORD_ID, "fictional-pass");
+    click(&mut rt, "unlock-vault");
+    click(&mut rt, "toggle-kind-filter");
+    click(&mut rt, "kind-filter-wifi");
+    let wifi_idx = rt.program.shown_indices()[0];
+    click(&mut rt, &format!("account-{wifi_idx}"));
+    click(&mut rt, "edit-login");
+    type_into(&mut rt, "typed-primary", "CedarNet-6E");
+    type_secret(&mut rt, "typed-secret", "updated-wifi-secret-99");
+    click(&mut rt, "typed-save");
+    assert_eq!(rt.program.logins[wifi_idx].rev, 1);
+    if let ItemPayload::Wifi { ssid, .. } = &rt.program.logins[wifi_idx].payload {
+        assert_eq!(ssid, "CedarNet-6E");
+    } else {
+        panic!("expected wifi payload");
+    }
+    click(&mut rt, "reveal-wifi-passphrase");
+    assert_eq!(
+        rt.program
+            .revealed_secret_for(wifi_idx, SecretField::WifiPassphrase),
+        Some("updated-wifi-secret-99")
+    );
+    click(&mut rt, "back");
+    click(&mut rt, "toggle-kind-filter");
+    click(&mut rt, "kind-filter-document");
+    assert_eq!(rt.program.shown_count(), 1);
+    let doc_idx = rt.program.shown_indices()[0];
+    click(&mut rt, &format!("account-{doc_idx}"));
+    rt.apply(vec![]);
+    let mut cx = Context::default();
+    rt.program.handle_workflow(
+        WorkflowMsg::AddAttachment(doc_idx, "../etc/passwd".into(), 12, "text/plain".into()),
+        &mut cx,
+    );
+    if let ItemPayload::Document { attachments, .. } = &rt.program.logins[doc_idx].payload {
+        assert_eq!(attachments.len(), 1);
+    } else {
+        panic!("expected document payload");
+    }
+    click(&mut rt, "add-sample-attachment");
+    if let ItemPayload::Document { attachments, .. } = &rt.program.logins[doc_idx].payload {
+        assert_eq!(attachments.len(), 2);
+        let remove_id = format!("remove-att-{}", attachments[1].id);
+        click(&mut rt, &remove_id);
+    }
+    if let ItemPayload::Document { attachments, .. } = &rt.program.logins[doc_idx].payload {
+        assert_eq!(attachments.len(), 1);
+    }
+}
+
+#[test]
+fn authenticator_totp_add_remove_copy_and_wipe_on_lock() {
+    let mut rt = make_runtime(Desktop::overview(false, true, 4));
+    rt.sender()
+        .send(Msg::Navigate(Page::Authenticator))
+        .unwrap();
+    rt.advance(Duration::ZERO);
+    rt.view_mut().update().unwrap();
+    let initial = rt.program.totp_count();
+
+    type_into(&mut rt, "totp-issuer", "Acme");
+    type_into(&mut rt, "totp-account", "alex@acme.test");
+    type_secret(&mut rt, "totp-secret", "NOT!BASE32!");
+    click(&mut rt, "totp-add");
+    assert_eq!(rt.program.totp_count(), initial);
+    assert!(rt.program.workflows.auth.error.is_some());
+
+    type_secret(&mut rt, "totp-secret", "JBSWY3DPEHPK3PXP");
+    click(&mut rt, "totp-add");
+    assert_eq!(rt.program.totp_count(), initial + 1);
+    let added_id = rt.program.workflows.auth.entries.last().unwrap().id;
+    click(&mut rt, &format!("totp-copy-{added_id}"));
+    assert!(matches!(
+        rt.clipboard().as_slice(),
+        [ClipboardRequest::Copy {
+            text,
+            sensitive: true,
+            clear_after: Some(d)
+        }] if text.expose().len() == 6 && text.expose().chars().all(|c| c.is_ascii_digit()) && *d == Duration::from_secs(30)
+    ));
+    click(&mut rt, &format!("totp-remove-{added_id}"));
+    assert_eq!(rt.program.totp_count(), initial);
+
+    type_secret(&mut rt, "totp-secret", "JBSWY3DPEHPK3PXP");
+    rt.sender().send(Msg::Lock).unwrap();
+    rt.advance(Duration::ZERO);
+    assert!(rt.program.workflows.auth.secret_input.is_empty());
+}
+
+#[test]
+fn tools_generator_constraints_copy_and_wipe_on_lock() {
+    let mut rt = make_runtime(Desktop::overview(false, true, 4));
+    rt.sender().send(Msg::Navigate(Page::Tools)).unwrap();
+    rt.advance(Duration::ZERO);
+    rt.view_mut().update().unwrap();
+
+    click(&mut rt, "tools-toggle-lower");
+    click(&mut rt, "tools-toggle-upper");
+    click(&mut rt, "tools-toggle-digits");
+    click(&mut rt, "tools-toggle-symbols");
+    assert!(rt.program.workflows.tools.error.is_some());
+    assert!(rt.program.workflows.tools.generated.is_empty());
+
+    click(&mut rt, "tools-toggle-lower");
+    click(&mut rt, "tools-toggle-digits");
+    assert!(rt.program.workflows.tools.error.is_none());
+    assert_eq!(rt.program.workflows.tools.generated.expose().len(), 20);
+
+    click(&mut rt, "tools-mode-passphrase");
+    assert!(rt.program.workflows.tools.generated.expose().contains('-'));
+    click(&mut rt, "tools-copy");
+    assert!(matches!(
+        rt.clipboard().as_slice(),
+        [ClipboardRequest::Copy {
+            sensitive: true,
+            clear_after: Some(d),
+            ..
+        }] if *d == Duration::from_secs(30)
+    ));
+
+    rt.sender().send(Msg::Lock).unwrap();
+    rt.advance(Duration::ZERO);
+    assert!(rt.program.workflows.tools.generated.is_empty());
+}
+
+#[test]
+fn activity_history_trash_and_backups_workflows() {
+    let mut rt = make_runtime(Desktop::overview(false, true, 6));
+
+    rt.sender().send(Msg::Navigate(Page::Activity)).unwrap();
+    rt.advance(Duration::ZERO);
+    assert!(!rt.program.activity_entries().is_empty());
+    click(&mut rt, "activity-clear");
+    assert!(rt.program.activity_entries().is_empty());
+    click(&mut rt, "retention-off");
+    assert_eq!(rt.program.workflows.retention, RetentionPolicy::Off);
+
+    rt.sender().send(Msg::Navigate(Page::History)).unwrap();
+    rt.advance(Duration::ZERO);
+    let before_title = rt.program.logins[0].title.clone();
+    click(&mut rt, "history-preview-0");
+    assert_eq!(rt.program.workflows.history_preview, Some(0));
+    click(&mut rt, "history-restore-0");
+    assert_eq!(rt.program.logins[0].title, "Figma");
+    assert!(rt.program.workflows.history.len() >= 2);
+    assert!(!before_title.is_empty());
+
+    Rc::make_mut(&mut Rc::make_mut(&mut rt.program.logins)[1]).deleted = true;
+    Rc::make_mut(&mut Rc::make_mut(&mut rt.program.logins)[2]).deleted = true;
+    rt.sender().send(Msg::Navigate(Page::Trash)).unwrap();
+    rt.advance(Duration::ZERO);
+    click(&mut rt, "trash-restore-1");
+    assert!(!rt.program.logins[1].deleted);
+
+    rt.sender()
+        .send(Msg::Workflow(WorkflowMsg::TrashConfirmPurge))
+        .unwrap();
+    rt.advance(Duration::ZERO);
+    assert!(!rt.program.logins[2].title.is_empty());
+
+    click(&mut rt, "trash-purge-2");
+    click(&mut rt, "trash-confirm-purge-2");
+    assert!(rt.program.logins[2].title.is_empty());
+
+    rt.sender().send(Msg::Navigate(Page::Backups)).unwrap();
+    rt.advance(Duration::ZERO);
+    let before_backups = rt.program.backup_count();
+    let original_count = rt.program.entry_count();
+    click(&mut rt, "backup-create");
+    assert_eq!(rt.program.backup_count(), before_backups + 1);
+    let created_id = rt.program.workflows.backups[0].id.clone();
+
+    Rc::make_mut(&mut Rc::make_mut(&mut rt.program.logins)[0]).deleted = true;
+    rt.program.refresh_shown();
+    assert_eq!(rt.program.entry_count(), original_count - 1);
+
+    click(&mut rt, &format!("backup-verify-{created_id}"));
+    assert!(rt.program.workflows.backups[0].verified);
+
+    rt.program.workflows.backups[0].older_than_current = true;
+    click(&mut rt, &format!("backup-restore-{created_id}"));
+    click(&mut rt, "backup-confirm-restore");
+    assert!(rt.program.workflows.backup_restore_id.is_some());
+    click(&mut rt, "backup-accept-rollback");
+    click(&mut rt, "backup-confirm-restore");
+    assert!(rt.program.workflows.backup_restore_id.is_none());
+    assert_eq!(rt.program.entry_count(), original_count);
+
+    rt.program
+        .workflows
+        .backup_snapshots
+        .get_mut(&created_id)
+        .unwrap()
+        .checksum ^= 1;
+    click(&mut rt, &format!("backup-verify-{created_id}"));
+    assert!(!rt.program.workflows.backups[0].verified);
+}
+
+#[test]
+fn security_duplicates_merge_and_breach_scan_lifecycle() {
+    let mut model = Desktop::overview(false, true, 4);
+    let mut dup = (*model.logins[0]).clone();
+    dup.notes = "Secondary workspace note".into();
+    dup.tags = vec!["merged-tag".into()];
+    Rc::make_mut(&mut model.logins).push(Rc::new(dup));
+    model.refresh_shown();
+    let mut rt = make_runtime(model);
+
+    rt.sender().send(Msg::Navigate(Page::Security)).unwrap();
+    rt.advance(Duration::ZERO);
+    let groups = rt.program.duplicate_login_groups();
+    assert_eq!(groups.len(), 1);
+    let (keep, drop_idx) = (groups[0][0], groups[0][1]);
+    click(&mut rt, &format!("merge-dup-{keep}-{drop_idx}"));
+    assert!(rt.program.logins[drop_idx].deleted);
+    assert!(
+        rt.program.logins[keep]
+            .notes
+            .contains("Secondary workspace note")
+    );
+    assert!(
+        rt.program.logins[keep]
+            .tags
+            .iter()
+            .any(|t| t == "merged-tag")
+    );
+
+    click(&mut rt, "breach-start");
+    assert!(matches!(
+        rt.program.workflows.scan_status,
+        ScanStatus::Scanning(_)
+    ));
+    click(&mut rt, "breach-cancel");
+    assert_eq!(rt.program.workflows.scan_status, ScanStatus::Idle);
+
+    click(&mut rt, "breach-start");
+    rt.sender().send(Msg::Lock).unwrap();
+    rt.advance(Duration::from_millis(200));
+    assert!(rt.program.page.is_none());
+    assert_eq!(rt.program.workflows.scan_status, ScanStatus::Idle);
+
+    type_secret(&mut rt, PASSWORD_ID, "fictional-pass");
+    click(&mut rt, "unlock-vault");
+    rt.sender().send(Msg::Navigate(Page::Security)).unwrap();
+    rt.advance(Duration::ZERO);
+    click(&mut rt, "breach-start");
+    rt.advance(Duration::from_millis(120));
+    assert_eq!(rt.program.workflows.scan_status, ScanStatus::Complete);
+}
+
+#[test]
+fn settings_all_eight_tabs_security_and_data_lifecycle() {
+    let mut rt = make_runtime(Desktop::overview(false, true, 4));
+    rt.sender().send(Msg::Navigate(Page::Settings)).unwrap();
+    rt.advance(Duration::ZERO);
+
+    let general = input::node(&rt, "settings-tab-general").unwrap();
+    rt.view_mut().focus(Some(general), true);
+    for expected in [
+        SettingsTab::Security,
+        SettingsTab::Account,
+        SettingsTab::Sync,
+        SettingsTab::Browser,
+        SettingsTab::Extras,
+        SettingsTab::Data,
+        SettingsTab::About,
+    ] {
+        send_key(&mut rt, Key::Down);
+        assert_eq!(rt.program.workflows.settings_tab, expected);
+    }
+    send_key(&mut rt, Key::Home);
+    assert_eq!(rt.program.workflows.settings_tab, SettingsTab::General);
+
+    click(&mut rt, "settings-tab-security");
+    click(&mut rt, "autolock-15");
+    assert_eq!(rt.program.workflows.security_prefs.auto_lock_minutes, 15);
+    click(&mut rt, "clipboard-60");
+    assert_eq!(rt.program.workflows.security_prefs.clipboard_seconds, 60);
+
+    type_secret(&mut rt, "change-pass-current", "old-pass");
+    type_secret(&mut rt, "change-pass-next", "short");
+    type_secret(&mut rt, "change-pass-confirm", "short");
+    click(&mut rt, "submit-change-password");
+    assert!(rt.program.workflows.security_prefs.error.is_some());
+
+    type_secret(&mut rt, "change-pass-next", "long-new-master-pass-123");
+    type_secret(&mut rt, "change-pass-confirm", "long-new-master-pass-123");
+    click(&mut rt, "submit-change-password");
+    assert!(rt.program.workflows.security_prefs.error.is_none());
+
+    type_secret(&mut rt, "settings-pin-input", "12a");
+    click(&mut rt, "settings-enable-pin");
+    assert!(!rt.program.workflows.security_prefs.pin_enabled);
+    type_secret(&mut rt, "settings-pin-input", "123456");
+    click(&mut rt, "settings-enable-pin");
+    assert!(rt.program.workflows.security_prefs.pin_enabled);
+
+    let old_kit = rt
+        .program
+        .workflows
+        .security_prefs
+        .recovery_kit
+        .expose()
+        .to_owned();
+    click(&mut rt, "settings-export-recovery");
+    assert!(rt.program.workflows.security_prefs.recovery_exported);
+    click(&mut rt, "settings-replace-recovery");
+    assert_ne!(
+        rt.program.workflows.security_prefs.recovery_kit.expose(),
+        old_kit
+    );
+
+    click(&mut rt, "settings-tab-data");
+    type_into(&mut rt, "import-csv-input", "{bad-json");
+    click(&mut rt, "import-preview");
+    assert!(rt.program.workflows.data.import_error.is_some());
+
+    let before_count = rt.program.entry_count();
+    type_into(
+        &mut rt,
+        "import-csv-input",
+        "name,website,username,tags\n=Danger,danger.test,alex@danger.test,ops\n",
+    );
+    click(&mut rt, "import-preview");
+    assert!(rt.program.workflows.data.import_preview.is_some());
+    click(&mut rt, "import-commit");
+    assert_eq!(rt.program.entry_count(), before_count + 1);
+
+    click(&mut rt, "export-csv");
+    let csv = rt.program.workflows.data.last_export.clone().unwrap();
+    assert!(csv.contains("'=Danger"));
+
+    click(&mut rt, "export-json");
+    let json = rt.program.workflows.data.last_export.clone().unwrap();
+    let before_json_import = rt.program.entry_count();
+    type_into(&mut rt, "import-csv-input", &json);
+    click(&mut rt, "import-preview");
+    assert!(rt.program.workflows.data.import_preview.is_some());
+    click(&mut rt, "import-commit");
+    assert!(rt.program.entry_count() > before_json_import);
+
+    click(&mut rt, "diagnostics-export");
+    assert!(rt.program.workflows.data.diagnostics_export.is_some());
+    click(&mut rt, "diagnostics-clear");
+    assert_eq!(rt.program.workflows.data.diagnostics_count, 0);
+
+    click(&mut rt, "delete-local-vault");
+    click(&mut rt, "confirm-delete-vault");
+    assert!(!rt.program.workflows.data.vault_deleted);
+    type_secret(&mut rt, "delete-vault-proof", "fictional-master-pass");
+    click(&mut rt, "confirm-delete-vault");
+    assert!(rt.program.workflows.data.vault_deleted);
+    assert!(rt.program.page.is_none());
+}
+
+#[test]
+fn setup_onboarding_and_multi_method_unlock_with_pin_lockout() {
+    let mut rt = make_runtime(Desktop::setup(false));
+    assert!(rt.program.is_setup_active());
+
+    type_secret(&mut rt, "setup-password", "too-short");
+    type_secret(&mut rt, "setup-confirm", "too-short");
+    click(&mut rt, "setup-create");
+    assert_eq!(rt.program.workflows.setup.stage, SetupStage::CreatePassword);
+    assert!(rt.program.workflows.setup.error.is_some());
+
+    type_secret(
+        &mut rt,
+        "setup-password",
+        "fictional-strong-passphrase-2026",
+    );
+    type_secret(&mut rt, "setup-confirm", "fictional-strong-passphrase-2026");
+    click(&mut rt, "setup-create");
+    assert_eq!(rt.program.workflows.setup.stage, SetupStage::RecoveryKit);
+    let kit = rt
+        .program
+        .workflows
+        .security_prefs
+        .recovery_kit
+        .expose()
+        .to_owned();
+    assert!(kit.starts_with("SESAME-RK-"));
+
+    click(&mut rt, "setup-interrupt-recovery");
+    assert_eq!(
+        rt.program.workflows.setup.stage,
+        SetupStage::RecoveryInterrupted
+    );
+    click(&mut rt, "setup-resume-recovery");
+    assert_eq!(rt.program.workflows.setup.stage, SetupStage::RecoveryKit);
+    click(&mut rt, "setup-complete-recovery");
+    assert!(!rt.program.is_setup_active());
+    assert_eq!(rt.program.page, Some(Page::Vault));
+
+    rt.sender().send(Msg::Navigate(Page::Settings)).unwrap();
+    rt.advance(Duration::ZERO);
+    click(&mut rt, "settings-tab-security");
+    type_secret(&mut rt, "settings-pin-input", "135790");
+    click(&mut rt, "settings-enable-pin");
+
+    rt.sender().send(Msg::Lock).unwrap();
+    rt.advance(Duration::ZERO);
+    assert!(rt.program.page.is_none());
+    assert!(!rt.program.is_setup_active());
+
+    click(&mut rt, "unlock-method-pin");
+    for _ in 0..MAX_PIN_ATTEMPTS {
+        type_secret(&mut rt, "unlock-pin", "000000");
+        click(&mut rt, "unlock-pin-submit");
+    }
+    assert_eq!(rt.program.workflows.unlock_method, UnlockMethod::Password);
+    assert!(rt.program.unlock.error.is_some());
+    let pin_tab = input::node(&rt, "unlock-method-pin").unwrap();
+    assert!(
+        rt.view()
+            .doc
+            .element(pin_tab)
+            .unwrap()
+            .get_attr("disabled")
+            .is_some()
+    );
+    click(&mut rt, "unlock-method-pin");
+    assert_eq!(rt.program.workflows.unlock_method, UnlockMethod::Password);
+    let mut valid_pin = Secret::with_capacity(6);
+    valid_pin.push_str("135790");
+    rt.program.workflows.unlock_pin = valid_pin;
+    let mut cx = Context::default();
+    rt.program
+        .handle_workflow(WorkflowMsg::SubmitPinUnlock, &mut cx);
+    assert!(rt.program.page.is_none());
+
+    click(&mut rt, "unlock-method-recovery");
+    type_secret(&mut rt, "unlock-recovery", "SESAME-RK-OBSOLETE");
+    click(&mut rt, "unlock-recovery-submit");
+    assert!(rt.program.page.is_none());
+    type_secret(&mut rt, "unlock-recovery", &kit);
+    click(&mut rt, "unlock-recovery-submit");
+    assert_eq!(rt.program.page, Some(Page::Vault));
+
+    rt.sender().send(Msg::Lock).unwrap();
+    rt.advance(Duration::ZERO);
+    rt.program.workflows.security_prefs.windows_hello_available = false;
+    click(&mut rt, "unlock-method-hello");
+    click(&mut rt, "unlock-hello-submit");
+    assert!(rt.program.page.is_none());
+    assert!(rt.program.unlock.error.is_some());
+}
+
+#[test]
+fn attached_lifecycle_unlock_methods_and_folder_rename_delete() {
+    let (vault, _snap, state) = CapableVault::new();
+    let model = Desktop::locked_records(false, vault);
+    let (mut rt, _host) = make_monitored_runtime(model);
+
+    click(&mut rt, "unlock-method-pin");
+    for _ in 0..MAX_PIN_ATTEMPTS {
+        type_secret(&mut rt, "unlock-pin", "999999");
+        click(&mut rt, "unlock-pin-submit");
+        pump_worker(&mut rt);
+    }
+    assert_eq!(rt.program.workflows.unlock_method, UnlockMethod::Password);
+    assert!(rt.program.unlock.error.is_some());
+
+    click(&mut rt, "unlock-method-recovery");
+    type_secret(&mut rt, "unlock-recovery", "SESAME-RK-VALID-0001");
+    click(&mut rt, "unlock-recovery-submit");
+    pump_worker(&mut rt);
+    assert_eq!(rt.program.page, Some(Page::Vault));
+    assert_eq!(rt.program.entry_count(), 2);
+
+    rt.sender().send(Msg::Lock).unwrap();
+    rt.advance(Duration::ZERO);
+    click(&mut rt, "unlock-method-hello");
+    click(&mut rt, "unlock-hello-submit");
+    pump_worker(&mut rt);
+    assert!(rt.program.page.is_none());
+
+    click(&mut rt, "unlock-method-pin");
+    type_secret(&mut rt, "unlock-pin", "246810");
+    click(&mut rt, "unlock-pin-submit");
+    pump_worker(&mut rt);
+    assert_eq!(rt.program.page, Some(Page::Vault));
+
+    let work_folder = rt
+        .program
+        .store
+        .folders
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|f| f.id == "f-work")
+        .unwrap()
+        .clone();
+    rt.sender()
+        .send(Msg::Collection(Collection::Stored(work_folder)))
+        .unwrap();
+    rt.advance(Duration::ZERO);
+    click(&mut rt, "toggle-folder-form");
+    type_into(&mut rt, "folder-name-input", "Engineering");
+    click(&mut rt, "rename-folder");
+    pump_worker(&mut rt);
+    assert!(
+        rt.program
+            .store
+            .folders
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|f| f.id == "f-work" && f.name == "Engineering")
+    );
+    let home_folder = rt
+        .program
+        .store
+        .folders
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|f| f.id == "f-home")
+        .unwrap()
+        .clone();
+    rt.sender()
+        .send(Msg::Collection(Collection::Stored(home_folder)))
+        .unwrap();
+    rt.advance(Duration::ZERO);
+    click(&mut rt, "delete-folder");
+    pump_worker(&mut rt);
+    assert!(
+        rt.program
+            .store
+            .folders
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|f| f.id != "f-home")
+    );
+
+    rt.sender().send(Msg::Navigate(Page::Settings)).unwrap();
+    rt.advance(Duration::ZERO);
+    click(&mut rt, "settings-tab-security");
+    type_secret(&mut rt, "change-pass-current", "correct-horse-master-pass");
+    type_secret(&mut rt, "change-pass-next", "rotated-master-password-2026");
+    type_secret(
+        &mut rt,
+        "change-pass-confirm",
+        "rotated-master-password-2026",
+    );
+    click(&mut rt, "submit-change-password");
+    pump_worker(&mut rt);
+    assert!(state.lock().unwrap().password_changed);
+
+    click(&mut rt, "settings-tab-data");
+    click(&mut rt, "delete-local-vault");
+    type_secret(
+        &mut rt,
+        "delete-vault-proof",
+        "rotated-master-password-2026",
+    );
+    click(&mut rt, "confirm-delete-vault");
+    pump_worker(&mut rt);
+    assert!(state.lock().unwrap().deleted_vault);
+    assert!(rt.program.workflows.data.vault_deleted);
+    assert!(rt.program.page.is_none());
+}
+
+#[test]
+fn round1_regressions_live_audit_timeouts_csv_totp_retirement_and_default_caps() {
+    use crate::crypto_util::{
+        ImportedLoginRow, export_csv_rows, parse_csv_import, parse_json_import,
+    };
+
+    let exported = export_csv_rows(&[ImportedLoginRow {
+        name: "  =SUM(A1)".into(),
+        website: "notes.example".into(),
+        username: "alex@notes.example".into(),
+        notes: "line one\nline two\n\"quoted\"".into(),
+        folder: Some("Work".into()),
+        tags: vec!["ops".into()],
+    }]);
+    assert!(exported.contains("'  =SUM(A1)"));
+    let parsed = parse_csv_import(&exported).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].notes, "line one\nline two\n\"quoted\"");
+
+    let json_with_surrogate =
+        r#"{"items":[{"name":"\uD83D\uDD12Vault","website":"v.test","username":"u"}]}"#;
+    let parsed_json = parse_json_import(json_with_surrogate).unwrap();
+    assert_eq!(parsed_json[0].name, "🔒Vault");
+
+    let mut rt = make_runtime(Desktop::overview(false, true, 4));
+    let mut shared = Secret::with_capacity(24);
+    shared.push_str("Shared-Pass-Strong!2026");
+    let mut weak = Secret::with_capacity(8);
+    weak.push_str("abc123");
+    rt.program.passwords.insert(0, shared.clone());
+    rt.program.passwords.insert(1, shared);
+    rt.program.passwords.insert(2, weak);
+    rt.program.recompute_findings();
+    let (weak_list, reused) = rt.program.password_audit();
+    assert!(weak_list.contains(&2));
+    assert_eq!(reused, vec![vec![0, 1]]);
+    rt.sender().send(Msg::Navigate(Page::Security)).unwrap();
+    rt.advance(Duration::ZERO);
+    rt.view_mut().update().unwrap();
+    assert!(input::node(&rt, "reused-passwords-group").is_some());
+
+    rt.sender()
+        .send(Msg::Navigate(Page::Authenticator))
+        .unwrap();
+    rt.advance(Duration::ZERO);
+    let t0 = rt.program.workflows.auth.now_secs;
+    assert!(t0 > 1_700_000_000);
+    rt.advance(Duration::from_secs(1));
+    rt.advance(Duration::from_secs(1));
+    assert_eq!(rt.program.workflows.auth.now_secs, t0 + 2);
+
+    rt.sender().send(Msg::Navigate(Page::Settings)).unwrap();
+    rt.advance(Duration::ZERO);
+    click(&mut rt, "settings-tab-security");
+    click(&mut rt, "autolock-15");
+    click(&mut rt, "clipboard-60");
+    click(&mut rt, "toggle-strict-presence");
+    assert_eq!(
+        rt.program.idle_reset().map(|(d, _)| d),
+        Some(Duration::from_secs(900))
+    );
+    rt.sender().send(Msg::Navigate(Page::Vault)).unwrap();
+    rt.advance(Duration::ZERO);
+    click(&mut rt, "account-0");
+    click(&mut rt, "copy-password");
+    assert!(rt.clipboard().is_empty());
+    assert!(rt.program.workflows.presence.active());
+    type_secret(&mut rt, "presence-proof", "fictional-proof");
+    click(&mut rt, "presence-submit");
+    assert!(matches!(
+        rt.clipboard().as_slice(),
+        [ClipboardRequest::Copy {
+            sensitive: true,
+            clear_after: Some(d),
+            ..
+        }] if *d == Duration::from_secs(60)
+    ));
+
+    rt.program.workflows.data.last_export = Some("csv-data".into());
+    rt.program.workflows.data.import_input = "name,url".into();
+    rt.program.workflows.data.diagnostics_export = Some("diag".into());
+    rt.program.document_retired();
+    assert!(rt.program.workflows.data.last_export.is_none());
+    assert!(rt.program.workflows.data.import_input.is_empty());
+    assert!(rt.program.workflows.data.diagnostics_export.is_none());
+
+    struct DefaultCapsVault;
+    impl RecordVault for DefaultCapsVault {
+        fn save(
+            &mut self,
+            _: Draft<String, String>,
+            _: Option<Secret>,
+            _: &dyn Fn() -> bool,
+        ) -> Result<Record, Failure> {
+            Err(Failure::Unsupported)
+        }
+        fn refresh(&mut self) -> Result<Snapshot, Failure> {
+            Ok(Snapshot::default())
+        }
+        fn search(&mut self, _: &str) -> Result<Vec<String>, Failure> {
+            Ok(Vec::new())
+        }
+        fn lock(&mut self) {}
+    }
+    let snap = Snapshot {
+        folders: vec![Folder {
+            id: "f1".into(),
+            name: "Work".into(),
+        }],
+        records: vec![Record {
+            id: "r1".into(),
+            row: Row {
+                has_password: true,
+                favourite: false,
+                revision: 1,
+                fields: Fields {
+                    name: "Locked".into(),
+                    website: "locked.test".into(),
+                    username: "u@locked.test".into(),
+                    ..Default::default()
+                },
+            },
+        }],
+    };
+    let mut def_rt = make_runtime(Desktop::with_records(false, snap, DefaultCapsVault).unwrap());
+    assert!(input::node(&def_rt, "toggle-folder-form").is_none());
+    assert!(input::node(&def_rt, "folder-name-input").is_none());
+    assert!(input::node(&def_rt, "create-folder").is_none());
+    click(&mut def_rt, "account-0");
+    for disabled_id in ["copy-password", "reveal-password", "autotype-login"] {
+        let node = input::node(&def_rt, disabled_id).unwrap();
+        assert!(
+            def_rt
+                .view()
+                .doc
+                .element(node)
+                .unwrap()
+                .get_attr("disabled")
+                .is_some()
+        );
+    }
+    def_rt.sender().send(Msg::Lock).unwrap();
+    def_rt.advance(Duration::ZERO);
+    let mut injected_pin = Secret::with_capacity(6);
+    injected_pin.push_str("123456");
+    def_rt.program.workflows.unlock_pin = injected_pin;
+    let mut cx = Context::default();
+    def_rt
+        .program
+        .handle_workflow(WorkflowMsg::SubmitPinUnlock, &mut cx);
+    def_rt
+        .program
+        .handle_workflow(WorkflowMsg::SubmitWindowsHello, &mut cx);
+    assert!(def_rt.program.page.is_none());
+
+    let mut sec_buf = Secret::with_capacity(12);
+    sec_buf.push_str("secret-body");
+    def_rt.program.workflows.field_secrets.insert(
+        (0, Workflows::secret_field_key(SecretField::SecureNoteBody)),
+        sec_buf,
+    );
+    def_rt.program.document_retired();
+    assert!(def_rt.program.workflows.field_secrets.is_empty());
+    assert!(def_rt.program.workflows.auth.entries.is_empty());
+    assert!(
+        def_rt
+            .program
+            .workflows
+            .security_prefs
+            .recovery_kit
+            .is_empty()
+    );
+    assert!(
+        def_rt
+            .program
+            .workflows
+            .security_prefs
+            .stored_pin
+            .is_empty()
+    );
+    assert!(def_rt.program.workflows.history.is_empty());
+    assert!(def_rt.program.workflows.activity.is_empty());
+    assert!(def_rt.program.workflows.last_autotype_target.is_none());
+}
+
+#[test]
+fn round2_fixes_lifecycle_guards_typed_edit_preservation_and_totp_catchup() {
+    struct DefaultCapsVault;
+    impl RecordVault for DefaultCapsVault {
+        fn save(
+            &mut self,
+            _: Draft<String, String>,
+            _: Option<Secret>,
+            _: &dyn Fn() -> bool,
+        ) -> Result<Record, Failure> {
+            Err(Failure::Unsupported)
+        }
+        fn refresh(&mut self) -> Result<Snapshot, Failure> {
+            Ok(Snapshot::default())
+        }
+        fn search(&mut self, _: &str) -> Result<Vec<String>, Failure> {
+            Ok(Vec::new())
+        }
+        fn lock(&mut self) {}
+    }
+    let snap = Snapshot {
+        folders: vec![],
+        records: vec![Record {
+            id: "r1".into(),
+            row: Row {
+                has_password: true,
+                favourite: false,
+                revision: 1,
+                fields: Fields {
+                    name: "Bank".into(),
+                    website: "bank.test".into(),
+                    username: "u@bank.test".into(),
+                    ..Default::default()
+                },
+            },
+        }],
+    };
+    let mut def_rt = make_runtime(Desktop::with_records(false, snap, DefaultCapsVault).unwrap());
+    def_rt.sender().send(Msg::Navigate(Page::Settings)).unwrap();
+    def_rt.advance(Duration::ZERO);
+    click(&mut def_rt, "settings-tab-security");
+    type_secret(&mut def_rt, "change-pass-current", "any-old-pass");
+    type_secret(&mut def_rt, "change-pass-next", "brand-new-passphrase-2026");
+    type_secret(
+        &mut def_rt,
+        "change-pass-confirm",
+        "brand-new-passphrase-2026",
+    );
+    click(&mut def_rt, "submit-change-password");
+    assert!(def_rt.program.workflows.security_prefs.error.is_some());
+    assert!(def_rt.program.workflows.security_prefs.notice.is_none());
+
+    click(&mut def_rt, "settings-tab-data");
+    click(&mut def_rt, "delete-local-vault");
+    type_secret(&mut def_rt, "delete-vault-proof", "any-proof");
+    click(&mut def_rt, "confirm-delete-vault");
+    assert!(def_rt.program.workflows.data.delete_error.is_some());
+    assert!(!def_rt.program.workflows.data.vault_deleted);
+    assert_eq!(def_rt.program.entry_count(), 1);
+    assert_eq!(def_rt.program.page, Some(Page::Settings));
+
+    let mut rt = make_runtime(Desktop::overview(false, true, 4));
+    let mut id_item = Login {
+        kind: RecordKind::Identity,
+        payload: ItemPayload::Identity {
+            full_name: "Alex".into(),
+            email: "alex@example.test".into(),
+            phone: "555-0101".into(),
+            address: "10 Cedar Way".into(),
+            company: "Northwind".into(),
+        },
+        title: "Work ID".into(),
+        title_lower: "work id".into(),
+        initials: "WI".into(),
+        ..Default::default()
+    };
+    let id_idx = rt.program.logins.len();
+    Rc::make_mut(&mut rt.program.logins).push(Rc::new(id_item.clone()));
+    id_item.kind = RecordKind::SecureNote;
+    id_item.title = "Locked Note".into();
+    id_item.title_lower = "locked note".into();
+    id_item.payload = ItemPayload::SecureNote {
+        locked: true,
+        body: String::new(),
+    };
+    let note_idx = rt.program.logins.len();
+    Rc::make_mut(&mut rt.program.logins).push(Rc::new(id_item));
+    let mut note_sec = Secret::with_capacity(16);
+    note_sec.push_str("vault-code-999");
+    rt.program.workflows.field_secrets.insert(
+        (
+            note_idx,
+            Workflows::secret_field_key(SecretField::SecureNoteBody),
+        ),
+        note_sec,
+    );
+    rt.program.refresh_shown();
+
+    click(&mut rt, "toggle-kind-filter");
+    click(&mut rt, "kind-filter-identity");
+    click(&mut rt, &format!("account-{id_idx}"));
+    click(&mut rt, "edit-login");
+    type_into(&mut rt, "typed-primary", "Alex Rivera");
+    click(&mut rt, "typed-save");
+    if let ItemPayload::Identity {
+        full_name,
+        address,
+        company,
+        ..
+    } = &rt.program.logins[id_idx].payload
+    {
+        assert_eq!(full_name, "Alex Rivera");
+        assert_eq!(address, "10 Cedar Way");
+        assert_eq!(company, "Northwind");
+    } else {
+        panic!("expected identity payload");
+    }
+
+    click(&mut rt, "back");
+    click(&mut rt, "toggle-kind-filter");
+    click(&mut rt, "kind-filter-secure-note");
+    click(&mut rt, &format!("account-{note_idx}"));
+    click(&mut rt, "edit-login");
+    assert!(input::node(&rt, "typed-note-lock").is_none());
+    let mut cx = Context::default();
+    rt.program
+        .handle_workflow(WorkflowMsg::TypedToggleLocked, &mut cx);
+    click(&mut rt, "typed-save");
+    if let ItemPayload::SecureNote { locked, body } = &rt.program.logins[note_idx].payload {
+        assert!(*locked);
+        assert!(body.is_empty());
+    } else {
+        panic!("expected secure note payload");
+    }
+
+    rt.program.workflows.auth.now_secs = 1_000_000;
+    rt.sender()
+        .send(Msg::Navigate(Page::Authenticator))
+        .unwrap();
+    rt.advance(Duration::ZERO);
+    assert!(rt.program.workflows.auth.now_secs > 1_700_000_000);
+}
+
+#[test]
+fn all_workflow_views_render_at_desktop_and_phone_in_light_and_dark() {
+    use latticeui::raster::Canvas;
+    use latticeui::style::value::Rgba;
+
+    let scenes = [
+        "setup",
+        "locked",
+        "detail",
+        "authenticator",
+        "tools",
+        "activity",
+        "history",
+        "trash",
+        "backups",
+        "security",
+        "settings-security",
+        "settings-data",
+    ];
+    let sizes = [(1120usize, 760usize), (390usize, 800usize)];
+    let ui_dir = std::env::var_os("SESAME_UI").map(std::path::PathBuf::from);
+    let out_dir = std::env::var_os("SESAME_RENDER_OUT").map(std::path::PathBuf::from);
+
+    if let (Some(ui), Some(out)) = (ui_dir, out_dir) {
+        std::fs::create_dir_all(&out).unwrap();
+        let capture_scenes = [
+            "setup",
+            "locked",
+            "detail",
+            "authenticator",
+            "tools",
+            "settings-security",
+            "settings-data",
+            "security",
+        ];
+        for scene in capture_scenes {
+            for dark in [false, true] {
+                for (w, h) in sizes {
+                    let loaded = crate::load(&ui).unwrap();
+                    let model = Desktop::scene(dark, w > 960, scene);
+                    let sheet = crate::stylist(loaded.sheet, w as f32, h as f32, dark);
+                    let mut rt = Runtime::new(model, sheet, loaded.text);
+                    crate::start(&mut rt);
+                    let bg = if dark {
+                        Rgba::new(0.08, 0.08, 0.09, 1.0)
+                    } else {
+                        Rgba::WHITE
+                    };
+                    let mut canvas = Canvas::new(w, h, 1.0, bg);
+                    let _ = rt.view_mut().draw(&mut canvas);
+                    rt.advance(Duration::from_secs(2));
+                    let areas = rt.view_mut().draw(&mut canvas);
+                    let _ = areas;
+                    let theme = if dark { "dark" } else { "light" };
+                    let tag = if w > 960 { "desktop" } else { "phone" };
+                    let path = out.join(format!("{scene}-{tag}-{theme}.ppm"));
+                    let mut bytes = Vec::with_capacity(32 + w * h * 3);
+                    bytes.extend_from_slice(format!("P6\n{w} {h}\n255\n").as_bytes());
+                    for y in 0..h {
+                        for x in 0..w {
+                            let [r, g, b, _] = canvas.pixel(x, y);
+                            bytes.push(r);
+                            bytes.push(g);
+                            bytes.push(b);
+                        }
+                    }
+                    std::fs::write(&path, bytes).unwrap();
+                }
+            }
+        }
+        return;
+    }
+
+    for scene in scenes {
+        for dark in [false, true] {
+            for (w, h) in sizes {
+                let model = Desktop::scene(dark, w > 960, scene);
+                let sheet = Stylesheet::parse(include_str!("../workflows.css"));
+                let stylist = crate::stylist(sheet, w as f32, h as f32, dark);
+                let mut rt =
+                    Application::new(model).into_runtime(stylist, latticeui::layout::FixedAdvance);
+                let mut canvas = Canvas::new(w, h, 1.0, Rgba::WHITE);
+                let areas = rt.view_mut().draw(&mut canvas);
+                assert!(!areas.is_empty(), "empty draw for {scene} {w}x{h}");
+            }
+        }
+    }
+}

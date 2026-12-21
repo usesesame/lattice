@@ -1,0 +1,29 @@
+[package]
+name = "sesame-native-ui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[features]
+default = ["gpu"]
+gpu = ["latticeui/gpu"]
+bench-metrics = ["latticeui/bench-metrics"]
+
+[dependencies]
+latticeui = { path = "../..", default-features = false }
+
+[[example]]
+name = "sesame_preview"
+test = true
+
+[[example]]
+name = "preview_bench"
+required-features = ["bench-metrics"]
+
+[[example]]
+name = "selection_bench"
+required-features = ["bench-metrics"]
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_UI_WindowsAndMessaging"] }

@@ -59,6 +59,12 @@ impl Program for Form {
                     .on_secret_input(Msg::Secret),
             )
             .child(
+                el("input")
+                    .id("revealed")
+                    .secret_value(&self.secret)
+                    .on_secret_input(Msg::Secret),
+            )
+            .child(
                 el("button")
                     .id("copy")
                     .text("Copy")
@@ -326,4 +332,168 @@ fn the_app_copies_a_secret_with_a_clear_time() {
         vec![("hunter2".into(), true, Some(Duration::from_secs(30)))]
     );
     assert!(rt.clipboard().is_empty());
+}
+
+#[test]
+fn native_cut_deletes_only_after_a_successful_transfer() {
+    let mut rt = runtime(Form::default());
+    focus(&mut rt, "plain");
+    typed(&mut rt, "hello");
+    select_all(&mut rt);
+    let mut writes = 0;
+    rt.cut_selection(&CUT, &mut |text| {
+        assert_eq!(text.expose(), "hello");
+        writes += 1;
+        false
+    });
+    assert_eq!(rt.program.plain, "hello");
+    assert_eq!(
+        rt.view().field(node(&rt, "plain")).unwrap().selection(),
+        (0, 5)
+    );
+    rt.cut_selection(&CUT, &mut |text| {
+        assert_eq!(text.expose(), "hello");
+        writes += 1;
+        true
+    });
+    assert_eq!(writes, 2);
+    assert!(rt.program.plain.is_empty());
+    assert!(rt.clipboard().is_empty());
+    rt.cut_selection(&CUT, &mut |_| panic!("empty selection"));
+    focus(&mut rt, "pw");
+    typed(&mut rt, "fiction");
+    select_all(&mut rt);
+    rt.cut_selection(&CUT, &mut |_| panic!("masked selection"));
+    assert_eq!(rt.program.secret.expose(), "fiction");
+}
+
+#[test]
+fn native_cut_respects_readonly_and_retired_fields() {
+    let mut rt = runtime(Form {
+        readonly: true,
+        plain: "fiction".into(),
+        ..Default::default()
+    });
+    focus(&mut rt, "plain");
+    select_all(&mut rt);
+    let mut copied = false;
+    rt.cut_selection(&CUT, &mut |text| {
+        copied = text.expose() == "fiction";
+        true
+    });
+    assert!(copied);
+    assert_eq!(rt.program.plain, "fiction");
+    rt.context().reset_session();
+    assert!(
+        rt.cut_selection(&CUT, &mut |_| panic!("retired selection"))
+            .session_reset
+    );
+}
+
+const CUT: KeyEvent = KeyEvent {
+    key: Key::Char('x'),
+    pressed: true,
+    repeat: false,
+    text: None,
+    modifiers: Modifiers {
+        ctrl: true,
+        shift: false,
+        alt: false,
+        logo: false,
+    },
+};
+
+#[test]
+fn app_shortcuts_have_priority_over_native_cut() {
+    let mut rt = runtime(Form {
+        keyed_copy: true,
+        plain: "fiction".into(),
+        ..Form::default()
+    });
+    focus(&mut rt, "plain");
+    select_all(&mut rt);
+    rt.cut_selection(&CUT, &mut |_| panic!("handled shortcut"));
+    assert_eq!(rt.program.taken, 1);
+    assert_eq!(rt.program.plain, "fiction");
+}
+
+#[test]
+fn rejected_paste_does_not_erase_the_selection_or_accept_a_replay() {
+    let mut rt = runtime(Form::default());
+    focus(&mut rt, "plain");
+    typed(&mut rt, "abcd");
+    select_all(&mut rt);
+    for invalid in ["", "\r\n\u{7}"] {
+        key(&mut rt, Key::Char('v'), true, false);
+        assert_eq!(rt.clipboard(), vec![ClipboardRequest::Paste]);
+        send(&mut rt, Event::Pasted(Secret::from(invalid)));
+        send(&mut rt, Event::Pasted(Secret::from("late")));
+        assert_eq!(rt.program.plain, "abcd");
+        assert_eq!(
+            rt.view().field(node(&rt, "plain")).unwrap().selection(),
+            (0, 4)
+        );
+    }
+}
+
+#[test]
+fn revealing_a_secret_does_not_authorize_selection_export() {
+    let mut rt = runtime(Form {
+        secret: Secret::from("fiction"),
+        ..Form::default()
+    });
+    focus(&mut rt, "revealed");
+    select_all(&mut rt);
+    key(&mut rt, Key::Char('c'), true, false);
+    key(&mut rt, Key::Delete, false, true);
+    rt.cut_selection(&CUT, &mut |_| panic!("revealed selection"));
+    assert!(rt.clipboard().is_empty());
+    assert_eq!(rt.program.secret.expose(), "fiction");
+    let field = rt.view().field(node(&rt, "revealed")).unwrap();
+    assert_eq!(field.selection(), (0, 7));
+}
+
+#[test]
+fn delayed_paste_cannot_overwrite_a_later_edit_or_follow_focus_back() {
+    for interruption in 0..5 {
+        let mut rt = runtime(Form {
+            plain: "before".into(),
+            ..Form::default()
+        });
+        focus(&mut rt, "plain");
+        key(&mut rt, Key::Char('v'), true, false);
+        assert_eq!(rt.clipboard(), vec![ClipboardRequest::Paste]);
+        match interruption {
+            0 => typed(&mut rt, "s"),
+            1 => {
+                key(&mut rt, Key::Left, false, false);
+                key(&mut rt, Key::Right, false, false);
+            }
+            2 => {
+                send(&mut rt, Event::Focus(false));
+                send(&mut rt, Event::Focus(true));
+            }
+            3 => {
+                rt.program.plain = "change".into();
+                rt.sender().send(Msg::Refresh).unwrap();
+                rt.advance(Duration::ZERO);
+            }
+            _ => select_all(&mut rt),
+        }
+        let expected = rt.program.plain.clone();
+        send(&mut rt, Event::Pasted("z".into()));
+        assert_eq!(rt.program.plain, expected, "interruption {interruption}");
+    }
+}
+
+#[test]
+fn releasing_modifiers_and_moving_the_pointer_preserve_the_paste_target() {
+    let mut rt = runtime(Form::default());
+    focus(&mut rt, "plain");
+    key(&mut rt, Key::Char('v'), true, false);
+    assert_eq!(rt.clipboard(), vec![ClipboardRequest::Paste]);
+    send(&mut rt, Event::Modifiers(Modifiers::default()));
+    send(&mut rt, Event::PointerMoved { x: 1., y: 1. });
+    send(&mut rt, Event::Pasted("ok".into()));
+    assert_eq!(rt.program.plain, "ok");
 }

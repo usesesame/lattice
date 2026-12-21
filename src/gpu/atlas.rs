@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::glyph::FontCoords;
 use std::collections::HashMap;
 
 pub const ATLAS_SIZE: u32 = 2048;
@@ -12,7 +13,7 @@ pub(crate) enum AtlasKey {
         index: u32,
         glyph: u32,
         ppem: u32,
-        coords: Vec<i16>,
+        coords: FontCoords,
         skew: u32,
         embolden: bool,
         step: u8,
@@ -22,19 +23,18 @@ pub(crate) enum AtlasKey {
         index: u32,
         glyph: u32,
         ppem: u32,
-        coords: Vec<i16>,
+        coords: FontCoords,
         skew: u32,
         embolden: bool,
-        matrix: [u32; 6],
+        linear: [u32; 4],
+        frac: [u8; 2],
     },
     Svg {
         fingerprint: u64,
         shape_index: usize,
         stroke_key: Option<(u32, u8, u8)>,
         linear: [u32; 4],
-        frac_xy: [u32; 2],
-        width: u32,
-        height: u32,
+        frac: [u8; 2],
     },
 }
 
@@ -180,6 +180,32 @@ impl MaskAtlas {
         self.next_y = 0;
         self.pending.clear();
         self.evictions = self.evictions.saturating_add(1);
+    }
+
+    pub(crate) fn reset_and_scrub(&mut self, device: &wgpu::Device) {
+        self.entries.clear();
+        self.shelves.clear();
+        self.next_y = 0;
+        self.pending.clear();
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lattice-mask-atlas"),
+            size: wgpu::Extent3d {
+                width: self.size,
+                height: self.size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let old = std::mem::replace(&mut self.texture, texture);
+        old.destroy();
+        self.view = view;
     }
 
     pub(crate) fn flush_uploads(&mut self, queue: &wgpu::Queue) {

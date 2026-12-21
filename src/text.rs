@@ -46,7 +46,7 @@ pub struct ShapedText {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct Key {
+pub(crate) struct Key {
     text: String,
     families: Vec<String>,
     size: u32,
@@ -67,7 +67,7 @@ struct Key {
 }
 
 impl Key {
-    fn new(text: &str, style: &ComputedStyle) -> Key {
+    pub(crate) fn new(text: &str, style: &ComputedStyle) -> Key {
         Self::with_budget(text, style, MAX_TEXT_BYTES)
     }
 
@@ -727,6 +727,28 @@ impl TextMeasure for SystemText {
 
     fn inline(&mut self, input: &InlineInput<'_>, max_width: Option<f32>) -> InlineOutput {
         Self::place_inline(self.flow(input), input, max_width)
+    }
+
+    fn grapheme_widths(&mut self, text: &str, style: &ComputedStyle, bounds: &[usize]) -> Vec<f32> {
+        let key = Key::new(text, style);
+        let mut layout = build(&mut self.fonts, &mut self.layouts, &key, style);
+        layout.break_all_lines(None);
+        let mut widths = vec![0.; bounds.len().saturating_sub(1)];
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(run) = item else {
+                    continue;
+                };
+                for cluster in run.run().visual_clusters() {
+                    let start = cluster.text_range().start;
+                    let i = bounds.partition_point(|&b| b <= start).saturating_sub(1);
+                    if let Some(w) = widths.get_mut(i) {
+                        *w += cluster.advance();
+                    }
+                }
+            }
+        }
+        widths
     }
 
     fn caret_xs(&mut self, text: &str, style: &ComputedStyle, at: &[usize]) -> Vec<f32> {

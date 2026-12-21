@@ -13,6 +13,19 @@ pub enum Anchor {
     Context(ContextRequest),
 }
 
+impl Anchor {
+    pub(crate) fn style_popup(&self, element: &mut crate::dom::Element) {
+        let list = matches!(self, Self::Element(_)) && element.get_attr("role") == Some("listbox");
+        let style = element.inline_style.get_or_insert_default();
+        style.push_str(";position:fixed;left:0;top:0;right:auto;bottom:auto;box-sizing:border-box;min-width:0;min-height:0;max-width:calc(100vw - 16px);overflow:hidden auto;overscroll-behavior:contain");
+        style.push_str(if list {
+            ";max-height:min(calc(100vh - 16px),clamp(72px,calc(50vh - 40px),360px))"
+        } else {
+            ";max-height:calc(100vh - 16px)"
+        });
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Overlay {
     pub root: NodeRef,

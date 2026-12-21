@@ -1,5 +1,6 @@
 use super::access::Access;
 use super::ime::{Purpose, Request, Session};
+use super::requires_presented_target;
 use super::transfer::{
     MAX_WRITERS, Owner, PasteFrom, Pump, Reader, Writer, add_mime, copy_target, data_for,
     offered_mimes, paste_from,
@@ -9,6 +10,8 @@ use super::{
     App, Button, ClipboardRequest, Cursor, Event, KeyEvent, PlatformError, PresenterChoice,
     RendererChoice, WindowOptions, select_presenter,
 };
+#[cfg(any(feature = "gpu", test))]
+use super::{GpuPrepareStep, prepare_for_gpu};
 use crate::raster::{Canvas, PixelRect};
 use crate::secret::Secret;
 use crate::style::value::Rgba;
@@ -140,39 +143,13 @@ trait Presenter {
     fn release_buffer(&mut self, _buffer: &wl_buffer::WlBuffer) -> bool {
         false
     }
-}
 
-#[cfg(any(feature = "gpu", test))]
-enum GpuPrepareStep<'a> {
-    Skip,
-    Fallback,
-    Render(&'a crate::paint::DisplayList),
-}
-
-#[cfg(any(feature = "gpu", test))]
-fn prepare_for_gpu<'a>(
-    app: &'a mut dyn App,
-    surface_info: crate::raster::SurfaceInfo,
-    retry_unchanged: bool,
-) -> GpuPrepareStep<'a> {
-    let Some(prepared) = app.prepare(surface_info) else {
-        return GpuPrepareStep::Fallback;
-    };
-    match prepared {
-        crate::view::PreparedFrame::Empty => GpuPrepareStep::Skip,
-        crate::view::PreparedFrame::Unchanged { display_list, .. } if retry_unchanged => {
-            GpuPrepareStep::Render(display_list)
-        }
-        crate::view::PreparedFrame::Unchanged { .. } => GpuPrepareStep::Skip,
-        crate::view::PreparedFrame::Ready { display_list, .. } => {
-            GpuPrepareStep::Render(display_list)
-        }
-    }
+    fn reset_session(&mut self) {}
 }
 
 #[cfg(feature = "gpu")]
 struct GpuPresenter {
-    gpu: crate::gpu::surface::WaylandGpuSurface,
+    gpu: crate::gpu::surface::GpuSurface,
     deferred: bool,
 }
 
@@ -186,7 +163,7 @@ impl GpuPresenter {
         let display_ptr = conn.backend().display_ptr().cast::<std::ffi::c_void>();
         let surface_ptr = surface.id().as_ptr().cast::<std::ffi::c_void>();
         let gpu = unsafe {
-            crate::gpu::surface::WaylandGpuSurface::new(
+            crate::gpu::surface::GpuSurface::wayland(
                 display_ptr,
                 surface_ptr,
                 initial_size.0.max(1) as u32,
@@ -216,8 +193,9 @@ impl Presenter for GpuPresenter {
             target.scale,
             Rgba::WHITE,
         );
+        let gate = app.session_monitor().map(super::session::Monitor::gate);
         let display_list = match prepare_for_gpu(app, surface_info, self.deferred) {
-            GpuPrepareStep::Skip => {
+            GpuPrepareStep::Skip | GpuPrepareStep::Empty => {
                 self.deferred = false;
                 return Ok(PresentOutcome::Skipped);
             }
@@ -228,6 +206,9 @@ impl Presenter for GpuPresenter {
             GpuPrepareStep::Render(list) => list,
         };
         let before_present = || {
+            if gate.as_ref().is_some_and(|gate| gate.pending()) {
+                return false;
+            }
             match (viewport, target.fractional) {
                 (Some(vp), true) => {
                     surface.set_buffer_scale(1);
@@ -236,6 +217,7 @@ impl Presenter for GpuPresenter {
                 _ => surface.set_buffer_scale((target.buffer_width / target.logical_size.0).max(1)),
             }
             surface.frame(qh, ());
+            true
         };
         match self
             .gpu
@@ -255,6 +237,11 @@ impl Presenter for GpuPresenter {
                 Ok(PresentOutcome::FallbackToCpu)
             }
         }
+    }
+
+    fn reset_session(&mut self) {
+        self.gpu.scrub_session();
+        self.deferred = true;
     }
 }
 
@@ -304,6 +291,10 @@ impl PresenterHost {
 
     fn release_buffer(&mut self, buffer: &wl_buffer::WlBuffer) -> bool {
         self.active.release_buffer(buffer)
+    }
+
+    fn reset_session(&mut self) {
+        self.active.reset_session();
     }
 }
 
@@ -448,6 +439,9 @@ impl Presenter for ShmPresenter {
                     .map_err(|e| err("buffer write", e))?;
             }
         }
+        if session_pending(app) {
+            return Ok(PresentOutcome::Skipped);
+        }
         slot.busy = true;
         surface.attach(Some(&slot.buffer), 0, 0);
         match (viewport, target.fractional) {
@@ -474,6 +468,13 @@ impl Presenter for ShmPresenter {
             false
         }
     }
+
+    fn reset_session(&mut self) {
+        self.canvas.reset(1, 1, 1.0, Rgba::WHITE);
+        self.canvas.glyphs.clear();
+        zeroize::Zeroize::zeroize(&mut self.bytes);
+        self.bytes.clear();
+    }
 }
 
 struct State {
@@ -491,6 +492,7 @@ struct State {
     wheel_steps: [i32; 2],
     cursor: Cursor,
     configured: bool,
+    maximized: bool,
     size: (i32, i32),
     pending_size: Option<(i32, i32)>,
     fractional_scale: Option<f64>,
@@ -499,6 +501,7 @@ struct State {
     frame_pending: bool,
     starved: bool,
     input_blocked: bool,
+    awaiting_session: bool,
     dirty: bool,
     settings: Option<super::settings::Watcher>,
     events: Vec<Event>,
@@ -587,6 +590,16 @@ impl Clip {
         self.offers = kept;
     }
 
+    fn reset_session(&mut self) {
+        self.reader = None;
+        self.input_serial = None;
+        if self.held.as_ref().is_some_and(|h| h.sensitive) {
+            self.release();
+        } else {
+            self.writers.clear();
+        }
+    }
+
     fn release(&mut self) {
         if let Some(h) = self.held.take() {
             self.owner.cancelled(h.id);
@@ -601,7 +614,7 @@ impl Clip {
         text: Secret,
         sensitive: bool,
         clear_after: Option<Duration>,
-    ) {
+    ) -> bool {
         let (manager, device, serial) = match copy_target(
             self.manager.as_ref(),
             self.device.as_ref(),
@@ -611,7 +624,7 @@ impl Clip {
             Ok(t) => t,
             Err(why) => {
                 eprintln!("lattice: {why}, so nothing was copied");
-                return;
+                return false;
             }
         };
         self.next_id += 1;
@@ -629,12 +642,13 @@ impl Clip {
             sensitive,
         });
         self.owner.set(id, Instant::now(), clear_after);
+        true
     }
 
     fn paste(&mut self, events: &mut Vec<Event>) {
         let from = paste_from(
             self.held.as_ref().map(|h| &h.text),
-            self.reader.is_some(),
+            self.reader.take().is_some(),
             self.selection.as_ref(),
             &self.offers,
         );
@@ -662,7 +676,7 @@ impl Clip {
         }
     }
 
-    fn pump(&mut self, events: &mut Vec<Event>) {
+    fn read(&mut self, events: &mut Vec<Event>) {
         let now = Instant::now();
         if let Some(id) = self.owner.due(now)
             && self.held.as_ref().is_some_and(|h| h.id == id)
@@ -678,6 +692,10 @@ impl Clip {
                 None => eprintln!("lattice: the paste was refused or did not finish"),
             }
         }
+    }
+
+    fn write(&mut self) {
+        let now = Instant::now();
         self.writers.retain_mut(|w| w.pump(now) == Pump::Pending);
     }
 
@@ -772,6 +790,20 @@ impl State {
         self.dirty = true;
     }
 
+    fn reset_session(&mut self) {
+        self.awaiting_session = true;
+        self.repeat = None;
+        self.clip.reset_session();
+        if let Some(kb) = &self.xkb {
+            kb.reset_compose();
+        }
+        if let Some(input) = &self.text_input {
+            for request in self.ime.reset_session() {
+                send_ime(input, request);
+            }
+        }
+    }
+
     fn apply_cursor(&mut self) {
         if let (Some(device), Some(serial)) = (&self.cursor_device, self.pointer_serial) {
             device.set_shape(
@@ -814,12 +846,17 @@ impl State {
         let target = self.frame_target();
         let outcome =
             presenter.present(target, &self.surface, self.viewport.as_ref(), &self.qh, app)?;
-        self.input_blocked = !matches!(
-            outcome,
-            PresentOutcome::Presented { .. } | PresentOutcome::Skipped
-        );
-        if self.input_blocked {
-            app.event(&Event::TouchCancel);
+        if session_pending(app) {
+            self.dirty = true;
+            self.input_blocked = true;
+            self.awaiting_session = true;
+            presenter.reset_session();
+            return Ok(());
+        }
+        apply_draw_gate(outcome, &mut self.input_blocked, &mut self.awaiting_session);
+        if self.input_blocked && app.event(&Event::TouchCancel).session_reset {
+            self.reset_session();
+            presenter.reset_session();
         }
         match outcome {
             PresentOutcome::Starved => {
@@ -844,9 +881,11 @@ impl State {
                 self.starved = false;
                 if committed {
                     self.frame_pending = true;
+                    app.presented(super::FrameBackend::Vulkan);
                 } else {
                     self.request_frame();
                     self.surface.commit();
+                    app.presented(super::FrameBackend::Cpu);
                 }
                 self.dirty = false;
             }
@@ -874,6 +913,39 @@ impl State {
     fn stop_repeat(&mut self) {
         self.repeat = None;
     }
+}
+
+fn apply_draw_gate(outcome: PresentOutcome, input_blocked: &mut bool, awaiting_session: &mut bool) {
+    match outcome {
+        PresentOutcome::Presented { .. } => {
+            *awaiting_session = false;
+            *input_blocked = false;
+        }
+        PresentOutcome::Skipped => {
+            *input_blocked = *awaiting_session;
+        }
+        PresentOutcome::Starved => {
+            *input_blocked = true;
+        }
+        #[cfg(any(feature = "gpu", test))]
+        PresentOutcome::Deferred | PresentOutcome::FallbackToCpu => {
+            *input_blocked = true;
+        }
+    }
+}
+
+fn dispatch_wayland_event(
+    app: &mut dyn App,
+    event: &Event,
+    write_cut: &mut dyn FnMut(&Secret) -> bool,
+) -> super::Reply {
+    if let Event::Key(key) = event
+        && key.pressed
+        && crate::view::clipboard_key(key) == Some(crate::view::Clip::Cut)
+    {
+        return app.cut_selection(key, write_cut);
+    }
+    app.event(event)
 }
 
 fn due(wake: Option<Instant>, now: Instant) -> bool {
@@ -957,6 +1029,9 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
     let toplevel = xdg.get_toplevel(&qh, ());
     toplevel.set_title(options.title.clone());
     toplevel.set_app_id(options.app_id.clone());
+    if options.start_minimized {
+        toplevel.set_minimized();
+    }
     let decoration = decorations.as_ref().map(|m| {
         let d = m.get_toplevel_decoration(&toplevel, &qh, ());
         d.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
@@ -992,6 +1067,7 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         wheel_steps: [0; 2],
         cursor: Cursor::Default,
         configured: false,
+        maximized: false,
         size: fallback,
         pending_size: None,
         fractional_scale: None,
@@ -1000,6 +1076,7 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         frame_pending: false,
         starved: false,
         input_blocked: false,
+        awaiting_session: false,
         settings: super::settings::Watcher::start(),
         dirty: true,
         events: Vec::new(),
@@ -1058,7 +1135,14 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         }
     };
 
-    let result = event_loop(&conn, &mut queue, &mut state, app, &mut presenter);
+    let result = event_loop(
+        &conn,
+        &mut queue,
+        &mut state,
+        &toplevel,
+        app,
+        &mut presenter,
+    );
     drop(presenter);
     if let Some(t) = state.text_input.take() {
         t.destroy();
@@ -1116,20 +1200,16 @@ impl WakeFd {
     }
 }
 
-fn requires_presented_target(e: &Event) -> bool {
-    matches!(
-        e,
-        Event::PointerButton { .. }
-            | Event::TouchDown { .. }
-            | Event::TouchUp { .. }
-            | Event::Access(_)
-    ) || matches!(e,Event::Key(k) if matches!(k.key,super::Key::Enter|super::Key::Space|super::Key::Menu|super::Key::F10))
+fn session_pending(app: &dyn App) -> bool {
+    app.session_monitor()
+        .is_some_and(super::session::Monitor::pending)
 }
 
 fn event_loop(
     conn: &Connection,
     queue: &mut wayland_client::EventQueue<State>,
     state: &mut State,
+    toplevel: &xdg_toplevel::XdgToplevel,
     app: &mut dyn App,
     presenter: &mut PresenterHost,
 ) -> Result<(), PlatformError> {
@@ -1153,7 +1233,7 @@ fn event_loop(
             }
             state.events.push(Event::Key(r.event.clone()));
         }
-        state.clip.pump(&mut state.events);
+        state.clip.read(&mut state.events);
         if let Some(a) = state.access.as_mut() {
             a.drain(&mut state.events);
         }
@@ -1168,10 +1248,16 @@ fn event_loop(
             if reply.close {
                 break;
             }
+            if (state.awaiting_session || reply.session_reset) && event.is_session_input() {
+                continue;
+            }
             if state.input_blocked && requires_presented_target(&event) {
                 continue;
             }
-            let r = app.event(&event);
+            let r = dispatch_wayland_event(app, &event, &mut |text| {
+                state.clip.copy(&state.qh, text.clone(), false, None)
+            });
+            reply.session_reset |= r.session_reset;
             reply.redraw |= r.redraw;
             reply.close |= r.close;
             reply.cursor = r.cursor.or(reply.cursor);
@@ -1179,14 +1265,42 @@ fn event_loop(
         if reply.close {
             return Ok(());
         }
-        state.dirty |= reply.redraw;
+        if let Some(command) = app.take_window_command() {
+            match command {
+                super::WindowCommand::Minimize | super::WindowCommand::Hide => {
+                    toplevel.set_minimized();
+                }
+                super::WindowCommand::ToggleMaximize => {
+                    if state.maximized {
+                        toplevel.unset_maximized();
+                    } else {
+                        toplevel.set_maximized();
+                    }
+                }
+                super::WindowCommand::ShowAndFocus => {
+                    state.dirty = true;
+                }
+                super::WindowCommand::Close => return Ok(()),
+            }
+        }
+        if reply.session_reset {
+            state.reset_session();
+            presenter.reset_session();
+        }
+        if session_pending(app) {
+            continue;
+        }
+        state.clip.write();
+        state.dirty |= reply.redraw || reply.session_reset;
         for request in app.clipboard() {
             match request {
                 ClipboardRequest::Copy {
                     text,
                     sensitive,
                     clear_after,
-                } => state.clip.copy(&state.qh, text, sensitive, clear_after),
+                } => {
+                    app.clipboard_written(state.clip.copy(&state.qh, text, sensitive, clear_after))
+                }
                 ClipboardRequest::Paste => state.clip.paste(&mut state.events),
             }
         }
@@ -1202,6 +1316,9 @@ fn event_loop(
         }
         if state.should_draw(app.frame_deadline(), Instant::now()) {
             state.draw(app, presenter)?;
+        }
+        if session_pending(app) {
+            continue;
         }
         if let Some(a) = state.access.as_mut() {
             a.sync(app);
@@ -1534,6 +1651,15 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
     }
 }
 
+fn toplevel_states_has_maximized(states: &[u8]) -> bool {
+    let target = xdg_toplevel::State::Maximized as u32;
+    states
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|&chunk| u32::from_ne_bytes(chunk) == target)
+}
+
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
     fn event(
         state: &mut Self,
@@ -1544,8 +1670,13 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            xdg_toplevel::Event::Configure { width, height, .. } => {
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => {
                 state.pending_size = Some(clamp_logical(width, height, state.size));
+                state.maximized = toplevel_states_has_maximized(&states);
             }
             xdg_toplevel::Event::Close => state.events.push(Event::CloseRequested),
             _ => {}
@@ -1819,6 +1950,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 state: WEnum::Value(key_state),
                 ..
             } => {
+                if state.awaiting_session {
+                    return;
+                }
                 state.clip.input_serial = Some(serial);
                 let Some(kb) = state.xkb.as_mut() else {
                     return;
@@ -1881,6 +2015,44 @@ mod tests {
     use crate::platform::Reply;
 
     #[test]
+    fn a_second_paste_cannot_redirect_an_earlier_transfer() {
+        let (r, _writer) = rustix::pipe::pipe().unwrap();
+        let mut clip = Clip {
+            reader: Some(Reader::new(r, Instant::now()).unwrap()),
+            ..Clip::default()
+        };
+        let mut events = Vec::new();
+        clip.paste(&mut events);
+        assert!(events.is_empty());
+        assert!(clip.reader.is_none());
+    }
+
+    #[test]
+    fn reset_retires_clipboard_pipes_and_stale_serials() {
+        let (r, w) = rustix::pipe::pipe().unwrap();
+        let mut clip = Clip {
+            input_serial: Some(11),
+            reader: Some(Reader::new(r, Instant::now()).unwrap()),
+            writers: vec![Writer::new(w, Secret::from("fictional"), Instant::now()).unwrap()],
+            ..Clip::default()
+        };
+        clip.reset_session();
+        assert!(clip.input_serial.is_none() && clip.reader.is_none() && clip.writers.is_empty());
+        assert!(clip.next_deadline().is_none());
+        assert!(Event::Pasted(Secret::new()).is_session_input());
+        assert!(Event::Ime(super::super::ime::ImeEvent::Reset).is_session_input());
+        assert!(!Event::Focus(false).is_session_input());
+        assert!(
+            !Event::Resized {
+                width: 320.,
+                height: 450.,
+                scale: 1.25
+            }
+            .is_session_input()
+        );
+    }
+
+    #[test]
     fn touch_only_copy_uses_the_local_surface_serial() {
         let mut clip = Clip::default();
         assert!(clip.touch_down(false, 8, 1, 5., 6.).is_none());
@@ -1919,6 +2091,7 @@ mod tests {
                 app_id: String::new(),
                 width,
                 height,
+                start_minimized: true,
             });
             assert!(w >= 1 && h >= 1);
             assert!(w as i64 * h as i64 <= MAX_BUFFER_PIXELS, "{width}x{height}");
@@ -2314,5 +2487,187 @@ mod tests {
             |_| unreachable!(),
         );
         assert!(exhausted.is_err());
+    }
+
+    #[test]
+    fn wayland_skipped_frame_keeps_awaiting_session_blocked_until_presented() {
+        let mut input_blocked = true;
+        let mut awaiting_session = true;
+
+        apply_draw_gate(
+            PresentOutcome::Skipped,
+            &mut input_blocked,
+            &mut awaiting_session,
+        );
+        assert!(awaiting_session);
+        assert!(input_blocked);
+
+        apply_draw_gate(
+            PresentOutcome::Presented { committed: true },
+            &mut input_blocked,
+            &mut awaiting_session,
+        );
+        assert!(!awaiting_session);
+        assert!(!input_blocked);
+
+        apply_draw_gate(
+            PresentOutcome::Skipped,
+            &mut input_blocked,
+            &mut awaiting_session,
+        );
+        assert!(!awaiting_session);
+        assert!(!input_blocked);
+    }
+
+    #[test]
+    fn wayland_cut_preserves_selection_when_clipboard_write_fails() {
+        struct FieldProgram(String);
+        impl crate::ui::Program for FieldProgram {
+            type Msg = String;
+            fn view(&self) -> crate::ui::El<String> {
+                crate::ui::el("input")
+                    .id("note")
+                    .attr("value", &self.0)
+                    .on_input(|s| s)
+            }
+            fn update(&mut self, msg: String, _cx: &mut crate::ui::Context<String>) {
+                self.0 = msg;
+            }
+        }
+
+        let stylist = crate::style::cascade::Stylist::new(crate::css::sheet::MediaEnv {
+            width: 300.0,
+            height: 80.0,
+            ..Default::default()
+        });
+        let mut runtime = crate::ui::Runtime::new(
+            FieldProgram("alpha".into()),
+            stylist,
+            crate::layout::FixedAdvance,
+        );
+        let input = runtime
+            .view()
+            .doc
+            .descendants(runtime.view().doc.root())
+            .into_iter()
+            .find(|&n| {
+                runtime
+                    .view()
+                    .doc
+                    .element(n)
+                    .is_some_and(|e| e.id.as_deref() == Some("note"))
+            })
+            .unwrap();
+        runtime.view_mut().focus(Some(input), true);
+
+        let select_all = Event::Key(KeyEvent {
+            key: crate::platform::Key::Char('a'),
+            pressed: true,
+            repeat: false,
+            text: None,
+            modifiers: crate::platform::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+        let cut = Event::Key(KeyEvent {
+            key: crate::platform::Key::Char('x'),
+            pressed: true,
+            repeat: false,
+            text: None,
+            modifiers: crate::platform::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+
+        let _ = dispatch_wayland_event(&mut runtime, &select_all, &mut |_| unreachable!());
+        let mut copied = None;
+        let _ = dispatch_wayland_event(&mut runtime, &cut, &mut |secret| {
+            copied = Some(secret.expose().to_string());
+            false
+        });
+        assert_eq!(copied.as_deref(), Some("alpha"));
+        assert_eq!(runtime.program.0, "alpha");
+
+        let repeated_cut = Event::Key(KeyEvent {
+            key: crate::platform::Key::Char('x'),
+            pressed: true,
+            repeat: true,
+            text: None,
+            modifiers: crate::platform::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+        let _ = dispatch_wayland_event(&mut runtime, &repeated_cut, &mut |_| false);
+        assert_eq!(runtime.program.0, "alpha");
+
+        let _ = dispatch_wayland_event(&mut runtime, &cut, &mut |secret| {
+            copied = Some(secret.expose().to_string());
+            true
+        });
+        assert_eq!(copied.as_deref(), Some("alpha"));
+        assert_eq!(runtime.program.0, "");
+    }
+
+    #[test]
+    fn prepare_for_gpu_distinguishes_empty_from_unchanged_skip() {
+        struct EmptyApp;
+        impl App for EmptyApp {
+            fn event(&mut self, _: &Event) -> Reply {
+                Reply::default()
+            }
+            fn draw(&mut self, _: &mut Canvas) -> Vec<PixelRect> {
+                Vec::new()
+            }
+            fn prepare(
+                &mut self,
+                _: crate::raster::SurfaceInfo,
+            ) -> Option<crate::view::PreparedFrame<'_>> {
+                Some(crate::view::PreparedFrame::Empty)
+            }
+            fn clipboard(&mut self) -> Vec<ClipboardRequest> {
+                Vec::new()
+            }
+            fn accessibility(&mut self, _: &str, _: bool) -> accesskit::TreeUpdate {
+                accesskit::TreeUpdate {
+                    nodes: Vec::new(),
+                    tree: None,
+                    tree_id: accesskit::TreeId::ROOT,
+                    focus: accesskit::NodeId(0),
+                }
+            }
+            fn text_input(&mut self) -> Option<crate::platform::ime::TextInput> {
+                None
+            }
+            fn tick(&mut self, _: Instant) -> Reply {
+                Reply::default()
+            }
+            fn wake(&mut self) -> Option<Instant> {
+                None
+            }
+        }
+
+        let surface = crate::raster::SurfaceInfo::new(100, 80, 1.0, Rgba::WHITE);
+        let mut empty = EmptyApp;
+        assert!(matches!(
+            prepare_for_gpu(&mut empty, surface, false),
+            GpuPrepareStep::Empty
+        ));
+        assert!(matches!(
+            prepare_for_gpu(&mut empty, surface, true),
+            GpuPrepareStep::Empty
+        ));
+    }
+
+    #[test]
+    fn toplevel_states_detects_maximized_flag() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(xdg_toplevel::State::Activated as u32).to_ne_bytes());
+        assert!(!toplevel_states_has_maximized(&raw));
+        raw.extend_from_slice(&(xdg_toplevel::State::Maximized as u32).to_ne_bytes());
+        assert!(toplevel_states_has_maximized(&raw));
+        assert!(!toplevel_states_has_maximized(&[1, 0, 0]));
     }
 }

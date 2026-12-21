@@ -1,0 +1,55 @@
+:root {
+  --bg: #f6f4ee;
+  --surface: #fffefa;
+  --text: #334136;
+  --muted: #5d695e;
+  --line: #dedfd6;
+  --accent: #2e4735;
+  --focus: #27613a;
+  --button: #2e4735;
+  --on-button: #fffdf6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #131210;
+    --surface: #201f1a;
+    --text: #d2dac8;
+    --muted: #9aa595;
+    --line: #3a3b32;
+    --accent: #649c76;
+    --focus: #91c79d;
+    --button: #3d6a4b;
+    --on-button: #f1f7ec;
+  }
+}
+* {box-sizing:border-box;margin:0;padding:0}
+main {display:flex;height:100vh;overflow:auto;background:var(--bg);color:var(--text);font:16px sans-serif}
+section {width:340px;flex:none;padding:42px 32px;background:var(--surface);border-right:1px solid var(--line)}
+article {flex:1;min-width:0;padding:42px 48px}
+h1,h2 {font:30px serif}
+p,.heading {color:var(--muted)}
+p {margin-top:8px;margin-bottom:32px}
+.row {display:grid;grid-template-columns:1fr 1fr 40px;align-items:center;min-height:52px;border-bottom:1px solid var(--line);font-size:18px}
+.heading {font-size:14px;min-height:40px}
+.field {margin:0 0 20px}
+label {display:block;font-size:14px;font-weight:600;margin-bottom:8px}
+button {display:flex;align-items:center;width:100%;height:40px;cursor:pointer;text-align:left;background:transparent;color:inherit;font:inherit;border:0;border-radius:6px;padding:0 12px}
+button span {min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+button[role=combobox] {justify-content:space-between;border:1px solid var(--line);height:44px;background:var(--bg);border-radius:8px}
+svg {width:16px;height:16px;fill:currentColor}
+[role=listbox] {display:block;background:var(--surface);width:276px;border-radius:10px;padding:6px;border:1px solid var(--line);box-shadow:0 6px 20px #0002}
+button[aria-selected=true] {font-weight:600;color:var(--on-button);background:var(--button)}
+button:disabled {color:var(--muted);cursor:default}
+button:hover:not(:disabled):not([aria-selected=true]) {background:var(--line)}
+button:focus-visible {outline:2px solid var(--focus);outline-offset:2px}
+button[role=option]:focus-visible {outline-offset:-2px}
+button[aria-selected=true]:focus-visible {outline:1px solid var(--on-button);outline-offset:-4px}
+@media (max-width:680px) {
+ main {flex-direction:column}
+ section,article {width:100%;padding:24px;flex:none}
+ section {border-right:none;border-bottom:1px solid var(--line);padding-bottom:4px}
+ h1,h2 {font-size:25px}
+ p {margin-bottom:20px}
+ .row {min-height:44px}
+}

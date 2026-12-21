@@ -1,3 +1,4 @@
+mod control;
 pub mod css;
 pub mod damage;
 mod decoration;
@@ -78,6 +79,7 @@ pub fn render_scrolled(
         (measure, generation),
         offsets,
         &mut std::collections::HashMap::new(),
+        &mut field::area::Areas::new(),
         Some(ContainerPass {
             stylist,
             base: None,
@@ -141,6 +143,7 @@ pub fn render_live(
         measure,
         offsets,
         live,
+        &mut field::area::Areas::new(),
         Some(ContainerPass {
             stylist,
             base: None,
@@ -168,6 +171,7 @@ pub fn render_styled(
         measure,
         offsets,
         live,
+        &mut field::area::Areas::new(),
         None,
         #[cfg(feature = "bench-metrics")]
         None,
@@ -186,6 +190,7 @@ pub(crate) fn render_view_frame(
     measure: &mut dyn TextMeasure,
     offsets: &mut scroll::Offsets,
     live: &mut std::collections::HashMap<dom::NodeId, field::Live>,
+    areas: &mut field::area::Areas,
     #[cfg(feature = "bench-metrics")] metrics: &mut metrics::RenderMetrics,
 ) -> Result<Frame, LayoutError> {
     render_styled_inner(
@@ -196,6 +201,7 @@ pub(crate) fn render_view_frame(
         measure,
         offsets,
         live,
+        areas,
         Some(ContainerPass {
             stylist,
             base: Some(base),
@@ -292,6 +298,7 @@ fn render_styled_inner(
     measure: &mut dyn TextMeasure,
     offsets: &mut scroll::Offsets,
     live: &mut std::collections::HashMap<dom::NodeId, field::Live>,
+    areas: &mut field::area::Areas,
     container: Option<ContainerPass<'_>>,
     #[cfg(feature = "bench-metrics")] metrics: Option<&mut metrics::RenderMetrics>,
 ) -> Result<Frame, LayoutError> {
@@ -305,6 +312,7 @@ fn render_styled_inner(
             (measure, generation),
             offsets,
             live,
+            areas,
             container,
             #[cfg(feature = "bench-metrics")]
             metrics,
@@ -325,6 +333,7 @@ fn render_styled_inner(
         (measure, generation),
         offsets,
         live,
+        areas,
         container,
         #[cfg(feature = "bench-metrics")]
         metrics,
@@ -344,6 +353,7 @@ fn finish(
     (measure, measure_generation): (&mut dyn TextMeasure, u64),
     offsets: &mut scroll::Offsets,
     live: &mut std::collections::HashMap<dom::NodeId, field::Live>,
+    areas: &mut field::area::Areas,
     container: Option<ContainerPass<'_>>,
     #[cfg(feature = "bench-metrics")] mut metrics: Option<&mut metrics::RenderMetrics>,
 ) -> Result<Frame, LayoutError> {
@@ -535,7 +545,16 @@ fn finish(
     #[cfg(feature = "bench-metrics")]
     let paint_started = std::time::Instant::now();
     let fields = field_paints(doc, &layout, live);
-    let (display_list, scrolls) = paint::paint_with_fields(&styles, &layout, measure, &fields);
+    for (&node, f) in &fields {
+        if f.multiline {
+            areas.entry(node).or_default().nowrap = doc
+                .element(node)
+                .and_then(|el| el.get_attr("wrap"))
+                .is_some_and(|s| s.eq_ignore_ascii_case("off"));
+        }
+    }
+    let (display_list, scrolls) =
+        paint::paint_with_areas(&styles, &layout, measure, &fields, areas);
     for (node, scroll) in scrolls {
         if let Some(l) = live.get_mut(&node) {
             l.scroll = scroll;
@@ -587,12 +606,18 @@ fn field_paints(
 pub(crate) fn field_paint(el: &dom::Element, state: &field::Live) -> paint::FieldPaint {
     let value = field::value_of(el);
     let masked = field::is_masked(el);
+    let multiline = el.tag == "textarea" && !masked;
     if let Some(p) = state.preedit.as_ref().filter(|_| state.focused && !masked) {
         let from = field::floor_char(value, state.anchor.min(state.caret));
         let to = field::floor_char(value, state.anchor.max(state.caret));
-        let shown = |at: usize| from + at;
+        let shown = |at: usize| from + field::floor_char(p.text.expose(), at);
         return paint::FieldPaint {
-            text: field::composed(value, from, to, p.text.expose()),
+            multiline,
+            text: if multiline {
+                [&value[..from], p.text.expose(), &value[to..]].concat()
+            } else {
+                field::composed(value, from, to, p.text.expose())
+            },
             placeholder: false,
             caret: p.cursor.map(|(_, z)| shown(z)),
             selection: p
@@ -607,6 +632,8 @@ pub(crate) fn field_paint(el: &dom::Element, state: &field::Live) -> paint::Fiel
     let placeholder = value.is_empty();
     let text = if placeholder {
         field::clean(el.get_attr("placeholder").unwrap_or(""))
+    } else if multiline {
+        value.to_owned()
     } else {
         field::display(value, masked)
     };
@@ -615,6 +642,7 @@ pub(crate) fn field_paint(el: &dom::Element, state: &field::Live) -> paint::Fiel
     let selection =
         (state.focused && state.anchor != state.caret).then(|| (at(state.anchor), at(state.caret)));
     paint::FieldPaint {
+        multiline,
         text,
         placeholder,
         caret,

@@ -532,7 +532,10 @@ impl Shape {
     }
 
     fn hash_into(&self, h: &mut DefaultHasher) {
-        let f = |h: &mut DefaultHasher, v: f32| v.to_bits().hash(h);
+        let f = |h: &mut DefaultHasher, v: f32| {
+            let v = if v == 0.0 { 0.0f32 } else { v };
+            v.to_bits().hash(h);
+        };
         let paint = |h: &mut DefaultHasher, p: Option<Paint>| match p {
             None => 0u8.hash(h),
             Some(Paint::None) => 1u8.hash(h),
@@ -605,19 +608,40 @@ pub struct Graphic {
     view_box: ViewBox,
     fit: Fit,
     shapes: Vec<Shape>,
+    fingerprint: u64,
 }
 
 impl Graphic {
+    fn compute_fingerprint(view_box: ViewBox, fit: Fit, shapes: &[Shape]) -> u64 {
+        let mut h = DefaultHasher::new();
+        for v in [view_box.x, view_box.y, view_box.width, view_box.height] {
+            let bits = if v == 0.0 {
+                0.0f32.to_bits()
+            } else {
+                v.to_bits()
+            };
+            bits.hash(&mut h);
+        }
+        (fit == Fit::Meet).hash(&mut h);
+        for s in shapes {
+            s.hash_into(&mut h);
+        }
+        h.finish()
+    }
+
     pub fn new(view_box: ViewBox) -> Graphic {
+        let fingerprint = Self::compute_fingerprint(view_box, Fit::Meet, &[]);
         Graphic {
             view_box,
             fit: Fit::Meet,
             shapes: Vec::new(),
+            fingerprint,
         }
     }
 
     pub fn fit(mut self, fit: Fit) -> Graphic {
         self.fit = fit;
+        self.fingerprint = Self::compute_fingerprint(self.view_box, self.fit, &self.shapes);
         self
     }
 
@@ -626,6 +650,7 @@ impl Graphic {
             return Err(SvgError::TooManyShapes);
         }
         self.shapes.push(shape);
+        self.fingerprint = Self::compute_fingerprint(self.view_box, self.fit, &self.shapes);
         Ok(self)
     }
 
@@ -661,20 +686,7 @@ impl Graphic {
     }
 
     pub fn fingerprint(&self) -> u64 {
-        let mut h = DefaultHasher::new();
-        for v in [
-            self.view_box.x,
-            self.view_box.y,
-            self.view_box.width,
-            self.view_box.height,
-        ] {
-            v.to_bits().hash(&mut h);
-        }
-        (self.fit == Fit::Meet).hash(&mut h);
-        for s in &self.shapes {
-            s.hash_into(&mut h);
-        }
-        h.finish()
+        self.fingerprint
     }
 }
 

@@ -20,8 +20,31 @@ pub enum ScheduleError {
 
 struct Inbox<Msg> {
     pending: VecDeque<Msg>,
+    reset: Option<Msg>,
     wake: Option<Waker>,
     closed: bool,
+}
+
+pub struct ResetSender<Msg>(Weak<Mutex<Inbox<Msg>>>);
+
+impl<Msg> ResetSender<Msg> {
+    pub fn send(&self, message: Msg) -> Result<(), ScheduleError> {
+        let inbox = self.0.upgrade().ok_or(ScheduleError::Closed)?;
+        let (wake, pending) = {
+            let mut inbox = inbox.lock().unwrap_or_else(|e| e.into_inner());
+            if inbox.closed {
+                return Err(ScheduleError::Closed);
+            }
+            inbox.closed = true;
+            inbox.reset = Some(message);
+            (inbox.wake.clone(), std::mem::take(&mut inbox.pending))
+        };
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+        drop(pending);
+        Ok(())
+    }
 }
 
 pub struct Sender<Msg>(Weak<Mutex<Inbox<Msg>>>);
@@ -49,9 +72,11 @@ impl<Msg> Sender<Msg> {
             return Err(ScheduleError::Full);
         }
         inbox.pending.push_back(message);
-        if inbox.pending.len() == 1
-            && let Some(wake) = &inbox.wake
-        {
+        let wake = (inbox.pending.len() == 1)
+            .then(|| inbox.wake.clone())
+            .flatten();
+        drop(inbox);
+        if let Some(wake) = wake {
             wake.wake();
         }
         Ok(())
@@ -76,6 +101,7 @@ impl<Msg> Schedule<Msg> {
             now,
             inbox: Arc::new(Mutex::new(Inbox {
                 pending: VecDeque::new(),
+                reset: None,
                 wake: None,
                 closed: false,
             })),
@@ -85,19 +111,43 @@ impl<Msg> Schedule<Msg> {
     }
 
     pub fn connect(&self, waker: Waker) {
-        self.inbox.lock().unwrap().wake = Some(waker);
+        self.inbox.lock().unwrap_or_else(|e| e.into_inner()).wake = Some(waker);
     }
 
     pub fn shutdown(&mut self) {
         self.closed = true;
         let pending = {
-            let mut inbox = self.inbox.lock().unwrap();
+            let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
             inbox.closed = true;
             inbox.wake = None;
-            std::mem::take(&mut inbox.pending)
+            (std::mem::take(&mut inbox.pending), inbox.reset.take())
         };
         self.timers.clear();
         drop(pending);
+    }
+
+    pub fn take_reset(&self) -> Option<Msg> {
+        self.inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset
+            .take()
+    }
+
+    pub fn restart(&mut self) {
+        if self.closed {
+            return;
+        }
+        let wake = self
+            .inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wake
+            .take();
+        *self = Self::new(self.now);
+        if let Some(wake) = wake {
+            self.connect(wake);
+        }
     }
 
     fn add(&mut self, delay: Duration, timer: Timer<Msg>) -> Result<TimerId, ScheduleError> {
@@ -121,15 +171,22 @@ impl<Msg> Schedule<Msg> {
         Ok(id)
     }
 
+    #[cfg(feature = "bench-metrics")]
+    pub fn pending(&self) -> usize {
+        let inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        inbox.pending.len() + usize::from(inbox.reset.is_some()) + self.timers.len()
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
-        if !self.inbox.lock().unwrap().pending.is_empty() {
+        let inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        if inbox.reset.is_some() || !inbox.pending.is_empty() {
             return Some(self.now);
         }
         self.timers.first_key_value().map(|(&(at, _), _)| at)
     }
 
     pub fn drain(&self) -> Vec<Msg> {
-        let mut inbox = self.inbox.lock().unwrap();
+        let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
         let n = inbox.pending.len().min(BATCH_SIZE);
         inbox.pending.drain(..n).collect()
     }
@@ -165,6 +222,10 @@ impl<Msg> Drop for Schedule<Msg> {
 }
 
 impl<Msg> Context<Msg> {
+    pub fn reset_sender(&self) -> ResetSender<Msg> {
+        ResetSender(Arc::downgrade(&self.schedule.inbox))
+    }
+
     pub fn sender(&self) -> Sender<Msg> {
         Sender(Arc::downgrade(&self.schedule.inbox))
     }
@@ -195,5 +256,33 @@ impl<Msg> Context<Msg> {
             return false;
         };
         timers.remove(&key).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedule_recovers_from_poisoned_inbox_mutex() {
+        let mut schedule = Schedule::<u32>::new(Instant::now());
+        let sender = Sender(Arc::downgrade(&schedule.inbox));
+        sender.send(7).unwrap();
+
+        let poison_target = Arc::clone(&schedule.inbox);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_target.lock().unwrap();
+            panic!("poison inbox mutex");
+        })
+        .join();
+
+        assert!(schedule.deadline().is_some());
+        assert_eq!(schedule.drain(), vec![7]);
+        assert_eq!(schedule.take_reset(), None);
+        schedule.restart();
+        let next_sender = Sender(Arc::downgrade(&schedule.inbox));
+        next_sender.send(9).unwrap();
+        assert_eq!(schedule.drain(), vec![9]);
+        schedule.shutdown();
     }
 }

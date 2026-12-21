@@ -1,0 +1,31 @@
+@media (max-height: 320px) {
+  .workspace.vault-workspace {
+    margin-block: var(--space-1);
+    padding-block: var(--space-1);
+  }
+  .vault-view-header { padding-bottom: var(--space-1); }
+  .vault-layout .panel-heading { margin-top: 0; }
+}
+
+.entry-row-main:focus-visible { outline: none; }
+.entry-row-main:focus-visible .entry-heading strong {
+  text-decoration: underline 2px var(--focus-ring);
+  text-underline-offset: 1px;
+}
+
+.windows-title-bar { z-index: 101; }
+.windows-title-bar .chrome-brand { overflow: hidden; white-space: nowrap; }
+.windows-title-bar .window-controls { flex: none; }
+.windows-title-bar .window-control svg { width: 16px; height: 16px; stroke-width: .75; }
+.window-control.native-hover { background: var(--chrome-hover); }
+.window-control.close.native-hover { background: var(--danger-strong); }
+
+.login-credentials .credential-row { grid-template-columns: 132px minmax(0, 1fr) auto; }
+.copy-status {
+  width: min(100%, 960px);
+  min-height: var(--space-5);
+  margin: var(--space-2) auto 0;
+  color: var(--text-muted);
+  font-size: var(--type-2);
+}
+.copy-status + .details-section { margin-top: var(--space-2); }

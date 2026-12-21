@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 mod access;
+mod controls;
 mod gesture;
 pub use gesture::{ContextRequest, ContextSource, HOLD_DELAY, TOUCH_SLOP};
 
@@ -134,6 +135,16 @@ impl std::fmt::Debug for Action {
 type StyleKey = (u64, MediaEnv, u64);
 
 #[derive(Clone, PartialEq)]
+struct FieldKey {
+    handle: NodeRef,
+    anchor: usize,
+    caret: usize,
+    scroll: u32,
+    upstream: bool,
+    first: Option<usize>,
+}
+
+#[derive(Clone, PartialEq)]
 struct FrameKey {
     doc_id: u64,
     doc_revision: u64,
@@ -146,7 +157,7 @@ struct FrameKey {
     window_focused: bool,
     preedit: Option<(NodeRef, Preedit)>,
     caret_alpha: u32,
-    fields: Vec<(NodeRef, usize, usize, u32)>,
+    fields: Vec<FieldKey>,
     scroll: Vec<(NodeRef, u32, u32)>,
     bars: Vec<(NodeRef, u32)>,
 }
@@ -189,6 +200,13 @@ pub enum PreparedFrame<'a> {
     },
 }
 
+struct ModalReturn {
+    root: NodeRef,
+    invoker: Option<NodeRef>,
+    fallback: String,
+    visible: bool,
+}
+
 pub struct View<M: TextMeasure> {
     pub doc: Document,
     pub(crate) lists: Option<std::rc::Rc<std::cell::RefCell<dyn crate::ui::ListDriver<M>>>>,
@@ -202,6 +220,7 @@ pub struct View<M: TextMeasure> {
     hovered: Vec<NodeRef>,
     gestures: gesture::Gestures,
     pressed: Option<NodeRef>,
+    modal_return: Vec<ModalReturn>,
     focused: Option<NodeRef>,
     pointer: Option<(f32, f32)>,
     queued: Vec<Action>,
@@ -261,6 +280,7 @@ impl<M: TextMeasure> View<M> {
             hovered: Vec::new(),
             gestures: gesture::Gestures::new(doc_id),
             pressed: None,
+            modal_return: Vec::new(),
             focused: None,
             pointer: None,
             queued: Vec::new(),
@@ -648,6 +668,32 @@ impl<M: TextMeasure> View<M> {
         self.focused.and_then(|f| self.doc.resolve(f))
     }
 
+    pub(crate) fn reset_session(&mut self, document: Document) {
+        self.doc = document;
+        self.sync_document();
+        self.fields.clear();
+        self.scroll.clear();
+        self.bars.clear();
+        self.clipboard.clear();
+        self.ime_target = None;
+        self.ime_expect = None;
+        self.preedit = None;
+        self.modifiers = Default::default();
+        self.blink = Default::default();
+        self.blink_seen = None;
+        self.caret_alpha = 1.0;
+        self.motion.clear();
+        self.motion_idle = false;
+        self.list_measurement_pending = false;
+        self.wake = None;
+        self.drawn = None;
+        self.drawn_serial = None;
+        self.prepared = None;
+        self.last_frame_key = None;
+        self.base = None;
+        self.frame = None;
+    }
+
     pub(crate) fn sync_document(&mut self) {
         if self.gestures.document != self.doc.doc_id() {
             if let Some(lists) = &self.lists {
@@ -660,6 +706,7 @@ impl<M: TextMeasure> View<M> {
             self.pointer = None;
             self.pending_paste = None;
             self.queued.clear();
+            self.modal_return.clear();
             self.access = Default::default();
             self.reset_inputs();
         }
@@ -685,16 +732,27 @@ impl<M: TextMeasure> View<M> {
         if !self.valid_point(x, y) {
             return None;
         }
-        self.frame.as_ref()?.display_list.hit_test(x, y)
+        self.frame
+            .as_ref()?
+            .display_list
+            .hit_test(x, y)
+            .filter(|&n| self.doc.in_modal(n))
     }
 
     fn frame_key(&self, caret_alpha: f32) -> FrameKey {
-        let mut fields: Vec<(NodeRef, usize, usize, u32)> = self
+        let mut fields: Vec<FieldKey> = self
             .fields
             .iter()
-            .map(|(&h, f)| (h, f.anchor, f.caret, f.scroll.to_bits()))
+            .map(|(&h, f)| FieldKey {
+                handle: h,
+                anchor: f.anchor,
+                caret: f.caret,
+                scroll: f.scroll.to_bits(),
+                upstream: f.upstream,
+                first: f.area.as_ref().filter(|a| a.manual).map(|a| a.first),
+            })
             .collect();
-        fields.sort_unstable_by_key(|(h, _, _, _)| (h.id(), h.generation()));
+        fields.sort_unstable_by_key(|k| (k.handle.id(), k.handle.generation()));
         let mut scroll: Vec<(NodeRef, u32, u32)> = self
             .scroll
             .iter()
@@ -842,6 +900,82 @@ impl<M: TextMeasure> View<M> {
         Ok(())
     }
 
+    fn sync_modal(&mut self) -> bool {
+        let find = |view: &Self, root, id: &str| {
+            view.doc.descendants(root).into_iter().find(|&n| {
+                view.doc
+                    .element(n)
+                    .is_some_and(|e| e.id.as_deref() == Some(id))
+                    && view.focusable(n)
+                    && view.rendered(n)
+            })
+        };
+        let stack = self.doc.modals();
+        if stack.is_empty() && self.modal_return.is_empty() {
+            return false;
+        }
+        let shared = stack
+            .iter()
+            .zip(&self.modal_return)
+            .take_while(|(m, r)| m.root == r.root)
+            .count();
+        let entering = shared < stack.len();
+        let mut restore = None;
+        while self.modal_return.len() > shared {
+            restore = self.modal_return.pop();
+        }
+        if entering || restore.is_some() {
+            self.cancel_press();
+        }
+        let visible = restore
+            .as_ref()
+            .map_or_else(|| self.focus_visible(), |r| r.visible);
+        let mut invoker = restore.as_ref().map_or(self.focused, |r| r.invoker);
+        for (i, m) in self.doc.modals().iter().enumerate() {
+            if i < shared {
+                if self.modal_return[i].fallback != m.fallback {
+                    self.modal_return[i].fallback.clone_from(&m.fallback);
+                }
+            } else {
+                self.modal_return.push(ModalReturn {
+                    root: m.root,
+                    invoker: invoker.take(),
+                    fallback: m.fallback.clone(),
+                    visible,
+                });
+            }
+        }
+        if self
+            .focused()
+            .is_some_and(|n| self.focusable(n) && self.rendered(n))
+        {
+            return false;
+        }
+        let root = self.doc.modal().map_or(self.doc.root(), |m| m.root.id());
+        let target = restore
+            .filter(|_| !entering)
+            .and_then(|r| {
+                r.invoker
+                    .and_then(|h| self.doc.resolve(h))
+                    .filter(|&n| self.focusable(n) && self.rendered(n))
+                    .or_else(|| find(self, root, &r.fallback))
+            })
+            .or_else(|| {
+                self.doc.modal().and_then(|m| {
+                    find(self, root, &m.initial)
+                        .or_else(|| self.tab_order().first().copied())
+                        .or(Some(root))
+                })
+            });
+        let visible = visible
+            || target.is_some_and(|n| self.doc.element(n).is_some_and(field::is_text_field));
+        let changed = self.focus(target, visible);
+        if let Some(n) = target {
+            self.scroll_into_view(n);
+        }
+        changed
+    }
+
     fn update_frame(&mut self) -> Result<(), crate::layout::LayoutError> {
         self.prune();
         self.frame_revision = self.doc.revision();
@@ -866,9 +1000,24 @@ impl<M: TextMeasure> View<M> {
         } else {
             false
         };
+        let resized_overlay = self.doc.overlay().is_some()
+            && self.last_frame_key.as_ref().is_some_and(|k| {
+                k.env.height != self.stylist.env.height || k.env.width != self.stylist.env.width
+            });
         if !skipped {
             self.render_frame()?;
         }
+        let revealed = if resized_overlay
+            && let Some(n) = self.focused()
+            && let Some(o) = self.doc.overlay()
+            && crate::overlay::within(&self.doc, n, o.root.id())
+        {
+            self.scroll_into_view(n)
+        } else {
+            false
+        };
+        let scope_changed = self.sync_modal();
+        self.validate_controls();
         let lost_focus = self
             .focused()
             .is_some_and(|f| !self.focusable(f) || !self.rendered(f))
@@ -879,7 +1028,7 @@ impl<M: TextMeasure> View<M> {
         let hover_moved = self
             .pointer
             .is_some_and(|(x, y)| self.set_hover(self.hit_test(x, y)));
-        if lost_focus || hover_moved || self.thumb_hover_changed() {
+        if revealed || scope_changed || lost_focus || hover_moved || self.thumb_hover_changed() {
             self.render_frame()?;
         }
         Ok(())
@@ -920,15 +1069,7 @@ impl<M: TextMeasure> View<M> {
         });
         let text_fields: Vec<NodeId> = self.doc.text_fields().collect();
         for &node in &text_fields {
-            if let Some(el) = self.doc.element(node)
-                && let Some(h) = self.doc.handle(node)
-            {
-                let value = field::value_of(el);
-                self.fields
-                    .entry(h)
-                    .or_insert_with(|| Field::new(value))
-                    .sync(value);
-            }
+            self.field_at(node);
         }
         let alpha = self.update_blink();
         self.caret_alpha = alpha;
@@ -951,13 +1092,22 @@ impl<M: TextMeasure> View<M> {
             .filter(|(h, _)| Some(*h) == composing)
             .cloned();
         let mut live = HashMap::new();
+        let mut areas = field::area::Areas::new();
         for &node in &text_fields {
             let Some(h) = doc.handle(node) else {
                 continue;
             };
-            let Some(f) = self.fields.get(&h) else {
+            let Some(f) = self.fields.get_mut(&h) else {
                 continue;
             };
+            if doc
+                .element(node)
+                .is_some_and(|el| el.tag == "textarea" && !field::is_masked(el))
+            {
+                let mut area = f.area.take().unwrap_or_default();
+                area.upstream = f.upstream;
+                areas.insert(node, area);
+            }
             live.insert(
                 node,
                 field::Live {
@@ -999,6 +1149,7 @@ impl<M: TextMeasure> View<M> {
             &mut self.measure,
             &mut offsets,
             &mut live,
+            &mut areas,
             #[cfg(feature = "bench-metrics")]
             &mut self.render_metrics,
         )?;
@@ -1018,6 +1169,7 @@ impl<M: TextMeasure> View<M> {
         for (node, l) in live {
             if let Some(f) = doc.handle(node).and_then(|h| self.fields.get_mut(&h)) {
                 f.scroll = l.scroll;
+                f.area = areas.remove(&node);
             }
         }
         self.scroll = offsets
@@ -1165,6 +1317,9 @@ impl<M: TextMeasure> View<M> {
             if out.len() > self.doc.len() {
                 break;
             }
+            if !self.doc.in_modal(n) {
+                break;
+            }
             out.push(n);
             at = if frame.layout.get(n).is_some() {
                 frame.layout.containing_block(n)
@@ -1261,6 +1416,7 @@ impl<M: TextMeasure> View<M> {
             }
         }
         if self.doc.overlay().is_none()
+            && self.doc.modal().is_none()
             && let Some(root) = self.frame.as_ref().map(|f| f.layout.root)
             && !chain.contains(&root)
         {
@@ -1406,7 +1562,7 @@ impl<M: TextMeasure> View<M> {
                 .into_iter()
                 .filter(|n| Some(*n) != root),
         );
-        candidates.extend(root);
+        candidates.extend(root.filter(|&n| self.doc.in_modal(n)));
         if let Some(o) = self.doc.overlay() {
             candidates.retain(|&n| crate::overlay::within(&self.doc, n, o.root.id()));
         }
@@ -1474,7 +1630,7 @@ impl<M: TextMeasure> View<M> {
         let frame = self.frame.as_ref()?;
         let top = frame.display_list.hit_test(x, y);
         let above = self.containers(top);
-        let on_top = |n: NodeId| above.contains(&n);
+        let on_top = |n: NodeId| self.doc.in_modal(n) && above.contains(&n);
         for sc in frame.layout.scrollers.iter().rev() {
             let Some(style) = frame.styles.style(sc.node) else {
                 continue;
@@ -1782,7 +1938,8 @@ impl<M: TextMeasure> View<M> {
     }
 
     fn inert(&self, node: Option<NodeId>) -> bool {
-        self.chain(node).into_iter().any(|n| self.disabled(n))
+        node.is_some_and(|n| !self.doc.in_modal(n))
+            || self.chain(node).into_iter().any(|n| self.disabled(n))
     }
 
     fn tab_index(&self, node: NodeId) -> Option<i32> {
@@ -1958,6 +2115,9 @@ impl<M: TextMeasure> View<M> {
     }
 
     pub fn focus(&mut self, node: Option<NodeId>, visible: bool) -> bool {
+        if node.is_some_and(|n| !self.doc.in_modal(n)) {
+            return false;
+        }
         self.parked = None;
         let node = node.filter(|n| self.doc.is_live(*n) && self.focusable(*n));
         let current = self.focused();
@@ -1970,6 +2130,9 @@ impl<M: TextMeasure> View<M> {
         self.focused = None;
         self.preedit = None;
         if let Some(old) = current {
+            if let Some(f) = self.doc.handle(old).and_then(|h| self.fields.get_mut(&h)) {
+                f.boundary();
+            }
             self.doc.set_state(old, State::FOCUS, false);
             self.doc.set_state(old, State::FOCUS_VISIBLE, false);
         }
@@ -1985,8 +2148,14 @@ impl<M: TextMeasure> View<M> {
     }
 
     fn tab_order(&self) -> Vec<NodeId> {
+        let mut order = self.focus_order();
+        self.group_tab_stops(&mut order);
+        order
+    }
+
+    fn focus_order(&self) -> Vec<NodeId> {
         let mut out = Vec::new();
-        let mut stack = vec![self.doc.root()];
+        let mut stack = vec![self.doc.modal().map_or(self.doc.root(), |m| m.root.id())];
         while let Some(n) = stack.pop() {
             if self.focusable(n) && self.reachable(n) && self.tab_index(n).unwrap_or(0) >= 0 {
                 out.push(n);
@@ -2142,6 +2311,9 @@ impl<M: TextMeasure> View<M> {
 
     pub fn handle(&mut self, event: &Event, actions: &mut Vec<Action>) -> Reply {
         self.prune();
+        if event.interrupts_paste() {
+            self.pending_paste = None;
+        }
         if (self.frame.is_none()
             || self.frame_revision != self.doc.revision()
             || self
@@ -2216,7 +2388,7 @@ impl<M: TextMeasure> View<M> {
             }
             Event::PointerMoved { x, y } => {
                 self.pointer = Some((*x, *y));
-                let selected = self.drag_field(*x);
+                let selected = self.drag_field(*x, *y);
                 let hit = self.hit_test(*x, *y);
                 let mut shown = false;
                 for n in self.containers(hit) {
@@ -2249,7 +2421,13 @@ impl<M: TextMeasure> View<M> {
             }
             Event::Scroll { dx, dy } => {
                 let start = self.pointer.and_then(|(x, y)| self.hit_test(x, y));
-                reply.redraw = self.scroll_chain(start, *dx, *dy);
+                let scrolled = start
+                    .filter(|&n| !self.inert(Some(n)))
+                    .and_then(|n| self.doc.handle(n))
+                    .and_then(|h| self.fields.get_mut(&h))
+                    .and_then(|f| f.area.as_mut())
+                    .is_some_and(|a| a.scroll(*dy));
+                reply.redraw = scrolled || self.scroll_chain(start, *dx, *dy);
                 if reply.redraw {
                     self.cancel_press();
                 }
@@ -2262,7 +2440,17 @@ impl<M: TextMeasure> View<M> {
                     .pointer
                     .and_then(|(x, y)| self.hit_test(x, y))
                     .filter(|h| !self.inert(Some(*h)));
-                self.pressed = hit.and_then(|h| self.doc.handle(h));
+                self.pressed = hit
+                    .filter(|&n| {
+                        !self
+                            .doc
+                            .element(n)
+                            .is_some_and(|el| crate::control::input(el, "range"))
+                    })
+                    .and_then(|h| self.doc.handle(h));
+                self.gestures.label = hit
+                    .and_then(|n| self.label_target(n))
+                    .and_then(|n| self.doc.handle(n));
                 self.set_active(hit);
                 let target =
                     hit.and_then(|h| self.chain(Some(h)).into_iter().find(|n| self.focusable(*n)));
@@ -2271,7 +2459,16 @@ impl<M: TextMeasure> View<M> {
                     actions.push(Action::FocusChanged(self.focused()));
                 }
                 if let Some(t) = target.filter(|t| self.focused() == Some(*t)) {
-                    self.press_field(t, self.pointer.map_or(0., |p| p.0));
+                    if let Some((x, y)) = self.pointer
+                        && let Some(drag) = self.range_drag(t, x, y)
+                    {
+                        self.gestures.range = Some(drag);
+                        self.track_range(drag, x, y, true, actions);
+                    } else {
+                        if let Some((x, y)) = self.pointer {
+                            self.press_field(t, x, y);
+                        }
+                    }
                 }
                 reply.redraw = true;
             }
@@ -2282,6 +2479,7 @@ impl<M: TextMeasure> View<M> {
                 let hit = self.pointer.and_then(|(x, y)| self.hit_test(x, y));
                 self.selecting = None;
                 self.clear_active();
+                let label = self.gestures.label.take();
                 if let Some(p) = self.pressed.take().and_then(|p| self.doc.resolve(p)) {
                     let released = self.chain(hit);
                     if let Some(target) = self
@@ -2290,12 +2488,16 @@ impl<M: TextMeasure> View<M> {
                         .find(|n| released.contains(n))
                         && !self.inert(Some(target))
                     {
-                        actions.push(Action::Click(target));
+                        self.click_control(target, label, actions);
                     }
                 }
                 reply.redraw = true;
             }
             Event::Modifiers(m) => self.modifiers = *m,
+            Event::Key(key) if key.pressed && key.key == Key::Enter && self.preedit.is_some() => {}
+            Event::Key(key) if key.pressed && self.control_key(key, actions) => {
+                reply.redraw = true;
+            }
             Event::Key(key) if key.pressed => {
                 let moved = key.key == Key::Tab
                     && !key.modifiers.ctrl
@@ -2333,6 +2535,9 @@ impl<M: TextMeasure> View<M> {
                 self.end_touch_pan();
                 if !focused {
                     self.preedit = None;
+                    if let Some(f) = self.focused.and_then(|h| self.fields.get_mut(&h)) {
+                        f.boundary();
+                    }
                 }
                 self.modifiers = Modifiers::default();
                 self.drag = None;
@@ -2357,6 +2562,7 @@ impl<M: TextMeasure> View<M> {
             .element(node)
             .filter(|el| field::is_text_field(el))?;
         Some(Rules {
+            multiline: el.tag == "textarea" && !field::is_masked(el),
             masked: field::is_masked(el),
             read_only: el.get_attr("readonly").is_some(),
             max_units: el
@@ -2371,12 +2577,20 @@ impl<M: TextMeasure> View<M> {
             .doc
             .element(node)
             .filter(|el| field::is_text_field(el))?;
+        let history = if self.doc.state(node).contains(State::EDIT_HISTORY)
+            && !is_secret(el)
+            && !self.chain(Some(node)).into_iter().any(|n| self.disabled(n))
+        {
+            self.field_rules(node).filter(|r| !r.read_only)
+        } else {
+            None
+        };
         let value = field::value_of(el);
         let f = self
             .fields
             .entry(self.doc.handle(node)?)
             .or_insert_with(|| Field::new(value));
-        f.sync(value);
+        f.sync_controlled(value, history);
         Some(f)
     }
 
@@ -2399,15 +2613,62 @@ impl<M: TextMeasure> View<M> {
             self.pend_blink();
         }
         if let Some(clip) = clipboard_key(key) {
-            return self.clipboard_key(node, clip, actions);
+            return self.clipboard_key(node, clip, actions, None);
         }
-        let (Some(rules), Some(edit)) = (self.field_rules(node), field_edit(key)) else {
+        let Some(rules) = self.field_rules(node) else {
             return false;
         };
+        let m = key.modifiers;
+        if m.ctrl
+            && !m.alt
+            && !m.logo
+            && let Key::Char(c) = key.key
+            && (c.eq_ignore_ascii_case(&'z') || (!m.shift && c.eq_ignore_ascii_case(&'y')))
+            && self.doc.state(node).contains(State::EDIT_HISTORY)
+        {
+            let redo = m.shift || c.eq_ignore_ascii_case(&'y');
+            if self.preedit.is_none()
+                && let Some(value) = self.field_at(node).and_then(|f| f.replay(redo))
+            {
+                actions.push(Action::Input {
+                    target: node,
+                    value,
+                });
+            }
+            return true;
+        }
+        if rules.multiline
+            && !m.ctrl
+            && !m.alt
+            && !m.logo
+            && matches!(
+                key.key,
+                Key::Up | Key::Down | Key::Home | Key::End | Key::PageUp | Key::PageDown
+            )
+        {
+            if self.preedit.is_none() {
+                self.move_in_area(node, key);
+            }
+            return true;
+        }
+        let edit = if rules.multiline
+            && key.key == Key::Enter
+            && !key.modifiers.ctrl
+            && !key.modifiers.alt
+            && !key.modifiers.logo
+        {
+            Some(Edit::Insert(Secret::from("\n")))
+        } else {
+            field_edit(key)
+        };
+        let Some(edit) = edit else {
+            return false;
+        };
+        let now = self.now;
         let Some(f) = self.field_at(node) else {
             return false;
         };
-        if let Some(value) = f.apply(&edit, rules) {
+        if let Some(value) = f.keyboard(&edit, rules, now) {
             actions.push(Action::Input {
                 target: node,
                 value,
@@ -2420,18 +2681,42 @@ impl<M: TextMeasure> View<M> {
         std::mem::take(&mut self.clipboard)
     }
 
-    fn clipboard_key(&mut self, node: NodeId, clip: Clip, actions: &mut Vec<Action>) -> bool {
+    pub(crate) fn cut_selection(
+        &mut self,
+        write: &mut dyn FnMut(&Secret) -> bool,
+        actions: &mut Vec<Action>,
+    ) {
+        if self.preedit.is_none()
+            && let Some(node) = self.focused().filter(|n| !self.inert(Some(*n)))
+        {
+            self.clipboard_key(node, Clip::Cut, actions, Some(write));
+            if !actions.is_empty() {
+                self.pend_blink();
+            }
+        }
+    }
+
+    fn clipboard_key(
+        &mut self,
+        node: NodeId,
+        clip: Clip,
+        actions: &mut Vec<Action>,
+        write: Option<&mut dyn FnMut(&Secret) -> bool>,
+    ) -> bool {
         let Some(rules) = self.field_rules(node) else {
             return false;
         };
         if clip == Clip::Paste {
-            if !rules.read_only {
+            if !rules.read_only
+                && let Some(field) = self.field_at(node)
+            {
+                field.request_paste();
                 self.pending_paste = self.doc.handle(node);
                 self.clipboard.push(ClipboardRequest::Paste);
             }
             return true;
         }
-        if rules.masked {
+        if self.doc.element(node).is_some_and(is_secret) {
             return true;
         }
         let Some(f) = self.field_at(node) else {
@@ -2442,14 +2727,22 @@ impl<M: TextMeasure> View<M> {
             return true;
         }
         let text = Secret::from(&f.value()[start..end]);
+        let queued = if let Some(write) = write {
+            if !write(&text) {
+                return true;
+            }
+            None
+        } else {
+            Some(ClipboardRequest::Copy {
+                text,
+                sensitive: false,
+                clear_after: None,
+            })
+        };
         let cut = (clip == Clip::Cut)
             .then(|| f.apply(&Edit::Delete { word: false }, rules))
             .flatten();
-        self.clipboard.push(ClipboardRequest::Copy {
-            text,
-            sensitive: false,
-            clear_after: None,
-        });
+        self.clipboard.extend(queued);
         if let Some(value) = cut {
             actions.push(Action::Input {
                 target: node,
@@ -2460,7 +2753,12 @@ impl<M: TextMeasure> View<M> {
     }
 
     fn paste(&mut self, text: &Secret, actions: &mut Vec<Action>) -> bool {
-        let Some(node) = self.pending_paste.take().and_then(|h| self.doc.resolve(h)) else {
+        let Some(node) = self
+            .pending_paste
+            .take()
+            .filter(|h| Some(*h) == self.focused)
+            .and_then(|h| self.doc.resolve(h))
+        else {
             return false;
         };
         let Some(rules) = self.field_rules(node) else {
@@ -2469,7 +2767,7 @@ impl<M: TextMeasure> View<M> {
         let Some(f) = self.field_at(node) else {
             return false;
         };
-        let Some(value) = f.apply(&Edit::Insert(text.clone()), rules) else {
+        let Some(value) = f.paste(text, rules) else {
             return false;
         };
         actions.push(Action::Input {
@@ -2480,13 +2778,98 @@ impl<M: TextMeasure> View<M> {
         true
     }
 
-    fn caret_at(&mut self, node: NodeId, x: f32) -> Option<usize> {
+    fn move_in_area(&mut self, node: NodeId, key: &KeyEvent) -> Option<()> {
+        self.field_at(node)?;
+        let style = self.frame.as_ref()?.styles.style(node)?;
+        let f = self.fields.get_mut(&self.doc.handle(node)?)?;
+        let area = f.area.as_ref()?;
+        let active = area.index(f.caret, f.upstream);
+        let row = area.rows.get(active)?;
+        let text = f.value();
+        let mut preferred = None;
+        let (to, upstream) = match key.key {
+            Key::Home => (row.start, false),
+            Key::End => (row.end, true),
+            _ => {
+                let x = f.preferred_x.or_else(|| {
+                    self.measure
+                        .caret_xs(
+                            text.get(row.clone())?,
+                            style,
+                            &[f.caret.saturating_sub(row.start)],
+                        )
+                        .first()
+                        .copied()
+                })?;
+                preferred = Some(x);
+                let up = matches!(key.key, Key::Up | Key::PageUp);
+                let step = if matches!(key.key, Key::PageUp | Key::PageDown) {
+                    area.count
+                } else {
+                    1
+                };
+                let index = if up {
+                    active.saturating_sub(step)
+                } else {
+                    active.saturating_add(step).min(area.rows.len() - 1)
+                };
+                if index == active {
+                    (if up { 0 } else { text.len() }, false)
+                } else {
+                    let target = &area.rows[index];
+                    let at = target.start
+                        + field::area::nearest(
+                            text.get(target.clone())?,
+                            x,
+                            style,
+                            &mut self.measure,
+                        );
+                    (at, at == target.end)
+                }
+            }
+        };
+        f.place(to, key.modifiers.shift);
+        f.preferred_x = preferred;
+        f.upstream = upstream;
+        Some(())
+    }
+
+    fn caret_at(&mut self, node: NodeId, x: f32, y: f32) -> Option<(usize, bool)> {
         let frame = self.frame.as_ref()?;
         let b = frame.layout.get(node)?;
         let style = frame.styles.style(node)?;
         let el = self.doc.element(node)?;
         let value = field::value_of(el);
         let masked = field::is_masked(el);
+        let (x, y) = frame.layout.matrix(node).inverse()?.point(x, y);
+        if el.tag == "textarea" && !masked {
+            if value.is_empty() {
+                return Some((0, false));
+            }
+            let f = self.fields.get(&self.doc.handle(node)?)?;
+            let area = f.area.as_ref()?;
+            let content = b.content_box();
+            let offset = if y >= content.y + content.height {
+                area.count.min(isize::MAX as usize) as isize
+            } else if y < content.y {
+                -1
+            } else {
+                (((y - content.y) / area.line) as usize).min(area.count.saturating_sub(1)) as isize
+            };
+            let row = area.first.saturating_add_signed(offset);
+            let Some(range) = area.rows.get(row) else {
+                return Some((value.len(), false));
+            };
+            let text = value.get(range.clone())?;
+            let scroll = if row == area.active || area.nowrap {
+                f.scroll
+            } else {
+                0.
+            };
+            let at = range.start
+                + field::area::nearest(text, x - content.x + scroll, style, &mut self.measure);
+            return Some((at, at == range.end));
+        }
         let (bounds, at) = field::stops(value, masked);
         let xs = self
             .measure
@@ -2496,11 +2879,6 @@ impl<M: TextMeasure> View<M> {
             .handle(node)
             .and_then(|h| self.fields.get(&h))
             .map_or(0.0, |f| f.scroll);
-        let (x, _) = frame
-            .layout
-            .matrix(node)
-            .inverse()?
-            .point(x, self.pointer.map_or(0., |p| p.1));
         let local = x - b.content_box().x + scroll;
         let local = if local.is_nan() { 0.0 } else { local };
         let best = xs
@@ -2508,7 +2886,7 @@ impl<M: TextMeasure> View<M> {
             .enumerate()
             .min_by(|a, b| (a.1 - local).abs().total_cmp(&(b.1 - local).abs()))
             .map_or(0, |(i, _)| i);
-        bounds.get(best).copied()
+        bounds.get(best).map(|p| (*p, false))
     }
 
     fn press_bar(&mut self, hit: BarHit) -> bool {
@@ -2522,30 +2900,32 @@ impl<M: TextMeasure> View<M> {
         }
     }
 
-    fn press_field(&mut self, node: NodeId, x: f32) {
+    fn press_field(&mut self, node: NodeId, x: f32, y: f32) {
         if self.field_rules(node).is_none() {
             return;
         }
         let extend = self.modifiers.shift;
-        if let Some(at) = self.caret_at(node, x)
+        if let Some((at, upstream)) = self.caret_at(node, x, y)
             && let Some(f) = self.field_at(node)
         {
             f.place(at, extend);
+            f.upstream = upstream;
             self.selecting = self.doc.handle(node);
         }
         self.blink.reset(self.now);
     }
 
-    fn drag_field(&mut self, x: f32) -> bool {
+    fn drag_field(&mut self, x: f32, y: f32) -> bool {
         let Some(node) = self.selecting.and_then(|h| self.doc.resolve(h)) else {
             return false;
         };
-        let Some(at) = self.caret_at(node, x) else {
+        let Some((at, upstream)) = self.caret_at(node, x, y) else {
             return false;
         };
         self.field_at(node).is_some_and(|f| {
-            let moved = f.caret != at;
+            let moved = f.caret != at || f.upstream != upstream;
             f.place(at, true);
+            f.upstream = upstream;
             moved
         })
     }
@@ -2619,10 +2999,34 @@ impl<M: TextMeasure> View<M> {
         let paint = crate::field_paint(el, &live);
         let insert = paint.underline.map(|u| u.0).or(paint.caret).unwrap_or(0);
         let caret = paint.caret.unwrap_or(insert);
-        let xs = self.measure.caret_xs(&paint.text, style, &[caret, insert]);
+        let mut content = b.content_box();
+        let (text, caret, insert) = if paint.multiline {
+            let Some(area) = &f.area else {
+                return CursorRect::default();
+            };
+            let index = area.index(caret, f.upstream && paint.underline.is_none());
+            let Some(range) = area.rows.get(index) else {
+                return CursorRect::default();
+            };
+            let Some(text) = paint.text.get(range.clone()) else {
+                return CursorRect::default();
+            };
+            content.y += index
+                .saturating_sub(area.first)
+                .min(area.count.saturating_sub(1)) as f32
+                * area.line;
+            content.height = area.line.min(content.height);
+            (
+                text,
+                caret.saturating_sub(range.start).min(text.len()),
+                insert.saturating_sub(range.start).min(text.len()),
+            )
+        } else {
+            (paint.text.as_str(), caret, insert)
+        };
+        let xs = self.measure.caret_xs(text, style, &[caret, insert]);
         let x_of = |i: usize| xs.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
-        let full = self.measure.measure(&paint.text, style, None).0;
-        let content = b.content_box();
+        let full = self.measure.measure(text, style, None).0;
         let scroll =
             crate::paint::field_scroll(f.scroll, paint.caret.map(|_| x_of(0)), full, content.width);
         let (top, line) = crate::paint::field_line(content, style);
@@ -2712,13 +3116,13 @@ impl<M: TextMeasure> View<M> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Clip {
+pub(crate) enum Clip {
     Copy,
     Cut,
     Paste,
 }
 
-fn clipboard_key(key: &KeyEvent) -> Option<Clip> {
+pub(crate) fn clipboard_key(key: &KeyEvent) -> Option<Clip> {
     let m = key.modifiers;
     if m.alt || m.logo {
         return None;

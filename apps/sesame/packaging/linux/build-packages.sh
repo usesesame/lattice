@@ -10,7 +10,7 @@ ARCH="$(uname -m)"
 
 case "$ARCH" in
   x86_64) DEB_ARCH="amd64"; RPM_ARCH="x86_64" ;;
-  aarch64) DEB_ARCH="arm64"; RPM_ARCH="aarch64" ;;
+  aarch64|arm64) DEB_ARCH="arm64"; RPM_ARCH="aarch64" ;;
   *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
 esac
 

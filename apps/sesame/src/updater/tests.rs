@@ -444,7 +444,7 @@ fn standalone_packaging_kit_preserves_security_and_upgrade_contracts() {
     assert!(pre_remove.contains("/usr/bin/sesame-browser-host unregister"));
     assert!(!pre_remove.contains("--unregister-native-host"));
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::PermissionsExt;
 

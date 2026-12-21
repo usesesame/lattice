@@ -607,8 +607,10 @@ pub(crate) fn select_linux_backend(
 pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformError> {
     #[cfg(target_os = "linux")]
     let result = {
-        let wayland_available = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-            && wayland_client::Connection::connect_to_env().is_ok();
+        let wayland_socket = std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty());
+        let wayland_available = wayland_socket
+            || (std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+                && wayland_client::Connection::connect_to_env().is_ok());
         let x11_display = std::env::var_os("DISPLAY");
         match select_linux_backend(wayland_available, x11_display.as_deref()) {
             LinuxDisplayBackend::Wayland => wayland::run(options, app),

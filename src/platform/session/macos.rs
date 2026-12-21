@@ -15,6 +15,7 @@ use std::time::Duration;
 
 const IOKIT_CAN_SYSTEM_SLEEP: u32 = 0xE000_0270;
 const IOKIT_SYSTEM_WILL_SLEEP: u32 = 0xE000_0280;
+#[cfg(test)]
 const IOKIT_SYSTEM_WILL_NOT_SLEEP: u32 = 0xE000_0290;
 const IOKIT_SYSTEM_HAS_POWERED_ON: u32 = 0xE000_0300;
 
@@ -205,7 +206,7 @@ pub(super) fn classify_notification(name: &str) -> Option<SessionEvent> {
 pub(super) fn classify_iokit_power_message(message: u32) -> Option<SessionEvent> {
     match message {
         IOKIT_SYSTEM_WILL_SLEEP => Some(SessionEvent::WillSleep),
-        IOKIT_SYSTEM_WILL_NOT_SLEEP | IOKIT_SYSTEM_HAS_POWERED_ON => Some(SessionEvent::DidWake),
+        IOKIT_SYSTEM_HAS_POWERED_ON => Some(SessionEvent::DidWake),
         _ => None,
     }
 }

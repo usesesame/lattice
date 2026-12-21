@@ -181,7 +181,7 @@ fn session_dictionary_decoding_and_notification_classification_are_strict() {
     );
     assert_eq!(
         classify_iokit_power_message(IOKIT_SYSTEM_WILL_NOT_SLEEP),
-        Some(SessionEvent::DidWake)
+        None
     );
     assert_eq!(
         classify_iokit_power_message(IOKIT_SYSTEM_HAS_POWERED_ON),

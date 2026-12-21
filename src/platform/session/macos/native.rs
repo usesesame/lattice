@@ -372,6 +372,10 @@ unsafe extern "C" fn power_callback(
         return;
     }
     let ctx = unsafe { &*(refcon as *const PowerContext) };
+    if let Some(event) = classify_iokit_power_message(message_type) {
+        ctx.watch.event(event);
+        ctx.stop.wake();
+    }
     if iokit_requires_power_ack(message_type) {
         let port = ctx.root_port.load(Ordering::Acquire);
         if port != 0 {
@@ -379,10 +383,6 @@ unsafe extern "C" fn power_callback(
                 IOAllowPowerChange(port, message_argument as isize);
             }
         }
-    }
-    if let Some(event) = classify_iokit_power_message(message_type) {
-        ctx.watch.event(event);
-        ctx.stop.wake();
     }
 }
 

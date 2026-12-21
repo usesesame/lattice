@@ -69,6 +69,7 @@ const XA_STRING: Atom = 31;
 
 const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
 const PASTE_TIMEOUT: Duration = Duration::from_secs(5);
+const FRAME_PACE_INTERVAL: Duration = Duration::from_micros(16_667);
 const MAX_DIM: u32 = 16_384;
 const MAX_PIXELS: u64 = 8_192 * 4_096;
 const SCROLL_STEP: f32 = 48.0;
@@ -1046,6 +1047,7 @@ struct SessionState {
     awaiting_session: bool,
     needs_redraw: bool,
     redraw_retry: Option<Instant>,
+    last_present: Option<Instant>,
 }
 
 fn reset_session_host(
@@ -1070,6 +1072,7 @@ fn reset_session_host(
     state.awaiting_session = true;
     state.needs_redraw = true;
     state.redraw_retry = None;
+    state.last_present = None;
 }
 
 pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformError> {
@@ -1119,6 +1122,7 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
         awaiting_session: false,
         needs_redraw: true,
         redraw_retry: None,
+        last_present: None,
     };
     let mut focused = false;
     let mut running = true;
@@ -1319,10 +1323,15 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
                         state.modifiers = next_mods;
                         pending_events.push(Event::Modifiers(state.modifiers));
                     }
-                    let shift_index = i32::from((k.state & (SHIFT_MASK | LOCK_MASK)) != 0);
+                    let shift_index = i32::from((k.state & SHIFT_MASK) != 0);
                     let mut sym = unsafe { (win.lib.lookup_keysym)(&mut k, shift_index) } as u32;
                     if sym == 0 && shift_index != 0 {
                         sym = unsafe { (win.lib.lookup_keysym)(&mut k, 0) } as u32;
+                    }
+                    if (k.state & LOCK_MASK) != 0 && (0x0061..=0x007A).contains(&sym) {
+                        sym -= 0x20;
+                    } else if (k.state & LOCK_MASK) != 0 && (0x0041..=0x005A).contains(&sym) {
+                        sym += 0x20;
                     }
                     if sym != 0 {
                         pending_events.push(Event::Key(decode_x11_key(
@@ -1349,6 +1358,23 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
                 }
                 _ => {}
             }
+        }
+
+        let pre_tick = app.tick(Instant::now());
+        state.needs_redraw |= pre_tick.redraw;
+        if pre_tick.session_reset {
+            reset_session_host(
+                &win,
+                &mut clipboard,
+                &mut canvas,
+                &mut cpu_scratch,
+                #[cfg(feature = "gpu")]
+                &mut gpu_surface,
+                &mut state,
+            );
+        }
+        if pre_tick.close {
+            break;
         }
 
         for ev in pending_events.drain(..) {
@@ -1467,6 +1493,18 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
             }
         }
 
+        if !state.needs_redraw
+            && let Some(dl) = app.frame_deadline()
+        {
+            let paced = state
+                .last_present
+                .and_then(|prev| prev.checked_add(FRAME_PACE_INTERVAL))
+                .map_or(dl, |floor| dl.max(floor));
+            if Instant::now() >= paced {
+                state.needs_redraw = true;
+            }
+        }
+
         if state.needs_redraw {
             state.needs_redraw = false;
             #[cfg(feature = "gpu")]
@@ -1491,6 +1529,7 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
                                 presented_gpu = true;
                                 state.presented_once = true;
                                 state.redraw_retry = None;
+                                state.last_present = Some(Instant::now());
                                 if !app.session_monitor().is_some_and(|m| m.pending()) {
                                     state.awaiting_session = false;
                                 }
@@ -1536,19 +1575,30 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
                     state.presented_once = true;
                     state.awaiting_session = false;
                     state.redraw_retry = None;
+                    state.last_present = Some(Instant::now());
                     app.presented(FrameBackend::Cpu);
                 }
             }
-            if let Some(acc) = access.as_mut() {
-                acc.sync(app);
-            }
+        }
+
+        if state.presented_once
+            && !state.awaiting_session
+            && !app.session_monitor().is_some_and(|m| m.pending())
+            && let Some(acc) = access.as_mut()
+        {
+            acc.sync(app);
         }
 
         if !pending_events.is_empty() || state.needs_redraw {
             continue;
         }
 
-        let mut next_deadline = app.frame_deadline();
+        let mut next_deadline = app.frame_deadline().map(|dl| {
+            state
+                .last_present
+                .and_then(|prev| prev.checked_add(FRAME_PACE_INTERVAL))
+                .map_or(dl, |floor| dl.max(floor))
+        });
         if let Some(task_dl) = app.task_deadline() {
             next_deadline = Some(next_deadline.map_or(task_dl, |cur| cur.min(task_dl)));
         }

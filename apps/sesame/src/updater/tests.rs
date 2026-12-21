@@ -403,7 +403,7 @@ fn signed_size_guard_prehashed_ed_and_full_update_pipeline_verify_and_reject_tam
 
 #[test]
 fn standalone_packaging_kit_preserves_security_and_upgrade_contracts() {
-    let nsis = include_str!("../../packaging/windows/installer.nsi");
+    let nsis = include_str!("../../packaging/windows/installer.nsi").replace("\r\n", "\n");
     assert!(nsis.contains("app.usesesame.desktop"));
     assert!(nsis.contains("perMachine"));
     assert!(nsis.contains("SkipIfPassive"));

@@ -587,7 +587,10 @@ impl<V: RecordVault> Source for Indexed<V> {
         if !live() {
             return Err(Failure::Conflict);
         }
-        self.refresh()
+        self.refresh().map_err(|error| match error {
+            Failure::Denied => Failure::Storage,
+            other => other,
+        })
     }
 
     fn save(

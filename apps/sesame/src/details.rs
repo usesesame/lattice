@@ -16,7 +16,11 @@ impl Desktop {
                     .id("show-note")
                     .attr("type", "button")
                     .class("secondary-button")
-                    .attr_if("disabled", "", pending)
+                    .attr_if(
+                        "disabled",
+                        "",
+                        pending || !self.store.allows_secret_release(),
+                    )
                     .on_click(toggle)
                     .text("Show note"),
             );

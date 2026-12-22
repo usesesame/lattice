@@ -210,6 +210,7 @@ pub enum WorkflowMsg {
     SubmitRecoveryUnlock,
     SubmitWindowsHello,
 
+    SetupCopyKit,
     SetupProof(Secret),
     SetupPassword(Secret),
     SetupConfirm(Secret),
@@ -2691,6 +2692,17 @@ impl Desktop {
                 }
                 self.enter_vault(cx);
             }
+            WorkflowMsg::SetupCopyKit => {
+                if self.can_copy_setup_kit() {
+                    let seconds = self.workflows.security_prefs.clipboard_seconds;
+                    self.workflows.release_armed = true;
+                    cx.copy_secret(
+                        &self.workflows.setup.recovery_kit,
+                        Some(Duration::from_secs(u64::from(seconds))),
+                    );
+                    self.copy.begin("Recovery kit copied");
+                }
+            }
             WorkflowMsg::SetupProof(proof) => {
                 if self.store.has_sign_in()
                     && self.workflows.setup.stage == SetupStage::RecoveryInterrupted
@@ -2842,7 +2854,7 @@ impl Desktop {
                 prefs.pin_enabled = matches!(outcome, PinOutcome::Enabled);
                 prefs.pin_attempts = 0;
                 prefs.device.notice = Some(match outcome {
-                    PinOutcome::Enabled => "You can now unlock with your PIN.",
+                    PinOutcome::Enabled => "PIN saved.",
                     PinOutcome::Removed {
                         key_changed: false, ..
                     } => "PIN removed. Copies saved while the PIN was enabled still open with it.",
@@ -2918,6 +2930,13 @@ impl Desktop {
                 .get(&(i, Workflows::secret_field_key(other)))
                 .cloned(),
         }
+    }
+
+    pub(super) fn can_copy_setup_kit(&self) -> bool {
+        self.store.has_sign_in()
+            && self.store.allows_secret_release()
+            && self.workflows.setup.stage == SetupStage::RecoveryKit
+            && !self.workflows.setup.recovery_kit.is_empty()
     }
 
     pub(super) fn install_revealed(

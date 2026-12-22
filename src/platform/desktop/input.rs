@@ -235,6 +235,10 @@ mod tests {
             ..shift
         };
         assert_eq!(
+            editing_key(Key::Char('C'), command, true, true),
+            (Key::Char('C'), word),
+        );
+        assert_eq!(
             editing_key(Key::Left, command, false, true),
             (Key::Home, shift)
         );

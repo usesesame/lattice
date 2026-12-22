@@ -73,9 +73,21 @@ impl Desktop {
                 .child(el("div").class("setup-kit").id("setup-recovery-kit").attr("aria-hidden", "true")
                     .children(setup.recovery_kit.expose().split_inclusive('-').map(|group| el("code")
                         .children(group.chars().map(|ch| el("span").text(ch.to_string()))))))
+                .children(self.can_copy_setup_kit().then(|| {
+                    let keys = if cfg!(target_os = "macos") { "Command+Shift+C" } else { "Ctrl+Shift+C" };
+                    el("p").id("kit-shortcut").text(format!("To use a private reader, press {keys} on the button below to copy the kit. Your clipboard history may keep it."))
+                }))
                 .child(el("button").id("setup-saved").class("primary-button full")
-                    .on_click(Msg::Workflow(WorkflowMsg::SetupCompleteRecovery)).text("I wrote it down"))
-                .child(setup_lock_button()),
+                    .attr_if("aria-describedby", "kit-shortcut", self.can_copy_setup_kit())
+                    .on_key(|event| {
+                        (matches!(event.key, Key::Char('c' | 'C'))
+                            && !event.repeat && !event.modifiers.alt && event.modifiers.shift
+                            && !event.modifiers.logo && event.modifiers.ctrl)
+                            .then_some(Msg::Workflow(WorkflowMsg::SetupCopyKit))
+                    })
+                    .on_click(Msg::Workflow(WorkflowMsg::SetupCompleteRecovery)).text("I saved the kit"))
+                .child(setup_lock_button())
+                .children(self.copy.status()),
             SetupStage::RecoveryInterrupted if self.store.backed_by_vault() => el("section")
                 .class("unlock-card")
                 .child(el("h1").text("Confirm your kit"))

@@ -189,6 +189,10 @@ impl Program for Desktop {
                 self.copy.expire(id, cx);
                 return;
             }
+            Msg::Theme(dark) if !cx.from_input() => {
+                self.dark = dark;
+                return;
+            }
             Msg::TitleBar(state) => {
                 if !cx.from_input() {
                     self.title_bar = state;
@@ -265,12 +269,6 @@ impl Program for Desktop {
                 Msg::CopyWebsite(_) | Msg::CopyPassword(_) | Msg::CopyUsername(_)
             )
         {
-            return;
-        }
-        if let Msg::Theme(dark) = msg
-            && !cx.from_input()
-        {
-            self.dark = dark;
             return;
         }
         if matches!(msg, Msg::ShellQuickAccess | Msg::FocusSearch) && !self.can_focus_search() {

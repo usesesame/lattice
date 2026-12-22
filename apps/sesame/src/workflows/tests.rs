@@ -4218,3 +4218,51 @@ fn screens_opening_keeps_the_landscape_without_branches() {
         }
     }
 }
+
+fn pending_password_copy() -> (TestRt, HostSession) {
+    let (vault, snap, state) = CapableVault::new();
+    state.lock().unwrap().require_presence = false;
+    let model = Desktop::with_records(false, snap, vault).unwrap();
+    let (mut rt, host) = make_monitored_runtime(model);
+    click(&mut rt, "account-0");
+    click(&mut rt, "copy-password");
+    pump_worker(&mut rt);
+    assert!(rt.program.workflows.release_armed);
+    (rt, host)
+}
+
+#[test]
+fn screens_system_theme_preserves_only_an_authorized_pending_copy() {
+    for lock in [false, true] {
+        let (mut rt, mut host) = pending_password_copy();
+        rt.sender().send(Msg::Theme(true)).unwrap();
+        rt.advance(Duration::ZERO);
+        assert!(rt.program.dark);
+        if lock {
+            host.notify(HostState::Blocked);
+            rt.advance(Duration::ZERO);
+            assert!(rt.clipboard().is_empty());
+            assert!(rt.program.copy.result(true).is_none());
+        } else {
+            assert!(matches!(
+                rt.clipboard().as_slice(),
+                [ClipboardRequest::Copy { sensitive: true, clear_after: Some(timeout), .. }]
+                    if *timeout == Duration::from_secs(30)
+            ));
+            assert!(rt.program.copy.result(true).is_some());
+        }
+        rt.sender().send(Msg::Theme(false)).unwrap();
+        rt.advance(Duration::ZERO);
+        assert!(!rt.program.workflows.release_armed);
+        assert!(rt.clipboard().is_empty());
+    }
+}
+
+#[test]
+fn screens_user_theme_shortcut_still_cancels_pending_copy() {
+    let (mut rt, _host) = pending_password_copy();
+    vault_chord(&mut rt, 't');
+    assert!(rt.program.dark);
+    assert!(rt.clipboard().is_empty());
+    assert!(rt.program.copy.result(true).is_none());
+}

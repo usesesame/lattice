@@ -3,6 +3,87 @@ use crate::backend::{ItemPayload, SecretField};
 use crate::workflows::WorkflowMsg;
 
 impl Desktop {
+    fn note_text_panel(&self, i: usize) -> El<Msg> {
+        let shown = &self.workflows.revealed;
+        let pending = self.store.saving_text();
+        let toggle = Msg::Workflow(WorkflowMsg::RevealField(i, SecretField::SecureNoteBody));
+        let panel = el("section")
+            .class("workflow-field note-text-panel")
+            .attr("aria-label", "Secure note");
+        if shown.key != i || shown.field != Some(SecretField::SecureNoteBody) {
+            return panel.child(
+                el("button")
+                    .id("show-note")
+                    .attr("type", "button")
+                    .class("secondary-button")
+                    .attr_if("disabled", "", pending)
+                    .on_click(toggle)
+                    .text("Show note"),
+            );
+        }
+        let serial = shown.serial;
+        let timeout =
+            "After 15 seconds of inactivity, Sesame hides the note and discards unsaved changes.";
+        let mut panel = panel
+            .child(el("label").attr("for", "note-text").text("Note"))
+            .child(
+                el("textarea")
+                    .id("note-text")
+                    .attr("aria-label", "Note")
+                    .attr("dir", "auto")
+                    .attr_if("disabled", "", pending)
+                    .secret_value(&shown.value)
+                    .on_secret_input(move |v| Msg::Workflow(WorkflowMsg::NoteText(serial, v))),
+            )
+            .child(el("p").class("muted").text(timeout));
+        if shown.dirty {
+            panel = panel
+                .child(
+                    el("label")
+                        .attr("for", "note-password")
+                        .text("Master password"),
+                )
+                .child(
+                    el("input")
+                        .id("note-password")
+                        .attr("type", "password")
+                        .attr("aria-label", "Master password")
+                        .attr_if("disabled", "", pending)
+                        .secret_value(&shown.proof)
+                        .on_secret_input(move |v| {
+                            Msg::Workflow(WorkflowMsg::NotePassword(serial, v))
+                        }),
+                );
+        }
+        if let Some(error) = shown.error {
+            panel = panel.child(el("p").class("error").attr("role", "alert").text(error));
+        }
+        let mut actions = el("div").class("workflow-actions").child(
+            el("button")
+                .id("hide-note")
+                .attr("type", "button")
+                .class("secondary-button")
+                .on_click(toggle)
+                .text(if shown.dirty && !pending {
+                    "Discard changes"
+                } else {
+                    "Hide note"
+                }),
+        );
+        if shown.dirty {
+            actions = actions.child(
+                el("button")
+                    .id("save-note")
+                    .attr("type", "button")
+                    .class("primary-button")
+                    .attr_if("disabled", "", pending)
+                    .on_click(Msg::Workflow(WorkflowMsg::SaveNote(serial)))
+                    .text(if pending { "Saving…" } else { "Save note" }),
+            );
+        }
+        panel.child(actions)
+    }
+
     pub(super) fn login_card(&self) -> Vec<El<Msg>> {
         let Some(i) = self.list.selected else {
             return vec![
@@ -452,6 +533,9 @@ impl Desktop {
                     }
                 }
                 panel
+            }
+            ItemPayload::SecureNote { .. } if self.store.backed_by_vault() => {
+                self.note_text_panel(i)
             }
             ItemPayload::SecureNote { locked, body } => {
                 let mut panel = el("section")

@@ -4,6 +4,7 @@
   padding:var(--space-4); padding-top:calc(36px + var(--space-4));
 }
 .native-editor .login-editor { width:100%; max-width:540px; height:740px; max-height:100%; }
+.native-editor .note-rename { height:auto; }
 .native-editor .editor-header { flex:none; padding:var(--space-5) var(--space-6); }
 .native-editor .editor-header h2 { padding-right:32px; }
 .native-editor .modal-close { width:32px; height:32px; }

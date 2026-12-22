@@ -3,6 +3,7 @@ use super::*;
 pub(super) struct VaultList {
     pub(super) query: String,
     pub(super) selected: Option<usize>,
+    pub(super) recent: Vec<usize>,
     pub(super) detail: bool,
     pub(super) sort: usize,
     pub(super) kind_filter: Option<backend::RecordKind>,
@@ -15,11 +16,28 @@ pub(super) struct VaultList {
     pub(super) order: CollectionOrder,
 }
 
+impl VaultList {
+    pub(super) fn open(&mut self, key: usize) {
+        self.selected = Some(key);
+        self.detail = true;
+        self.recent.retain(|&other| other != key);
+        self.recent.insert(0, key);
+        self.recent.truncate(6);
+    }
+
+    pub(super) fn clear_filters(&mut self) {
+        self.collection = Collection::All;
+        self.kind_filter = None;
+        self.flagged = false;
+    }
+}
+
 impl Default for VaultList {
     fn default() -> Self {
         Self {
             query: String::new(),
             selected: None,
+            recent: Vec::new(),
             detail: false,
             sort: 0,
             kind_filter: None,
@@ -183,7 +201,14 @@ impl Desktop {
 
     pub(super) fn shown(&self) -> Vec<usize> {
         let q = self.list.query.trim().to_lowercase();
-        let mut shown: Vec<usize> = (0..self.logins.len())
+        let ranked = self.store.matches.as_deref();
+        let candidates = ranked.map_or_else(
+            || (0..self.logins.len()).collect::<Vec<_>>(),
+            |keys| keys.to_vec(),
+        );
+        let mut shown: Vec<usize> = candidates
+            .into_iter()
+            .filter(|i| *i < self.logins.len())
             .filter(|i| !self.logins[*i].deleted)
             .filter(|i| self.list.collection.includes(&self.logins[*i]))
             .filter(|i| {
@@ -194,8 +219,8 @@ impl Desktop {
             .filter(|i| !self.list.flagged || self.logins[*i].needs_work)
             .filter(|i| {
                 let l = &self.logins[*i];
-                if let Some(matches) = &self.store.matches {
-                    return matches.contains(i);
+                if ranked.is_some() {
+                    return true;
                 }
                 q.split_whitespace().all(|word| {
                     l.title_lower.contains(word)
@@ -230,6 +255,7 @@ impl Desktop {
                     .cmp(&self.logins[*b].score)
                     .then_with(|| by_title(a, b))
             }),
+            _ if ranked.is_some() => {}
             _ if self.list.pinned_list => shown.sort_by(by_title),
             _ => shown.sort_by(|a, b| {
                 self.logins[*b]

@@ -1047,7 +1047,7 @@ struct SessionState {
     awaiting_session: bool,
     needs_redraw: bool,
     redraw_retry: Option<Instant>,
-    last_present: Option<Instant>,
+    last_frame_start: Option<Instant>,
 }
 
 fn reset_session_host(
@@ -1072,7 +1072,7 @@ fn reset_session_host(
     state.awaiting_session = true;
     state.needs_redraw = true;
     state.redraw_retry = None;
-    state.last_present = None;
+    state.last_frame_start = None;
 }
 
 pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformError> {
@@ -1122,7 +1122,7 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
         awaiting_session: false,
         needs_redraw: true,
         redraw_retry: None,
-        last_present: None,
+        last_frame_start: None,
     };
     let mut focused = false;
     let mut running = true;
@@ -1494,18 +1494,18 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
         }
 
         if !state.needs_redraw
-            && let Some(dl) = app.frame_deadline()
+            && super::pace_animation_deadline(
+                app.frame_deadline(),
+                state.last_frame_start,
+                FRAME_PACE_INTERVAL,
+            )
+            .is_some_and(|deadline| Instant::now() >= deadline)
         {
-            let paced = state
-                .last_present
-                .and_then(|prev| prev.checked_add(FRAME_PACE_INTERVAL))
-                .map_or(dl, |floor| dl.max(floor));
-            if Instant::now() >= paced {
-                state.needs_redraw = true;
-            }
+            state.needs_redraw = true;
         }
 
         if state.needs_redraw {
+            let frame_start = Instant::now();
             state.needs_redraw = false;
             #[cfg(feature = "gpu")]
             let mut presented_gpu = false;
@@ -1529,7 +1529,7 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
                                 presented_gpu = true;
                                 state.presented_once = true;
                                 state.redraw_retry = None;
-                                state.last_present = Some(Instant::now());
+                                state.last_frame_start = Some(frame_start);
                                 if !app.session_monitor().is_some_and(|m| m.pending()) {
                                     state.awaiting_session = false;
                                 }
@@ -1551,6 +1551,7 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
                         }
                     }
                     super::GpuPrepareStep::Skip | super::GpuPrepareStep::Empty => {
+                        state.last_frame_start = Some(frame_start);
                         presented_gpu = true;
                         state.redraw_retry = None;
                     }
@@ -1575,7 +1576,7 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
                     state.presented_once = true;
                     state.awaiting_session = false;
                     state.redraw_retry = None;
-                    state.last_present = Some(Instant::now());
+                    state.last_frame_start = Some(frame_start);
                     app.presented(FrameBackend::Cpu);
                 }
             }
@@ -1593,12 +1594,11 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
             continue;
         }
 
-        let mut next_deadline = app.frame_deadline().map(|dl| {
-            state
-                .last_present
-                .and_then(|prev| prev.checked_add(FRAME_PACE_INTERVAL))
-                .map_or(dl, |floor| dl.max(floor))
-        });
+        let mut next_deadline = super::pace_animation_deadline(
+            app.frame_deadline(),
+            state.last_frame_start,
+            FRAME_PACE_INTERVAL,
+        );
         if let Some(task_dl) = app.task_deadline() {
             next_deadline = Some(next_deadline.map_or(task_dl, |cur| cur.min(task_dl)));
         }

@@ -9,8 +9,30 @@ pub(super) fn demo_password(login: &Login) -> Secret {
 }
 
 impl Desktop {
+    pub(super) fn can_focus_search(&self) -> bool {
+        self.page.is_some()
+            && !self.editing()
+            && self.bulk.is_none()
+            && self.account_menu.is_none()
+            && self.list.menu.is_none()
+            && !self.workflows.presence.active()
+            && !self.workflows.revealed.dirty
+            && self.workflows.typed_create.is_none()
+            && !self.integrations.has_active_approval()
+            && !self.workflows.data.delete_confirm
+            && (self.page != Some(Page::Backups) || self.workflows.backup_restore_id.is_none())
+            && (self.page != Some(Page::Trash)
+                || (self.workflows.trash_confirm_purge.is_none()
+                    && !self.workflows.trash_confirm_empty))
+    }
+
     fn can_lock(&self) -> bool {
-        self.page.is_some() || self.store.unlocking() || !self.unlock.password.is_empty()
+        self.page.is_some()
+            || self.store.unlocking()
+            || self.is_setup_active()
+            || !self.unlock.password.is_empty()
+            || !self.workflows.unlock_pin.is_empty()
+            || !self.workflows.unlock_recovery.is_empty()
     }
 }
 
@@ -42,9 +64,6 @@ impl Program for Desktop {
                 Key::Escape if vault && selecting => Some(Msg::Bulk(BulkAction::Back)),
                 Key::Escape if vault && detail => Some(Msg::Back),
                 Key::Escape if vault => Some(Msg::ClearSearch),
-                Key::Char('k' | 'K') if vault && (e.modifiers.ctrl || e.modifiers.logo) => {
-                    Some(Msg::FocusSearch)
-                }
                 Key::Char('j' | 'J') if vault && (e.modifiers.ctrl || e.modifiers.logo) => {
                     Some(Msg::Move(None, Key::Home))
                 }
@@ -106,6 +125,9 @@ impl Program for Desktop {
         self.copy = Default::default();
         self.window_command = None;
         self.editor.retire();
+        if self.store.unlocking() && self.is_setup_active() {
+            self.workflows.setup = Default::default();
+        }
         self.store.retire();
         for secret in self.passwords.values_mut() {
             secret.wipe();
@@ -115,6 +137,7 @@ impl Program for Desktop {
         self.shift_click = false;
         self.account_menu = None;
         self.clear_open = false;
+        self.list.recent.clear();
         self.list.query.clear();
         self.list.menu = None;
         self.list.kind_filter = None;
@@ -181,6 +204,26 @@ impl Program for Desktop {
             self.finish_request(reply, cx);
             return;
         }
+        if self.store.backed_by_vault() {
+            let setup_message = matches!(
+                msg,
+                Msg::Workflow(
+                    workflows::WorkflowMsg::SetupProof(_)
+                        | workflows::WorkflowMsg::SetupPassword(_)
+                        | workflows::WorkflowMsg::SetupConfirm(_)
+                        | workflows::WorkflowMsg::SetupCreateVault
+                        | workflows::WorkflowMsg::SetupInterruptRecovery
+                        | workflows::WorkflowMsg::SetupResumeRecovery
+                        | workflows::WorkflowMsg::SetupCompleteRecovery
+                )
+            );
+            if !matches!(msg, Msg::Lock | Msg::Theme(_))
+                && (setup_message != self.is_setup_active()
+                    || (self.store.unlocking() && self.is_setup_active()))
+            {
+                return;
+            }
+        }
         if matches!(msg, Msg::Refresh) {
             self.refresh_vault(cx);
             return;
@@ -220,6 +263,9 @@ impl Program for Desktop {
             && !cx.from_input()
         {
             self.dark = dark;
+            return;
+        }
+        if matches!(msg, Msg::ShellQuickAccess | Msg::FocusSearch) && !self.can_focus_search() {
             return;
         }
         if self.editor.active()
@@ -278,6 +324,7 @@ impl Program for Desktop {
                         | workflows::WorkflowMsg::SubmitPinUnlock
                         | workflows::WorkflowMsg::SubmitRecoveryUnlock
                         | workflows::WorkflowMsg::SubmitWindowsHello
+                        | workflows::WorkflowMsg::SetupProof(_)
                         | workflows::WorkflowMsg::SetupPassword(_)
                         | workflows::WorkflowMsg::SetupConfirm(_)
                         | workflows::WorkflowMsg::SetupCreateVault
@@ -310,6 +357,7 @@ impl Program for Desktop {
                 | Msg::Back
                 | Msg::Move(..)
                 | Msg::Select(_)
+                | Msg::Recent(_)
                 | Msg::CopyWebsite(_)
                 | Msg::CopyPassword(_)
                 | Msg::CopyUsername(_)
@@ -320,6 +368,25 @@ impl Program for Desktop {
             return;
         }
         cx.cancel_press();
+        if matches!(
+            msg,
+            Msg::Account(..)
+                | Msg::Context(..)
+                | Msg::BeginEdit(_)
+                | Msg::Bulk(_)
+                | Msg::FocusSearch
+                | Msg::Move(..)
+                | Msg::Search(_)
+                | Msg::ClearSearch
+                | Msg::Collection(_)
+                | Msg::KindFilter(_)
+                | Msg::ClearFilters
+                | Msg::ShowFlagged
+                | Msg::Sort(_)
+                | Msg::Workflow(WorkflowMsg::OpenTypedEdit(_))
+        ) {
+            self.retire_release(cx);
+        }
         let previous = self.account_menu.take();
         if let Msg::Account(serial, command) = msg {
             if let Some(menu) = previous.filter(|m| {
@@ -385,19 +452,21 @@ impl Program for Desktop {
             Msg::Unlock => self.enter_vault(cx),
             Msg::Lock => self.lock(cx),
             Msg::ShellQuickAccess => {
-                self.bulk = None;
-                self.workflows.revealed.clear(Some(cx));
-                self.workflows.presence.clear();
+                self.workflows.clear_settings_inputs();
+                self.retire_release(cx);
                 self.integrations.about.link_error = None;
                 self.page = Some(Page::Vault);
                 self.list.detail = self.list.pinned_list;
+                self.list.clear_filters();
+                self.refresh_shown();
+                cx.forget_item();
                 self.sync_totp_timer(cx);
-                cx.focus(SEARCH_ID);
+                cx.focus(self.vault_focus_target());
             }
             Msg::Navigate(view) => {
+                self.workflows.clear_settings_inputs();
                 self.bulk = None;
-                self.workflows.revealed.clear(Some(cx));
-                self.workflows.presence.clear();
+                self.retire_release(cx);
                 self.integrations.about.link_error = None;
                 cx.forget_item();
                 self.page = Some(view);
@@ -405,7 +474,7 @@ impl Program for Desktop {
             }
             Msg::FocusSearch => {
                 self.list.detail = self.list.pinned_list;
-                cx.focus(SEARCH_ID);
+                cx.focus(self.vault_focus_target());
             }
             Msg::Search(_)
             | Msg::ClearSearch
@@ -429,11 +498,7 @@ impl Program for Desktop {
                         self.list.collection = c;
                     }
                     Msg::KindFilter(kind) => self.list.kind_filter = kind,
-                    Msg::ClearFilters => {
-                        self.list.kind_filter = None;
-                        self.list.flagged = false;
-                        self.list.collection = Collection::All;
-                    }
+                    Msg::ClearFilters => self.list.clear_filters(),
                     Msg::ShowFlagged => {
                         self.page = Some(Page::Vault);
                         self.list.flagged = true;
@@ -492,31 +557,40 @@ impl Program for Desktop {
                         self.list.revision,
                         SelectionChange::Focus(target),
                     );
+                } else if self.list.detail {
+                    if self.list.selected != Some(target) {
+                        self.retire_release(cx);
+                        self.integrations.about.link_error = None;
+                        self.list.open(target);
+                    }
                 } else {
                     self.list.selected = Some(target);
                 }
                 focus_account(cx, target);
             }
             Msg::Select(i) if self.bulk.is_some() => self.bulk_action(BulkAction::Toggle(i), cx),
-            Msg::Select(i) => {
-                if self.page == Some(Page::Vault) && self.result_position(i).is_some() {
+            Msg::Select(i) | Msg::Recent(i) => {
+                let recent = matches!(msg, Msg::Recent(_));
+                let available = if recent {
+                    self.list.detail && self.bulk.is_none() && self.recent_item(i).is_some()
+                } else {
+                    self.result_position(i).is_some()
+                };
+                if self.page == Some(Page::Vault) && available {
                     if self.list.selected != Some(i) {
-                        self.workflows.revealed.clear(Some(cx));
-                        self.workflows.presence.clear();
+                        self.retire_release(cx);
                         self.integrations.about.link_error = None;
                     }
-                    self.list.selected = Some(i);
-                    if !self.list.detail {
+                    if !self.list.detail || recent {
                         cx.remember_item("results", i);
                         cx.focus("back");
                     }
-                    self.list.detail = true;
+                    self.list.open(i);
                 }
             }
             Msg::Back => {
                 self.list.detail = false;
-                self.workflows.revealed.clear(Some(cx));
-                self.workflows.presence.clear();
+                self.retire_release(cx);
                 self.integrations.about.link_error = None;
                 if self
                     .list
@@ -599,15 +673,13 @@ impl Program for Desktop {
             }
             Msg::OpenLogin(i) => {
                 if self.logins.get(i).is_some_and(|l| !l.deleted) {
-                    self.workflows.revealed.clear(Some(cx));
-                    self.workflows.presence.clear();
+                    self.retire_release(cx);
                     self.integrations.about.link_error = None;
                     self.list.query.clear();
-                    self.list.collection = Collection::All;
-                    self.list.flagged = false;
+                    self.list.clear_filters();
+                    self.search_vault(cx);
                     self.refresh_shown();
-                    self.list.selected = Some(i);
-                    self.list.detail = true;
+                    self.list.open(i);
                     self.page = Some(Page::Vault);
                     cx.focus("back");
                 }
@@ -615,6 +687,7 @@ impl Program for Desktop {
             Msg::ToggleClear => self.clear_open = !self.clear_open,
             Msg::Theme(dark) => self.dark = dark,
             Msg::DataTab(data) => {
+                self.workflows.clear_settings_inputs();
                 self.preferences.data_tab = data;
                 self.workflows.settings_tab = if data {
                     workflows::SettingsTab::Data

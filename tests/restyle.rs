@@ -369,6 +369,7 @@ fn active_and_hover_chains_reuse_unrelated_rows_on_a_large_list() {
         .entry:hover { background-color: rgb(10, 10, 10) }
         .entry button:active { background-color: rgb(20, 20, 20) }
         .entry button:hover .label { color: rgb(30, 30, 30) }
+        :is(.other, :where(.entry button, .control)):hover .label { opacity: 0.6 }
         .search:focus-within { background-color: rgb(40, 40, 40) }
         .other > div:first-child { min-width: 0 }
         .other > div:nth-child(2) { min-width: 0 }

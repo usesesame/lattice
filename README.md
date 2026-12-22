@@ -243,7 +243,9 @@ cargo run --locked --release --example sesame_preview -- light long-grid 1280x80
 
 The small grid has 14 accounts. Search for `google` and choose Work to distinguish the two accounts. The long grid has 2,000 accounts. Try `northwind`, then change the sort order or switch to List view. The window uses one column at 960 CSS pixels or narrower and remembers your wide layout.
 
-Press `/` or `Ctrl+K` to search. Press Down to focus the first match, then use the arrows, Home or End. Enter opens the focused account and Escape returns to it. You can also start in `list`, `long-list`, `search`, `empty`, `detail` or `long-detail`. With no scene the preview starts locked. Use only fictional input.
+Press `/` or `Ctrl+K` outside a text field to search the whole vault from any unlocked page. In the vault, `Ctrl+F` keeps your filters. On a Mac use Command in place of Ctrl. Press Down to focus the first match, then use the arrows, Home or End. Enter opens the focused account and Escape returns to it. You can also start in `list`, `long-list`, `search`, `empty`, `detail` or `long-detail`. With no scene the preview starts locked. Use only fictional input.
+
+Recently viewed items appear above the open item. Locking clears this history.
 
 Choose Add or open an account and choose the pencil to edit it. A blank password on an edit keeps the old password. The preview saves fictional changes in memory. Enter an invalid website such as `file:///example` to try a failed save. Cancel or press Escape to discard changes or keep editing.
 

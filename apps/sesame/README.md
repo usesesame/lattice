@@ -39,6 +39,12 @@ If the host owns temporary permissions, implement `RecordVault::session_revoker`
 
 The [unlock tests](src/store/tests/unlock.rs) cover input, cancellation and repeated authentication. Run them with `cargo test --locked --release -p sesame-native-ui --lib -- store::tests::unlock`.
 
+## Adding sign-in and secure notes
+
+Use `Application::with_sign_in` to connect a [SignIn](src/backend.rs) host and an optional [SecureNotes](src/backend/records.rs) adapter to the same vault and monitor. Set `create` only when starting a new disposable profile. The host owns authentication, recovery confirmation, attempt limits and PIN changes. Check the session before admitting a change and reject stale revisions before writing.
+
+Return note summaries without bodies and use the same snapshot revision for notes and logins. Search returns IDs in relevance order. Report other kinds in the catalog's unsupported list. The note adapter handles authorized reads, renames and replacements. The preview hides an open note after 15 seconds of inactivity and discards unsaved edits when the selection changes.
+
 ## Testing a save against Sesame storage
 
 On Linux, run `bash apps/sesame/host-check/run.sh /path/to/Sesame` from the Lattice root. Use a local desktop checkout containing the commit pinned in the [runner](host-check/run.sh). Cargo needs the [locked crates](host-check/Cargo.lock) cached for offline use. The runner reads the commit directly and removes its temporary files on exit.
@@ -49,7 +55,7 @@ The [tests](host-check/src/lib.rs) open a fictional vault in a headless window, 
 
 For an already open disposable vault, pass the initial `Snapshot` to `Desktop::with_records` and implement `reopen` for its test button. Both startup paths use `refresh` for subsequent snapshots. If you used the earlier record list, move it into `Snapshot::records` and supply `Snapshot::folders`. Clone a `Collection` when you need to reuse it.
 
-Give every login and folder a stable, nonblank ID. Never reuse an ID for a different object. Set `record.row.fields.folder` to a folder ID or `None`. Folder names must be distinct after lowercasing. The picker reserves "No folder", "All items" and "Favourites". It rejects blank names, surrounding whitespace, control characters and directional overrides. Increase a login's revision whenever its data changes. Search returns login IDs.
+Give every login and folder a stable, nonblank ID. Never reuse an ID for a different object. Set `record.row.fields.folder` to a folder ID or `None`. Folder names must be distinct after lowercasing. The picker reserves "No folder", "All items" and "Favourites". It rejects blank names, surrounding whitespace, control characters and directional overrides. Increase a login's revision whenever its data changes. Without the note adapter, search returns login IDs.
 
 On a change, send `Msg::Refresh` through `window.runtime.sender()` and handle a full or closed queue. The worker combines repeated requests during a save or refresh. A missing ID means deletion. The [store](src/store.rs) rejects the whole update if an ID repeats, a folder reference is missing, a revision goes backwards or data changes at the same revision. A failed refresh keeps the draft open and blocks saving. A successful retry still requires a separate save.
 

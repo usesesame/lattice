@@ -739,6 +739,15 @@ impl Compound {
 
     pub fn may_match(&self, doc: &Document, node: NodeId) -> bool {
         self.matches_basic(doc, node)
+            && self.pseudos.iter().all(|pseudo| match pseudo {
+                Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(|selector| {
+                    selector
+                        .parts
+                        .first()
+                        .is_some_and(|(subject, _)| subject.may_match(doc, node))
+                }),
+                _ => true,
+            })
     }
 
     fn matches_basic(&self, doc: &Document, node: NodeId) -> bool {

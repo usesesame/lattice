@@ -523,15 +523,14 @@ pub(crate) fn frame_interval_from_millihertz(millihertz: Option<u32>) -> Duratio
     Duration::from_micros(micros)
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", test))]
 pub(crate) fn pace_animation_deadline(
     animation: Option<std::time::Instant>,
-    last_present: Option<std::time::Instant>,
+    last_frame_start: Option<std::time::Instant>,
     interval: Duration,
 ) -> Option<std::time::Instant> {
     let target = animation?;
-    let Some(prev) = last_present else {
+    let Some(prev) = last_frame_start else {
         return Some(target);
     };
     let floor = prev.checked_add(interval).unwrap_or(target);
@@ -740,6 +739,11 @@ mod tests {
         assert_eq!(pace_animation_deadline(Some(now), None, sixty), Some(now));
         assert_eq!(
             pace_animation_deadline(Some(now), Some(now), sixty),
+            Some(now + sixty)
+        );
+        let draw_finished = now + Duration::from_millis(7);
+        assert_eq!(
+            pace_animation_deadline(Some(draw_finished), Some(now), sixty),
             Some(now + sixty)
         );
         let later = now + Duration::from_millis(50);

@@ -70,9 +70,17 @@ impl RecordVault for Fixture {
             .pop_front()
             .unwrap_or_else(|| snapshot(vec![record("Cloud", 1)])))
     }
+    fn bulk_mutate(
+        &mut self,
+        _: backend::BulkMutation,
+        _: &dyn Fn() -> bool,
+    ) -> Result<Snapshot, Failure> {
+        panic!("invalid selection reached the bulk writer")
+    }
     fn search(&mut self, query: &str) -> Result<Vec<String>, Failure> {
         match query {
-            "missing" => Ok(vec!["Unknown".into()]),
+            "missing" | "Ash" => Ok(vec!["Unknown".into()]),
+            "mixed" => Ok(vec!["Bay".into(), "Card".into(), "Ash".into()]),
             "duplicate" => Ok(vec!["Bay".into(), "Bay".into()]),
             _ => Ok(vec!["Bay".into()]),
         }
@@ -154,6 +162,28 @@ fn settle(rt: &mut Test) {
 fn refresh(rt: &mut Test) {
     rt.sender().send(Msg::Refresh).unwrap();
     settle(rt);
+}
+
+#[test]
+fn unified_recent_tracks_stable_records_across_refresh_and_removal() {
+    let (mut rt, _) = editing(
+        [
+            vec![record("Bay", 3), record("Ash", 2)],
+            vec![record("Bay", 3)],
+            vec![record("Ash", 1), record("Bay", 3)],
+        ]
+        .into(),
+    );
+    rt.program.list.open(0);
+    rt.program.list.open(1);
+    refresh(&mut rt);
+    assert_eq!(rt.program.list.recent, [1, 0]);
+    assert_eq!(rt.program.recent_item(0).unwrap().title, "Ash");
+    refresh(&mut rt);
+    assert_eq!(rt.program.list.recent, [1]);
+    refresh(&mut rt);
+    assert_eq!(rt.program.entry_count(), 2);
+    assert_eq!(rt.program.list.recent, [1]);
 }
 
 #[test]
@@ -652,6 +682,7 @@ fn vault_design_pending_search_does_not_report_a_missing_item() {
     let mut model = Desktop::overview(false, true, 0);
     model.list.query = "fictional".into();
     model.store.searching = Some(1);
+    model.store.matches = Some(Vec::new());
     let mut rt = Application::new(model).into_runtime(
         stylist(Stylesheet::parse(""), 1100., 800., false),
         FixedAdvance,
@@ -667,4 +698,229 @@ fn vault_design_pending_search_does_not_report_a_missing_item() {
     assert!(!labels.contains(&"No matching items"));
     assert!(!labels.contains(&"0 items"));
     assert!(input::node(&rt, "reset-results").is_none());
+}
+
+#[test]
+fn ranked_search_discards_replaced_failed_and_locked_results() {
+    let (mut rt, _) = editing(VecDeque::new());
+    click(&mut rt, "cancel-login");
+    click(&mut rt, "discard");
+    let stale = rt.program.store.ticket();
+    rt.program.store.searching = Some(stale);
+    rt.sender().send(Msg::Search("Bay".into())).unwrap();
+    rt.sender()
+        .send(Msg::Finished(ReplyMessage(
+            stale,
+            Ok(ResultData::Matches(vec![0])),
+        )))
+        .unwrap();
+    settle(&mut rt);
+    assert_eq!(rt.program.shown_indices(), &[1]);
+    let send_reply = |rt: &mut Test, id, result| {
+        rt.sender()
+            .send(Msg::Finished(ReplyMessage(id, result)))
+            .unwrap();
+        rt.advance(Duration::ZERO);
+    };
+    send_reply(&mut rt, stale, Ok(ResultData::Matches(vec![0])));
+    assert_eq!(rt.program.shown_indices(), &[1]);
+    rt.sender().send(Msg::Search("Ash".into())).unwrap();
+    settle(&mut rt);
+    assert!(rt.program.shown_indices().is_empty());
+    assert!(rt.program.store.notice.is_some());
+    rt.sender().send(Msg::Search("Bay".into())).unwrap();
+    settle(&mut rt);
+    assert_eq!(rt.program.shown_indices(), &[1]);
+    let last = rt.program.store.ticket();
+    rt.program.store.searching = Some(last);
+    rt.sender().send(Msg::Lock).unwrap();
+    assert!(rt.advance(Duration::ZERO).session_reset);
+    send_reply(&mut rt, last, Ok(ResultData::Matches(vec![1])));
+    assert!(rt.program.shown_indices().is_empty() && rt.program.store.matches.is_none());
+}
+
+#[test]
+fn ranked_search_validates_mixed_ids_before_any_write() {
+    struct Notes(&'static str, u64);
+    impl backend::SecureNotes for Notes {
+        fn catalog(&self) -> Result<backend::NoteCatalog, Failure> {
+            let note = backend::NoteSummary {
+                id: self.0.into(),
+                title: "Bay".into(),
+                tags: vec!["One, two".into()],
+                folder: None,
+                favourite: false,
+            };
+            Ok(backend::NoteCatalog {
+                revision: self.1,
+                notes: vec![note],
+                unsupported: vec!["Card".into()],
+            })
+        }
+        fn rename(&self, _: &str, _: u64, _: String, _: &dyn Fn() -> bool) -> Result<(), Failure> {
+            panic!("invalid request reached the note writer")
+        }
+    }
+    let fixture = |notes| {
+        Indexed::locked(
+            Fixture {
+                snapshots: [snapshot(vec![record("Ash", 3)])].into(),
+                writes: mpsc::channel().0,
+                response: None,
+            },
+            Some(Box::new(notes)),
+        )
+    };
+    for malformed in [
+        Notes("Ash", 3),
+        Notes("Card", 3),
+        Notes("", 3),
+        Notes("Bay", 2),
+    ] {
+        assert!(matches!(
+            fixture(malformed).refresh(),
+            Err(Failure::Conflict)
+        ));
+    }
+    let mut indexed = fixture(Notes("Bay", 3));
+    let loaded = indexed.refresh().unwrap();
+    assert_eq!(loaded.notes[&1], ["One, two"]);
+    assert_eq!(indexed.search("mixed"), Ok(vec![1, 0]));
+    assert_eq!(indexed.search("missing"), Err(Failure::Conflict));
+    for (field, kind, proof) in [
+        (
+            SecretField::Password,
+            ReleaseKind::Reveal,
+            Some(Secret::from("invalid")),
+        ),
+        (
+            SecretField::SecureNoteBody,
+            ReleaseKind::Copy,
+            Some(Secret::from("invalid")),
+        ),
+        (
+            SecretField::SecureNoteBody,
+            ReleaseKind::AutoType,
+            Some(Secret::from("invalid")),
+        ),
+        (SecretField::SecureNoteBody, ReleaseKind::Reveal, None),
+    ] {
+        assert!(matches!(
+            indexed.release_secret(1, field, kind, proof, &|| true),
+            Err(Failure::Denied)
+        ));
+    }
+    for (key, rev) in [(0, 3), (1, 2), (2, 3)] {
+        assert!(matches!(
+            indexed.replace_note(key, rev, Secret::new(), Secret::new(), &|| true),
+            Err(Failure::Conflict)
+        ));
+        assert!(matches!(
+            indexed.rename_note(key, rev, "Wrong".into(), &|| true),
+            Err(Failure::Conflict)
+        ));
+    }
+    assert!(matches!(
+        indexed.save(
+            Draft {
+                target: Some((1, 3)),
+                fields: Fields::default(),
+                password: Password::Unchanged
+            },
+            None,
+            &|| true
+        ),
+        Err(Failure::Conflict)
+    ));
+    assert!(matches!(
+        indexed.bulk_mutate(BulkRequest::Delete { keys: vec![0, 1] }, &|| true),
+        Err(Failure::Unsupported)
+    ));
+}
+
+#[test]
+fn ranked_search_keeps_only_the_latest_query_while_the_host_is_busy() {
+    struct SlowSearch {
+        requests: mpsc::Sender<String>,
+        resume: mpsc::Receiver<()>,
+    }
+
+    impl RecordVault for SlowSearch {
+        fn save(
+            &mut self,
+            _: Draft<String, String>,
+            _: Option<Secret>,
+            _: &dyn Fn() -> bool,
+        ) -> Result<Record, Failure> {
+            unreachable!()
+        }
+        fn refresh(&mut self) -> Result<Snapshot, Failure> {
+            unreachable!()
+        }
+        fn search(&mut self, query: &str) -> Result<Vec<String>, Failure> {
+            self.requests.send(query.to_owned()).unwrap();
+            if query == "H" {
+                self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                return Ok(vec!["Hill".into()]);
+            }
+            Ok(vec!["Harbor".into()])
+        }
+        fn lock(&mut self) {}
+    }
+
+    const QUERY: &str = "Harbor Logistics GmbH";
+    for action in [None, Some(Msg::ClearSearch), Some(Msg::Lock)] {
+        let (resume, wait) = mpsc::channel();
+        let (requests, received) = mpsc::channel();
+        let model = Desktop::with_records(
+            false,
+            snapshot(vec![record("Hill", 1), record("Harbor", 1)]),
+            SlowSearch {
+                requests,
+                resume: wait,
+            },
+        )
+        .unwrap();
+        let mut rt = Application::new(model).into_runtime(
+            stylist(Stylesheet::parse(""), 1100., 800., false),
+            FixedAdvance,
+        );
+        rt.view_mut().update().unwrap();
+        for end in 1..=QUERY.len() {
+            let target = input::node(&rt, SEARCH_ID).unwrap();
+            rt.apply(vec![Action::Input {
+                target,
+                value: Secret::from(QUERY[..end].to_owned()),
+            }]);
+            rt.view_mut().update().unwrap();
+            if end == 1 {
+                assert_eq!(received.recv_timeout(Duration::from_secs(5)).unwrap(), "H");
+            }
+        }
+        let clear = matches!(action, Some(Msg::ClearSearch));
+        let lock = matches!(action, Some(Msg::Lock));
+        if let Some(action) = action {
+            rt.sender().send(action).unwrap();
+            rt.advance(Duration::ZERO);
+        }
+        if clear {
+            assert_eq!(rt.program.shown_count(), 2);
+            assert!(!rt.program.store.searching());
+        }
+        resume.send(()).unwrap();
+        settle(&mut rt);
+        if lock {
+            assert!(rt.program.page().is_none() && rt.program.store.matches.is_none());
+        } else if clear {
+            assert_eq!(rt.program.shown_count(), 2);
+            assert!(rt.program.store.matches.is_none());
+        } else {
+            assert_eq!(rt.program.query(), QUERY);
+            assert_eq!(rt.program.shown_indices(), &[1]);
+            assert_eq!(received.try_recv().unwrap(), QUERY);
+        }
+        assert!(rt.program.store.notice.is_none());
+        drop(rt);
+        assert!(received.try_recv().is_err());
+    }
 }

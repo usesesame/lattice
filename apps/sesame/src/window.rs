@@ -27,6 +27,21 @@ impl Application {
         Self::new(Desktop::locked_records(dark, vault)).watch_session(monitor)
     }
 
+    pub fn with_sign_in(
+        dark: bool,
+        vault: impl crate::backend::RecordVault,
+        sign_in: impl crate::backend::SignIn,
+        notes: Option<Box<dyn crate::backend::SecureNotes>>,
+        create: bool,
+        monitor: platform::session::Monitor,
+    ) -> Self {
+        let mut model = Desktop::locked_with_access(dark, vault, Some(Box::new(sign_in)), notes);
+        if create {
+            model.workflows.setup.stage = crate::workflows::SetupStage::CreatePassword;
+        }
+        Self::new(model).watch_session(monitor)
+    }
+
     pub fn watch_session(mut self, monitor: platform::session::Monitor) -> Self {
         self.monitor = Some(monitor);
         self
@@ -47,7 +62,8 @@ impl Application {
         runtime
     }
 
-    pub fn window(self, stylist: Stylist, text: SystemText) -> Window {
+    pub fn window(mut self, stylist: Stylist, text: SystemText) -> Window {
+        self.model.wide = stylist.env.width > 960.;
         let reduce_motion = stylist.env.reduced_motion;
         Window {
             runtime: self.into_runtime(stylist, text),

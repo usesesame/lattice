@@ -1864,12 +1864,19 @@ impl<M: TextMeasure> View<M> {
         if chain == self.hovered {
             return false;
         }
-        for h in std::mem::take(&mut self.hovered) {
+        let shared = self
+            .hovered
+            .iter()
+            .rev()
+            .zip(chain.iter().rev())
+            .take_while(|(old, new)| old == new)
+            .count();
+        for &h in &self.hovered[..self.hovered.len() - shared] {
             if let Some(n) = self.doc.resolve(h) {
                 self.doc.set_state(n, State::HOVER, false);
             }
         }
-        for h in &chain {
+        for h in &chain[..chain.len() - shared] {
             self.doc.set_state(h.id(), State::HOVER, true);
         }
         self.hovered = chain;

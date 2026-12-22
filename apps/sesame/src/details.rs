@@ -16,7 +16,11 @@ impl Desktop {
                     .id("show-note")
                     .attr("type", "button")
                     .class("secondary-button")
-                    .attr_if("disabled", "", pending)
+                    .attr_if(
+                        "disabled",
+                        "",
+                        pending || !self.store.allows_secret_release(),
+                    )
                     .on_click(toggle)
                     .text("Show note"),
             );
@@ -725,6 +729,16 @@ pub(super) struct CopyFeedback {
 }
 
 impl CopyFeedback {
+    pub(super) fn status(&self) -> Option<El<Msg>> {
+        self.notice.map(|message| {
+            el("p")
+                .id("utility-copy-feedback")
+                .class("utility-feedback")
+                .attr("role", "status")
+                .text(message)
+        })
+    }
+
     pub(super) fn begin(&mut self, label: &'static str) {
         self.serial = self.serial.wrapping_add(1);
         self.pending = Some(label);

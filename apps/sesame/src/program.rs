@@ -208,7 +208,8 @@ impl Program for Desktop {
             let setup_message = matches!(
                 msg,
                 Msg::Workflow(
-                    workflows::WorkflowMsg::SetupProof(_)
+                    workflows::WorkflowMsg::SetupCopyKit
+                        | workflows::WorkflowMsg::SetupProof(_)
                         | workflows::WorkflowMsg::SetupPassword(_)
                         | workflows::WorkflowMsg::SetupConfirm(_)
                         | workflows::WorkflowMsg::SetupCreateVault
@@ -324,6 +325,7 @@ impl Program for Desktop {
                         | workflows::WorkflowMsg::SubmitPinUnlock
                         | workflows::WorkflowMsg::SubmitRecoveryUnlock
                         | workflows::WorkflowMsg::SubmitWindowsHello
+                        | workflows::WorkflowMsg::SetupCopyKit
                         | workflows::WorkflowMsg::SetupProof(_)
                         | workflows::WorkflowMsg::SetupPassword(_)
                         | workflows::WorkflowMsg::SetupConfirm(_)

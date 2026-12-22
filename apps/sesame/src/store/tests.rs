@@ -924,3 +924,110 @@ fn ranked_search_keeps_only_the_latest_query_while_the_host_is_busy() {
         assert!(received.try_recv().is_err());
     }
 }
+
+#[test]
+fn attached_note_without_release_has_no_enabled_show_action() {
+    let (mut rt, _) = editing(VecDeque::new());
+    click(&mut rt, "cancel-login");
+    click(&mut rt, "discard");
+    let item = Rc::make_mut(&mut Rc::make_mut(&mut rt.program.logins)[0]);
+    item.kind = backend::RecordKind::SecureNote;
+    item.payload = backend::ItemPayload::SecureNote {
+        locked: true,
+        body: String::new(),
+    };
+    click(&mut rt, "account-0");
+    let show = input::node(&rt, "show-note").unwrap();
+    assert!(
+        rt.view()
+            .doc
+            .element(show)
+            .unwrap()
+            .get_attr("disabled")
+            .is_some()
+    );
+}
+
+#[test]
+fn attached_refresh_denial_after_note_commit_is_not_a_bad_password() {
+    struct Notes(std::sync::atomic::AtomicBool);
+    impl backend::SecureNotes for Notes {
+        fn catalog(&self) -> Result<backend::NoteCatalog, Failure> {
+            if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Failure::Denied);
+            }
+            Ok(backend::NoteCatalog {
+                revision: 3,
+                notes: vec![backend::NoteSummary {
+                    id: "note".into(),
+                    title: "Packing".into(),
+                    tags: vec![],
+                    folder: None,
+                    favourite: false,
+                }],
+                unsupported: vec![],
+            })
+        }
+        fn rename(&self, _: &str, _: u64, _: String, _: &dyn Fn() -> bool) -> Result<(), Failure> {
+            unreachable!()
+        }
+        fn replace(
+            &self,
+            _: &str,
+            _: u64,
+            _: Secret,
+            proof: Secret,
+            _: &dyn Fn() -> bool,
+        ) -> Result<(), Failure> {
+            if proof.is_empty() {
+                return Err(Failure::Denied);
+            }
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let mut indexed = Indexed::locked(
+        Fixture {
+            snapshots: [3, 4].map(|rev| snapshot(vec![record("Ash", rev)])).into(),
+            writes: mpsc::channel().0,
+            response: None,
+        },
+        Some(Box::new(Notes(false.into()))),
+    );
+    indexed.refresh().unwrap();
+    let mut save = |proof| indexed.replace_note(1, 3, "fictional".into(), proof, &|| true);
+    assert!(matches!(save(Secret::new()), Err(Failure::Denied)));
+    assert!(matches!(save("fictional".into()), Err(Failure::Storage)));
+}
+
+#[test]
+fn attached_kit_copy_requires_a_current_kit_and_host_permission() {
+    let mut model = Desktop::locked_records(
+        false,
+        Fixture {
+            snapshots: VecDeque::new(),
+            writes: mpsc::channel().0,
+            response: None,
+        },
+    );
+    model.workflows.setup.stage = workflows::SetupStage::RecoveryKit;
+    model.workflows.setup.recovery_kit = "fictional".into();
+    model.store.worker.as_mut().unwrap().sign_in = true;
+    assert!(!model.can_copy_setup_kit());
+    model
+        .store
+        .worker
+        .as_mut()
+        .unwrap()
+        .capabilities
+        .secret_release = true;
+    assert!(model.can_copy_setup_kit());
+    model.store.worker.as_mut().unwrap().sign_in = false;
+    assert!(!model.can_copy_setup_kit());
+    model.store.worker.as_mut().unwrap().sign_in = true;
+    model.workflows.setup.stage = workflows::SetupStage::RecoveryInterrupted;
+    assert!(!model.can_copy_setup_kit());
+    model.workflows.setup.stage = workflows::SetupStage::RecoveryKit;
+    model.workflows.setup.recovery_kit.wipe();
+    assert!(!model.can_copy_setup_kit());
+}

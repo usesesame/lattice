@@ -773,6 +773,9 @@ impl Desktop {
                     }
                 }
                 Err(Failure::Denied) => {
+                    if field == SecretField::SecureNoteBody {
+                        self.workflows.revealed.clear(Some(cx));
+                    }
                     self.workflows.presence.key = key;
                     self.workflows.presence.field = Some(field);
                     self.workflows.presence.kind = Some(kind);

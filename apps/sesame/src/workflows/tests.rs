@@ -2929,3 +2929,154 @@ fn unified_login_save_waits_for_a_pending_pin_change() {
     pump_worker(&mut rt);
     assert_eq!(rt.program.selected_title(), Some("Harbor timetable"));
 }
+
+#[test]
+fn attached_note_proof_outlives_the_previous_reveal_request() {
+    let (vault, snap, _) = CapableVault::new();
+    let mut model = Desktop::with_records(false, snap, vault).unwrap();
+    let item = Rc::make_mut(&mut Rc::make_mut(&mut model.logins)[0]);
+    item.kind = backend::RecordKind::SecureNote;
+    item.payload = backend::ItemPayload::SecureNote {
+        locked: true,
+        body: String::new(),
+    };
+    let (mut rt, _host) = make_monitored_runtime(model);
+    click(&mut rt, "account-0");
+    click(&mut rt, "show-note");
+    for proof in ["wrong", "correct-horse-master-pass"] {
+        pump_worker(&mut rt);
+        type_secret(&mut rt, "presence-proof", proof);
+        rt.advance(Duration::from_secs(16));
+        assert!(rt.program.workflows.presence.active());
+        assert!(rt.program.workflows.presence.proof.expose() == proof);
+        click(&mut rt, "presence-submit");
+    }
+    pump_worker(&mut rt);
+    assert!(input::node(&rt, "note-text").is_some());
+    rt.advance(Duration::from_secs(16));
+    assert!(rt.program.workflows.revealed.value.is_empty());
+    click(&mut rt, "show-note");
+    pump_worker(&mut rt);
+    type_secret(&mut rt, "presence-proof", "unfinished");
+    rt.sender().send(Msg::Lock).unwrap();
+    rt.advance(Duration::ZERO);
+    assert!(rt.program.workflows.presence.proof.is_empty());
+}
+
+fn setup_copy_key(rt: &mut TestRt, shift: bool) {
+    rt.event(&Event::Key(KeyEvent {
+        key: Key::Char('c'),
+        pressed: true,
+        repeat: false,
+        text: None,
+        modifiers: Modifiers {
+            ctrl: true,
+            shift,
+            ..Default::default()
+        },
+    }));
+    rt.view_mut().update().unwrap();
+}
+
+#[test]
+fn attached_kit_copy_requires_the_focused_shortcut_and_confirmation() {
+    let (mut rt, mut host, started, release) = paused_sign_in(true);
+    for id in ["setup-password", "setup-confirm"] {
+        type_secret(&mut rt, id, "fictional-orchard-valley-393");
+    }
+    click(&mut rt, "setup-create");
+    started.recv_timeout(Duration::from_secs(2)).unwrap();
+    release.send(()).unwrap();
+    pump_worker(&mut rt);
+    assert!(rt.clipboard().is_empty());
+    let tree = rt.accessibility("Preview", true);
+    for (_, node) in &tree.nodes {
+        for text in [node.label(), node.value(), node.description()]
+            .into_iter()
+            .flatten()
+        {
+            assert!(!text.contains("fictional"));
+        }
+    }
+    let kit = input::node(&rt, "setup-recovery-kit").unwrap();
+    assert_eq!(
+        rt.view().doc.element(kit).unwrap().get_attr("aria-hidden"),
+        Some("true")
+    );
+    rt.sender()
+        .send(Msg::Workflow(WorkflowMsg::SetupCopyKit))
+        .unwrap();
+    rt.advance(Duration::ZERO);
+    assert!(rt.clipboard().is_empty());
+    let lock = input::node(&rt, "setup-interrupt-recovery").unwrap();
+    rt.view_mut().focus(Some(lock), true);
+    setup_copy_key(&mut rt, true);
+    assert!(rt.clipboard().is_empty());
+    let saved = input::node(&rt, "setup-saved").unwrap();
+    rt.view_mut().focus(Some(saved), true);
+    setup_copy_key(&mut rt, false);
+    assert!(rt.clipboard().is_empty());
+    setup_copy_key(&mut rt, true);
+    let requests = rt.clipboard();
+    let [
+        ClipboardRequest::Copy {
+            text,
+            sensitive: true,
+            clear_after: Some(timeout),
+        },
+    ] = requests.as_slice()
+    else {
+        panic!("expected one temporary secret copy");
+    };
+    assert!(text.expose() == "fictional");
+    assert_eq!(*timeout, Duration::from_secs(30));
+    assert!(tree.nodes.iter().any(|(_, n)| {
+        n.description()
+            .is_some_and(|s| s.contains("clipboard history"))
+    }));
+    for success in [true, false] {
+        if !success {
+            setup_copy_key(&mut rt, true);
+            assert_eq!(rt.clipboard().len(), 1);
+        }
+        let result = rt.program.copy.result(success).unwrap();
+        rt.sender().send(result).unwrap();
+        rt.advance(Duration::ZERO);
+        rt.view_mut().update().unwrap();
+        assert_eq!(rt.view().focused(), Some(saved));
+        assert!(input::node(&rt, "utility-copy-feedback").is_some());
+        rt.advance(Duration::from_secs(3));
+        rt.view_mut().update().unwrap();
+        assert_eq!(rt.view().focused(), Some(saved));
+        assert!(input::node(&rt, "utility-copy-feedback").is_none());
+    }
+    send_key(&mut rt, Key::Enter);
+    assert!(input::node(&rt, "setup-proof").is_some());
+    assert!(rt.program.workflows.setup.recovery_kit.is_empty());
+    setup_copy_key(&mut rt, true);
+    assert!(rt.clipboard().is_empty());
+    host.notify(HostState::Blocked);
+    rt.advance(Duration::ZERO);
+    setup_copy_key(&mut rt, true);
+    assert!(rt.clipboard().is_empty());
+}
+
+#[test]
+fn attached_pin_notice_only_reports_enrollment() {
+    let (mut rt, _host, started, release) = paused_sign_in(false);
+    type_secret(&mut rt, PASSWORD_ID, "fictional");
+    click(&mut rt, "unlock-vault");
+    pump_worker(&mut rt);
+    click(&mut rt, "nav-settings");
+    click(&mut rt, "settings-tab-security");
+    type_secret(&mut rt, "device-password", "fictional");
+    type_secret(&mut rt, "device-pin", "135790");
+    type_secret(&mut rt, "device-confirm", "135790");
+    click(&mut rt, "save-device-pin");
+    started.recv_timeout(Duration::from_secs(2)).unwrap();
+    release.send(()).unwrap();
+    pump_worker(&mut rt);
+    let prefs = &rt.program.workflows.security_prefs;
+    assert!(prefs.pin_enabled);
+    assert_eq!(prefs.device.notice, Some("PIN saved."));
+}

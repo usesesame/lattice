@@ -61,7 +61,7 @@ impl SettingsTab {
             Self::Browser => "Browser",
             Self::Extras => "Extras",
             Self::Data => "Data",
-            Self::About => "About",
+            Self::About => "About Sesame",
         }
     }
 
@@ -111,6 +111,8 @@ pub enum WorkflowMsg {
     RenameFolder(String, String),
     DeleteFolder(String),
 
+    TotpSearch(String),
+    TotpForm(bool),
     TotpIssuer(String),
     TotpAccount(String),
     TotpSecret(Secret),
@@ -119,7 +121,10 @@ pub enum WorkflowMsg {
     CopyTotp(u64),
     TickTotp(u64),
 
-    ToolsMode(bool),
+    ToolsMode(Tool),
+    ToolsCheck(Secret),
+    ToolsSeparator(char),
+    ToolsUse,
     ToolsLength(usize),
     ToolsWords(usize),
     ToolsToggleLower,
@@ -134,6 +139,9 @@ pub enum WorkflowMsg {
 
     ActivityRetention(RetentionPolicy),
     ActivityClear,
+    ActivityConfirm(bool),
+    HistoryGroup(usize),
+    TrashPreview(Option<usize>),
 
     HistoryPreview(usize),
     HistoryRestore(usize),
@@ -158,6 +166,7 @@ pub enum WorkflowMsg {
     SecurityMergeDuplicates(usize, usize),
 
     SelectSettingsTab(SettingsTab),
+    PickSettings(PickerEvent),
     SetAutoLockMinutes(u32),
     SetClipboardSeconds(u32),
     ToggleWebsiteIcons,
@@ -392,8 +401,26 @@ impl TypedCreateForm {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Password,
+    Passphrase,
+    Strength,
+}
+
+impl Tool {
+    pub(super) fn id(self) -> &'static str {
+        match self {
+            Self::Password => "tools-mode-password",
+            Self::Passphrase => "tools-mode-passphrase",
+            Self::Strength => "tools-mode-strength",
+        }
+    }
+}
+
 pub(super) struct ToolsState {
-    pub(super) passphrase_mode: bool,
+    pub(super) mode: Tool,
+    pub(super) checked: Secret,
     pub(super) password_opts: PasswordOptions,
     pub(super) passphrase_opts: PassphraseOptions,
     pub(super) generated: Secret,
@@ -405,7 +432,8 @@ impl Default for ToolsState {
         let password_opts = PasswordOptions::default();
         let generated = generate_password(password_opts).unwrap_or_default();
         Self {
-            passphrase_mode: false,
+            mode: Tool::Password,
+            checked: Secret::new(),
             password_opts,
             passphrase_opts: PassphraseOptions::default(),
             generated,
@@ -419,6 +447,8 @@ pub(super) struct AuthenticatorState {
     pub(super) next_id: u64,
     pub(super) now_secs: u64,
     pub(super) totp_timer: Option<latticeui::ui::TimerId>,
+    pub(super) adding: bool,
+    pub(super) query: String,
     pub(super) issuer_input: String,
     pub(super) account_input: String,
     pub(super) secret_input: Secret,
@@ -429,6 +459,16 @@ fn current_unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+impl AuthenticatorState {
+    fn close_form(&mut self) {
+        self.adding = false;
+        self.issuer_input.clear();
+        self.account_input.clear();
+        self.secret_input.wipe();
+        self.error = None;
+    }
 }
 
 impl Default for AuthenticatorState {
@@ -459,6 +499,8 @@ impl Default for AuthenticatorState {
             next_id: 3,
             now_secs: current_unix_secs(),
             totp_timer: None,
+            adding: false,
+            query: String::new(),
             issuer_input: String::new(),
             account_input: String::new(),
             secret_input: Secret::new(),
@@ -645,10 +687,13 @@ pub(super) struct Workflows {
     pub(super) next_activity_id: u64,
     pub(super) retention: RetentionPolicy,
     pub(super) history: Vec<HistoryVersion>,
+    pub(super) clearing: bool,
+    pub(super) history_group: Option<usize>,
+    pub(super) trash_preview: Option<(usize, u64)>,
     pub(super) history_preview: Option<usize>,
     pub(super) history_notice: Option<String>,
-    pub(super) trash_confirm_purge: Option<usize>,
-    pub(super) trash_confirm_empty: bool,
+    pub(super) trash_confirm_purge: Option<(usize, u64)>,
+    pub(super) trash_confirm_empty: Option<Vec<(usize, u64)>>,
     pub(super) backups: Vec<BackupRecord>,
     pub(super) backup_snapshots: std::collections::HashMap<String, BackupSnapshot>,
     pub(super) backup_restore_id: Option<String>,
@@ -659,6 +704,7 @@ pub(super) struct Workflows {
     pub(super) scan_timer: Option<latticeui::ui::TimerId>,
     pub(super) security_notice: Option<String>,
     pub(super) settings_tab: SettingsTab,
+    pub(super) settings_picker: Picker<SettingsTab>,
     pub(super) security_prefs: SecurityPrefs,
     pub(super) data: DataState,
     pub(super) unlock_method: UnlockMethod,
@@ -709,17 +755,14 @@ impl Default for Workflows {
                 notes: "Previous workspace account details.".into(),
                 timestamp: "2026-12-18 14:20".into(),
             }],
+            clearing: false,
+            history_group: None,
+            trash_preview: None,
             history_preview: None,
             history_notice: None,
             trash_confirm_purge: None,
-            trash_confirm_empty: false,
-            backups: vec![BackupRecord {
-                id: "backup-20261219".into(),
-                created_at: "2026-12-19 09:30".into(),
-                item_count: 14,
-                verified: true,
-                older_than_current: true,
-            }],
+            trash_confirm_empty: None,
+            backups: Vec::new(),
             backup_snapshots: std::collections::HashMap::new(),
             backup_restore_id: None,
             backup_rollback_accepted: false,
@@ -729,6 +772,11 @@ impl Default for Workflows {
             scan_timer: None,
             security_notice: None,
             settings_tab: SettingsTab::General,
+            settings_picker: Picker::new(
+                "settings-picker",
+                "Settings section",
+                SettingsTab::ALL.map(|tab| Choice::new(tab, tab.label())),
+            ),
             security_prefs: SecurityPrefs::default(),
             data: DataState {
                 diagnostics_count: 7,
@@ -746,6 +794,13 @@ impl Default for Workflows {
 }
 
 impl Workflows {
+    pub(super) fn attach_vault(&mut self) {
+        self.security_prefs.recovery_kit.wipe();
+        self.auth.entries.clear();
+        self.activity.clear();
+        self.history.clear();
+    }
+
     pub(super) fn log_activity(&mut self, kind: ActivityKind, target: &str, outcome: &str) {
         if self.retention == RetentionPolicy::Off {
             return;
@@ -777,6 +832,38 @@ impl Workflows {
         self.data.delete_error = None;
     }
 
+    pub(super) fn leave_page(&mut self) {
+        self.tools.checked.wipe();
+        self.settings_picker.dismiss();
+        self.auth.close_form();
+        self.auth.query.clear();
+        self.clearing = false;
+        self.history_preview = None;
+        self.history_group = None;
+        self.history_notice = None;
+        self.trash_preview = None;
+        self.trash_confirm_purge = None;
+        self.trash_confirm_empty = None;
+        self.backup_restore_id = None;
+        self.backup_rollback_accepted = false;
+        self.backup_notice = None;
+    }
+
+    pub(super) fn remember_login(&mut self, record_index: usize, login: &Login, timestamp: &str) {
+        self.history.insert(
+            0,
+            HistoryVersion {
+                record_index,
+                revision: login.rev,
+                title: login.title.clone(),
+                username: login.username.clone(),
+                site: login.site.clone(),
+                notes: login.notes.clone(),
+                timestamp: timestamp.into(),
+            },
+        );
+    }
+
     pub(super) fn wipe_secrets(&mut self, mut cx: Option<&mut Context<Msg>>) {
         self.revealed.clear(cx.as_deref_mut());
         if let Some(timer) = self.scan_timer.take()
@@ -793,8 +880,7 @@ impl Workflows {
         self.release_armed = false;
         self.folder_panel_open = false;
         self.typed_create = None;
-        self.auth.secret_input.wipe();
-        self.auth.error = None;
+        self.leave_page();
         self.tools.generated.wipe();
         self.tools.error = None;
         self.clear_settings_inputs();
@@ -812,10 +898,6 @@ impl Workflows {
         ) {
             self.setup.recovery_kit.wipe();
         }
-        self.trash_confirm_purge = None;
-        self.trash_confirm_empty = false;
-        self.backup_restore_id = None;
-        self.backup_rollback_accepted = false;
         self.scan_status = ScanStatus::Idle;
     }
 
@@ -922,6 +1004,48 @@ impl Desktop {
             .into_values()
             .filter(|members| members.len() > 1)
             .collect()
+    }
+
+    fn deleted_item(&self, index: usize) -> Option<(usize, u64)> {
+        self.logins
+            .get(index)
+            .filter(|l| l.deleted && !l.title.is_empty())
+            .map(|l| (index, l.rev))
+    }
+
+    fn deleted_items(&self) -> Vec<(usize, u64)> {
+        (0..self.logins.len())
+            .filter_map(|i| self.deleted_item(i))
+            .collect()
+    }
+
+    fn purge_items(&mut self, targets: &[(usize, u64)]) {
+        if self.store.backed_by_vault() || self.page != Some(Page::Trash) {
+            return;
+        }
+        let logins = Rc::make_mut(&mut self.logins);
+        let mut removed = std::collections::HashSet::new();
+        for &(i, revision) in targets {
+            logins[i] = Rc::new(Login {
+                deleted: true,
+                rev: revision.saturating_add(1),
+                ..Default::default()
+            });
+            self.passwords.remove(&i);
+            removed.insert(i);
+        }
+        self.workflows
+            .history
+            .retain(|version| !removed.contains(&version.record_index));
+        self.workflows.field_secrets.retain(|(index, _), secret| {
+            if removed.contains(index) {
+                secret.wipe();
+                false
+            } else {
+                true
+            }
+        });
+        self.recompute_findings();
     }
 
     pub(super) fn handle_workflow(&mut self, msg: WorkflowMsg, cx: &mut Context<Msg>) {
@@ -1636,6 +1760,21 @@ impl Desktop {
                     self.workflows.custom_folders.retain(|f| *f != id);
                 }
             }
+            WorkflowMsg::TotpSearch(value) => self.workflows.auth.query = value,
+            WorkflowMsg::TotpForm(show) => {
+                self.workflows.auth.close_form();
+                self.workflows.auth.adding = show;
+                cx.focus(if show {
+                    "totp-issuer"
+                } else {
+                    "totp-show-form"
+                });
+            }
+            WorkflowMsg::TotpIssuer(_)
+            | WorkflowMsg::TotpAccount(_)
+            | WorkflowMsg::TotpSecret(_)
+            | WorkflowMsg::AddTotp
+                if !self.workflows.auth.adding => {}
             WorkflowMsg::TotpIssuer(v) => {
                 self.workflows.auth.issuer_input = v;
                 self.workflows.auth.error = None;
@@ -1675,9 +1814,9 @@ impl Desktop {
                     period: 30,
                     digits: 6,
                 });
-                self.workflows.auth.issuer_input.clear();
-                self.workflows.auth.account_input.clear();
-                self.workflows.auth.error = None;
+                self.workflows.auth.query.clear();
+                self.workflows.auth.close_form();
+                cx.focus("totp-show-form");
             }
             WorkflowMsg::RemoveTotp(id) => {
                 self.workflows.auth.entries.retain(|e| e.id != id);
@@ -1703,9 +1842,7 @@ impl Desktop {
                     ));
                     self.workflows.release_armed = true;
                     cx.copy_secret(&secret, Some(clear_after));
-                    self.copy.begin("Authenticator code copied");
-                    self.workflows
-                        .log_activity(ActivityKind::TotpCopied, &issuer, "Copied");
+                    self.copy.begin_totp(issuer);
                 }
             }
             WorkflowMsg::TickTotp(unix_secs) => {
@@ -1715,9 +1852,42 @@ impl Desktop {
                     self.sync_totp_timer(cx);
                 }
             }
-            WorkflowMsg::ToolsMode(passphrase) => {
-                self.workflows.tools.passphrase_mode = passphrase;
-                self.regenerate_tool_secret();
+            WorkflowMsg::ToolsMode(mode) => {
+                if self.workflows.tools.mode != mode {
+                    self.workflows.tools.checked.wipe();
+                    self.workflows.tools.mode = mode;
+                    if mode != Tool::Strength {
+                        self.regenerate_tool_secret();
+                    }
+                }
+                cx.focus(mode.id());
+            }
+            WorkflowMsg::ToolsCheck(value) => {
+                if self.page == Some(Page::Tools) && self.workflows.tools.mode == Tool::Strength {
+                    self.workflows.tools.checked = value;
+                }
+            }
+            WorkflowMsg::ToolsSeparator(separator) => {
+                if self.workflows.tools.mode == Tool::Passphrase
+                    && matches!(separator, '-' | '.' | '_' | ' ')
+                {
+                    self.workflows.tools.passphrase_opts.separator = separator;
+                    self.regenerate_tool_secret();
+                }
+            }
+            WorkflowMsg::ToolsUse => {
+                if self.page == Some(Page::Tools)
+                    && !self.store.backed_by_vault()
+                    && self.workflows.tools.mode != Tool::Strength
+                    && !self.workflows.tools.generated.is_empty()
+                    && !self.editor.active()
+                    && self.bulk.is_none()
+                {
+                    self.workflows.leave_page();
+                    self.page = Some(Page::Vault);
+                    self.begin_generated_login();
+                    cx.focus("login-title");
+                }
             }
             WorkflowMsg::ToolsLength(len) => {
                 self.workflows.tools.password_opts.length = len.clamp(8, 64);
@@ -1766,7 +1936,10 @@ impl Desktop {
                 self.regenerate_tool_secret();
             }
             WorkflowMsg::ToolsCopyGenerated => {
-                if !self.store.allows_secret_release() {
+                if self.page != Some(Page::Tools)
+                    || self.workflows.tools.mode == Tool::Strength
+                    || !self.store.allows_secret_release()
+                {
                     return;
                 }
                 if !self.workflows.tools.generated.is_empty() {
@@ -1780,18 +1953,41 @@ impl Desktop {
             }
             WorkflowMsg::ActivityRetention(policy) => {
                 self.workflows.retention = policy;
-                if policy == RetentionPolicy::Off {
-                    self.workflows.activity.clear();
-                }
             }
             WorkflowMsg::ActivityClear => {
-                self.workflows.activity.clear();
+                self.workflows.clearing = true;
+                cx.focus("activity-cancel");
+            }
+            WorkflowMsg::ActivityConfirm(clear) => {
+                if std::mem::take(&mut self.workflows.clearing) && clear {
+                    self.workflows.activity.clear();
+                } else {
+                    cx.focus("activity-clear");
+                }
+            }
+            WorkflowMsg::HistoryGroup(i) => {
+                self.workflows.history_group =
+                    (self.workflows.history_group != Some(i)).then_some(i);
+                self.workflows.history_preview = None;
+                self.workflows.history_notice = None;
             }
             WorkflowMsg::HistoryPreview(idx) => {
-                self.workflows.history_preview = Some(idx);
+                if !self
+                    .workflows
+                    .history
+                    .get(idx)
+                    .is_some_and(|ver| Some(ver.record_index) == self.workflows.history_group)
+                {
+                    return;
+                }
+                self.workflows.history_preview =
+                    (self.workflows.history_preview != Some(idx)).then_some(idx);
                 self.workflows.history_notice = None;
             }
             WorkflowMsg::HistoryRestore(idx) => {
+                if self.workflows.history_preview != Some(idx) {
+                    return;
+                }
                 if self.store.backed_by_vault() {
                     self.workflows.history_notice =
                         Some("History restore is not connected to this vault yet.".into());
@@ -1802,26 +1998,20 @@ impl Desktop {
                 };
                 if let Some(slot) = Rc::make_mut(&mut self.logins)
                     .get_mut(ver.record_index)
-                    .filter(|l| !l.deleted)
+                    .filter(|l| !l.deleted && l.kind == RecordKind::Login)
                 {
                     let login = Rc::make_mut(slot);
-                    let prev = HistoryVersion {
-                        record_index: ver.record_index,
-                        revision: login.rev,
-                        title: login.title.clone(),
-                        username: login.username.clone(),
-                        site: login.site.clone(),
-                        notes: login.notes.clone(),
-                        timestamp: "Before restore".into(),
-                    };
-                    login.title = ver.title;
-                    login.title_lower = login.title.to_lowercase();
-                    login.username = ver.username;
-                    login.username_lower = login.username.to_lowercase();
-                    login.site = ver.site;
-                    login.notes = ver.notes;
+                    self.workflows
+                        .remember_login(ver.record_index, login, "Before restore");
+                    if login.has_password {
+                        self.passwords
+                            .entry(ver.record_index)
+                            .or_insert_with(|| program::demo_password(login));
+                    }
+                    login.replace_details(ver.title, ver.site, ver.username, ver.notes);
+                    login.changed = u32::MAX;
                     login.rev += 1;
-                    self.workflows.history.push(prev);
+                    self.recompute_findings();
                     self.workflows.history_preview = None;
                     self.workflows.history_notice = Some("Revision restored.".into());
                     self.refresh_shown();
@@ -1830,13 +2020,28 @@ impl Desktop {
                         Some("Target item no longer exists. Current vault unchanged.".into());
                 }
             }
+            WorkflowMsg::TrashPreview(i) => {
+                self.workflows.trash_preview = i.and_then(|index| self.deleted_item(index));
+                self.workflows.trash_confirm_purge = None;
+                self.workflows.trash_confirm_empty = None;
+            }
             WorkflowMsg::TrashRestore(i) => {
+                if self.workflows.trash_confirm_purge.is_some()
+                    || !self
+                        .workflows
+                        .trash_preview
+                        .is_some_and(|target| self.deleted_item(i) == Some(target))
+                {
+                    return;
+                }
+                self.workflows.trash_preview = None;
                 if self.store.backed_by_vault() {
                     self.store.notice = Some("Trash restore is not connected to this vault yet.");
                     return;
                 }
                 if let Some(slot) = Rc::make_mut(&mut self.logins).get_mut(i)
                     && slot.deleted
+                    && !slot.title.is_empty()
                 {
                     let login = Rc::make_mut(slot);
                     login.deleted = false;
@@ -1849,39 +2054,19 @@ impl Desktop {
                 if self.store.backed_by_vault() {
                     return;
                 }
-                self.workflows.trash_confirm_empty = false;
-                self.workflows.trash_confirm_purge = Some(i);
+                self.workflows.trash_confirm_empty = None;
+                self.workflows.trash_confirm_purge = self.deleted_item(i);
+                if self.workflows.trash_preview != self.workflows.trash_confirm_purge {
+                    self.workflows.trash_preview = None;
+                }
+                cx.focus("trash-cancel-purge");
             }
             WorkflowMsg::TrashConfirmPurge => {
-                if self.store.backed_by_vault() {
-                    return;
-                }
-                if let Some(i) = self.workflows.trash_confirm_purge.take()
-                    && let Some(slot) = Rc::make_mut(&mut self.logins).get_mut(i)
-                    && slot.deleted
+                self.workflows.trash_preview = None;
+                if let Some((i, revision)) = self.workflows.trash_confirm_purge.take()
+                    && self.deleted_item(i) == Some((i, revision))
                 {
-                    let login = Rc::make_mut(slot);
-                    login.title.clear();
-                    login.title_lower.clear();
-                    login.username.clear();
-                    login.username_lower.clear();
-                    login.site.clear();
-                    login.notes.clear();
-                    login.tags.clear();
-                    login.payload = ItemPayload::Login;
-                    login.has_password = false;
-                    login.needs_work = false;
-                    login.rev += 1;
-                    self.passwords.remove(&i);
-                    self.workflows.field_secrets.retain(|&(rec_idx, _), sec| {
-                        if rec_idx == i {
-                            sec.wipe();
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                    self.recompute_findings();
+                    self.purge_items(&[(i, revision)]);
                 }
             }
             WorkflowMsg::TrashRequestEmpty => {
@@ -1889,46 +2074,20 @@ impl Desktop {
                     return;
                 }
                 self.workflows.trash_confirm_purge = None;
-                self.workflows.trash_confirm_empty = true;
+                self.workflows.trash_preview = None;
+                self.workflows.trash_confirm_empty = Some(self.deleted_items());
+                cx.focus("trash-cancel-empty");
             }
             WorkflowMsg::TrashConfirmEmpty => {
-                if self.store.backed_by_vault() || !self.workflows.trash_confirm_empty {
-                    return;
+                if let Some(expected) = self.workflows.trash_confirm_empty.take()
+                    && expected == self.deleted_items()
+                {
+                    self.purge_items(&expected);
                 }
-                self.workflows.trash_confirm_empty = false;
-                let logins = Rc::make_mut(&mut self.logins);
-                let mut purged = Vec::new();
-                for (i, slot) in logins.iter_mut().enumerate() {
-                    if slot.deleted {
-                        let login = Rc::make_mut(slot);
-                        login.title.clear();
-                        login.title_lower.clear();
-                        login.username.clear();
-                        login.username_lower.clear();
-                        login.site.clear();
-                        login.notes.clear();
-                        login.tags.clear();
-                        login.payload = ItemPayload::Login;
-                        login.has_password = false;
-                        login.needs_work = false;
-                        login.rev += 1;
-                        self.passwords.remove(&i);
-                        purged.push(i);
-                    }
-                }
-                self.workflows.field_secrets.retain(|&(rec_idx, _), sec| {
-                    if purged.contains(&rec_idx) {
-                        sec.wipe();
-                        false
-                    } else {
-                        true
-                    }
-                });
-                self.recompute_findings();
             }
             WorkflowMsg::TrashCancelConfirm => {
                 self.workflows.trash_confirm_purge = None;
-                self.workflows.trash_confirm_empty = false;
+                self.workflows.trash_confirm_empty = None;
             }
             WorkflowMsg::BackupCreate => {
                 if self.store.backed_by_vault() {
@@ -1999,6 +2158,7 @@ impl Desktop {
             }
             WorkflowMsg::BackupRequestRestore(id) => {
                 self.workflows.backup_restore_id = Some(id);
+                cx.focus("backup-cancel-restore");
                 self.workflows.backup_rollback_accepted = false;
                 self.workflows.backup_notice = None;
             }
@@ -2049,6 +2209,7 @@ impl Desktop {
                     .map(|(&k, v)| (k, v.clone()))
                     .collect();
                 self.list.recent.clear();
+                self.workflows.history.clear();
                 self.logins = Rc::new(restored_logins);
                 self.passwords = restored_passwords;
                 self.workflows.field_secrets = restored_secrets;
@@ -2067,7 +2228,9 @@ impl Desktop {
                 self.workflows.backup_rollback_accepted = false;
             }
             WorkflowMsg::SecurityStartScan => {
-                if matches!(self.workflows.scan_status, ScanStatus::Scanning(_)) {
+                if self.store.backed_by_vault()
+                    || matches!(self.workflows.scan_status, ScanStatus::Scanning(_))
+                {
                     return;
                 }
                 self.workflows.scan_serial += 1;
@@ -2085,8 +2248,7 @@ impl Desktop {
                 if self.workflows.scan_status == ScanStatus::Scanning(serial) {
                     self.workflows.scan_status = ScanStatus::Complete;
                     self.workflows.scan_timer = None;
-                    self.workflows.security_notice =
-                        Some("Breach check completed against local fixtures.".into());
+                    self.workflows.security_notice = None;
                 }
             }
             WorkflowMsg::SecurityCancelScan => {
@@ -2138,13 +2300,25 @@ impl Desktop {
                 self.refresh_shown();
                 self.workflows.security_notice = Some("Duplicate logins merged.".into());
             }
+            WorkflowMsg::PickSettings(event) => {
+                if self.compact_settings
+                    && self.page == Some(Page::Settings)
+                    && let Some(tab) = self.workflows.settings_picker.update(event, cx)
+                {
+                    self.handle_workflow(WorkflowMsg::SelectSettingsTab(tab), cx);
+                }
+            }
             WorkflowMsg::SelectSettingsTab(tab) => {
                 if tab != self.workflows.settings_tab {
                     self.workflows.clear_settings_inputs();
                 }
                 self.workflows.settings_tab = tab;
                 self.preferences.data_tab = tab == SettingsTab::Data;
-                cx.focus(tab.id());
+                cx.focus(if self.compact_settings {
+                    "settings-picker"
+                } else {
+                    tab.id()
+                });
             }
             WorkflowMsg::SetAutoLockMinutes(mins) => {
                 self.workflows.security_prefs.auto_lock_minutes = mins.clamp(1, 60);
@@ -2713,7 +2887,7 @@ impl Desktop {
     }
 
     pub(super) fn regenerate_tool_secret(&mut self) {
-        let res = if self.workflows.tools.passphrase_mode {
+        let res = if self.workflows.tools.mode == Tool::Passphrase {
             generate_passphrase(self.workflows.tools.passphrase_opts)
         } else {
             generate_password(self.workflows.tools.password_opts)
@@ -2848,7 +3022,7 @@ impl Desktop {
         if let Some(timer) = self.workflows.auth.totp_timer.take() {
             cx.cancel(timer);
         }
-        if self.page == Some(Page::Authenticator) {
+        if self.page == Some(Page::Authenticator) && !self.store.backed_by_vault() {
             self.workflows.auth.now_secs = self.workflows.auth.now_secs.max(current_unix_secs());
             let next = self.workflows.auth.now_secs.saturating_add(1);
             if let Ok(timer) = cx.after(

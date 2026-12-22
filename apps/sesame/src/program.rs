@@ -23,7 +23,7 @@ impl Desktop {
             && (self.page != Some(Page::Backups) || self.workflows.backup_restore_id.is_none())
             && (self.page != Some(Page::Trash)
                 || (self.workflows.trash_confirm_purge.is_none()
-                    && !self.workflows.trash_confirm_empty))
+                    && self.workflows.trash_confirm_empty.is_none()))
     }
 
     fn can_lock(&self) -> bool {
@@ -163,7 +163,12 @@ impl Program for Desktop {
 
     fn resized(&mut self, width: f32, _height: f32) -> bool {
         let wide = width > 960.0;
-        let changed = wide != self.wide;
+        let compact = width <= 860.;
+        let changed = wide != self.wide || compact != self.compact_settings;
+        self.compact_settings = compact;
+        if !compact {
+            self.workflows.settings_picker.dismiss();
+        }
         self.markers_dirty = true;
         self.wide = wide;
         if changed {
@@ -176,7 +181,7 @@ impl Program for Desktop {
         match msg {
             Msg::CopyResult(id, success) => {
                 self.workflows.release_armed = false;
-                self.copy.finish(id, success, cx);
+                self.copy.finish(id, success, cx, &mut self.workflows);
                 return;
             }
             Msg::ClearCopy(id) => {
@@ -198,7 +203,9 @@ impl Program for Desktop {
             }
             _ => {}
         }
-        self.copy.clear(cx);
+        if !matches!(msg, Msg::Workflow(WorkflowMsg::TickTotp(_))) {
+            self.copy.clear(cx);
+        }
         self.workflows.release_armed = false;
         if let Msg::Finished(reply) = msg {
             self.finish_request(reply, cx);
@@ -457,6 +464,7 @@ impl Program for Desktop {
                 self.workflows.clear_settings_inputs();
                 self.retire_release(cx);
                 self.integrations.about.link_error = None;
+                self.workflows.leave_page();
                 self.page = Some(Page::Vault);
                 self.list.detail = self.list.pinned_list;
                 self.list.clear_filters();
@@ -471,6 +479,7 @@ impl Program for Desktop {
                 self.retire_release(cx);
                 self.integrations.about.link_error = None;
                 cx.forget_item();
+                self.workflows.leave_page();
                 self.page = Some(view);
                 self.sync_totp_timer(cx);
             }
@@ -502,6 +511,7 @@ impl Program for Desktop {
                     Msg::KindFilter(kind) => self.list.kind_filter = kind,
                     Msg::ClearFilters => self.list.clear_filters(),
                     Msg::ShowFlagged => {
+                        self.workflows.leave_page();
                         self.page = Some(Page::Vault);
                         self.list.flagged = true;
                         self.list.kind_filter = None;
@@ -682,6 +692,7 @@ impl Program for Desktop {
                     self.search_vault(cx);
                     self.refresh_shown();
                     self.list.open(i);
+                    self.workflows.leave_page();
                     self.page = Some(Page::Vault);
                     cx.focus("back");
                 }
@@ -696,7 +707,11 @@ impl Program for Desktop {
                 } else {
                     workflows::SettingsTab::General
                 };
-                cx.focus(settings_tab_id(data));
+                cx.focus(if self.compact_settings {
+                    "settings-picker"
+                } else {
+                    settings_tab_id(data)
+                });
             }
             Msg::ToggleDiagnostics => {
                 self.preferences.diagnostics_open = !self.preferences.diagnostics_open

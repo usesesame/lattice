@@ -27,6 +27,7 @@ pub mod integrations;
 mod integrations_view;
 mod navigation;
 mod opening;
+mod pages;
 mod program;
 mod sample;
 mod security;
@@ -175,6 +176,7 @@ pub struct Desktop {
     shell_host: Option<Box<dyn shell_bridge::ShellHost>>,
     pub dark: bool,
     pub wide: bool,
+    compact_settings: bool,
 }
 
 impl Desktop {
@@ -212,6 +214,7 @@ impl Desktop {
             shell_host: None,
             dark,
             wide: true,
+            compact_settings: false,
         };
         p.refresh_shown();
         p

@@ -292,6 +292,7 @@ impl Desktop {
     pub fn overview(dark: bool, wide: bool, count: usize) -> Self {
         let mut p = Self::from_logins(dark, fictional_list(count), ["Money", "Work"]);
         p.wide = wide;
+        p.compact_settings = !wide;
         p.page = Some(Page::Vault);
         p
     }
@@ -320,6 +321,7 @@ impl Desktop {
         };
         p.page = Some(Page::Vault);
         p.wide = wide;
+        p.compact_settings = !wide;
         match name {
             "locked" => p.page = None,
             "grid" | "long-grid" => p.list.grid_preferred = true,
@@ -335,6 +337,15 @@ impl Desktop {
             "setup" => return Self::setup(dark),
             "authenticator" => p.page = Some(Page::Authenticator),
             "tools" => p.page = Some(Page::Tools),
+            "tools-strength" => {
+                p.page = Some(Page::Tools);
+                p.workflows.tools.mode = workflows::Tool::Strength;
+            }
+            "tools-passphrase" => {
+                p.page = Some(Page::Tools);
+                p.workflows.tools.mode = workflows::Tool::Passphrase;
+                p.regenerate_tool_secret();
+            }
             "activity" => p.page = Some(Page::Activity),
             "history" => p.page = Some(Page::History),
             "trash" => {
@@ -343,6 +354,7 @@ impl Desktop {
             }
             "backups" => p.page = Some(Page::Backups),
             "security" => p.page = Some(Page::Security),
+            "settings" | "settings-general" => p.page = Some(Page::Settings),
             "settings-security" => {
                 p.page = Some(Page::Settings);
                 p.workflows.settings_tab = workflows::SettingsTab::Security;

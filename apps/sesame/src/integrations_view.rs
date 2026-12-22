@@ -17,7 +17,7 @@ impl Desktop {
                 .as_deref()
                 .unwrap_or("Linked to Sesame service")
         } else {
-            "Local-only mode. Link a Sesame account or a self-hosted server to enable Sync."
+            "Link an account to set up Sync."
         };
         let mut group = el("div").class("settings-groups").key("account");
         if let Some(notice) = &acct.notice {
@@ -40,7 +40,7 @@ impl Desktop {
             .child(
                 el("section")
                     .class("settings-group")
-                    .child(el("h3").text("Service connection"))
+                    .child(el("h3").text("Sesame account"))
                     .child(
                         el("div").class("settings-list").child(
                             el("article")
@@ -75,7 +75,7 @@ impl Desktop {
             .child(
                 el("section")
                     .class("settings-group")
-                    .child(el("h3").text("Self-hosted server"))
+                    .child(el("h3").text("Your own server"))
                     .child(
                         el("div")
                             .class("workflow-form")
@@ -85,7 +85,7 @@ impl Desktop {
                                     .child(
                                         el("label")
                                             .attr("for", "account-custom-server")
-                                            .text("Server origin URL"),
+                                            .text("Server address"),
                                     )
                                     .child(
                                         el("input")
@@ -142,44 +142,91 @@ impl Desktop {
                     .text(err),
             );
         }
-        let status_copy = if sync.enabled {
-            format!(
-                "Sync active. Last run: {}. Total runs: {}.",
-                sync.last_sync.as_deref().unwrap_or("Never"),
-                sync.sync_count
-            )
-        } else {
-            "Sync is off on this device. Enable Sync to back up encrypted vault changes across paired devices.".into()
-        };
-        let mut status_actions = el("div").class("workflow-actions");
-        if sync.enabled {
-            status_actions = status_actions
-                .child(
-                    el("button")
-                        .id("sync-now")
-                        .attr("type", "button")
-                        .class("primary-button")
-                        .on_click(imsg(IntegrationMsg::SyncNow))
-                        .text("Sync now"),
-                )
-                .child(
-                    el("button")
-                        .id("sync-disable")
-                        .attr("type", "button")
-                        .class("secondary-button")
-                        .on_click(imsg(IntegrationMsg::SyncDisable))
-                        .text("Disable Sync"),
-                );
-        } else {
-            status_actions = status_actions.child(
-                el("button")
-                    .id("sync-enable")
-                    .attr("type", "button")
-                    .class("primary-button")
-                    .on_click(imsg(IntegrationMsg::SyncEnable))
-                    .text("Enable Sync"),
+        if !sync.enabled {
+            let linked = self.integrations.account.linked;
+            let link = el("div")
+                .class("sync-step-body")
+                .child(el("strong").text("Link this desktop"))
+                .child(el("p").text(if linked {
+                    "This desktop is linked."
+                } else {
+                    "Link a Sesame account or use your own server."
+                }))
+                .children((!linked).then(|| {
+                    el("div").class("sync-step-actions").child(
+                        el("button")
+                            .class("secondary-button")
+                            .id("sync-open-account")
+                            .attr("type", "button")
+                            .on_click(Msg::Workflow(WorkflowMsg::SelectSettingsTab(
+                                workflows::SettingsTab::Account,
+                            )))
+                            .text("Open Account"),
+                    )
+                }));
+            let start = el("div")
+                .class("sync-step-body")
+                .child(el("strong").text("Start a synced vault"))
+                .child(el("p").text(if linked {
+                    "Try Sync with the sample vault on this device."
+                } else {
+                    "You can do this once this desktop is linked."
+                }))
+                .children(linked.then(|| {
+                    el("div").class("sync-step-actions").child(
+                        el("button")
+                            .id("sync-enable")
+                            .attr("type", "button")
+                            .class("primary-button")
+                            .on_click(imsg(IntegrationMsg::SyncEnable))
+                            .text("Enable Sync"),
+                    )
+                }));
+            let steps = el("ol").class("settings-list sync-steps").children(
+                [link, start].into_iter().enumerate().map(|(i, body)| {
+                    let current = (i == 1) == linked;
+                    el("li")
+                        .key(i)
+                        .class("sync-step")
+                        .class_if("current", current)
+                        .attr_if("aria-current", "step", current)
+                        .child(
+                            el("span")
+                                .class("sync-step-number")
+                                .text((i + 1).to_string()),
+                        )
+                        .child(body)
+                }),
+            );
+            return group.child(
+                el("section")
+                    .class("settings-group")
+                    .child(el("h3").text("Set up Sync"))
+                    .child(steps),
             );
         }
+        let status_copy = format!(
+            "Last sync: {}.",
+            sync.last_sync.as_deref().unwrap_or("Never")
+        );
+        let mut status_actions = el("div")
+            .class("workflow-actions")
+            .child(
+                el("button")
+                    .id("sync-now")
+                    .attr("type", "button")
+                    .class("primary-button")
+                    .on_click(imsg(IntegrationMsg::SyncNow))
+                    .text("Sync now"),
+            )
+            .child(
+                el("button")
+                    .id("sync-disable")
+                    .attr("type", "button")
+                    .class("secondary-button")
+                    .on_click(imsg(IntegrationMsg::SyncDisable))
+                    .text("Disable Sync"),
+            );
         status_actions = status_actions
             .child(
                 el("button")
@@ -207,11 +254,7 @@ impl Desktop {
                             .child(
                                 el("div")
                                     .class("setting-copy")
-                                    .child(el("strong").text(if sync.enabled {
-                                        "Sync enabled"
-                                    } else {
-                                        "Sync off"
-                                    }))
+                                    .child(el("strong").text("Sync enabled"))
                                     .child(el("p").text(status_copy)),
                             )
                             .child(status_actions),
@@ -487,7 +530,7 @@ impl Desktop {
             .child(
                 el("section")
                     .class("settings-group")
-                    .child(el("h3").text("Extension pairing"))
+                    .child(el("h3").text("Extension"))
                     .child(
                         el("div").class("settings-list").child(
                             el("article")
@@ -539,7 +582,7 @@ impl Desktop {
             .child(
                 el("section")
                     .class("settings-group")
-                    .child(el("h3").text("Never-save sites"))
+                    .child(el("h3").text("Saving"))
                     .child(
                         el("div")
                             .class("workflow-form")
@@ -662,97 +705,71 @@ impl Desktop {
         group
     }
 
-    pub(super) fn extras_panel(&self) -> El<Msg> {
-        let aliases = &self.integrations.aliases;
-        let term = &self.integrations.terminal;
+    pub(super) fn desktop_preferences(&self, mut group: El<Msg>) -> El<Msg> {
         let shell = &self.integrations.shell;
-        let mut group = el("div").class("settings-groups").key("extras");
-        for notice in [&shell.notice, &aliases.notice, &term.notice]
-            .into_iter()
-            .flatten()
-        {
+        if let Some(message) = &shell.notice {
             group = group.child(
                 el("p")
                     .class("workflow-notice")
                     .attr("role", "status")
-                    .text(notice),
+                    .text(message),
             );
         }
-        for err in [shell.shortcut_error, aliases.error].into_iter().flatten() {
+        if let Some(message) = shell.shortcut_error {
             group = group.child(
                 el("p")
                     .class("workflow-notice danger")
                     .attr("role", "alert")
-                    .text(err),
+                    .text(message),
             );
         }
-        group = group
+        let mut settings = el("div").class("settings-list");
+        for (id, label, hint, enabled, action) in [
+            (
+                "shell-toggle-tray",
+                "System tray",
+                "Keep Sesame in the system tray for quick access.",
+                shell.tray_enabled,
+                IntegrationMsg::ShellToggleTray,
+            ),
+            (
+                "shell-toggle-autostart",
+                "Start at sign-in",
+                "Open Sesame when you sign in to your desktop.",
+                shell.autostart_enabled,
+                IntegrationMsg::ShellToggleAutostart,
+            ),
+            (
+                "shell-toggle-minimized",
+                "Start minimized",
+                "Keep the window hidden when Sesame starts.",
+                shell.start_minimized,
+                IntegrationMsg::ShellToggleMinimized,
+            ),
+        ] {
+            settings = settings.child(
+                el("article")
+                    .key(id)
+                    .child(
+                        el("div")
+                            .class("setting-copy")
+                            .child(el("strong").text(label))
+                            .child(el("p").text(hint)),
+                    )
+                    .child(settings::switch(id, label, enabled, imsg(action))),
+            );
+        }
+        group
             .child(
                 el("section")
                     .class("settings-group")
-                    .child(el("h3").text("Desktop shell and Quick Access"))
-                    .child(
-                        el("div")
-                            .class("settings-list")
-                            .child(
-                                el("article")
-                                    .child(
-                                        el("div")
-                                            .class("setting-copy")
-                                            .child(el("strong").text("System tray"))
-                                            .child(el("p").text("Keep Sesame in the system tray for quick reopening.")),
-                                    )
-                                    .child(
-                                        el("button")
-                                            .id("shell-toggle-tray")
-                                            .attr("type", "button")
-                                            .class("secondary-button")
-                                            .on_click(imsg(IntegrationMsg::ShellToggleTray))
-                                            .text(if shell.tray_enabled { "Enabled" } else { "Disabled" }),
-                                    ),
-                            )
-                            .child(
-                                el("article")
-                                    .child(
-                                        el("div")
-                                            .class("setting-copy")
-                                            .child(el("strong").text("Start at sign-in"))
-                                            .child(el("p").text("Launch Sesame when you sign in to your desktop.")),
-                                    )
-                                    .child(
-                                        el("div")
-                                            .class("workflow-actions")
-                                            .child(
-                                                el("button")
-                                                    .id("shell-toggle-autostart")
-                                                    .attr("type", "button")
-                                                    .class("secondary-button")
-                                                    .on_click(imsg(
-                                                        IntegrationMsg::ShellToggleAutostart,
-                                                    ))
-                                                    .text(if shell.autostart_enabled {
-                                                        "Enabled"
-                                                    } else {
-                                                        "Disabled"
-                                                    }),
-                                            )
-                                            .child(
-                                                el("button")
-                                                    .id("shell-toggle-minimized")
-                                                    .attr("type", "button")
-                                                    .class("secondary-button")
-                                                    .on_click(imsg(
-                                                        IntegrationMsg::ShellToggleMinimized,
-                                                    ))
-                                                    .text(if shell.start_minimized {
-                                                        "Minimized: On"
-                                                    } else {
-                                                        "Minimized: Off"
-                                                    }),
-                                            ),
-                                    ),
-                            ),
-                    )
+                    .child(el("h3").text("This app"))
+                    .child(settings),
+            )
+            .child(
+                el("section")
+                    .class("settings-group")
+                    .child(el("h3").text("Shortcuts"))
                     .child(
                         el("div")
                             .class("workflow-form")
@@ -784,6 +801,29 @@ impl Desktop {
                             ),
                     ),
             )
+    }
+
+    pub(super) fn extras_panel(&self) -> El<Msg> {
+        let aliases = &self.integrations.aliases;
+        let term = &self.integrations.terminal;
+        let mut group = el("div").class("settings-groups").key("extras");
+        for notice in [&aliases.notice, &term.notice].into_iter().flatten() {
+            group = group.child(
+                el("p")
+                    .class("workflow-notice")
+                    .attr("role", "status")
+                    .text(notice),
+            );
+        }
+        if let Some(err) = aliases.error {
+            group = group.child(
+                el("p")
+                    .class("workflow-notice danger")
+                    .attr("role", "alert")
+                    .text(err),
+            );
+        }
+        group = group
             .child(
                 el("section")
                     .class("settings-group")
@@ -902,14 +942,11 @@ impl Desktop {
                             .children((!aliases.created_aliases.is_empty()).then(|| {
                                 el("ul").class("workflow-list").children(
                                     aliases.created_aliases.iter().map(|addr| {
-                                        el("li")
-                                            .key(addr.as_str())
-                                            .class("workflow-row")
-                                            .child(
-                                                el("div")
-                                                    .class("workflow-row-main")
-                                                    .child(el("strong").text(vault_text(addr))),
-                                            )
+                                        el("li").key(addr.as_str()).class("workflow-row").child(
+                                            el("div")
+                                                .class("workflow-row-main")
+                                                .child(el("strong").text(vault_text(addr))),
+                                        )
                                     }),
                                 )
                             })),
@@ -918,87 +955,87 @@ impl Desktop {
             .child(
                 el("section")
                     .class("settings-group")
-                    .child(el("h3").text("Terminal approvals"))
+                    .child(el("h3").text("Command line"))
                     .child(
-                        el("div")
-                            .class("settings-list")
-                            .child(
-                                el("article")
-                                    .child(
-                                        el("div")
-                                            .class("setting-copy")
-                                            .child(el("strong").text("CLI access"))
-                                            .child(el("p").text(format!(
-                                                "Clears copied terminal secrets after {} seconds.",
-                                                term.clipboard_clear_secs
-                                            ))),
-                                    )
-                                    .child(
-                                        el("div")
-                                            .class("workflow-actions")
-                                            .child(
-                                                el("button")
-                                                    .id("terminal-toggle")
-                                                    .attr("type", "button")
-                                                    .class("secondary-button")
-                                                    .on_click(imsg(IntegrationMsg::TerminalToggle))
-                                                    .text(if term.enabled {
-                                                        "Enabled"
-                                                    } else {
-                                                        "Disabled"
-                                                    }),
-                                            )
-                                            .children([15u32, 30, 60].into_iter().map(|secs| {
-                                                el("button")
-                                                    .key(secs)
-                                                    .id(&format!("terminal-clip-{secs}"))
-                                                    .attr("type", "button")
-                                                    .class("workflow-tab")
-                                                    .class_if(
-                                                        "active",
-                                                        term.clipboard_clear_secs == secs,
-                                                    )
-                                                    .on_click(imsg(
-                                                        IntegrationMsg::TerminalClipboardSecs(secs),
-                                                    ))
-                                                    .text(format!("{secs} s"))
-                                            }))
-                                            .child(
-                                                el("button")
-                                                    .id("terminal-forget-all")
-                                                    .attr("type", "button")
-                                                    .class("text-button")
-                                                    .on_click(imsg(
-                                                        IntegrationMsg::TerminalForgetAll,
-                                                    ))
-                                                    .text("Forget all"),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    .child(el("ul").class("workflow-list").children(
-                        term.permissions.iter().map(|perm| {
-                            el("li")
-                                .key(perm.id.clone())
-                                .class("workflow-row")
+                        el("div").class("settings-list").child(
+                            el("article")
                                 .child(
                                     el("div")
-                                        .class("workflow-row-main")
-                                        .child(el("strong").text(&perm.label))
-                                        .child(el("small").text(&perm.scope)),
+                                        .class("setting-copy")
+                                        .child(el("strong").text("CLI access"))
+                                        .child(el("p").text(format!(
+                                            "Clears copied terminal secrets after {} seconds.",
+                                            term.clipboard_clear_secs
+                                        ))),
                                 )
                                 .child(
-                                    el("button")
-                                        .id(&format!("terminal-revoke-{}", perm.id))
-                                        .attr("type", "button")
-                                        .class("text-button")
-                                        .on_click(imsg(IntegrationMsg::TerminalRevokePermission(
-                                            perm.id.clone(),
-                                        )))
-                                        .text("Revoke"),
-                                )
-                        }),
-                    )),
+                                    el("div")
+                                        .class("workflow-actions")
+                                        .child(
+                                            el("button")
+                                                .id("terminal-toggle")
+                                                .attr("type", "button")
+                                                .class("secondary-button")
+                                                .on_click(imsg(IntegrationMsg::TerminalToggle))
+                                                .text(if term.enabled {
+                                                    "Enabled"
+                                                } else {
+                                                    "Disabled"
+                                                }),
+                                        )
+                                        .children([15u32, 30, 60].into_iter().map(|secs| {
+                                            el("button")
+                                                .key(secs)
+                                                .id(&format!("terminal-clip-{secs}"))
+                                                .attr("type", "button")
+                                                .class("workflow-tab")
+                                                .class_if(
+                                                    "active",
+                                                    term.clipboard_clear_secs == secs,
+                                                )
+                                                .on_click(imsg(
+                                                    IntegrationMsg::TerminalClipboardSecs(secs),
+                                                ))
+                                                .text(format!("{secs} s"))
+                                        }))
+                                        .child(
+                                            el("button")
+                                                .id("terminal-forget-all")
+                                                .attr("type", "button")
+                                                .class("text-button")
+                                                .on_click(imsg(IntegrationMsg::TerminalForgetAll))
+                                                .text("Forget all"),
+                                        ),
+                                ),
+                        ),
+                    )
+                    .child(
+                        el("ul")
+                            .class("workflow-list")
+                            .children(term.permissions.iter().map(|perm| {
+                                el("li")
+                                    .key(perm.id.clone())
+                                    .class("workflow-row")
+                                    .child(
+                                        el("div")
+                                            .class("workflow-row-main")
+                                            .child(el("strong").text(&perm.label))
+                                            .child(el("small").text(&perm.scope)),
+                                    )
+                                    .child(
+                                        el("button")
+                                            .id(&format!("terminal-revoke-{}", perm.id))
+                                            .attr("type", "button")
+                                            .class("text-button")
+                                            .on_click(imsg(
+                                                IntegrationMsg::TerminalRevokePermission(
+                                                    perm.id.clone(),
+                                                ),
+                                            ))
+                                            .text("Revoke"),
+                                    )
+                            })),
+                    ),
             );
         group
     }
@@ -1061,36 +1098,37 @@ impl Desktop {
                     ),
             );
         }
-        group
-            .child(
-                el("section")
-                    .class("settings-group")
-                    .child(el("h3").text("About Sesame"))
-                    .child(
-                        el("div")
-                            .class("settings-list")
-                            .child(
-                                el("article")
-                                    .child(
-                                        el("div")
-                                            .class("setting-copy")
-                                            .child(el("strong").text("Sesame native UI"))
-                                            .child(el("p").text("Local-first encrypted password manager built on Lattice.")),
-                                    )
-                                    .child(
-                                        el("button")
-                                            .id("about-open-docs")
-                                            .attr("type", "button")
-                                            .class("secondary-button")
-                                            .on_click(imsg(IntegrationMsg::OpenExternalUrl(
-                                                "https://usesesame.com".into(),
-                                            )))
-                                            .text("Open website"),
-                                    ),
-                            )
-                            .child(update_row),
-                    ),
-            )
+        group.child(
+            el("section")
+                .class("settings-group")
+                .child(el("h3").text("About Sesame"))
+                .child(
+                    el("div")
+                        .class("settings-list")
+                        .child(
+                            el("article")
+                                .child(
+                                    el("div")
+                                        .class("setting-copy")
+                                        .child(el("strong").text("Sesame"))
+                                        .child(el("p").text(
+                                            "This preview uses the native desktop interface.",
+                                        )),
+                                )
+                                .child(
+                                    el("button")
+                                        .id("about-open-docs")
+                                        .attr("type", "button")
+                                        .class("secondary-button")
+                                        .on_click(imsg(IntegrationMsg::OpenExternalUrl(
+                                            "https://usesesame.com".into(),
+                                        )))
+                                        .text("Open website"),
+                                ),
+                        )
+                        .child(update_row),
+                ),
+        )
     }
 
     pub(super) fn approval_dialog(&self) -> Option<El<Msg>> {

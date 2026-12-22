@@ -8,12 +8,15 @@ pub(super) fn node<M: TextMeasure>(rt: &Runtime<Desktop, M>, id: &str) -> Option
     })
 }
 
-pub(super) fn search_shortcut(key: &KeyEvent, page: Option<Page>) -> Option<Msg> {
+pub(super) fn vault_shortcut(key: &KeyEvent, page: Option<Page>) -> Option<Msg> {
     if !key.pressed || key.repeat || key.modifiers.alt {
         return None;
     }
     let chord = key.modifiers.ctrl || key.modifiers.logo;
     match key.key {
+        Key::Char('n' | 'N') if chord && !key.modifiers.shift && page == Some(Page::Vault) => {
+            Some(Msg::BeginEdit(None))
+        }
         Key::Char('k' | 'K') if chord => Some(Msg::ShellQuickAccess),
         Key::Char('/') if plain(key) => Some(Msg::ShellQuickAccess),
         Key::Char('f' | 'F') if chord && page == Some(Page::Vault) => Some(Msg::FocusSearch),
@@ -43,7 +46,6 @@ pub fn dispatch<M: TextMeasure>(rt: &mut Runtime<Desktop, M>, event: &Event) -> 
     }
     if let Event::Key(key) = event
         && rt.program.can_focus_search()
-        && search_shortcut(key, rt.program.page).is_some()
     {
         let typing = rt
             .view()
@@ -51,7 +53,21 @@ pub fn dispatch<M: TextMeasure>(rt: &mut Runtime<Desktop, M>, event: &Event) -> 
             .and_then(|n| rt.view().doc.element(n))
             .is_some_and(latticeui::field::is_text_field);
         let from_search = focused == Some(SEARCH_ID) && (key.modifiers.ctrl || key.modifiers.logo);
-        if (!typing || from_search)
+        let chord = key.pressed
+            && !key.repeat
+            && !key.modifiers.alt
+            && !key.modifiers.shift
+            && (key.modifiers.ctrl || key.modifiers.logo);
+        if chord
+            && !typing
+            && rt.program.page == Some(Page::Vault)
+            && matches!(key.key, Key::Char('e' | 'E'))
+            && let Some(edit) = node(rt, "edit-login")
+        {
+            return rt.apply(vec![latticeui::view::Action::Click(edit)]);
+        }
+        if let Some(action) = vault_shortcut(key, rt.program.page)
+            && (!typing || (from_search && !matches!(action, Msg::BeginEdit(_))))
             && let Some(target) = node(rt, "nav-vault")
         {
             return rt.apply(vec![latticeui::view::Action::Key {
@@ -106,6 +122,13 @@ pub fn dispatch<M: TextMeasure>(rt: &mut Runtime<Desktop, M>, event: &Event) -> 
 
 pub fn start<M: TextMeasure>(runtime: &mut Runtime<Desktop, M>) {
     apply_theme(runtime);
+    if runtime.program.page == Some(Page::Authenticator)
+        && !runtime.program.store.backed_by_vault()
+        && runtime.program.workflows.auth.totp_timer.is_none()
+    {
+        let next = runtime.program.workflows.auth.now_secs.saturating_add(1);
+        runtime.program.workflows.auth.totp_timer = workflows::totp_tick(runtime.context(), next);
+    }
     if runtime.program.page.is_none()
         && let Some(input) = node(
             runtime,
@@ -116,7 +139,7 @@ pub fn start<M: TextMeasure>(runtime: &mut Runtime<Desktop, M>) {
             },
         )
     {
-        runtime.view_mut().focus(Some(input), true);
+        runtime.view_mut().focus(Some(input), false);
     }
 }
 

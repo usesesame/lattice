@@ -102,9 +102,9 @@
 .workflow-field textarea {
   min-height: 2.4rem;
   padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--border-input);
-  border-radius: var(--radius-sm, 6px);
-  background: var(--surface);
+  border: 1px solid var(--field-border);
+  border-radius: var(--radius-md);
+  background: var(--field-bg);
   color: var(--text);
   font-size: var(--type-3, 15px);
 }
@@ -151,15 +151,12 @@
 }
 .unlock-methods {
   display: flex;
+  justify-content: center;
   flex-wrap: wrap;
-  gap: var(--space-2);
-  margin-bottom: var(--space-3);
+  gap: var(--space-1) var(--space-3);
+  margin-top: var(--space-3);
 }
-.unlock-card input:not([type="checkbox"]) {
-  border: 1px solid var(--border-input, #7a8178);
-  background: var(--surface-inset, var(--surface));
-  color: var(--text);
-}
+.unlock-card .tiny-note { text-align: center; }
 .kind-pills {
   display: flex;
   flex-wrap: wrap;
@@ -217,9 +214,9 @@
   min-width: 120px;
   min-height: 2rem;
   padding: var(--space-1) var(--space-2);
-  border: 1px solid var(--border-input);
-  border-radius: var(--radius-sm, 6px);
-  background: var(--surface);
+  border: 1px solid var(--field-border);
+  border-radius: var(--radius-md);
+  background: var(--field-bg);
   color: var(--text);
   font-size: var(--type-2, 13px);
 }

@@ -471,6 +471,14 @@ impl AuthenticatorState {
     }
 }
 
+pub(super) fn totp_tick(cx: &mut Context<Msg>, next: u64) -> Option<latticeui::ui::TimerId> {
+    cx.after(
+        Duration::from_secs(1),
+        Msg::Workflow(WorkflowMsg::TickTotp(next)),
+    )
+    .ok()
+}
+
 impl Default for AuthenticatorState {
     fn default() -> Self {
         let mut s1 = Secret::with_capacity(32);
@@ -589,7 +597,7 @@ impl Default for SecurityPrefs {
             pin_enabled: false,
             stored_pin: Secret::new(),
             pin_attempts: 0,
-            windows_hello_available: cfg!(target_os = "windows"),
+            windows_hello_available: false,
             recovery_kit: kit,
             recovery_exported: false,
             change_current: Secret::new(),
@@ -795,6 +803,8 @@ impl Default for Workflows {
 
 impl Workflows {
     pub(super) fn attach_vault(&mut self) {
+        self.security_prefs.website_icons = false;
+        self.security_prefs.icon_cache_count = 0;
         self.security_prefs.recovery_kit.wipe();
         self.auth.entries.clear();
         self.activity.clear();
@@ -2311,14 +2321,15 @@ impl Desktop {
             WorkflowMsg::SelectSettingsTab(tab) => {
                 if tab != self.workflows.settings_tab {
                     self.workflows.clear_settings_inputs();
+                    self.integrations.close_settings_forms();
                 }
                 self.workflows.settings_tab = tab;
                 self.preferences.data_tab = tab == SettingsTab::Data;
-                cx.focus(if self.compact_settings {
-                    "settings-picker"
-                } else {
-                    tab.id()
-                });
+                if self.compact_settings {
+                    cx.focus("settings-picker");
+                } else if !self.pointer_action {
+                    cx.focus(tab.id());
+                }
             }
             WorkflowMsg::SetAutoLockMinutes(mins) => {
                 self.workflows.security_prefs.auto_lock_minutes = mins.clamp(1, 60);
@@ -2592,6 +2603,7 @@ impl Desktop {
                     self.workflows.unlock_method = method;
                     self.unlock.error = None;
                 }
+                cx.focus(self.unlock_target());
             }
             WorkflowMsg::UnlockPinInput(pin) => {
                 self.workflows.unlock_pin = pin;
@@ -2645,6 +2657,7 @@ impl Desktop {
                     } else {
                         self.unlock.error = Some("Incorrect PIN. Try again.");
                     }
+                    cx.focus(self.unlock_target());
                 }
             }
             WorkflowMsg::SubmitRecoveryUnlock => {
@@ -2671,6 +2684,7 @@ impl Desktop {
                 } else {
                     self.workflows.unlock_recovery.wipe();
                     self.unlock.error = Some("That recovery kit is invalid or obsolete.");
+                    cx.focus("unlock-recovery");
                 }
             }
             WorkflowMsg::SubmitWindowsHello => {
@@ -3025,12 +3039,7 @@ impl Desktop {
         if self.page == Some(Page::Authenticator) && !self.store.backed_by_vault() {
             self.workflows.auth.now_secs = self.workflows.auth.now_secs.max(current_unix_secs());
             let next = self.workflows.auth.now_secs.saturating_add(1);
-            if let Ok(timer) = cx.after(
-                Duration::from_secs(1),
-                Msg::Workflow(WorkflowMsg::TickTotp(next)),
-            ) {
-                self.workflows.auth.totp_timer = Some(timer);
-            }
+            self.workflows.auth.totp_timer = totp_tick(cx, next);
         }
     }
 

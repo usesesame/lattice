@@ -109,6 +109,9 @@ pub trait RecordVault: Send + 'static {
     ) -> Result<Snapshot, Failure> {
         Err(Failure::Unsupported)
     }
+    fn supports_windows_hello(&self) -> bool {
+        false
+    }
     fn unlock_windows_hello(&mut self, _live: &dyn Fn() -> bool) -> Result<Snapshot, Failure> {
         Err(Failure::Unsupported)
     }

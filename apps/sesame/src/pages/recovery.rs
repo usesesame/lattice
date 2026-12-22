@@ -8,7 +8,43 @@ fn details(class: &str, title: &str, description: &str) -> El<Msg> {
         .child(el("small").child(el("bdi").text(vault_text(description))))
 }
 
-fn version_row(index: usize, version: &HistoryVersion, preview: bool) -> El<Msg> {
+fn changes(version: &HistoryVersion, newer: Option<&HistoryVersion>, login: &Login) -> String {
+    let fields = [
+        (
+            "title",
+            &version.title,
+            newer.map_or(&login.title, |v| &v.title),
+        ),
+        (
+            "username",
+            &version.username,
+            newer.map_or(&login.username, |v| &v.username),
+        ),
+        (
+            "website",
+            &version.site,
+            newer.map_or(&login.site, |v| &v.site),
+        ),
+        (
+            "notes",
+            &version.notes,
+            newer.map_or(&login.notes, |v| &v.notes),
+        ),
+    ];
+    let changed: Vec<_> = fields
+        .into_iter()
+        .filter_map(|(name, old, new)| (old != new).then_some(name))
+        .collect();
+    let mut label = match changed.as_slice() {
+        [] => return "Saved login".into(),
+        [one] => format!("{one} changed"),
+        [others @ .., last] => format!("{} and {last} changed", others.join(", ")),
+    };
+    label[..1].make_ascii_uppercase();
+    label
+}
+
+fn version_row(index: usize, version: &HistoryVersion, preview: bool, summary: &str) -> El<Msg> {
     let id = format!("history-preview-{index}");
     let toggle = WorkflowMsg::HistoryPreview(index);
     let actions = el("div").class("history-row-actions");
@@ -30,12 +66,8 @@ fn version_row(index: usize, version: &HistoryVersion, preview: bool) -> El<Msg>
             WorkflowMsg::HistoryRestore(index),
         )))
     } else {
-        row.child(details(
-            "history-row-detail",
-            &format!("Version {}", version.revision),
-            &version.timestamp,
-        ))
-        .child(actions.child(symbol(&id, "eye", "Preview version", toggle)))
+        row.child(details("history-row-detail", summary, &version.timestamp))
+            .child(actions.child(symbol(&id, "eye", "Preview version", toggle)))
     }
 }
 
@@ -101,7 +133,7 @@ impl Desktop {
                 .child(details(
                     "history-row-detail",
                     &login.title,
-                    &quantity(versions.len(), "saved version"),
+                    &format!("Login · {}", quantity(versions.len(), "saved version")),
                 ))
                 .child(
                     el("span")
@@ -116,9 +148,17 @@ impl Desktop {
                     .children(open.then(|| {
                         el("ul")
                             .class("history-list")
-                            .children(versions.into_iter().map(|(index, version)| {
-                                version_row(index, version, state.history_preview == Some(index))
-                            }))
+                            .children(versions.iter().enumerate().map(
+                                |(position, &(index, version))| {
+                                    let newer = position.checked_sub(1).map(|p| versions[p].1);
+                                    version_row(
+                                        index,
+                                        version,
+                                        state.history_preview == Some(index),
+                                        &changes(version, newer, login),
+                                    )
+                                },
+                            ))
                     }))
             }));
         workspace(panel.child(list))

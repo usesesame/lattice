@@ -286,6 +286,9 @@ impl RecordVault for CapableVault {
         }
     }
 
+    fn supports_windows_hello(&self) -> bool {
+        true
+    }
     fn unlock_windows_hello(&mut self, live: &dyn Fn() -> bool) -> Result<Snapshot, Failure> {
         if !live() {
             return Err(Failure::Conflict);
@@ -1262,8 +1265,9 @@ fn setup_onboarding_and_multi_method_unlock_with_pin_lockout() {
     rt.sender().send(Msg::Lock).unwrap();
     rt.advance(Duration::ZERO);
     rt.program.workflows.security_prefs.windows_hello_available = false;
-    click(&mut rt, "unlock-method-hello");
-    click(&mut rt, "unlock-hello-submit");
+    assert!(input::node(&rt, "unlock-method-hello").is_none());
+    rt.program
+        .handle_workflow(WorkflowMsg::SubmitWindowsHello, &mut cx);
     assert!(rt.program.page.is_none());
     assert!(rt.program.unlock.error.is_some());
 }
@@ -3639,4 +3643,578 @@ fn attached_pin_notice_only_reports_enrollment() {
     let prefs = &rt.program.workflows.security_prefs;
     assert!(prefs.pin_enabled);
     assert_eq!(prefs.device.notice, Some("PIN saved."));
+}
+
+fn screen_text(rt: &TestRt, label: &str) -> bool {
+    let doc = &rt.view().doc;
+    doc.descendants(doc.root())
+        .into_iter()
+        .any(|n| doc.text(n) == Some(label))
+}
+
+#[test]
+fn screens_unlock_only_offers_available_alternatives() {
+    let mut rt = make_runtime(Desktop::scene(false, true, "locked"));
+    for id in [
+        "unlock-method-pin",
+        "unlock-method-hello",
+        "unlock-method-password",
+    ] {
+        assert!(input::node(&rt, id).is_none(), "{id}");
+    }
+    type_secret(&mut rt, PASSWORD_ID, "fictional");
+    click(&mut rt, "unlock-method-recovery");
+    assert!(rt.program.unlock.password.is_empty());
+    assert_eq!(rt.view().focused(), input::node(&rt, "unlock-recovery"));
+    type_secret(&mut rt, "unlock-recovery", "fictional");
+    click(&mut rt, "unlock-method-password");
+    assert!(rt.program.workflows.unlock_recovery.is_empty());
+    assert_eq!(rt.view().focused(), input::node(&rt, PASSWORD_ID));
+}
+
+#[test]
+fn screens_ring_paints_the_remaining_fraction() {
+    use latticeui::{raster::Canvas, style::value::Rgba};
+    for (period, remaining, expected) in [
+        (30, 21, [true, true, true, false]),
+        (60, 15, [true, false, false, false]),
+        (30, 30, [true; 4]),
+        (30, 3, [false; 4]),
+        (0, 0, [false; 4]),
+    ] {
+        let mut model = Desktop::scene(false, true, "authenticator");
+        model.workflows.auth.entries.truncate(1);
+        model.workflows.auth.entries[0].period = period;
+        model.workflows.auth.now_secs = 3_000_000_000 + period - remaining;
+        let sheet = Stylesheet::parse(concat!(
+            ":root{--accent-link:red;--warn-text:blue;--border-soft:white;--surface:white}
+             .sidebar,.app-chrome,.view-header,.workflow-actions{display:none}
+             .authenticator-list {width:600px}",
+            include_str!("../pages.css")
+        ));
+        let mut rt = Application::new(model).into_runtime(
+            stylist(sheet, 900., 600., false),
+            latticeui::layout::FixedAdvance,
+        );
+        let mut c = Canvas::new(900, 600, 1., Rgba::WHITE);
+        rt.view_mut().draw(&mut c);
+        let v = rt.view();
+        let n = v
+            .doc
+            .descendants(v.doc.root())
+            .into_iter()
+            .find(|&n| {
+                v.doc
+                    .element(n)
+                    .is_some_and(|e| e.has_class("code-countdown"))
+            })
+            .unwrap();
+        let b = v.frame().unwrap().layout.get(n).unwrap().border_box;
+        let x = (b.x + b.width / 2.).round() as usize;
+        let y = (b.y + b.height / 2.).round() as usize;
+        for ((px, py), painted) in [
+            (x + 11, y - 12),
+            (x + 11, y + 11),
+            (x - 12, y + 11),
+            (x - 12, y - 12),
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            assert_eq!(
+                c.pixel(px, py) == [255, 0, 0, 255],
+                painted,
+                "{remaining}/{period} {b:?} {:?}",
+                c.pixel(px, py)
+            );
+        }
+        if remaining == 3 {
+            assert_eq!(c.pixel(x + 4, y - 16), [0, 0, 255, 255]);
+        }
+        if remaining == 0 {
+            assert!(!screen_text(&rt, "0"));
+        }
+        assert_ne!(c.pixel(x + 5, y - 7), [255, 0, 0, 255]);
+    }
+}
+
+#[test]
+fn screens_direct_authenticator_ticks_and_stops() {
+    let mut rt = make_runtime(Desktop::scene(false, true, "authenticator"));
+    let before = rt.program.workflows.auth.now_secs;
+    rt.advance(Duration::from_secs(1));
+    assert!(rt.program.workflows.auth.now_secs > before);
+    click(&mut rt, "nav-vault");
+    assert!(rt.program.workflows.auth.totp_timer.is_none());
+}
+
+#[test]
+fn screens_history_explains_the_edit_before_preview() {
+    let mut rt = make_runtime(Desktop::overview(false, true, 4));
+    click(&mut rt, "account-0");
+    click(&mut rt, "edit-login");
+    type_into(&mut rt, "login-title", "Other studio");
+    click(&mut rt, "save-login");
+    rt.advance(Duration::from_millis(40));
+    click(&mut rt, "nav-history");
+    click(&mut rt, "history-group-0");
+    assert!(screen_text(&rt, "Title changed"));
+    assert!(input::node(&rt, "history-restore-0").is_none());
+}
+
+#[test]
+fn screens_general_discloses_shortcuts_and_cancels_invalid_edits() {
+    let mut rt = make_runtime(Desktop::scene(false, true, "settings"));
+    assert!(input::node(&rt, "shell-toggle-minimized").is_none());
+    assert!(screen_text(&rt, "Keyboard shortcuts"));
+    assert!(input::node(&rt, "shell-shortcut-input").is_none());
+    click(&mut rt, "shell-edit-shortcut");
+    type_into(&mut rt, "shell-shortcut-input", "Ctrl+L");
+    click(&mut rt, "shell-apply-shortcut");
+    assert!(rt.program.integrations.shell.shortcut_error.is_some());
+    click(&mut rt, "shell-cancel-shortcut");
+    click(&mut rt, "shell-edit-shortcut");
+    let shell = &rt.program.integrations.shell;
+    assert_eq!(shell.shortcut_input, shell.quick_access_shortcut);
+    assert!(shell.shortcut_error.is_none());
+}
+
+#[test]
+fn screens_extras_only_keeps_saved_credentials() {
+    let mut rt = make_runtime(Desktop::scene(false, true, "settings-extras"));
+    assert!(input::node(&rt, "alias-token").is_none());
+    for end in [
+        "alias-cancel",
+        "settings-tab-general",
+        "nav-vault",
+        "alias-save",
+    ] {
+        click(&mut rt, "alias-toggle");
+        type_secret(&mut rt, "alias-token", "fictional");
+        click(&mut rt, end);
+        assert!(rt.program.integrations.aliases.token_input.is_empty());
+        if end == "nav-vault" {
+            click(&mut rt, "nav-settings");
+        }
+        if input::node(&rt, "alias-toggle").is_none() {
+            click(&mut rt, "settings-tab-extras");
+        }
+        assert!(input::node(&rt, "alias-token").is_none());
+    }
+    click(&mut rt, "settings-tab-general");
+    click(&mut rt, "settings-tab-extras");
+    assert!(rt.program.integrations.aliases.configured);
+    click(&mut rt, "alias-remove");
+    assert!(rt.program.integrations.aliases.saved_token.is_empty());
+}
+
+#[test]
+fn screens_terminal_empty_state() {
+    let mut rt = make_runtime(Desktop::scene(false, true, "settings-extras"));
+    click(&mut rt, "terminal-forget-all");
+    let id = input::node(&rt, "terminal-forget-all").unwrap();
+    assert!(
+        rt.view()
+            .doc
+            .element(id)
+            .unwrap()
+            .get_attr("disabled")
+            .is_some()
+    );
+    assert!(screen_text(&rt, "Sample approvals"));
+}
+
+#[test]
+fn screens_history_hover_covers_the_indent_only_on_the_active_row() {
+    use latticeui::{raster::Canvas, style::value::Rgba};
+    let sheet = Stylesheet::parse(concat!(
+        ":root{--space-2:8px;--space-3:12px;--space-4:16px;--space-6:24px;--control-hover:red}
+        .sidebar,.app-chrome,.view-header{display:none}
+        .history-list{padding:0 0 8px 24px}
+        .history-row,.history-group-header{display:flex;width:100%;padding:16px}
+        .history-group-header:hover,.history-row:hover{background:red}
+        .history-row-detail{flex:1}
+        .history-row-actions button{width:32px;height:32px}",
+        include_str!("../pages.css")
+    ));
+    let mut rt = Application::new(Desktop::scene(false, true, "history")).into_runtime(
+        stylist(sheet, 900., 600., false),
+        latticeui::layout::FixedAdvance,
+    );
+    click(&mut rt, "history-group-0");
+    let mut c = Canvas::new(900, 600, 1., Rgba::WHITE);
+    rt.view_mut().draw(&mut c);
+    let bounds = |id| {
+        rt.view()
+            .frame()
+            .unwrap()
+            .layout
+            .get(input::node(&rt, id).unwrap())
+            .unwrap()
+            .border_box
+    };
+    let header = bounds("history-group-0");
+    let row = bounds("history-preview-0");
+    let x = header.x + 8.;
+    let y = row.y + 10.;
+    for (pointer, hovered) in [(y, true), (header.y + 10., false)] {
+        rt.event(&Event::PointerMoved {
+            x: x + 30.,
+            y: pointer,
+        });
+        rt.view_mut().draw(&mut c);
+        assert_eq!(c.pixel(x as usize, y as usize) == [255, 0, 0, 255], hovered);
+    }
+}
+
+#[test]
+fn screens_theme_pins_current_colour_and_resumes_system() {
+    let style = stylist(Stylesheet::parse(""), 1120., 760., false);
+    let mut window = Application::new(Desktop::scene(false, true, "settings"))
+        .window(style, latticeui::text::SystemText::new());
+    window.follow_system = true;
+    window.system_theme_changed(false);
+    let select = |window: &mut Window, id: &str| {
+        let n = input::node(&window.runtime, id).unwrap();
+        window.runtime.apply(vec![Action::Click(n)]);
+        window.event(&Event::Focus(true));
+    };
+    select(&mut window, "theme-light");
+    window.system_theme_changed(true);
+    assert!(!window.runtime.program.dark);
+    select(&mut window, "theme-system");
+    assert!(window.runtime.program.dark);
+    window.system_theme_changed(false);
+    assert!(!window.runtime.program.dark);
+}
+
+#[test]
+fn screens_unlock_uses_the_filled_field() {
+    let sheet=Stylesheet::parse(concat!(
+        ":root{--field-bg:green;--field-border:transparent;--surface-inset:white;--border-input:red}
+        .unlock-card input:not([type=checkbox]){background:var(--field-bg);border:1px solid var(--field-border)}",
+        include_str!("../workflows.css")));
+    let mut rt = Application::new(Desktop::scene(false, true, "locked")).into_runtime(
+        stylist(sheet, 900., 600., false),
+        latticeui::layout::FixedAdvance,
+    );
+    rt.view_mut().update().unwrap();
+    let field = input::node(&rt, PASSWORD_ID).unwrap();
+    let style = rt.view().frame().unwrap().styles.style(field).unwrap();
+    assert_eq!(style.background_color.r, 0.);
+    assert!(
+        style
+            .border_colors
+            .iter()
+            .all(|edge| edge.is_none_or(|color| color.a == 0.))
+    );
+}
+
+fn vault_chord(rt: &mut TestRt, key: char) {
+    crate::dispatch(
+        rt,
+        &Event::Key(KeyEvent {
+            key: Key::Char(key),
+            pressed: true,
+            repeat: false,
+            text: None,
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        }),
+    );
+    rt.view_mut().update().unwrap();
+}
+
+#[test]
+fn screens_login_shortcuts_respect_focus_and_open_the_requested_editor() {
+    let mut rt = make_runtime(Desktop::overview(false, true, 4));
+    let search = input::node(&rt, SEARCH_ID).unwrap();
+    rt.view_mut().focus(Some(search), true);
+    vault_chord(&mut rt, 'n');
+    assert!(!rt.program.editing());
+    rt.view_mut().focus(None, false);
+    vault_chord(&mut rt, 'n');
+    assert!(rt.program.editing());
+    assert!(input::node(&rt, "login-create-alias").is_none());
+    click(&mut rt, "editor-close");
+    click(&mut rt, "account-0");
+    vault_chord(&mut rt, 'e');
+    assert!(rt.program.editing());
+    type_into(&mut rt, "login-title", "Draft");
+    vault_chord(&mut rt, 'n');
+    let title = input::node(&rt, "login-title").unwrap();
+    assert_eq!(
+        rt.view().doc.element(title).unwrap().get_attr("value"),
+        Some("Draft")
+    );
+}
+
+#[test]
+fn screens_alias_fills_only_an_empty_unsaved_login() {
+    let mut model = Desktop::overview(false, true, 4);
+    model.integrations.aliases.configured = true;
+    model.integrations.aliases.fail_next_create = true;
+    model.begin_edit(None);
+    let mut rt = make_runtime(model);
+    type_into(&mut rt, "login-title", "Studio");
+    type_into(&mut rt, "login-username", "keep");
+    assert!(input::node(&rt, "login-create-alias").is_none());
+    type_into(&mut rt, "login-username", "");
+    click(&mut rt, "login-create-alias");
+    assert!(rt.program.integrations.aliases.created_aliases.is_empty());
+    assert!(rt.program.editor_error());
+    click(&mut rt, "login-create-alias");
+    assert!(input::node(&rt, "login-create-alias").is_none());
+    let name = input::node(&rt, "login-username").unwrap();
+    assert_eq!(
+        rt.view().doc.element(name).unwrap().get_attr("value"),
+        Some("studio.101@alias.example")
+    );
+    assert!(rt.program.editing());
+}
+
+#[test]
+fn screens_alias_replacement_requires_a_new_token() {
+    let mut rt = make_runtime(Desktop::scene(false, true, "settings-extras"));
+    click(&mut rt, "alias-toggle");
+    type_secret(&mut rt, "alias-token", "fictional");
+    click(&mut rt, "alias-save");
+    click(&mut rt, "alias-replace");
+    click(&mut rt, "alias-save");
+    assert!(rt.program.integrations.aliases.error.is_some());
+    type_secret(&mut rt, "alias-token", "other");
+    click(&mut rt, "alias-cancel");
+    assert!(rt.program.integrations.aliases.token_input.is_empty());
+    assert_eq!(
+        rt.program.integrations.aliases.saved_token.expose(),
+        "fictional"
+    );
+    click(&mut rt, "alias-replace");
+    type_secret(&mut rt, "alias-token", "other");
+    click(&mut rt, "alias-save");
+    assert_eq!(
+        rt.program.integrations.aliases.saved_token.expose(),
+        "other"
+    );
+}
+
+#[test]
+fn screens_terminal_example_requires_approval() {
+    let mut rt = make_runtime(Desktop::scene(false, true, "settings-extras"));
+    click(&mut rt, "terminal-toggle");
+    click(&mut rt, "terminal-enabled");
+    assert!(input::node(&rt, "terminal-example").is_none());
+    click(&mut rt, "terminal-enabled");
+    click(&mut rt, "terminal-example");
+    click(&mut rt, "approval-decline");
+    assert!(rt.program.integrations.terminal.permissions.is_empty());
+    click(&mut rt, "terminal-example");
+    click(&mut rt, "approval-approve");
+    assert_eq!(rt.program.integrations.terminal.permissions.len(), 1);
+    click(&mut rt, "terminal-forget-all");
+    assert!(rt.program.integrations.terminal.permissions.is_empty());
+}
+
+#[test]
+fn screens_settings_preserves_keyboard_focus_after_a_pointer_selection() {
+    let style = stylist(
+        Stylesheet::parse(concat!(
+            ":root{--focus-ring:green}.sidebar,.app-chrome,.settings-panel,.view-header{display:none}.settings-sections{display:flex;flex-direction:column}button{width:160px;height:40px}svg{width:14px;height:14px}",
+            include_str!("../pages.css")
+        )),
+        1120.,
+        760.,
+        false,
+    );
+    let mut rt = Application::new(Desktop::scene(false, true, "settings"))
+        .into_runtime(style, latticeui::layout::FixedAdvance);
+    rt.view_mut().update().unwrap();
+    let extras = input::node(&rt, "settings-tab-extras").unwrap();
+    let b = rt.view().visible_bounds(extras).unwrap();
+    crate::dispatch(
+        &mut rt,
+        &Event::PointerMoved {
+            x: b.x + 40.,
+            y: b.y + 12.,
+        },
+    );
+    for pressed in [true, false] {
+        crate::dispatch(
+            &mut rt,
+            &Event::PointerButton {
+                button: latticeui::platform::Button::Left,
+                pressed,
+            },
+        );
+    }
+    rt.view_mut().update().unwrap();
+    assert_eq!(rt.program.workflows.settings_tab, SettingsTab::Extras);
+    assert!(
+        !rt.view()
+            .doc
+            .state(extras)
+            .contains(latticeui::dom::State::FOCUS_VISIBLE)
+    );
+    send_key(&mut rt, Key::Down);
+    let data = input::node(&rt, "settings-tab-data").unwrap();
+    assert_eq!(rt.view().focused(), Some(data));
+    assert!(
+        rt.view()
+            .doc
+            .state(data)
+            .contains(latticeui::dom::State::FOCUS_VISIBLE)
+    );
+
+    let view = rt.view();
+    let label = view
+        .doc
+        .element_children(data)
+        .find(|&n| view.doc.element(n).unwrap().tag == "span")
+        .unwrap();
+    assert_ne!(
+        view.frame()
+            .unwrap()
+            .styles
+            .style(label)
+            .unwrap()
+            .decoration_line,
+        0
+    );
+}
+
+#[test]
+fn screens_reselecting_pin_after_denial_focuses_without_submitting() {
+    let (vault, _, _) = CapableVault::new();
+    let (mut rt, _host) = make_monitored_runtime(Desktop::locked_records(false, vault));
+    click(&mut rt, "unlock-method-pin");
+    type_secret(&mut rt, "unlock-pin", "000000");
+    click(&mut rt, "unlock-pin-submit");
+    pump_worker(&mut rt);
+    assert_eq!(rt.view().focused(), input::node(&rt, "unlock-pin"));
+    type_secret(&mut rt, "unlock-pin", "246810");
+    rt.view_mut().focus(None, false);
+    click(&mut rt, "unlock-method-pin");
+    assert_eq!(rt.view().focused(), input::node(&rt, "unlock-pin"));
+    assert_eq!(rt.program.workflows.security_prefs.pin_attempts, 1);
+    assert!(!rt.program.workflows.unlock_pin.is_empty());
+    assert!(rt.program.page.is_none());
+    click(&mut rt, "unlock-pin-submit");
+    pump_worker(&mut rt);
+    assert_eq!(rt.program.page, Some(Page::Vault));
+}
+
+#[test]
+fn screens_review_system_startup_marks_system_when_light_already_matches() {
+    for dark in [false, true] {
+        let style = stylist(Stylesheet::parse(""), 1120., 760., dark);
+        let mut window = Application::new(Desktop::scene(dark, true, "settings"))
+            .window(style, SystemText::new());
+        window.follow_system = true;
+        window.runtime.program.follow_system = true;
+        window.system_theme_changed(dark);
+        window.runtime.view_mut().update().unwrap();
+        let system = input::node(&window.runtime, "theme-system").unwrap();
+        assert_eq!(
+            window
+                .runtime
+                .view()
+                .doc
+                .element(system)
+                .unwrap()
+                .get_attr("aria-pressed"),
+            Some("true")
+        );
+    }
+}
+
+#[test]
+fn screens_review_website_icons_are_sample_only() {
+    let (vault, mut snap, state) = CapableVault::new();
+    state.lock().unwrap().records.clear();
+    snap.records.clear();
+    let model = Desktop::with_records(false, snap, vault).unwrap();
+    let (mut rt, _host) = make_monitored_runtime(model);
+    click(&mut rt, "nav-settings");
+    assert_eq!(rt.program.workflows.security_prefs.icon_cache_count, 0);
+    for id in ["clear-icon-cache", "toggle-website-icons"] {
+        assert!(input::node(&rt, id).is_none());
+    }
+    assert!(screen_text(
+        &rt,
+        "Website icons are unavailable for this vault."
+    ));
+    click(&mut rt, "settings-tab-extras");
+    assert!(input::node(&rt, "alias-token").is_none());
+    for id in ["alias-toggle", "terminal-toggle"] {
+        assert!(
+            rt.view()
+                .doc
+                .element(input::node(&rt, id).unwrap())
+                .unwrap()
+                .get_attr("disabled")
+                .is_some()
+        );
+    }
+    let mut demo = make_runtime(Desktop::scene(false, true, "settings"));
+    assert!(screen_text(&demo, "The preview has 14 sample icons."));
+    click(&mut demo, "clear-icon-cache");
+    assert!(screen_text(&demo, "The preview has no sample icons."));
+}
+
+#[test]
+fn screens_review_distinguishes_preferences_from_desktop_changes() {
+    let mut rt = make_runtime(Desktop::scene(false, true, "settings"));
+    assert!(screen_text(
+        &rt,
+        "Closing this window still quits the preview."
+    ));
+    assert!(screen_text(
+        &rt,
+        "You can try the startup options here without changing your desktop."
+    ));
+    click(&mut rt, "shell-toggle-tray");
+    assert!(screen_text(&rt, "The preview tray setting is off."));
+    assert!(screen_text(
+        &rt,
+        "Try a shortcut without registering it on your desktop."
+    ));
+    click(&mut rt, "shell-edit-shortcut");
+    type_into(&mut rt, "shell-shortcut-input", "Ctrl+Alt+Q");
+    click(&mut rt, "shell-apply-shortcut");
+    assert!(screen_text(&rt, "The preview shortcut is Ctrl+Alt+Q."));
+}
+
+#[test]
+fn screens_review_repeat_terminal_requests_always_prompt() {
+    let mut rt = make_runtime(Desktop::scene(false, true, "settings-extras"));
+    click(&mut rt, "terminal-toggle");
+    for _ in 0..2 {
+        click(&mut rt, "terminal-example");
+        assert!(rt.program.integrations.terminal.pending_request.is_some());
+        click(&mut rt, "approval-approve");
+        assert_eq!(rt.program.integrations.terminal.permissions.len(), 1);
+    }
+    assert!(screen_text(
+        &rt,
+        "These sample approvals never skip a prompt."
+    ));
+    click(&mut rt, "terminal-forget-all");
+    assert!(screen_text(&rt, "No sample requests have been approved."));
+    click(&mut rt, "terminal-example");
+    assert!(rt.program.integrations.terminal.pending_request.is_some());
+}
+
+#[test]
+fn screens_opening_keeps_the_landscape_without_branches() {
+    for dark in [false, true] {
+        let rt = make_runtime(Desktop::scene(dark, true, "locked"));
+        for layer in ["keyhole", "trees", "river"] {
+            assert_eq!(vault_nodes(&rt, layer).len(), 1, "{layer}");
+        }
+        for layer in ["branch", "stem", "seeds"] {
+            assert!(vault_nodes(&rt, layer).is_empty(), "{layer}");
+        }
+    }
 }

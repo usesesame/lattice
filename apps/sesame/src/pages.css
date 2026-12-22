@@ -35,6 +35,20 @@
   height: 2.25rem;
   place-items: center;
   border-radius: 50%;
+  background: conic-gradient(var(--accent-link) var(--totp-progress), var(--border-soft) 0);
+}
+.code-countdown::before {
+  position: absolute;
+  inset: 3px;
+  border-radius: inherit;
+  background: var(--surface);
+  content: '';
+}
+.authenticator-row:hover .code-countdown::before {
+  background: color-mix(in srgb, var(--text) 4%, var(--surface));
+}
+.code-countdown.expiring {
+  background: conic-gradient(var(--warn-text) var(--totp-progress), var(--border-soft) 0);
 }
 .code-countdown small {
   position: relative;
@@ -46,8 +60,14 @@
 .code-countdown.expiring small { color: var(--warn-text); }
 .authenticator-list li { display: flex; align-items: center; padding-right: var(--space-3); }
 .authenticator-list .authenticator-row { flex: 1; min-width: 0; }
-.authenticator-row .code-countdown { border: 2px solid var(--border); }
-.authenticator-row .code-countdown.expiring { border-color: var(--warn-text); }
+.history-group .history-list { padding: 0; }
+.history-list .history-row {
+  padding-left: calc(var(--space-6) + var(--space-4));
+  transition: background-color var(--t-fast) ease;
+}
+@media (max-width: 700px) {
+  .history-list .history-row { padding-left: var(--space-3); }
+}
 .authenticator-results .workflow-form { margin: var(--space-4) 0; }
 .authenticator-results > .workflow-actions { margin-top: var(--space-4); }
 @media (max-width: 700px) {
@@ -61,7 +81,21 @@
   .code-countdown { grid-column: 3; grid-row: 1; }
   .copy-state { grid-column: 3; justify-self: center; }
 }
-.settings-sections .about-section { margin-top: var(--space-3); }
+.settings-sections button:focus-visible { outline: none; }
+.settings-sections button:focus-visible span {
+  text-decoration: underline 2px var(--focus-ring);
+  text-underline-offset: 3px;
+}
+.settings-list .workflow-form { width: 100%; padding: 0; border: 0; background: transparent; }
+.settings-list .workflow-form-row { align-items: flex-end; }
+.settings-list .workflow-actions { flex-wrap: wrap; }
+.settings-list .shortcut-list dd { flex: none; }
+.settings-list .shortcut-list dt { min-width: 0; }
+.settings-list .terminal-options { border: 0; cursor: pointer; display: flex; align-items: center; gap: var(--space-1); }
+@media (max-width: 700px) {
+  .settings-list .workflow-form-row { flex-direction: column; align-items: stretch; }
+  .settings-list .shortcut-list > div { gap: var(--space-2); }
+}
 .tools-view .length-range { appearance: auto; background: transparent; }
 .tools-view .generator-toggles .toggle-check { display: grid; place-items: center; color: var(--on-accent); }
 .tools-view .strength-label.weak { color: var(--danger); }

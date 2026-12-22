@@ -122,6 +122,12 @@ impl Desktop {
                     );
                     let invalid = code.is_err();
                     let (code, remaining) = code.unwrap_or_else(|_| ("------".into(), 0));
+                    let progress = remaining as f64 * 100. / entry.period.max(1) as f64;
+                    let time = if invalid {
+                        "Code unavailable".to_string()
+                    } else {
+                        format!("{} left", quantity(remaining as usize, "second"))
+                    };
                     let issuer = vault_text(&entry.issuer);
                     let account = vault_text(&entry.account);
                     el("li")
@@ -133,6 +139,7 @@ impl Desktop {
                                 WorkflowMsg::CopyTotp(entry.id),
                             )
                             .attr("aria-label", &format!("Copy code for {issuer} {account}"))
+                            .attr("title", &time)
                             .attr_if("disabled", "", invalid)
                             .child(
                                 el("span")
@@ -154,8 +161,15 @@ impl Desktop {
                             .child(
                                 el("span")
                                     .class("code-countdown")
-                                    .class_if("expiring", remaining <= 5)
-                                    .child(el("small").text(remaining.to_string())),
+                                    .style(&format!("--totp-progress:{progress}%"))
+                                    .attr("role", "img")
+                                    .attr("aria-label", &time)
+                                    .class_if("expiring", !invalid && remaining <= 5)
+                                    .child(el("small").text(if invalid {
+                                        "?".to_string()
+                                    } else {
+                                        remaining.to_string()
+                                    })),
                             )
                             .child(el("span").class("copy-state").child(icon("copy", 16, 1.8))),
                         )

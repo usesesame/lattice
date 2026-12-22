@@ -1,4 +1,4 @@
-use super::Settings;
+use super::{App, Event, Reply, Settings};
 use crate::motion::blink::BlinkSettings;
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::pipe::{PipeFlags, pipe_with};
@@ -13,6 +13,7 @@ pub(crate) const INTERFACE_SETTINGS: &str = "org.gnome.desktop.interface";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Desktop {
+    dark: Option<bool>,
     pub reduced_motion: Option<u32>,
     pub enable_animations: Option<bool>,
     pub cursor_blink: Option<bool>,
@@ -40,6 +41,7 @@ impl Desktop {
         let value = unwrap(value);
         let before = *self;
         match (namespace, key) {
+            (APPEARANCE, "color-scheme") => self.dark = Some(matches!(value, Value::U32(1))),
             (APPEARANCE, "reduced-motion") => self.reduced_motion = as_u32(value),
             (INTERFACE_SETTINGS, "enable-animations") => self.enable_animations = as_bool(value),
             (INTERFACE_SETTINGS, "cursor-blink") => self.cursor_blink = as_bool(value),
@@ -92,7 +94,8 @@ fn as_int(value: &Value<'_>) -> Option<i64> {
     }
 }
 
-const KEYS: [(&str, &str); 5] = [
+const KEYS: [(&str, &str); 6] = [
+    (APPEARANCE, "color-scheme"),
     (APPEARANCE, "reduced-motion"),
     (INTERFACE_SETTINGS, "enable-animations"),
     (INTERFACE_SETTINGS, "cursor-blink"),
@@ -101,12 +104,12 @@ const KEYS: [(&str, &str); 5] = [
 ];
 
 struct Shared {
-    latest: Mutex<Option<Settings>>,
+    latest: Mutex<Option<Desktop>>,
     wake: OwnedFd,
 }
 
 impl Shared {
-    fn publish(&self, settings: Settings) -> bool {
+    fn publish(&self, settings: Desktop) -> bool {
         *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(settings);
         !matches!(
             rustix::io::write(&self.wake, &[1]),
@@ -118,6 +121,7 @@ impl Shared {
 pub(crate) struct Watcher {
     shared: Arc<Shared>,
     read: OwnedFd,
+    last_dark: Option<bool>,
 }
 
 impl Watcher {
@@ -142,14 +146,44 @@ impl Watcher {
                 }
             })
             .ok()?;
-        Some(Watcher { shared, read })
+        Some(Watcher {
+            shared,
+            read,
+            last_dark: None,
+        })
     }
 
     pub(crate) fn fd(&self) -> BorrowedFd<'_> {
         self.read.as_fd()
     }
 
-    pub(crate) fn take(&mut self) -> Option<Settings> {
+    pub(crate) fn dispatch(&mut self, app: &mut dyn App, reply: &mut Reply) {
+        if reply.close {
+            return;
+        }
+        let Some(desktop) = self.take() else {
+            return;
+        };
+        let mut merge = |next: Reply| {
+            reply.session_reset |= next.session_reset;
+            reply.redraw |= next.redraw;
+            reply.close |= next.close;
+            reply.cursor = next.cursor.or(reply.cursor);
+        };
+        if let Some(dark) = desktop.dark
+            && self.last_dark != Some(dark)
+        {
+            self.last_dark = Some(dark);
+            let theme = app.system_theme_changed(dark);
+            merge(theme);
+            if theme.close {
+                return;
+            }
+        }
+        merge(app.event(&Event::Settings(desktop.settings())));
+    }
+
+    fn take(&mut self) -> Option<Desktop> {
         let mut buf = [0u8; 64];
         while matches!(rustix::io::read(&self.read, &mut buf), Ok(n) if n > 0) {}
         self.shared
@@ -189,7 +223,7 @@ fn watch(conn: &zbus::blocking::Connection, shared: &Shared) {
             desktop.set(namespace, key, &v);
         }
     }
-    if desktop != Desktop::default() && !shared.publish(desktop.settings()) {
+    if desktop != Desktop::default() && !shared.publish(desktop) {
         return;
     }
     for message in changes {
@@ -198,7 +232,7 @@ fn watch(conn: &zbus::blocking::Connection, shared: &Shared) {
         else {
             continue;
         };
-        if desktop.set(&namespace, &key, &value) && !shared.publish(desktop.settings()) {
+        if desktop.set(&namespace, &key, &value) && !shared.publish(desktop) {
             return;
         }
     }
@@ -253,7 +287,10 @@ mod tests {
     }
 
     fn private_bus() -> (Bus, String) {
-        let dir = std::env::temp_dir().join(format!("lattice-settings-{}", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("lattice-settings-{}-{index}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("bus folder");
         let socket = dir.join("bus");
         let address = format!("unix:path={}", socket.display());
@@ -292,7 +329,7 @@ mod tests {
     fn wait_for(watcher: &mut Watcher, mut done: impl FnMut(&Settings) -> bool) -> Settings {
         let start = std::time::Instant::now();
         loop {
-            if let Some(s) = watcher.take()
+            if let Some(s) = watcher.take().map(|d| d.settings())
                 && done(&s)
             {
                 return s;
@@ -300,6 +337,129 @@ mod tests {
             assert!(start.elapsed().as_secs() < 10, "no settings arrived");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    struct AppearancePortal;
+
+    #[zbus::interface(name = "org.freedesktop.portal.Settings")]
+    impl AppearancePortal {
+        fn read_one(&self, namespace: &str, key: &str) -> OwnedValue {
+            OwnedValue::from(u32::from((namespace, key) == (APPEARANCE, "color-scheme")))
+        }
+    }
+
+    #[derive(Default)]
+    struct ThemeProbe {
+        themes: Vec<bool>,
+        settings: Vec<Settings>,
+    }
+
+    impl App for ThemeProbe {
+        fn system_theme_changed(&mut self, dark: bool) -> Reply {
+            self.themes.push(dark);
+            Reply {
+                redraw: true,
+                ..Default::default()
+            }
+        }
+
+        fn event(&mut self, event: &Event) -> Reply {
+            let Event::Settings(s) = event else {
+                panic!("expected desktop settings")
+            };
+            self.settings.push(*s);
+            Reply {
+                session_reset: true,
+                ..Default::default()
+            }
+        }
+
+        fn draw(&mut self, _: &mut crate::raster::Canvas) -> Vec<crate::raster::PixelRect> {
+            unreachable!()
+        }
+
+        fn clipboard(&mut self) -> Vec<crate::platform::ClipboardRequest> {
+            unreachable!()
+        }
+
+        fn accessibility(&mut self, _: &str, _: bool) -> accesskit::TreeUpdate {
+            unreachable!()
+        }
+
+        fn text_input(&mut self) -> Option<crate::platform::ime::TextInput> {
+            unreachable!()
+        }
+
+        fn tick(&mut self, _: std::time::Instant) -> Reply {
+            unreachable!()
+        }
+
+        fn wake(&mut self) -> Option<std::time::Instant> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn only_a_dark_portal_preference_selects_dark() {
+        let mut desktop = Desktop::default();
+        for fallback in [
+            Value::U32(0),
+            Value::U32(2),
+            Value::U32(42),
+            Value::I32(1),
+            Value::Bool(true),
+        ] {
+            desktop.set(
+                APPEARANCE,
+                "color-scheme",
+                &Value::Value(Box::new(Value::U32(1))),
+            );
+            assert_eq!(desktop.dark, Some(true));
+            desktop.set(APPEARANCE, "color-scheme", &fallback);
+            assert_eq!(desktop.dark, Some(false));
+        }
+    }
+
+    #[test]
+    fn portal_theme_reaches_the_app_at_startup_and_on_change() {
+        let (_bus, address) = private_bus();
+        let portal = zbus::blocking::connection::Builder::address(address.as_str())
+            .unwrap()
+            .name(DESTINATION)
+            .unwrap()
+            .serve_at(PATH, AppearancePortal)
+            .unwrap()
+            .build()
+            .unwrap();
+        let impostor = connect(&address);
+        let mut watcher = Watcher::start_with(move || Ok(connect(&address))).unwrap();
+        let mut app = ThemeProbe::default();
+        let mut receive = |done: &dyn Fn(&ThemeProbe) -> bool, expected: &[bool]| {
+            let start = std::time::Instant::now();
+            let mut reply = Reply {
+                cursor: Some(crate::platform::Cursor::Text),
+                ..Default::default()
+            };
+            while !done(&app) {
+                watcher.dispatch(&mut app, &mut reply);
+                assert!(start.elapsed().as_secs() < 5, "no portal update");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(app.themes, expected);
+            assert!(reply.session_reset);
+            assert_eq!(reply.cursor, Some(crate::platform::Cursor::Text));
+            reply
+        };
+        assert!(receive(&|a| !a.settings.is_empty(), &[true]).redraw);
+        emit(&impostor, APPEARANCE, "color-scheme", Value::U32(2));
+        emit(&portal, APPEARANCE, "reduced-motion", Value::U32(1));
+        assert!(!receive(&|a| a.settings.last().unwrap().reduced_motion, &[true]).redraw);
+        emit(&portal, APPEARANCE, "color-scheme", Value::U32(2));
+        assert!(receive(&|a| a.themes.len() == 2, &[true, false]).redraw);
+        emit(&portal, APPEARANCE, "color-scheme", Value::U32(1));
+        receive(&|a| a.themes.len() == 3, &[true, false, true]);
+        emit(&portal, APPEARANCE, "color-scheme", Value::from("dark"));
+        receive(&|a| a.themes.len() == 4, &[true, false, true, false]);
     }
 
     #[test]
@@ -327,7 +487,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
             if watcher
                 .take()
-                .is_some_and(|s| (s.blink.period - 0.9).abs() < 1e-9)
+                .is_some_and(|s| (s.settings().blink.period - 0.9).abs() < 1e-9)
             {
                 break;
             }

@@ -1237,9 +1237,6 @@ fn event_loop(
         if let Some(a) = state.access.as_mut() {
             a.drain(&mut state.events);
         }
-        if let Some(settings) = state.settings.as_mut().and_then(|w| w.take()) {
-            state.events.push(Event::Settings(settings));
-        }
         let mut reply = app.tick(Instant::now());
         for event in std::mem::take(&mut state.events) {
             if let (Event::Focus(focused), Some(a)) = (&event, state.access.as_mut()) {
@@ -1261,6 +1258,9 @@ fn event_loop(
             reply.redraw |= r.redraw;
             reply.close |= r.close;
             reply.cursor = r.cursor.or(reply.cursor);
+        }
+        if let Some(watcher) = state.settings.as_mut() {
+            watcher.dispatch(app, &mut reply);
         }
         if reply.close {
             return Ok(());

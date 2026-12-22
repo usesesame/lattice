@@ -70,6 +70,15 @@ impl Desktop {
         )
     }
 
+    pub(super) fn unlock_target(&self) -> &'static str {
+        match self.workflows.unlock_method {
+            backend::UnlockMethod::Password => PASSWORD_ID,
+            backend::UnlockMethod::Pin => "unlock-pin",
+            backend::UnlockMethod::RecoveryKit => "unlock-recovery",
+            backend::UnlockMethod::WindowsHello => "unlock-hello-submit",
+        }
+    }
+
     pub(super) fn unlock_screen(&self) -> El<Msg> {
         if self.store.unlocking() {
             return opening_panel(
@@ -124,41 +133,50 @@ impl Desktop {
             ),
             backend::UnlockMethod::WindowsHello => ("Use Windows Hello", None),
         };
+        let prefs = &self.workflows.security_prefs;
         let methods = el("div").class("unlock-methods").children(
             [
                 (
                     backend::UnlockMethod::Password,
-                    "Password",
+                    "Use master password",
                     "unlock-method-password",
+                    true,
                 ),
-                (backend::UnlockMethod::Pin, "PIN", "unlock-method-pin"),
                 (
-                    backend::UnlockMethod::RecoveryKit,
-                    "Recovery kit",
-                    "unlock-method-recovery",
+                    backend::UnlockMethod::Pin,
+                    "Use PIN",
+                    "unlock-method-pin",
+                    self.store.requires_password || prefs.pin_enabled,
                 ),
                 (
                     backend::UnlockMethod::WindowsHello,
-                    "Windows Hello",
+                    "Use Windows Hello",
                     "unlock-method-hello",
+                    prefs.windows_hello_available,
+                ),
+                (
+                    backend::UnlockMethod::RecoveryKit,
+                    "Use recovery kit instead",
+                    "unlock-method-recovery",
+                    true,
                 ),
             ]
             .into_iter()
-            .map(|(m, label, id)| {
-                let pin_locked = m == backend::UnlockMethod::Pin
-                    && self.workflows.security_prefs.pin_attempts >= workflows::MAX_PIN_ATTEMPTS;
+            .filter(|(m, _, _, available)| *available && *m != method)
+            .map(|(m, label, id, _)| {
+                let locked = m == backend::UnlockMethod::Pin
+                    && prefs.pin_attempts >= workflows::MAX_PIN_ATTEMPTS;
                 el("button")
                     .key(id)
                     .id(id)
                     .attr("type", "button")
-                    .class("workflow-tab")
-                    .class_if("active", method == m)
-                    .attr_if("disabled", "", pin_locked)
+                    .class("text-button")
+                    .attr_if("disabled", "", locked)
                     .on_click(Msg::Workflow(WorkflowMsg::SelectUnlockMethod(m)))
                     .text(label)
             }),
         );
-        let mut form = el("form").child(methods);
+        let mut form = el("form");
         match method {
             backend::UnlockMethod::Password => {
                 form = form
@@ -168,20 +186,39 @@ impl Desktop {
                             .id(PASSWORD_ID)
                             .attr("name", PASSWORD_ID)
                             .attr("type", "password")
+                            .attr_if("aria-invalid", "true", self.unlock.error.is_some())
+                            .attr_if(
+                                "aria-describedby",
+                                "unlock-error",
+                                self.unlock.error.is_some(),
+                            )
                             .attr("spellcheck", "false")
                             .secret_value(&self.unlock.password)
-                            .attr_if("aria-invalid", "true", self.unlock.error.is_some())
                             .on_key(on_enter(Msg::Unlock))
                             .on_secret_input(Msg::Password),
                     );
             }
             backend::UnlockMethod::Pin => {
                 form = form
-                    .child(el("label").attr("for", "unlock-pin").text("Vault PIN"))
+                    .child(
+                        el("label")
+                            .id("unlock-method-pin")
+                            .attr("for", "unlock-pin")
+                            .on_click(Msg::Workflow(WorkflowMsg::SelectUnlockMethod(
+                                backend::UnlockMethod::Pin,
+                            )))
+                            .text("Vault PIN"),
+                    )
                     .child(
                         el("input")
                             .id("unlock-pin")
                             .attr("type", "password")
+                            .attr_if("aria-invalid", "true", self.unlock.error.is_some())
+                            .attr_if(
+                                "aria-describedby",
+                                "unlock-error",
+                                self.unlock.error.is_some(),
+                            )
                             .secret_value(&self.workflows.unlock_pin)
                             .on_key(on_enter(Msg::Workflow(WorkflowMsg::SubmitPinUnlock)))
                             .on_secret_input(|s| Msg::Workflow(WorkflowMsg::UnlockPinInput(s))),
@@ -198,6 +235,12 @@ impl Desktop {
                         el("input")
                             .id("unlock-recovery")
                             .attr("type", "password")
+                            .attr_if("aria-invalid", "true", self.unlock.error.is_some())
+                            .attr_if(
+                                "aria-describedby",
+                                "unlock-error",
+                                self.unlock.error.is_some(),
+                            )
                             .secret_value(&self.workflows.unlock_recovery)
                             .on_key(on_enter(Msg::Workflow(WorkflowMsg::SubmitRecoveryUnlock)))
                             .on_secret_input(|s| {
@@ -251,19 +294,7 @@ impl Desktop {
                     .on_click(submit_msg)
                     .text(submit_label),
             )
-            .children(
-                (!self.store.requires_password && method == backend::UnlockMethod::Password).then(
-                    || {
-                        el("button")
-                            .attr("type", "button")
-                            .class("text-button unlock-alternative")
-                            .on_click(Msg::Workflow(WorkflowMsg::SelectUnlockMethod(
-                                backend::UnlockMethod::RecoveryKit,
-                            )))
-                            .text("Use recovery kit instead")
-                    },
-                ),
-            );
+            .child(methods);
         opening_panel(
             el("section")
                 .class("unlock-card")
@@ -274,7 +305,7 @@ impl Desktop {
                 .children((!self.store.requires_password).then(|| {
                     el("p")
                         .class("tiny-note")
-                        .text("Use fictional input. This preview creates no vault file.")
+                        .text("Use fictional details in this preview.")
                 })),
         )
     }
@@ -296,7 +327,7 @@ impl Desktop {
                     let mut button = el("button").key(id).id(&format!("nav-{id}"));
                     if page == Page::Vault && self.can_focus_search() {
                         let current = self.page;
-                        button = button.on_key(move |key| input::search_shortcut(key, current));
+                        button = button.on_key(move |key| input::vault_shortcut(key, current));
                     }
                     button
                         .attr("type", "button")

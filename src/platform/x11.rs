@@ -1175,10 +1175,9 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
             }
         }
 
-        if let Some(watcher) = desktop_settings.as_mut()
-            && let Some(new_settings) = watcher.take()
-        {
-            let reply = app.event(&Event::Settings(new_settings));
+        if let Some(watcher) = desktop_settings.as_mut() {
+            let mut reply = super::Reply::default();
+            watcher.dispatch(app, &mut reply);
             state.needs_redraw |= reply.redraw;
             if reply.session_reset {
                 reset_session_host(

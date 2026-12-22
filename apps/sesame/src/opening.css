@@ -137,3 +137,15 @@
 }
 @keyframes appear { from { opacity: 0; } }
 @keyframes glide { from { opacity: 0; transform: translate(-10px, 5px); } }
+
+.setup-kit {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  margin: var(--space-5) 0;
+  font-family: var(--font-mono, monospace);
+  font-size: var(--type-3);
+  color: var(--text);
+}
+.setup-kit code { display: flex; }
+.unlock-card #setup-resume-recovery { margin-top: var(--space-3); width: 100%; }

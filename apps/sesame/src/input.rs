@@ -8,6 +8,19 @@ pub(super) fn node<M: TextMeasure>(rt: &Runtime<Desktop, M>, id: &str) -> Option
     })
 }
 
+pub(super) fn search_shortcut(key: &KeyEvent, page: Option<Page>) -> Option<Msg> {
+    if !key.pressed || key.repeat || key.modifiers.alt {
+        return None;
+    }
+    let chord = key.modifiers.ctrl || key.modifiers.logo;
+    match key.key {
+        Key::Char('k' | 'K') if chord => Some(Msg::ShellQuickAccess),
+        Key::Char('/') if plain(key) => Some(Msg::ShellQuickAccess),
+        Key::Char('f' | 'F') if chord && page == Some(Page::Vault) => Some(Msg::FocusSearch),
+        _ => None,
+    }
+}
+
 pub fn dispatch<M: TextMeasure>(rt: &mut Runtime<Desktop, M>, event: &Event) -> Reply {
     match event {
         Event::Modifiers(m) => rt.program.shift_click = m.shift,
@@ -28,13 +41,24 @@ pub fn dispatch<M: TextMeasure>(rt: &mut Runtime<Desktop, M>, event: &Event) -> 
     {
         return rt.apply(vec![latticeui::view::Action::Click(n)]);
     }
-    if matches!(event,Event::Key(e) if plain(e) && e.key==Key::Char('/'))
-        && rt.program.account_menu.is_none()
-        && rt.program.list.menu.is_none()
-        && !editing
-        && let Some(search) = node(rt, SEARCH_ID)
+    if let Event::Key(key) = event
+        && rt.program.can_focus_search()
+        && search_shortcut(key, rt.program.page).is_some()
     {
-        return rt.apply(vec![latticeui::view::Action::Click(search)]);
+        let typing = rt
+            .view()
+            .focused()
+            .and_then(|n| rt.view().doc.element(n))
+            .is_some_and(latticeui::field::is_text_field);
+        let from_search = focused == Some(SEARCH_ID) && (key.modifiers.ctrl || key.modifiers.logo);
+        if (!typing || from_search)
+            && let Some(target) = node(rt, "nav-vault")
+        {
+            return rt.apply(vec![latticeui::view::Action::Key {
+                target: Some(target),
+                event: key.clone(),
+            }]);
+        }
     }
     let resize_focus = if matches!(event, Event::Resized { .. }) {
         focused.and_then(|id| {
@@ -83,7 +107,14 @@ pub fn dispatch<M: TextMeasure>(rt: &mut Runtime<Desktop, M>, event: &Event) -> 
 pub fn start<M: TextMeasure>(runtime: &mut Runtime<Desktop, M>) {
     apply_theme(runtime);
     if runtime.program.page.is_none()
-        && let Some(input) = node(runtime, PASSWORD_ID)
+        && let Some(input) = node(
+            runtime,
+            if runtime.program.is_setup_active() {
+                "setup-password"
+            } else {
+                PASSWORD_ID
+            },
+        )
     {
         runtime.view_mut().focus(Some(input), true);
     }

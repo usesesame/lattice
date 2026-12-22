@@ -4,6 +4,16 @@ use crate::backend::RecordKind;
 use crate::workflows::WorkflowMsg;
 pub use menu::VaultMenu;
 
+fn entry_subtitle(login: &Login) -> String {
+    vault_text(if !login.username.is_empty() {
+        &login.username
+    } else if !login.site.is_empty() {
+        &login.site
+    } else {
+        login.kind.label()
+    })
+}
+
 fn build_entry_row(login: &Login, i: usize, selected: bool, checked: Option<bool>) -> El<Msg> {
     let selecting = checked.is_some();
     let activate = if selecting {
@@ -32,13 +42,7 @@ fn build_entry_row(login: &Login, i: usize, selected: bool, checked: Option<bool
         }
     };
     let title = vault_text(&login.title);
-    let subtitle = vault_text(if !login.username.is_empty() {
-        &login.username
-    } else if !login.site.is_empty() {
-        &login.site
-    } else {
-        login.kind.label()
-    });
+    let subtitle = entry_subtitle(login);
     let label = format!("{title}, {subtitle}");
     let mut small = el("small").child(
         el("span")
@@ -191,6 +195,78 @@ impl Desktop {
             || self.list.kind_filter.is_some()
     }
 
+    pub(super) fn recent_item(&self, key: usize) -> Option<&Login> {
+        if self.list.selected == Some(key) || !self.list.recent.contains(&key) {
+            return None;
+        }
+        self.logins
+            .get(key)
+            .filter(|item| !item.deleted)
+            .map(Rc::as_ref)
+    }
+
+    fn recent_strip(&self) -> Option<El<Msg>> {
+        let mut items = self
+            .list
+            .recent
+            .iter()
+            .filter_map(|&key| {
+                let item = self.recent_item(key)?;
+                let mut title = vault_text(&item.title);
+                let duplicate = self.list.recent.iter().any(|&other| {
+                    other != key
+                        && self
+                            .logins
+                            .get(other)
+                            .is_some_and(|row| !row.deleted && row.title == item.title)
+                });
+                if duplicate {
+                    title.push_str(" · ");
+                    title.push_str(&entry_subtitle(item));
+                }
+                Some(
+                    el("button")
+                        .key(key)
+                        .id(&format!("recent-{key}"))
+                        .class("recent-chip")
+                        .attr("title", &title)
+                        .attr("aria-label", &title)
+                        .on_click(Msg::Recent(key))
+                        .child(el("bdi").text(title)),
+                )
+            })
+            .peekable();
+        items.peek()?;
+        Some(
+            el("nav")
+                .class("recent-strip")
+                .attr("aria-label", "Recently viewed items")
+                .child(el("span").class("recent-strip-label").text("Recent"))
+                .children(items),
+        )
+    }
+
+    fn empty_vault(&self) -> bool {
+        self.shown_count() == 0
+            && !self.list.pinned_list
+            && !self.list.detail
+            && self.bulk.is_none()
+            && !self.store.searching()
+            && self.list.query.is_empty()
+            && !self.filtered()
+            && self.logins.iter().all(|l| l.deleted)
+    }
+
+    pub(super) fn vault_focus_target(&self) -> &'static str {
+        if !self.empty_vault() {
+            SEARCH_ID
+        } else if self.store.backed_by_vault() {
+            "add-login"
+        } else {
+            "add-item"
+        }
+    }
+
     fn results(&self) -> El<Msg> {
         if self.list.order.keys().is_empty() {
             if self.store.searching() {
@@ -313,15 +389,7 @@ impl Desktop {
                 .attr("role", "status")
                 .text(s)
         });
-        if count == 0
-            && !self.list.pinned_list
-            && !self.list.detail
-            && self.bulk.is_none()
-            && !self.store.searching()
-            && self.list.query.is_empty()
-            && !self.filtered()
-            && self.logins.iter().all(|l| l.deleted)
-        {
+        if self.empty_vault() {
             let (heading, action) = if self.store.backed_by_vault() {
                 (
                     "Add your first login",
@@ -366,7 +434,7 @@ impl Desktop {
                         },
                     )
                     .attr("aria-label", "Search saved items")
-                    .attr("aria-keyshortcuts", "Control+K Meta+K /")
+                    .attr("aria-keyshortcuts", "Control+K Meta+K Control+F Meta+F /")
                     .on_key(move |e| match e.key {
                         Key::Escape if editing_bulk || (selecting && !has_query) => {
                             Some(Msg::Bulk(BulkAction::Back))
@@ -560,6 +628,7 @@ impl Desktop {
                                 .child(icon("chevron-left", 15, 1.8))
                                 .text(" Back to items"),
                         )
+                        .children(self.recent_strip())
                         .children(self.login_card()),
                 );
         }

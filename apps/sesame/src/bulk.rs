@@ -94,6 +94,11 @@ impl Desktop {
                 .children(
                     (count > 0).then(|| el("span").class("bulk-count-suffix").text(" selected")),
                 );
+            let has_notes = self.store.backed_by_vault()
+                && selection
+                    .keys()
+                    .iter()
+                    .any(|&i| self.logins[i].kind == backend::RecordKind::SecureNote);
             let actions = [
                 ("move", "Move", "folder", Action::Move),
                 ("tag", "Tag", "tag", Action::Tag),
@@ -124,7 +129,11 @@ impl Desktop {
                             button(id, label, action)
                                 .class("bulk-action")
                                 .class_if("danger", id == "delete")
-                                .attr_if("disabled", "", count == 0)
+                                .attr_if(
+                                    "disabled",
+                                    "",
+                                    count == 0 || (has_notes && id == "delete"),
+                                )
                                 .child(icon(glyph, 16, 1.8))
                                 .child(el("span").text(label))
                         })),

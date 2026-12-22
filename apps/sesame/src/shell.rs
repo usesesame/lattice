@@ -76,12 +76,13 @@ impl Desktop {
                 el("section")
                     .class("unlock-card")
                     .attr("aria-labelledby", "unlock-heading")
-                    .child(
-                        el("h1")
-                            .id("unlock-heading")
-                            .attr("role", "status")
-                            .text("Unlocking vault…"),
-                    )
+                    .child(el("h1").id("unlock-heading").attr("role", "status").text(
+                        if self.is_setup_active() {
+                            "Saving vault setup…"
+                        } else {
+                            "Unlocking vault…"
+                        },
+                    ))
                     .child(
                         el("button")
                             .id("cancel-unlock")
@@ -108,6 +109,21 @@ impl Desktop {
             return opening_panel(card);
         }
         let method = self.workflows.unlock_method;
+        let (heading, hint) = match method {
+            backend::UnlockMethod::Password => (
+                "Enter your master password",
+                Some("This vault opens with the master password you chose."),
+            ),
+            backend::UnlockMethod::Pin => (
+                "Enter your PIN",
+                Some("Use the PIN you set up on this device."),
+            ),
+            backend::UnlockMethod::RecoveryKit => (
+                "Use your recovery kit",
+                Some("Enter the recovery kit for this vault."),
+            ),
+            backend::UnlockMethod::WindowsHello => ("Use Windows Hello", None),
+        };
         let methods = el("div").class("unlock-methods").children(
             [
                 (
@@ -252,12 +268,8 @@ impl Desktop {
             el("section")
                 .class("unlock-card")
                 .attr("aria-labelledby", "unlock-heading")
-                .child(
-                    el("h1")
-                        .id("unlock-heading")
-                        .text("Enter your master password"),
-                )
-                .child(el("p").text("This vault opens with the master password you chose."))
+                .child(el("h1").id("unlock-heading").text(heading))
+                .children(hint.map(|text| el("p").text(text)))
                 .child(form)
                 .children((!self.store.requires_password).then(|| {
                     el("p")
@@ -281,9 +293,12 @@ impl Desktop {
                 }
                 group.children(items.iter().map(|&page| {
                     let (id, label, glyph) = page.item();
-                    el("button")
-                        .key(id)
-                        .id(&format!("nav-{id}"))
+                    let mut button = el("button").key(id).id(&format!("nav-{id}"));
+                    if page == Page::Vault && self.can_focus_search() {
+                        let current = self.page;
+                        button = button.on_key(move |key| input::search_shortcut(key, current));
+                    }
+                    button
                         .attr("type", "button")
                         .class_if("active", self.page == Some(page))
                         .attr_if("aria-current", "page", self.page == Some(page))

@@ -47,7 +47,7 @@ struct Frames {
     awaiting_session: bool,
     requested: bool,
     retry: Option<Instant>,
-    last_present: Option<Instant>,
+    last_frame_start: Option<Instant>,
     frame_interval: Duration,
 }
 
@@ -60,7 +60,7 @@ impl Default for Frames {
             awaiting_session: false,
             requested: false,
             retry: None,
-            last_present: None,
+            last_frame_start: None,
             frame_interval: DEFAULT_FRAME_INTERVAL,
         }
     }
@@ -75,7 +75,7 @@ impl Frames {
         self.presented = false;
         self.requested = false;
         self.retry = None;
-        self.last_present = None;
+        self.last_frame_start = None;
     }
 
     fn reset_session(&mut self) {
@@ -83,20 +83,19 @@ impl Frames {
         self.awaiting_session = true;
     }
 
-    fn did_present(&mut self, at: Instant) {
-        self.presented = true;
-        self.awaiting_session = false;
-        self.last_present = Some(at);
+    fn begin_frame(&mut self, now: Instant) {
+        self.last_frame_start = Some(now);
     }
 
-    fn note_unchanged(&mut self, at: Instant) {
-        self.last_present = Some(at);
+    fn did_present(&mut self) {
+        self.presented = true;
+        self.awaiting_session = false;
     }
 
     fn deadline(&self, animation: Option<Instant>) -> Option<Instant> {
         if self.visible() && !self.requested {
             self.retry.or_else(|| {
-                pace_animation_deadline(animation, self.last_present, self.frame_interval)
+                pace_animation_deadline(animation, self.last_frame_start, self.frame_interval)
             })
         } else {
             None
@@ -290,7 +289,8 @@ impl Host<'_> {
         {
             self.app.title_bar_changed(title_bar::state(window));
         }
-        let mut reply = self.app.tick(Instant::now());
+        let frame_start = Instant::now();
+        let mut reply = self.app.tick(frame_start);
         if std::mem::take(&mut reply.session_reset) {
             self.reset_session();
         }
@@ -300,6 +300,7 @@ impl Host<'_> {
         }
         let window = self.window.as_ref().unwrap();
         self.frames.retry = None;
+        self.frames.begin_frame(frame_start);
         let frame = self.presenter.present(window, self.app, info)?;
         if self
             .app
@@ -312,7 +313,7 @@ impl Host<'_> {
         }
         match frame {
             Frame::Presented(backend) => {
-                self.frames.did_present(Instant::now());
+                self.frames.did_present();
                 if let Some(adapter) = &mut self.adapter {
                     adapter.update_if_active(|| {
                         self.access
@@ -321,9 +322,7 @@ impl Host<'_> {
                 }
                 self.app.presented(backend);
             }
-            Frame::Unchanged => {
-                self.frames.note_unchanged(Instant::now());
-            }
+            Frame::Unchanged => {}
             #[cfg(feature = "gpu")]
             Frame::Deferred => {
                 self.access.suspend();
@@ -662,7 +661,7 @@ mod tests {
     fn only_a_presented_session_accepts_input_after_reset() {
         let mut frames = Frames::default();
         let event = Event::Modifiers(Modifiers::default());
-        frames.did_present(Instant::now());
+        frames.did_present();
         assert!(frames.accepts(&event));
         frames.reset_session();
         assert!(!frames.accepts(&event));
@@ -671,7 +670,7 @@ mod tests {
         assert!(!frames.accepts(&event));
         assert!(frames.accepts(&Event::CloseRequested));
         assert!(frames.accepts(&Event::Focus(false)));
-        frames.did_present(Instant::now());
+        frames.did_present();
         assert!(frames.accepts(&event));
     }
 
@@ -695,7 +694,7 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_frame_paces_overdue_animation_deadline() {
+    fn presented_and_unchanged_frames_count_render_time_toward_the_interval() {
         let now = Instant::now();
         let interval = Duration::from_millis(16);
         let mut frames = Frames {
@@ -704,7 +703,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(frames.deadline(Some(now)), Some(now));
-        frames.note_unchanged(now);
-        assert_eq!(frames.deadline(Some(now)), Some(now + interval));
+        let finished = now + Duration::from_millis(7);
+        frames.begin_frame(now);
+        assert_eq!(frames.deadline(Some(finished)), Some(now + interval));
+        frames.did_present();
+        assert_eq!(frames.deadline(Some(finished)), Some(now + interval));
+        frames.reset_session();
+        assert_eq!(frames.deadline(Some(finished)), Some(finished));
     }
 }

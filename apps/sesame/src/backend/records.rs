@@ -25,6 +25,66 @@ pub struct Snapshot {
     pub records: Vec<Record>,
 }
 
+pub struct NoteSummary {
+    pub id: String,
+    pub title: String,
+    pub favourite: bool,
+    pub folder: Option<String>,
+    pub tags: Vec<String>,
+}
+
+impl NoteSummary {
+    fn into_row(self, revision: u64) -> (Record, Option<Vec<String>>) {
+        let row = Row {
+            fields: Fields {
+                name: self.title,
+                folder: self.folder,
+                ..Fields::default()
+            },
+            revision,
+            favourite: self.favourite,
+            has_password: false,
+        };
+        (Record { id: self.id, row }, Some(self.tags))
+    }
+}
+
+pub struct NoteCatalog {
+    pub revision: u64,
+    pub notes: Vec<NoteSummary>,
+    pub unsupported: Vec<String>,
+}
+
+pub trait SecureNotes: Send + 'static {
+    fn catalog(&self) -> Result<NoteCatalog, Failure>;
+    fn read(
+        &self,
+        _id: &str,
+        _revision: u64,
+        _proof: Secret,
+        _live: &dyn Fn() -> bool,
+    ) -> Result<Secret, Failure> {
+        Err(Failure::Unsupported)
+    }
+    fn replace(
+        &self,
+        _id: &str,
+        _revision: u64,
+        _body: Secret,
+        _proof: Secret,
+        _live: &dyn Fn() -> bool,
+    ) -> Result<(), Failure> {
+        Err(Failure::Unsupported)
+    }
+    fn rename(
+        &self,
+        id: &str,
+        revision: u64,
+        title: String,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(), Failure>;
+}
+
 pub trait RecordVault: Send + 'static {
     fn capabilities(&self) -> VaultCapabilities {
         VaultCapabilities::default()
@@ -132,12 +192,14 @@ pub(crate) enum BulkRequest {
 pub(crate) struct Loaded {
     pub folders: Option<Vec<Arc<Folder>>>,
     pub rows: Vec<Option<Row<Destination>>>,
+    pub notes: HashMap<usize, Vec<String>>,
 }
 
 impl Loaded {
     pub(crate) fn legacy(rows: Vec<Row>) -> Self {
         Self {
             folders: None,
+            notes: HashMap::new(),
             rows: rows.into_iter().map(|row| Some(legacy_row(row))).collect(),
         }
     }
@@ -149,6 +211,9 @@ fn legacy_row(row: Row) -> Row<Destination> {
 }
 
 pub(crate) trait Source: Send + 'static {
+    fn refresh_after_save(&self) -> bool {
+        false
+    }
     fn capabilities(&self) -> VaultCapabilities {
         VaultCapabilities::default()
     }
@@ -179,6 +244,25 @@ pub(crate) trait Source: Send + 'static {
     }
     fn reopen(&mut self) -> Result<Loaded, Failure>;
     fn search(&mut self, query: &str) -> Result<Vec<usize>, Failure>;
+    fn replace_note(
+        &mut self,
+        _key: usize,
+        _revision: u64,
+        _body: Secret,
+        _proof: Secret,
+        _live: &dyn Fn() -> bool,
+    ) -> Result<Loaded, Failure> {
+        Err(Failure::Unsupported)
+    }
+    fn rename_note(
+        &mut self,
+        _key: usize,
+        _revision: u64,
+        _title: String,
+        _live: &dyn Fn() -> bool,
+    ) -> Result<Loaded, Failure> {
+        Err(Failure::Unsupported)
+    }
     fn manage_folder(
         &mut self,
         _op: FolderOp,
@@ -255,7 +339,12 @@ impl<V: Vault> Source for V {
         Vault::reopen(self).map(Loaded::legacy)
     }
     fn search(&mut self, query: &str) -> Result<Vec<usize>, Failure> {
-        Vault::search(self, query)
+        let keys = Vault::search(self, query)?;
+        let mut seen = HashSet::new();
+        if keys.iter().any(|key| !seen.insert(*key)) {
+            return Err(Failure::Conflict);
+        }
+        Ok(keys)
     }
     fn lock(&mut self) {
         Vault::lock(self)
@@ -264,6 +353,8 @@ impl<V: Vault> Source for V {
 
 #[derive(Default)]
 struct Index {
+    notes: HashMap<usize, Vec<String>>,
+    unsupported: HashSet<String>,
     slots: Vec<Option<Arc<str>>>,
     keys: HashMap<Arc<str>, (usize, Row<String>)>,
     folders: HashMap<String, Arc<Folder>>,
@@ -286,11 +377,38 @@ impl Index {
         Ok(row.clone().map_folder(folder))
     }
 
-    fn snapshot(&self, snapshot: Snapshot) -> Result<(Self, Loaded), Failure> {
+    fn snapshot(
+        &self,
+        snapshot: Snapshot,
+        notes: Option<&dyn SecureNotes>,
+    ) -> Result<(Self, Loaded), Failure> {
         let mut next = Self {
             slots: vec![None; self.slots.len()],
             keys: HashMap::with_capacity(snapshot.records.len()),
-            folders: HashMap::new(),
+            ..Self::default()
+        };
+        let note_rows = if let Some(notes) = notes {
+            let catalog = notes.catalog()?;
+            for id in catalog.unsupported {
+                if id.trim().is_empty() || !next.unsupported.insert(id) {
+                    return Err(Failure::Conflict);
+                }
+            }
+            if snapshot
+                .records
+                .iter()
+                .any(|r| r.row.revision != catalog.revision)
+            {
+                return Err(Failure::Conflict);
+            }
+            Some(
+                catalog
+                    .notes
+                    .into_iter()
+                    .map(move |note| note.into_row(catalog.revision)),
+            )
+        } else {
+            None
         };
         let mut labels = HashSet::from([
             "no folder".to_owned(),
@@ -320,12 +438,19 @@ impl Index {
             folders.push(folder);
         }
         let mut rows = vec![None; self.slots.len()];
-        for Record { id, row } in snapshot.records {
-            if id.trim().is_empty() || next.keys.contains_key(id.as_str()) {
+        let logins = snapshot.records.into_iter().map(|record| (record, None));
+        for (Record { id, row }, tags) in logins.chain(note_rows.into_iter().flatten()) {
+            if id.trim().is_empty()
+                || next.unsupported.contains(&id)
+                || next.keys.contains_key(id.as_str())
+            {
                 return Err(Failure::Conflict);
             }
             let key = if let Some((key, prior)) = self.keys.get(id.as_str()) {
-                if row.revision < prior.revision || row.revision == prior.revision && row != *prior
+                if self.notes.contains_key(key) != tags.is_some()
+                    || row.revision == prior.revision && self.notes.get(key) != tags.as_ref()
+                    || row.revision < prior.revision
+                    || row.revision == prior.revision && row != *prior
                 {
                     return Err(Failure::Conflict);
                 }
@@ -336,13 +461,18 @@ impl Index {
                 rows.len() - 1
             };
             let id: Arc<str> = id.into();
+            if let Some(tags) = tags {
+                next.notes.insert(key, tags);
+            }
             rows[key] = Some(next.resolve(&row)?);
             next.keys.insert(id.clone(), (key, row));
             next.slots[key] = Some(id);
         }
+        let notes = next.notes.clone();
         Ok((
             next,
             Loaded {
+                notes,
                 folders: Some(folders),
                 rows,
             },
@@ -352,43 +482,115 @@ impl Index {
 
 pub(crate) struct Indexed<V> {
     vault: V,
+    notes: Option<Box<dyn SecureNotes>>,
     index: Index,
 }
 
 impl<V: RecordVault> Indexed<V> {
     fn install(&mut self, records: Result<Snapshot, Failure>) -> Result<Loaded, Failure> {
         let (next, loaded) = records
-            .and_then(|snapshot| Index::default().snapshot(snapshot))
+            .and_then(|snapshot| Index::default().snapshot(snapshot, self.notes.as_deref()))
             .inspect_err(|_| self.lock())?;
         self.index = next;
         Ok(loaded)
     }
 
-    pub(crate) fn locked(mut vault: V) -> Self {
+    pub(crate) fn locked(mut vault: V, notes: Option<Box<dyn SecureNotes>>) -> Self {
         vault.lock();
         Self {
             vault,
+            notes,
             index: Index::default(),
         }
     }
 
     pub(crate) fn new(snapshot: Snapshot, mut vault: V) -> Result<(Self, Loaded), Failure> {
         let (index, loaded) = Index::default()
-            .snapshot(snapshot)
+            .snapshot(snapshot, None)
             .inspect_err(|_| vault.lock())?;
-        Ok((Self { vault, index }, loaded))
+        Ok((
+            Self {
+                vault,
+                index,
+                notes: None,
+            },
+            loaded,
+        ))
+    }
+
+    fn note_target(
+        &self,
+        key: usize,
+        revision: u64,
+        live: &dyn Fn() -> bool,
+    ) -> Result<(&dyn SecureNotes, &str), Failure> {
+        let id = self
+            .index
+            .slots
+            .get(key)
+            .and_then(Option::as_ref)
+            .ok_or(Failure::Conflict)?;
+        if !self.index.notes.contains_key(&key)
+            || self.index.keys[id].1.revision != revision
+            || !live()
+        {
+            return Err(Failure::Conflict);
+        }
+        Ok((self.notes.as_deref().ok_or(Failure::Unsupported)?, id))
+    }
+
+    fn update(&mut self, snapshot: Snapshot) -> Result<Loaded, Failure> {
+        let (next, loaded) = self.index.snapshot(snapshot, self.notes.as_deref())?;
+        self.index = next;
+        Ok(loaded)
     }
 }
 
 impl<V: RecordVault> Source for Indexed<V> {
+    fn refresh_after_save(&self) -> bool {
+        self.notes.is_some()
+    }
     fn capabilities(&self) -> VaultCapabilities {
         self.vault.capabilities()
     }
 
     fn refresh(&mut self) -> Result<Loaded, Failure> {
-        let (next, loaded) = self.index.snapshot(self.vault.refresh()?)?;
-        self.index = next;
-        Ok(loaded)
+        let snapshot = self.vault.refresh()?;
+        self.update(snapshot)
+    }
+
+    fn rename_note(
+        &mut self,
+        key: usize,
+        revision: u64,
+        title: String,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Loaded, Failure> {
+        let (notes, id) = self.note_target(key, revision, live)?;
+        notes.rename(id, revision, title, live)?;
+        if !live() {
+            return Err(Failure::Conflict);
+        }
+        self.refresh()
+    }
+
+    fn replace_note(
+        &mut self,
+        key: usize,
+        revision: u64,
+        body: Secret,
+        proof: Secret,
+        live: &dyn Fn() -> bool,
+    ) -> Result<Loaded, Failure> {
+        let (notes, id) = self.note_target(key, revision, live)?;
+        notes.replace(id, revision, body, proof, live)?;
+        if !live() {
+            return Err(Failure::Conflict);
+        }
+        self.refresh().map_err(|error| match error {
+            Failure::Denied => Failure::Storage,
+            other => other,
+        })
     }
 
     fn save(
@@ -404,7 +606,7 @@ impl<V: RecordVault> Source for Indexed<V> {
                 .get(key)
                 .and_then(Option::as_ref)
                 .ok_or(Failure::Conflict)?;
-            if self.index.keys[id].1.revision != expected {
+            if self.index.notes.contains_key(&key) || self.index.keys[id].1.revision != expected {
                 return Err(Failure::Conflict);
             }
             Some((id.to_string(), expected))
@@ -482,9 +684,7 @@ impl<V: RecordVault> Source for Indexed<V> {
         if !live() {
             return Err(Failure::Conflict);
         }
-        let (next, loaded) = self.index.snapshot(snapshot)?;
-        self.index = next;
-        Ok(loaded)
+        self.update(snapshot)
     }
 
     fn set_favourite(
@@ -507,9 +707,7 @@ impl<V: RecordVault> Source for Indexed<V> {
         if !live() {
             return Err(Failure::Conflict);
         }
-        let (next, loaded) = self.index.snapshot(snapshot)?;
-        self.index = next;
-        Ok(loaded)
+        self.update(snapshot)
     }
 
     fn bulk_mutate(&mut self, op: BulkRequest, live: &dyn Fn() -> bool) -> Result<Loaded, Failure> {
@@ -550,6 +748,11 @@ impl<V: RecordVault> Source for Indexed<V> {
                 ids: resolve_ids(&keys)?,
                 tag,
             },
+            BulkRequest::Delete { ref keys }
+                if keys.iter().any(|key| self.index.notes.contains_key(key)) =>
+            {
+                return Err(Failure::Unsupported);
+            }
             BulkRequest::Delete { keys } => BulkMutation::Delete {
                 ids: resolve_ids(&keys)?,
             },
@@ -558,9 +761,7 @@ impl<V: RecordVault> Source for Indexed<V> {
         if !live() {
             return Err(Failure::Conflict);
         }
-        let (next, loaded) = self.index.snapshot(snapshot)?;
-        self.index = next;
-        Ok(loaded)
+        self.update(snapshot)
     }
 
     fn release_secret(
@@ -581,7 +782,19 @@ impl<V: RecordVault> Source for Indexed<V> {
             .and_then(Option::as_ref)
             .ok_or(Failure::Conflict)?
             .to_string();
-        let secret = self.vault.release_secret(&id, field, kind, proof, live)?;
+        let secret = if self.index.notes.contains_key(&key) {
+            if field != SecretField::SecureNoteBody || kind != ReleaseKind::Reveal {
+                return Err(Failure::Denied);
+            }
+            self.notes.as_deref().ok_or(Failure::Unsupported)?.read(
+                &id,
+                self.index.keys[id.as_str()].1.revision,
+                proof.ok_or(Failure::Denied)?,
+                live,
+            )?
+        } else {
+            self.vault.release_secret(&id, field, kind, proof, live)?
+        };
         if !live() {
             return Err(Failure::Conflict);
         }
@@ -616,6 +829,7 @@ impl<V: RecordVault> Source for Indexed<V> {
         self.vault
             .search(query)?
             .into_iter()
+            .filter(|id| !self.index.unsupported.contains(id))
             .map(|id| {
                 self.index
                     .keys

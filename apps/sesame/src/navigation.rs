@@ -53,7 +53,7 @@ impl Desktop {
     }
 
     pub(super) fn screen(&self) -> El<Msg> {
-        if self.is_setup_active() {
+        if self.is_setup_active() && !self.store.unlocking() {
             return self.setup_screen();
         }
         let Some(page) = self.page else {
@@ -88,13 +88,14 @@ impl Desktop {
             "Local vault",
             "Opened",
         );
-        cx.focus(SEARCH_ID);
+        cx.focus(self.vault_focus_target());
     }
 
     pub(super) fn lock(&mut self, cx: &mut Context<Msg>) {
         cx.reset_session();
         self.list.menu = None;
-        self.list.kind_filter = None;
+        self.list.recent.clear();
+        self.list.clear_filters();
         for secret in self.passwords.values_mut() {
             secret.wipe();
         }
@@ -111,8 +112,6 @@ impl Desktop {
         self.preferences.diagnostics_open = false;
         self.preferences.data_tab = false;
         self.workflows.settings_tab = SettingsTab::General;
-        self.list.collection = Collection::All;
-        self.list.flagged = false;
         self.list.query.clear();
         self.list.selected = None;
         self.list.detail = false;

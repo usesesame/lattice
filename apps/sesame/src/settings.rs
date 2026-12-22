@@ -271,7 +271,7 @@ impl Desktop {
                                         ),
                                     ),
                             )
-                            .child(
+                            .children((!self.store.has_sign_in()).then(||
                                 el("article")
                                     .child(
                                         el("div")
@@ -290,9 +290,9 @@ impl Desktop {
                                                 WorkflowMsg::ToggleStrictPresence,
                                             ))
                                             .text(if prefs.strict_presence { "On" } else { "Off" }),
-                                    ),
-                            )
-                            .child(
+                                    )
+                            ))
+                            .children((!self.store.has_sign_in()).then(||
                                 el("article")
                                     .child(
                                         el("div")
@@ -315,11 +315,12 @@ impl Desktop {
                                             } else {
                                                 "Blocked"
                                             }),
-                                    ),
-                            ),
+                                    )
+                            )),
                     ),
             )
-            .child(
+            .children(self.store.has_sign_in().then(|| self.device_pin_form()))
+            .children((!self.store.has_sign_in()).then(||
                 el("section")
                     .class("settings-group")
                     .child(el("h3").text("Master password and sign-in"))
@@ -400,7 +401,7 @@ impl Desktop {
                                             .text("Change password"),
                                     ),
                             )
-                            .child(
+                            .children((!self.store.backed_by_vault()).then(|| {
                                 el("div")
                                     .class("workflow-form-row")
                                     .child(
@@ -440,9 +441,9 @@ impl Desktop {
                                             .class("text-button")
                                             .on_click(Msg::Workflow(WorkflowMsg::RemovePin))
                                             .text("Remove PIN")
-                                    })),
-                            )
-                            .child(
+                                    }))
+                            }))
+                            .children((!self.store.backed_by_vault()).then(||
                                 el("div")
                                     .class("workflow-actions")
                                     .child(el("span").class("workflow-meta").text(
@@ -471,11 +472,72 @@ impl Desktop {
                                                 WorkflowMsg::ReplaceRecoveryKit,
                                             ))
                                             .text("Replace recovery kit"),
-                                    ),
-                            ),
-                    ),
-            );
+                                    )
+                            ))
+                    )
+            ));
         group
+    }
+
+    fn device_pin_form(&self) -> El<Msg> {
+        let prefs = &self.workflows.security_prefs;
+        let fields = &prefs.device;
+        let busy = self.store.pin_busy();
+        let field = |id: &'static str,
+                     label: &'static str,
+                     value: &Secret,
+                     update: fn(Secret) -> WorkflowMsg| {
+            el("div")
+                .class("workflow-field")
+                .child(el("label").attr("for", id).text(label))
+                .child(
+                    el("input")
+                        .id(id)
+                        .attr("type", "password")
+                        .attr_if("disabled", "", busy)
+                        .secret_value(value)
+                        .on_secret_input(move |v| Msg::Workflow(update(v))),
+                )
+        };
+        let mut row = el("div").class("workflow-form-row").child(field(
+            "device-password",
+            "Master password",
+            &fields.password,
+            WorkflowMsg::DevicePassword,
+        ));
+        row = if prefs.pin_enabled {
+            row.child(field(
+                "device-recovery",
+                "Recovery kit",
+                &fields.recovery,
+                WorkflowMsg::DeviceRecovery,
+            ))
+        } else {
+            row.child(field(
+                "device-pin",
+                "New PIN",
+                &fields.pin,
+                WorkflowMsg::DevicePin,
+            ))
+            .child(field(
+                "device-confirm",
+                "Confirm PIN",
+                &fields.confirm,
+                WorkflowMsg::DeviceConfirmation,
+            ))
+        };
+        el("section").class("settings-group workflow-form").key(if prefs.pin_enabled { "remove-pin" } else { "set-pin" })
+            .child(el("h3").text("Unlock PIN"))
+            .child(el("p").class("workflow-meta").text(if prefs.pin_enabled {
+                "To remove your PIN, confirm your master password and recovery kit. Older copies of your vault may still open with this PIN."
+            } else {
+                "Choose 6 to 12 digits. Avoid sequences and repeated digits."
+            }))
+            .children(fields.error.map(|err| el("p").id("device-error").attr("role","alert").class("workflow-notice danger").text(err)))
+            .children(fields.notice.map(|notice| el("p").id("device-notice").attr("role","status").class("workflow-notice").text(notice)))
+            .child(row.child(el("button").id("save-device-pin").class("secondary-button").attr("type","button")
+                .attr_if("disabled","",busy).on_click(Msg::Workflow(WorkflowMsg::SaveDevicePin))
+                .text(if busy { "Saving…" } else if prefs.pin_enabled { "Remove PIN" } else { "Set PIN" })))
     }
 
     fn data_panel(&self) -> El<Msg> {

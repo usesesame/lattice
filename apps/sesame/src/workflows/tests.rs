@@ -80,6 +80,7 @@ struct CapableVaultState {
     secrets: HashMap<String, String>,
     next_id: usize,
     require_presence: bool,
+    locked: Option<mpsc::Sender<()>>,
     master_password: String,
     pin: String,
     recovery_kit: String,
@@ -157,6 +158,7 @@ impl CapableVault {
             secrets,
             next_id: 3,
             require_presence: true,
+            locked: None,
             master_password: "correct-horse-master-pass".into(),
             pin: "246810".into(),
             recovery_kit: "SESAME-RK-VALID-0001".into(),
@@ -302,7 +304,11 @@ impl RecordVault for CapableVault {
             .collect())
     }
 
-    fn lock(&mut self) {}
+    fn lock(&mut self) {
+        if let Some(sender) = &self.state.lock().unwrap().locked {
+            let _ = sender.send(());
+        }
+    }
 
     fn manage_folder(
         &mut self,
@@ -617,6 +623,7 @@ fn attached_capable_vault_routes_folders_bulk_favourite_and_presence_gated_relea
     click(&mut rt, "copy-password");
     started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     click(&mut rt, "account-1");
+    click(&mut rt, "account-0");
     resume_tx.send(()).unwrap();
     pump_worker(&mut rt);
     assert!(rt.clipboard().is_empty());
@@ -660,6 +667,13 @@ fn attached_capable_vault_routes_folders_bulk_favourite_and_presence_gated_relea
     assert!(input::node(&rt, "add-item").is_none());
     assert!(input::node(&rt, "add-secure-note").is_none());
     assert!(input::node(&rt, "add-login").is_some());
+    assert!(input::node(&rt, "new-typed-item").is_none());
+    rt.sender()
+        .send(Msg::Workflow(WorkflowMsg::OpenTypedCreate(
+            RecordKind::SecureNote,
+        )))
+        .unwrap();
+    rt.advance(Duration::ZERO);
     assert!(rt.program.workflows.typed_create.is_none());
     assert_eq!(rt.program.entry_count(), 2);
 
@@ -1247,6 +1261,108 @@ fn setup_onboarding_and_multi_method_unlock_with_pin_lockout() {
     click(&mut rt, "unlock-hello-submit");
     assert!(rt.program.page.is_none());
     assert!(rt.program.unlock.error.is_some());
+}
+
+#[test]
+fn attached_settings_cannot_change_a_demo_pin() {
+    let (vault, snap, _) = CapableVault::new();
+    let model = Desktop::with_records(false, snap, vault).unwrap();
+    let (mut rt, _host) = make_monitored_runtime(model);
+    rt.sender().send(Msg::Navigate(Page::Settings)).unwrap();
+    rt.advance(Duration::ZERO);
+    click(&mut rt, "settings-tab-security");
+    assert!(input::node(&rt, "submit-change-password").is_some());
+    assert!(input::node(&rt, "settings-pin-input").is_none());
+    assert!(input::node(&rt, "settings-enable-pin").is_none());
+    assert!(input::node(&rt, "settings-remove-pin").is_none());
+    rt.program.workflows.security_prefs.pin_attempts = 2;
+    for msg in [
+        WorkflowMsg::PinDraft("135790".into()),
+        WorkflowMsg::EnablePin,
+        WorkflowMsg::RemovePin,
+    ] {
+        rt.sender().send(Msg::Workflow(msg)).unwrap();
+        rt.advance(Duration::ZERO);
+        let prefs = &rt.program.workflows.security_prefs;
+        assert!(prefs.pin_draft.is_empty());
+        assert!(prefs.stored_pin.is_empty());
+        assert!(!prefs.pin_enabled);
+        assert!(prefs.notice.is_none());
+        assert_eq!(prefs.pin_attempts, 2);
+    }
+}
+
+#[test]
+fn unlock_method_changes_discard_the_previous_input() {
+    let (vault, _, _) = CapableVault::new();
+    let (mut rt, _host) = make_monitored_runtime(Desktop::locked_records(false, vault));
+    type_secret(&mut rt, PASSWORD_ID, "fictional");
+    click(&mut rt, "unlock-method-pin");
+    assert!(rt.program.unlock.password.is_empty());
+    type_secret(&mut rt, "unlock-pin", "123");
+    click(&mut rt, "unlock-method-recovery");
+    assert!(rt.program.workflows.unlock_pin.is_empty());
+    type_secret(&mut rt, "unlock-recovery", "fictional");
+    click(&mut rt, "unlock-method-password");
+    assert!(rt.program.workflows.unlock_recovery.is_empty());
+}
+
+#[test]
+fn unlock_inputs_lock_on_idle_and_keyboard_shortcut() {
+    for (tab, field) in [
+        ("unlock-method-pin", "unlock-pin"),
+        ("unlock-method-recovery", "unlock-recovery"),
+    ] {
+        let (vault, _, _) = CapableVault::new();
+        let (mut rt, _host) = make_monitored_runtime(Desktop::locked_records(false, vault));
+        for idle in [true, false] {
+            click(&mut rt, tab);
+            type_secret(&mut rt, field, "123");
+            assert!(
+                !rt.program.workflows.unlock_pin.is_empty()
+                    || !rt.program.workflows.unlock_recovery.is_empty()
+            );
+            if idle {
+                assert!(rt.advance(Duration::from_secs(300)).session_reset);
+            } else {
+                rt.event(&Event::Key(KeyEvent {
+                    key: Key::Char('l'),
+                    pressed: true,
+                    repeat: false,
+                    text: None,
+                    modifiers: Modifiers {
+                        ctrl: true,
+                        ..Default::default()
+                    },
+                }));
+            }
+            assert!(rt.program.workflows.unlock_pin.is_empty());
+            assert!(rt.program.workflows.unlock_recovery.is_empty());
+            assert!(rt.program.page.is_none());
+        }
+    }
+}
+
+#[test]
+fn unlock_prompt_follows_the_selected_method() {
+    let (vault, _, _) = CapableVault::new();
+    let (mut rt, _host) = make_monitored_runtime(Desktop::locked_records(false, vault));
+    for (tab, expected) in [
+        ("unlock-method-pin", "Enter your PIN"),
+        ("unlock-method-recovery", "Use your recovery kit"),
+        ("unlock-method-hello", "Use Windows Hello"),
+        ("unlock-method-password", "Enter your master password"),
+    ] {
+        click(&mut rt, tab);
+        let heading = input::node(&rt, "unlock-heading").unwrap();
+        let doc = &rt.view().doc;
+        assert_eq!(doc.text(doc.children(heading)[0]), Some(expected));
+        if tab != "unlock-method-password" {
+            assert!(!doc.descendants(doc.root()).into_iter().any(|id| {
+                doc.text(id) == Some("This vault opens with the master password you chose.")
+            }));
+        }
+    }
 }
 
 #[test]
@@ -2319,4 +2435,648 @@ fn vault_design_accessibility_describes_only_the_flagged_row() {
             assert_eq!(button.description(), expected);
         }
     }
+}
+
+#[test]
+fn attached_setup_and_recovery_cannot_use_demo_actions() {
+    let (vault, snap, _) = CapableVault::new();
+    let mut model = Desktop::with_records(false, snap, vault).unwrap();
+    model.page = None;
+    model.workflows.setup.stage = SetupStage::CreatePassword;
+    let (mut rt, _host) = make_monitored_runtime(model);
+    type_secret(&mut rt, "setup-password", "fictional-orchard-valley-393");
+    type_secret(&mut rt, "setup-confirm", "fictional-orchard-valley-393");
+    click(&mut rt, "setup-create");
+    assert!(rt.program.workflows.setup.recovery_kit.is_empty());
+    assert!(rt.program.page.is_none());
+}
+
+#[test]
+fn attached_settings_never_offer_demo_recovery() {
+    let (vault, snap, _) = CapableVault::new();
+    let model = Desktop::with_records(false, snap, vault).unwrap();
+    let (mut rt, _host) = make_monitored_runtime(model);
+    rt.sender().send(Msg::Navigate(Page::Settings)).unwrap();
+    rt.advance(Duration::ZERO);
+    click(&mut rt, "settings-tab-security");
+    assert!(input::node(&rt, "settings-export-recovery").is_none());
+    assert!(input::node(&rt, "settings-replace-recovery").is_none());
+    assert!(rt.program.workflows.security_prefs.recovery_kit.is_empty());
+}
+
+struct PendingHost {
+    entered: mpsc::Sender<()>,
+    resume: mpsc::Receiver<()>,
+}
+
+impl backend::SignIn for PendingHost {
+    fn open(&mut self, _: Secret, _: &dyn Fn() -> bool) -> Result<backend::Admission, Failure> {
+        Ok(backend::Admission::Complete)
+    }
+    fn create(&mut self, _: Secret, _: &dyn Fn() -> bool) -> Result<Secret, Failure> {
+        self.entered.send(()).unwrap();
+        self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        Ok("fictional".into())
+    }
+    fn replace_pending_kit(&mut self, _: &dyn Fn() -> bool) -> Result<Secret, Failure> {
+        Err(Failure::Denied)
+    }
+    fn confirm(&mut self, _: Secret, _: &dyn Fn() -> bool) -> Result<(), Failure> {
+        Err(Failure::Denied)
+    }
+    fn pin_enabled(&self) -> Result<bool, Failure> {
+        Ok(false)
+    }
+    fn change_pin(
+        &mut self,
+        change: backend::PinChange,
+        _: &dyn Fn() -> bool,
+    ) -> Result<backend::PinOutcome, Failure> {
+        self.entered.send(()).unwrap();
+        self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        Ok(match change {
+            backend::PinChange::Set { .. } => backend::PinOutcome::Enabled,
+            backend::PinChange::Remove { .. } => backend::PinOutcome::Removed {
+                key_changed: true,
+                backups_remaining: Some(0),
+            },
+        })
+    }
+}
+
+fn paused_sign_in(create: bool) -> (TestRt, HostSession, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (vault, _, _) = CapableVault::new();
+    let (entered, started) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let (monitor, session) = Monitor::from_host(HostState::Active);
+    let mut rt = Application::with_sign_in(
+        false,
+        vault,
+        PendingHost { entered, resume },
+        None,
+        create,
+        monitor,
+    )
+    .into_runtime(
+        stylist(Stylesheet::parse(""), 1120., 760., false),
+        latticeui::layout::FixedAdvance,
+    );
+    rt.view_mut().update().unwrap();
+    (rt, session, started, release)
+}
+
+#[test]
+fn setup_lock_discards_a_late_kit_and_prevents_repeated_creation() {
+    let (mut rt, mut host, started, release) = paused_sign_in(true);
+    let stale = rt.sender();
+    for id in ["setup-password", "setup-confirm"] {
+        type_secret(&mut rt, id, "fictional-orchard-valley-393");
+    }
+    let create = input::node(&rt, "setup-create").unwrap();
+    rt.apply(vec![Action::Click(create), Action::Click(create)]);
+    started.recv_timeout(Duration::from_secs(2)).unwrap();
+    host.notify(HostState::Blocked);
+    host.notify(HostState::Active);
+    assert!(rt.advance(Duration::ZERO).session_reset);
+    release.send(()).unwrap();
+    pump_worker(&mut rt);
+    assert!(stale.send(Msg::Refresh).is_err());
+    assert!(started.try_recv().is_err());
+    assert!(rt.program.page.is_none());
+    assert!(input::node(&rt, "master-password").is_some());
+    assert!(input::node(&rt, "setup-recovery-kit").is_none());
+    assert!(rt.program.workflows.setup.recovery_kit.is_empty());
+}
+
+#[test]
+fn device_pin_form_forgets_secrets_and_late_approval() {
+    let (mut rt, mut host, started, release) = paused_sign_in(false);
+    type_secret(&mut rt, PASSWORD_ID, "fictional");
+    click(&mut rt, "unlock-vault");
+    pump_worker(&mut rt);
+    rt.sender().send(Msg::Navigate(Page::Settings)).unwrap();
+    rt.advance(Duration::ZERO);
+    click(&mut rt, "settings-tab-security");
+    assert!(input::node(&rt, "submit-change-password").is_none());
+    assert!(input::node(&rt, "toggle-strict-presence").is_none());
+    assert!(input::node(&rt, "toggle-screen-capture").is_none());
+    type_secret(&mut rt, "device-password", "fictional");
+    type_secret(&mut rt, "device-pin", "135790");
+    click(&mut rt, "settings-tab-general");
+    let prefs = &rt.program.workflows.security_prefs;
+    assert!(prefs.device.password.is_empty() && prefs.device.pin.is_empty());
+    click(&mut rt, "settings-tab-security");
+    type_secret(&mut rt, "device-password", "fictional");
+    type_secret(&mut rt, "device-pin", "135790");
+    type_secret(&mut rt, "device-confirm", "135790");
+    let save = input::node(&rt, "save-device-pin").unwrap();
+    rt.apply(vec![Action::Click(save), Action::Click(save)]);
+    started.recv_timeout(Duration::from_secs(2)).unwrap();
+    let fields = &rt.program.workflows.security_prefs.device;
+    assert!(fields.password.is_empty() && fields.pin.is_empty() && fields.confirm.is_empty());
+    host.notify(HostState::Blocked);
+    host.notify(HostState::Active);
+    assert!(rt.advance(Duration::ZERO).session_reset);
+    release.send(()).unwrap();
+    pump_worker(&mut rt);
+    assert!(started.try_recv().is_err());
+    assert!(rt.program.page.is_none());
+    assert!(!rt.program.workflows.security_prefs.pin_enabled);
+    assert!(rt.program.workflows.security_prefs.device.notice.is_none());
+}
+
+#[test]
+fn setup_denies_unmonitored_requests_and_locks_if_the_view_disappears() {
+    use crate::worker::{Request, Worker};
+    use backend::{Indexed, SetupRequest};
+    let (vault, _, state) = CapableVault::new();
+    let (locked, observed) = mpsc::channel();
+    let (entered, started) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let mut worker = Worker::with_sign_in(
+        Indexed::locked(vault, None),
+        Some(Box::new(PendingHost { entered, resume })),
+    );
+    state.lock().unwrap().locked = Some(locked);
+    let rt = make_runtime(Desktop::new(false));
+    let create = || Request::Setup(SetupRequest::Create("fictional".into()));
+    assert_eq!(
+        worker.submit(1, create(), rt.sender()),
+        Err(Failure::Denied)
+    );
+    let (monitor, _session) = Monitor::from_host(HostState::Active);
+    worker.gate = Some(monitor.gate());
+    worker.submit(2, create(), rt.sender()).unwrap();
+    started.recv_timeout(Duration::from_secs(2)).unwrap();
+    drop(rt);
+    release.send(()).unwrap();
+    observed.recv_timeout(Duration::from_secs(2)).unwrap();
+}
+
+#[test]
+fn unified_recent_is_bounded_and_reads_the_live_title() {
+    let mut model = Desktop::scene(false, true, "grid");
+    for i in 0..8 {
+        model.list.open(i);
+    }
+    model.list.open(4);
+    assert_eq!(model.list.recent, [4, 7, 6, 5, 3, 2]);
+    assert!(model.recent_item(4).is_none());
+    assert!(model.recent_item(0).is_none());
+    let rows = Rc::make_mut(&mut model.logins);
+    Rc::make_mut(&mut rows[6]).deleted = true;
+    Rc::make_mut(&mut rows[7]).title = "Renamed\u{202e}item".into();
+    let mut rt = make_runtime(model);
+    assert!(input::node(&rt, "recent-6").is_none());
+    let chip = input::node(&rt, "recent-7").unwrap();
+    assert_eq!(
+        rt.view().doc.element(chip).unwrap().get_attr("title"),
+        Some("Renamed?item")
+    );
+    rt.sender().send(Msg::Recent(7)).unwrap();
+    rt.advance(Duration::ZERO);
+    assert_eq!(rt.program.selected_index(), Some(4));
+    rt.program.document_retired();
+    assert!(rt.program.list.recent.is_empty());
+}
+
+#[test]
+fn unified_filters_follow_host_kinds_and_ranked_search() {
+    let (vault, snap, _) = CapableVault::new();
+    let mut model = Desktop::with_records(false, snap, vault).unwrap();
+    model.store.matches = Some(vec![1, 0]);
+    model.refresh_shown();
+    let (mut rt, _host) = make_monitored_runtime(model);
+    assert_eq!(rt.program.shown_indices(), &[1, 0]);
+    click(&mut rt, "sort");
+    for id in ["sort-value", "sort-0"] {
+        let n = input::node(&rt, id).unwrap();
+        let doc = &rt.view().doc;
+        assert!(
+            doc.descendants(n)
+                .into_iter()
+                .any(|child| doc.text(child) == Some("Relevance"))
+        );
+    }
+    click(&mut rt, "filter");
+    assert!(input::node(&rt, "kind-filter-secure-note").is_none());
+    assert!(input::node(&rt, "kind-filter-card").is_none());
+    click(&mut rt, "kind-filter-login");
+    rt.program.store.supports_notes = true;
+    click(&mut rt, "filter");
+    assert!(input::node(&rt, "kind-filter-secure-note").is_some());
+    let manage = input::node(&rt, "toggle-folder-form").unwrap();
+    let doc = &rt.view().doc;
+    assert!(!doc.ancestors(manage).any(|n| {
+        doc.element(n)
+            .is_some_and(|e| e.get_attr("aria-label") == Some("Item type"))
+    }));
+    rt.program.workflows.presence.field = Some(SecretField::Password);
+    click(&mut rt, "kind-filter-secure-note");
+    assert!(!rt.program.workflows.presence.active());
+    assert_eq!(rt.program.shown_count(), 0);
+    assert!(rt.program.list.kind_filter.is_some());
+}
+
+#[test]
+fn unified_search_focuses_the_only_action_in_an_empty_vault() {
+    let mut rt = make_runtime(Desktop::overview(false, false, 0));
+    rt.sender().send(Msg::ShellQuickAccess).unwrap();
+    rt.advance(Duration::ZERO);
+    rt.view_mut().update().unwrap();
+    assert_eq!(
+        rt.view().focused(),
+        Some(input::node(&rt, "add-item").unwrap())
+    );
+}
+
+#[test]
+fn unified_recent_distinguishes_accounts_and_wipes_prior_reveals() {
+    let mut model = Desktop::scene(false, true, "grid");
+    let rows = Rc::make_mut(&mut model.logins);
+    for (key, name) in [(0, "Home"), (1, "Office")] {
+        let row = Rc::make_mut(&mut rows[key]);
+        row.title = "Portal".into();
+        row.username = name.into();
+    }
+    for key in [0, 1, 2] {
+        model.list.open(key);
+    }
+    let mut rt = make_runtime(model);
+    for (key, name) in [(0, "Home"), (1, "Office")] {
+        let id = input::node(&rt, &format!("recent-{key}")).unwrap();
+        let doc = &rt.view().doc;
+        let label = doc.element(id).unwrap().get_attr("title").unwrap();
+        assert!(label.contains(name));
+    }
+    let shown = &mut rt.program.workflows.revealed;
+    shown.field = Some(SecretField::SecureNoteBody);
+    shown.key = 2;
+    shown.value = Secret::from("fictional note".to_string());
+    shown.proof = Secret::from("fictional proof".to_string());
+    click(&mut rt, "recent-1");
+    assert_eq!(rt.program.selected_index(), Some(1));
+    let shown = &rt.program.workflows.revealed;
+    assert!(shown.field.is_none() && shown.value.is_empty() && shown.proof.is_empty());
+    rt.sender().send(Msg::Lock).unwrap();
+    rt.advance(Duration::ZERO);
+    assert!(rt.program.list.recent.is_empty());
+}
+
+#[test]
+fn unified_recent_forgets_reused_slots_after_restoring_a_backup() {
+    let mut rt = make_runtime(Desktop::overview(false, true, 1));
+    click(&mut rt, "nav-backups");
+    click(&mut rt, "backup-create");
+    let id = rt.program.workflows.backups[0].id.clone();
+    click(&mut rt, "nav-vault");
+    click(&mut rt, "add-item");
+    click(&mut rt, "add-secure-note");
+    type_into(&mut rt, "typed-title", "Packing");
+    type_into(&mut rt, "typed-primary", "Water bottle");
+    click(&mut rt, "typed-save");
+    assert_eq!(rt.program.list.recent, [1]);
+    click(&mut rt, "nav-backups");
+    click(&mut rt, &format!("backup-restore-{id}"));
+    click(&mut rt, "backup-confirm-restore");
+    assert_eq!(rt.program.entry_count(), 1);
+    click(&mut rt, "nav-settings");
+    click(&mut rt, "settings-tab-data");
+    type_into(
+        &mut rt,
+        "import-csv-input",
+        "name,website,username,tags\nHarbor,harbor.test,alex,work\n",
+    );
+    click(&mut rt, "import-preview");
+    click(&mut rt, "import-commit");
+    assert_eq!(rt.program.entry_count(), 2);
+    click(&mut rt, "nav-vault");
+    click(&mut rt, "account-0");
+    assert!(input::node(&rt, "recent-1").is_none());
+    assert_eq!(rt.program.list.recent, [0]);
+}
+
+#[test]
+fn unified_search_cannot_leave_a_pending_deletion() {
+    let mut rt = make_runtime(Desktop::scene(false, true, "settings-data"));
+    click(&mut rt, "delete-local-vault");
+    type_secret(&mut rt, "delete-vault-proof", "fictional");
+    let button = input::node(&rt, "confirm-delete-vault").unwrap();
+    rt.view_mut().focus(Some(button), true);
+    let search = Event::Key(KeyEvent {
+        key: Key::Char('k'),
+        pressed: true,
+        repeat: false,
+        text: None,
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    });
+    dispatch(&mut rt, &search);
+    assert_eq!(rt.program.page(), Some(Page::Settings));
+    assert_eq!(rt.view().focused(), Some(button));
+    rt.sender().send(Msg::ShellQuickAccess).unwrap();
+    rt.advance(Duration::ZERO);
+    assert_eq!(rt.program.page(), Some(Page::Settings));
+    click(&mut rt, "nav-security");
+    assert!(rt.program.workflows.data.delete_proof.is_empty());
+    assert!(!rt.program.workflows.data.delete_confirm);
+    dispatch(&mut rt, &search);
+    assert_eq!(rt.program.page(), Some(Page::Vault));
+}
+
+#[test]
+fn unified_search_leaves_a_dirty_note_intact_from_its_save_button() {
+    let (vault, snap, _) = CapableVault::new();
+    let mut model = Desktop::with_records(false, snap, vault).unwrap();
+    let item = Rc::make_mut(&mut Rc::make_mut(&mut model.logins)[0]);
+    item.kind = RecordKind::SecureNote;
+    item.payload = ItemPayload::SecureNote {
+        locked: true,
+        body: String::new(),
+    };
+    model.list.open(0);
+    model.workflows.revealed.field = Some(SecretField::SecureNoteBody);
+    let (mut rt, _host) = make_monitored_runtime(model);
+    type_secret(&mut rt, "note-text", "Bring a notebook");
+    type_secret(&mut rt, "note-password", "fictional");
+    let button = input::node(&rt, "save-note").unwrap();
+    rt.view_mut().focus(Some(button), true);
+    for ch in ['k', 'f', '/'] {
+        dispatch(
+            &mut rt,
+            &Event::Key(KeyEvent {
+                key: Key::Char(ch),
+                pressed: true,
+                repeat: false,
+                text: None,
+                modifiers: Modifiers {
+                    ctrl: ch != '/',
+                    ..Default::default()
+                },
+            }),
+        );
+        assert_eq!(rt.view().focused(), Some(button));
+        assert!(rt.program.workflows.revealed.dirty);
+    }
+    rt.sender().send(Msg::ShellQuickAccess).unwrap();
+    rt.advance(Duration::ZERO);
+    let draft = &rt.program.workflows.revealed;
+    assert_eq!(draft.value.expose(), "Bring a notebook");
+    assert!(!draft.proof.is_empty());
+    click(&mut rt, "hide-note");
+    assert!(!rt.program.workflows.revealed.dirty);
+}
+
+#[test]
+fn unified_pin_change_updates_revisions_or_blocks_writes_after_an_invalid_refresh() {
+    for invalid in [false, true] {
+        let (vault, _, state) = CapableVault::new();
+        let (entered, started) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (monitor, _host) = Monitor::from_host(HostState::Active);
+        let mut rt = Application::with_sign_in(
+            false,
+            vault,
+            PendingHost { entered, resume },
+            None,
+            false,
+            monitor,
+        )
+        .into_runtime(
+            stylist(Stylesheet::parse(""), 1120., 760., false),
+            latticeui::layout::FixedAdvance,
+        );
+        rt.view_mut().update().unwrap();
+        type_secret(&mut rt, PASSWORD_ID, "fictional");
+        click(&mut rt, "unlock-vault");
+        pump_worker(&mut rt);
+        click(&mut rt, "nav-settings");
+        click(&mut rt, "settings-tab-security");
+        type_secret(&mut rt, "device-password", "fictional");
+        type_secret(&mut rt, "device-pin", "135790");
+        type_secret(&mut rt, "device-confirm", "135790");
+        click(&mut rt, "save-device-pin");
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        state.lock().unwrap().records[0].row.revision = if invalid { 0 } else { 2 };
+        release.send(()).unwrap();
+        pump_worker(&mut rt);
+        assert!(rt.program.workflows.security_prefs.pin_enabled);
+        assert_eq!(rt.program.store.refresh_required, invalid);
+        assert_eq!(rt.program.logins[0].rev, if invalid { 1 } else { 2 });
+        if invalid {
+            assert_eq!(rt.program.store.notice, Some(store::REFRESH_FAILED));
+            click(&mut rt, "nav-vault");
+            click(&mut rt, "account-0");
+            click(&mut rt, "toggle-favourite");
+            pump_worker(&mut rt);
+            assert!(!state.lock().unwrap().records[0].row.favourite);
+            state.lock().unwrap().records[0].row.revision = 2;
+            rt.sender().send(Msg::Refresh).unwrap();
+            pump_worker(&mut rt);
+            assert!(!rt.program.store.refresh_required);
+            click(&mut rt, "nav-settings");
+            click(&mut rt, "settings-tab-security");
+            type_secret(&mut rt, "device-password", "fictional");
+            type_secret(&mut rt, "device-recovery", "fictional");
+            click(&mut rt, "save-device-pin");
+            started.recv_timeout(Duration::from_secs(2)).unwrap();
+            state.lock().unwrap().records[0].row.revision = 3;
+            release.send(()).unwrap();
+            pump_worker(&mut rt);
+            assert!(!rt.program.workflows.security_prefs.pin_enabled);
+            assert_eq!(rt.program.logins[0].rev, 3);
+        }
+        click(&mut rt, "nav-vault");
+        click(&mut rt, "account-0");
+        click(&mut rt, "edit-login");
+        type_into(&mut rt, "login-title", "Harbor schedule");
+        click(&mut rt, "save-login");
+        pump_worker(&mut rt);
+        assert_eq!(
+            state.lock().unwrap().records[0].row.fields.name,
+            "Harbor schedule"
+        );
+    }
+}
+
+#[test]
+fn unified_login_save_waits_for_a_pending_pin_change() {
+    let (mut rt, _session, started, release) = paused_sign_in(false);
+    type_secret(&mut rt, PASSWORD_ID, "fictional");
+    click(&mut rt, "unlock-vault");
+    pump_worker(&mut rt);
+    click(&mut rt, "nav-settings");
+    click(&mut rt, "settings-tab-security");
+    type_secret(&mut rt, "device-password", "fictional");
+    type_secret(&mut rt, "device-pin", "135790");
+    type_secret(&mut rt, "device-confirm", "135790");
+    click(&mut rt, "save-device-pin");
+    started.recv_timeout(Duration::from_secs(2)).unwrap();
+    click(&mut rt, "nav-vault");
+    click(&mut rt, "account-0");
+    click(&mut rt, "edit-login");
+    type_into(&mut rt, "login-title", "Harbor timetable");
+    click(&mut rt, "save-login");
+    let blocked = !rt.program.saving() && rt.program.editor_error();
+    release.send(()).unwrap();
+    assert!(blocked);
+    pump_worker(&mut rt);
+    assert!(rt.program.editing());
+    assert_eq!(rt.program.selected_title(), Some("Harbor"));
+    click(&mut rt, "save-login");
+    pump_worker(&mut rt);
+    assert_eq!(rt.program.selected_title(), Some("Harbor timetable"));
+}
+
+#[test]
+fn attached_note_proof_outlives_the_previous_reveal_request() {
+    let (vault, snap, _) = CapableVault::new();
+    let mut model = Desktop::with_records(false, snap, vault).unwrap();
+    let item = Rc::make_mut(&mut Rc::make_mut(&mut model.logins)[0]);
+    item.kind = backend::RecordKind::SecureNote;
+    item.payload = backend::ItemPayload::SecureNote {
+        locked: true,
+        body: String::new(),
+    };
+    let (mut rt, _host) = make_monitored_runtime(model);
+    click(&mut rt, "account-0");
+    click(&mut rt, "show-note");
+    for proof in ["wrong", "correct-horse-master-pass"] {
+        pump_worker(&mut rt);
+        type_secret(&mut rt, "presence-proof", proof);
+        rt.advance(Duration::from_secs(16));
+        assert!(rt.program.workflows.presence.active());
+        assert!(rt.program.workflows.presence.proof.expose() == proof);
+        click(&mut rt, "presence-submit");
+    }
+    pump_worker(&mut rt);
+    assert!(input::node(&rt, "note-text").is_some());
+    rt.advance(Duration::from_secs(16));
+    assert!(rt.program.workflows.revealed.value.is_empty());
+    click(&mut rt, "show-note");
+    pump_worker(&mut rt);
+    type_secret(&mut rt, "presence-proof", "unfinished");
+    rt.sender().send(Msg::Lock).unwrap();
+    rt.advance(Duration::ZERO);
+    assert!(rt.program.workflows.presence.proof.is_empty());
+}
+
+fn setup_copy_key(rt: &mut TestRt, shift: bool) {
+    rt.event(&Event::Key(KeyEvent {
+        key: Key::Char('c'),
+        pressed: true,
+        repeat: false,
+        text: None,
+        modifiers: Modifiers {
+            ctrl: true,
+            shift,
+            ..Default::default()
+        },
+    }));
+    rt.view_mut().update().unwrap();
+}
+
+#[test]
+fn attached_kit_copy_requires_the_focused_shortcut_and_confirmation() {
+    let (mut rt, mut host, started, release) = paused_sign_in(true);
+    for id in ["setup-password", "setup-confirm"] {
+        type_secret(&mut rt, id, "fictional-orchard-valley-393");
+    }
+    click(&mut rt, "setup-create");
+    started.recv_timeout(Duration::from_secs(2)).unwrap();
+    release.send(()).unwrap();
+    pump_worker(&mut rt);
+    assert!(rt.clipboard().is_empty());
+    let tree = rt.accessibility("Preview", true);
+    for (_, node) in &tree.nodes {
+        for text in [node.label(), node.value(), node.description()]
+            .into_iter()
+            .flatten()
+        {
+            assert!(!text.contains("fictional"));
+        }
+    }
+    let kit = input::node(&rt, "setup-recovery-kit").unwrap();
+    assert_eq!(
+        rt.view().doc.element(kit).unwrap().get_attr("aria-hidden"),
+        Some("true")
+    );
+    rt.sender()
+        .send(Msg::Workflow(WorkflowMsg::SetupCopyKit))
+        .unwrap();
+    rt.advance(Duration::ZERO);
+    assert!(rt.clipboard().is_empty());
+    let lock = input::node(&rt, "setup-interrupt-recovery").unwrap();
+    rt.view_mut().focus(Some(lock), true);
+    setup_copy_key(&mut rt, true);
+    assert!(rt.clipboard().is_empty());
+    let saved = input::node(&rt, "setup-saved").unwrap();
+    rt.view_mut().focus(Some(saved), true);
+    setup_copy_key(&mut rt, false);
+    assert!(rt.clipboard().is_empty());
+    setup_copy_key(&mut rt, true);
+    let requests = rt.clipboard();
+    let [
+        ClipboardRequest::Copy {
+            text,
+            sensitive: true,
+            clear_after: Some(timeout),
+        },
+    ] = requests.as_slice()
+    else {
+        panic!("expected one temporary secret copy");
+    };
+    assert!(text.expose() == "fictional");
+    assert_eq!(*timeout, Duration::from_secs(30));
+    assert!(tree.nodes.iter().any(|(_, n)| {
+        n.description()
+            .is_some_and(|s| s.contains("clipboard history"))
+    }));
+    for success in [true, false] {
+        if !success {
+            setup_copy_key(&mut rt, true);
+            assert_eq!(rt.clipboard().len(), 1);
+        }
+        let result = rt.program.copy.result(success).unwrap();
+        rt.sender().send(result).unwrap();
+        rt.advance(Duration::ZERO);
+        rt.view_mut().update().unwrap();
+        assert_eq!(rt.view().focused(), Some(saved));
+        assert!(input::node(&rt, "utility-copy-feedback").is_some());
+        rt.advance(Duration::from_secs(3));
+        rt.view_mut().update().unwrap();
+        assert_eq!(rt.view().focused(), Some(saved));
+        assert!(input::node(&rt, "utility-copy-feedback").is_none());
+    }
+    send_key(&mut rt, Key::Enter);
+    assert!(input::node(&rt, "setup-proof").is_some());
+    assert!(rt.program.workflows.setup.recovery_kit.is_empty());
+    setup_copy_key(&mut rt, true);
+    assert!(rt.clipboard().is_empty());
+    host.notify(HostState::Blocked);
+    rt.advance(Duration::ZERO);
+    setup_copy_key(&mut rt, true);
+    assert!(rt.clipboard().is_empty());
+}
+
+#[test]
+fn attached_pin_notice_only_reports_enrollment() {
+    let (mut rt, _host, started, release) = paused_sign_in(false);
+    type_secret(&mut rt, PASSWORD_ID, "fictional");
+    click(&mut rt, "unlock-vault");
+    pump_worker(&mut rt);
+    click(&mut rt, "nav-settings");
+    click(&mut rt, "settings-tab-security");
+    type_secret(&mut rt, "device-password", "fictional");
+    type_secret(&mut rt, "device-pin", "135790");
+    type_secret(&mut rt, "device-confirm", "135790");
+    click(&mut rt, "save-device-pin");
+    started.recv_timeout(Duration::from_secs(2)).unwrap();
+    release.send(()).unwrap();
+    pump_worker(&mut rt);
+    let prefs = &rt.program.workflows.security_prefs;
+    assert!(prefs.pin_enabled);
+    assert_eq!(prefs.device.notice, Some("PIN saved."));
 }

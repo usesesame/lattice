@@ -12,12 +12,16 @@ use std::time::Duration;
 pub(super) enum Request {
     Save(Draft<usize, Destination>, Option<Secret>),
     Unlock(Secret),
+    Setup(SetupRequest),
+    Pin(PinChange),
     UnlockPin(Secret),
     UnlockRecovery(Secret),
     UnlockWindowsHello,
     Reopen,
     Refresh,
     Search(String),
+    ReplaceNote(usize, u64, Secret, Secret),
+    RenameNote(usize, u64, String),
     ManageFolder(FolderOp),
     SetFavourite(usize, bool),
     BulkMutate(BulkRequest),
@@ -29,8 +33,11 @@ pub(super) enum Request {
 #[derive(Clone)]
 pub(super) enum ResultData {
     Memory,
-    Saved(Row<Destination>),
-    Opened(Arc<Loaded>),
+    Saved(Row<Destination>, Option<Result<Arc<Loaded>, Failure>>),
+    Opened(Arc<Loaded>, Option<bool>),
+    Pending,
+    Kit(Secret),
+    Pin(PinOutcome, Result<Arc<Loaded>, Failure>),
     Refreshed(Arc<Loaded>),
     Matches(Vec<usize>),
     Released(ReleaseReply),
@@ -60,6 +67,7 @@ struct Job {
 pub(super) struct Worker {
     pub(super) capabilities: VaultCapabilities,
     pub(super) gate: Option<Gate>,
+    pub(super) sign_in: bool,
     tx: Option<SyncSender<Option<Job>>>,
     epoch: Arc<AtomicU64>,
     revoke: Option<Box<dyn Fn() + Send>>,
@@ -77,8 +85,23 @@ fn deliver(sender: &Sender<Msg>, message: Msg, live: impl Fn() -> bool) -> bool 
     false
 }
 
+fn open_after_check(vault: &mut impl Source) -> Outcome {
+    vault
+        .refresh()
+        .map(|rows| ResultData::Opened(Arc::new(rows), None))
+        .inspect_err(|_| vault.lock())
+}
+
 impl Worker {
-    pub(super) fn start(mut vault: impl Source) -> Self {
+    pub(super) fn start(vault: impl Source) -> Self {
+        Self::with_sign_in(vault, None)
+    }
+
+    pub(super) fn with_sign_in(
+        mut vault: impl Source,
+        mut access: Option<Box<dyn SignIn>>,
+    ) -> Self {
+        let sign_in = access.is_some();
         let capabilities = vault.capabilities();
         let revoke = vault.session_revoker();
         let (tx, rx) = mpsc::sync_channel::<Option<Job>>(16);
@@ -106,29 +129,72 @@ impl Worker {
                 if !live() {
                     continue;
                 }
-                let result = match job.request {
-                    Request::Save(draft, proof) => {
-                        vault.save(draft, proof, &live).map(ResultData::Saved)
-                    }
+                let mut result = match job.request {
+                    Request::Setup(request) => match access.as_mut() {
+                        None => Err(Failure::Unsupported),
+                        Some(host) => match request {
+                            SetupRequest::Create(password) => {
+                                host.create(password, &live).map(ResultData::Kit)
+                            }
+                            SetupRequest::ReplaceKit => {
+                                host.replace_pending_kit(&live).map(ResultData::Kit)
+                            }
+                            SetupRequest::Confirm(kit) => host
+                                .confirm(kit, &live)
+                                .and_then(|_| open_after_check(&mut vault)),
+                        },
+                    },
+                    Request::Pin(change) => access
+                        .as_mut()
+                        .ok_or(Failure::Unsupported)
+                        .and_then(|host| host.change_pin(change, &live))
+                        .and_then(|outcome| {
+                            if !live() {
+                                return Err(Failure::Conflict);
+                            }
+                            Ok(ResultData::Pin(outcome, vault.refresh().map(Arc::new)))
+                        }),
+                    Request::Unlock(password) if let Some(host) = access.as_mut() => host
+                        .open(password, &live)
+                        .and_then(|admission| match admission {
+                            Admission::NeedsKit => Ok(ResultData::Pending),
+                            Admission::Complete => open_after_check(&mut vault),
+                        }),
+                    Request::Save(draft, proof) => vault.save(draft, proof, &live).map(|row| {
+                        let refresh = (live() && vault.refresh_after_save())
+                            .then(|| vault.refresh().map(Arc::new));
+                        ResultData::Saved(row, refresh)
+                    }),
                     Request::Refresh => vault.refresh().map(Arc::new).map(ResultData::Refreshed),
                     Request::Unlock(password) => vault
                         .unlock(password, &live)
                         .map(Arc::new)
-                        .map(ResultData::Opened),
+                        .map(|rows| ResultData::Opened(rows, None)),
                     Request::UnlockPin(pin) => vault
                         .unlock_pin(pin, &live)
                         .map(Arc::new)
-                        .map(ResultData::Opened),
+                        .map(|rows| ResultData::Opened(rows, None)),
                     Request::UnlockRecovery(kit) => vault
                         .unlock_recovery(kit, &live)
                         .map(Arc::new)
-                        .map(ResultData::Opened),
+                        .map(|rows| ResultData::Opened(rows, None)),
                     Request::UnlockWindowsHello => vault
                         .unlock_windows_hello(&live)
                         .map(Arc::new)
-                        .map(ResultData::Opened),
-                    Request::Reopen => vault.reopen().map(Arc::new).map(ResultData::Opened),
+                        .map(|rows| ResultData::Opened(rows, None)),
+                    Request::Reopen => vault
+                        .reopen()
+                        .map(Arc::new)
+                        .map(|rows| ResultData::Opened(rows, None)),
                     Request::Search(query) => vault.search(&query).map(ResultData::Matches),
+                    Request::ReplaceNote(key, revision, body, proof) => vault
+                        .replace_note(key, revision, body, proof, &live)
+                        .map(Arc::new)
+                        .map(ResultData::Refreshed),
+                    Request::RenameNote(key, revision, title) => vault
+                        .rename_note(key, revision, title, &live)
+                        .map(Arc::new)
+                        .map(ResultData::Refreshed),
                     Request::ManageFolder(op) => vault
                         .manage_folder(op, &live)
                         .map(Arc::new)
@@ -158,7 +224,21 @@ impl Worker {
                         .delete_local_vault(proof, &live)
                         .map(|()| ResultData::VaultDeleted),
                 };
-                let opened = matches!(result, Ok(ResultData::Opened(_)));
+                if let Ok(ResultData::Opened(_, pin)) = &mut result
+                    && let Some(host) = &access
+                {
+                    match host.pin_enabled() {
+                        Ok(enabled) => *pin = Some(enabled),
+                        Err(err) => {
+                            vault.lock();
+                            result = Err(err);
+                        }
+                    }
+                }
+                let opened = matches!(
+                    result,
+                    Ok(ResultData::Opened(..) | ResultData::Kit(_) | ResultData::Pending)
+                );
                 let msg = Msg::Finished(ReplyMessage(job.ticket, result));
                 if !deliver(&job.sender, msg, live) && opened {
                     vault.lock();
@@ -168,6 +248,7 @@ impl Worker {
         });
         Self {
             capabilities,
+            sign_in,
             epoch,
             gate: None,
             revoke,
@@ -185,7 +266,9 @@ impl Worker {
         let epoch = self.epoch.load(Ordering::SeqCst);
         let needs_gate = matches!(
             request,
-            Request::Unlock(_)
+            Request::Setup(_)
+                | Request::Pin(_)
+                | Request::Unlock(_)
                 | Request::UnlockPin(_)
                 | Request::UnlockRecovery(_)
                 | Request::UnlockWindowsHello

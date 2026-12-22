@@ -108,6 +108,7 @@ pub enum Msg {
     Search(String),
     ClearSearch,
     Select(usize),
+    Recent(usize),
     FocusSearch,
     Move(Option<usize>, Key),
     Grid(bool),

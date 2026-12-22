@@ -3,7 +3,7 @@ use latticeui::secret::Secret;
 mod records;
 pub mod types;
 pub(crate) use records::{BulkRequest, Indexed, Loaded, Source};
-pub use records::{Folder, Record, RecordVault, Snapshot};
+pub use records::{Folder, NoteCatalog, NoteSummary, Record, RecordVault, SecureNotes, Snapshot};
 pub use types::*;
 
 #[derive(Clone, PartialEq)]
@@ -144,4 +144,42 @@ impl<F> Row<F> {
             revision: self.revision,
         }
     }
+}
+
+pub enum SetupRequest {
+    Create(Secret),
+    ReplaceKit,
+    Confirm(Secret),
+}
+
+pub enum PinChange {
+    Set { password: Secret, pin: Secret },
+    Remove { password: Secret, kit: Secret },
+}
+
+#[derive(Clone, Copy)]
+pub enum PinOutcome {
+    Enabled,
+    Removed {
+        key_changed: bool,
+        backups_remaining: Option<usize>,
+    },
+}
+
+pub enum Admission {
+    Complete,
+    NeedsKit,
+}
+
+pub trait SignIn: Send + 'static {
+    fn open(&mut self, password: Secret, live: &dyn Fn() -> bool) -> Result<Admission, Failure>;
+    fn create(&mut self, password: Secret, live: &dyn Fn() -> bool) -> Result<Secret, Failure>;
+    fn replace_pending_kit(&mut self, live: &dyn Fn() -> bool) -> Result<Secret, Failure>;
+    fn confirm(&mut self, kit: Secret, live: &dyn Fn() -> bool) -> Result<(), Failure>;
+    fn pin_enabled(&self) -> Result<bool, Failure>;
+    fn change_pin(
+        &mut self,
+        change: PinChange,
+        live: &dyn Fn() -> bool,
+    ) -> Result<PinOutcome, Failure>;
 }

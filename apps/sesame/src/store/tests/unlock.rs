@@ -365,3 +365,16 @@ fn an_adapter_without_authentication_cannot_use_its_fixture_reopen() {
         Some("Sesame couldn't open the vault. Try again.")
     );
 }
+
+#[test]
+fn unified_empty_unlock_focuses_the_first_login_action() {
+    let (mut rt, host) = start_locked(HostState::Active);
+    submit(&mut rt, &host);
+    host.resume.send(Ok(snapshot(vec![]))).unwrap();
+    host.expect("current");
+    settle(&mut rt);
+    let add = input::node(&rt, "add-login").unwrap();
+    assert_eq!(rt.view().focused(), Some(add));
+    enter(&mut rt);
+    assert!(rt.program.editing());
+}

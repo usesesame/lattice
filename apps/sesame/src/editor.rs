@@ -170,11 +170,12 @@ impl Desktop {
             return;
         }
         let (target, fields) = if let Some(i) = key {
-            let Some(login) = self
-                .logins
-                .get(i)
-                .filter(|l| !l.deleted && self.list.detail && self.list.selected == key)
-            else {
+            let Some(login) = self.logins.get(i).filter(|l| {
+                !l.deleted
+                    && l.kind == backend::RecordKind::Login
+                    && self.list.detail
+                    && self.list.selected == key
+            }) else {
                 return;
             };
             (Some((i, login.rev)), login.fields())
@@ -402,7 +403,21 @@ impl Desktop {
                 revision: form.target.map_or(1, |(_, rev)| rev + 1),
                 favourite: false,
             },
-            Ok(ResultData::Saved(row)) if self.store.backed_by_vault() => row,
+            Ok(ResultData::Saved(row, snapshot)) if self.store.backed_by_vault() => {
+                match snapshot {
+                    Some(Ok(all)) => {
+                        let key = form.target.map_or(self.logins.len(), |(key, _)| key);
+                        self.editor.form = None;
+                        self.list.open(key);
+                        self.apply_snapshot(Arc::unwrap_or_clone(all), cx);
+                        cx.focus("edit-login");
+                        return;
+                    }
+                    Some(Err(_)) => self.refresh_failed(cx),
+                    None => {}
+                }
+                row
+            }
             other => {
                 let error = other.err().unwrap_or(Failure::Storage);
                 let form = self.editor.form.as_mut().unwrap();
@@ -451,8 +466,7 @@ impl Desktop {
             self.set_order(shown);
         }
         self.markers_dirty = true;
-        self.list.selected = Some(key);
-        self.list.detail = true;
+        self.list.open(key);
         cx.focus("edit-login");
     }
 }

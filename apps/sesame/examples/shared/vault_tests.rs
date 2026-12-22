@@ -2200,3 +2200,93 @@ fn navigation_obeys_modal_and_session_boundaries() {
         assert!(!rt.program.editing());
     }
 }
+
+#[test]
+fn unified_search_distinguishes_find_from_all_items() {
+    let mut rt = setup("grid", 1260.);
+    message(&mut rt, Msg::Search("google".into()));
+    message(&mut rt, Msg::Collection(sesame::Collection::Favourites));
+    assert_eq!(rt.program.shown_count(), 1);
+    let row = rt.program.shown_indices()[0];
+    activate(&mut rt, &format!("account-{row}"));
+    ctrl(&mut rt, 'f');
+    assert_eq!(rt.view().focused(), Some(id(&rt, "vault-search")));
+    assert_eq!(rt.program.shown_count(), 1);
+    ctrl(&mut rt, 'k');
+    assert_eq!(rt.program.query(), "google");
+    assert_eq!(rt.program.shown_count(), 2);
+    activate(&mut rt, "nav-settings");
+    ctrl(&mut rt, 'k');
+    assert_eq!(rt.program.page(), Some(sesame::Page::Vault));
+    assert_eq!(rt.view().focused(), Some(id(&rt, "vault-search")));
+    assert_eq!(rt.program.query(), "google");
+    key(&mut rt, Key::Enter);
+    assert_eq!(rt.view().focused(), Some(id(&rt, "back")));
+}
+
+#[test]
+fn unified_search_respects_menus_editors_and_lock() {
+    let mut rt = setup("grid", 390.);
+    rt.view_mut().stylist.add_stylesheet(Stylesheet::parse(
+        ".add-item-menu{display:block!important}.choice-menu{position:absolute;display:grid;align-content:start}.choice-menu button{height:32px}"
+    ));
+    activate(&mut rt, "nav-settings");
+    key(&mut rt, Key::Char('/'));
+    assert_eq!(rt.program.page(), Some(sesame::Page::Vault));
+    assert_eq!(rt.view().focused(), Some(id(&rt, "vault-search")));
+    activate(&mut rt, "add-item");
+    ctrl(&mut rt, 'k');
+    assert_eq!(rt.view().focused(), Some(id(&rt, "add-login")));
+    activate(&mut rt, "add-login");
+    ctrl(&mut rt, 'k');
+    key(&mut rt, Key::Char('/'));
+    assert!(rt.program.editing());
+    ctrl(&mut rt, 'l');
+    ctrl(&mut rt, 'k');
+    assert!(rt.program.page().is_none());
+}
+
+#[test]
+fn unified_recent_switches_detail_and_restores_the_selected_row() {
+    for width in [390., 1260.] {
+        let mut rt = setup("list", width);
+        let a = rt.program.shown_indices()[0];
+        let b = rt.program.shown_indices()[1];
+        activate(&mut rt, &format!("account-{a}"));
+        assert!(nodes(&rt, "recent-chip").is_empty());
+        activate(&mut rt, "back");
+        activate(&mut rt, &format!("account-{b}"));
+        assert_eq!(nodes(&rt, "recent-chip").len(), 1);
+        activate(&mut rt, &format!("recent-{a}"));
+        assert_eq!(rt.program.selected_index(), Some(a));
+        assert_eq!(rt.view().focused(), Some(id(&rt, "back")));
+        assert_eq!(nodes(&rt, "recent-chip").len(), 1);
+        assert!(
+            rt.view()
+                .doc
+                .element(id(&rt, &format!("recent-{b}")))
+                .is_some()
+        );
+        activate(&mut rt, "back");
+        focused(&rt, a);
+        ctrl(&mut rt, 'l');
+        assert!(nodes(&rt, "recent-chip").is_empty());
+    }
+}
+
+#[test]
+fn unified_recent_outside_the_results_preserves_the_search_on_back() {
+    let mut rt = setup("list", 390.);
+    let first = rt.program.shown_indices()[0];
+    activate(&mut rt, &format!("account-{first}"));
+    activate(&mut rt, "back");
+    message(&mut rt, Msg::Search("google".into()));
+    assert!(!rt.program.shown_indices().contains(&first));
+    key(&mut rt, Key::Enter);
+    activate(&mut rt, &format!("recent-{first}"));
+    assert_eq!(rt.program.selected_index(), Some(first));
+    activate(&mut rt, "back");
+    assert_eq!(rt.program.selected_index(), None);
+    assert_eq!(rt.program.query(), "google");
+    assert_eq!(rt.view().focused(), Some(id(&rt, "vault-search")));
+}

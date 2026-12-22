@@ -34,6 +34,14 @@ struct Choice {
 }
 
 impl Desktop {
+    fn sort_label(&self, index: usize) -> &'static str {
+        if index == 0 && self.store.matches.is_some() {
+            "Relevance"
+        } else {
+            SORT_MODES[index]
+        }
+    }
+
     pub(super) fn choices(&self, menu: VaultMenu) -> El<Msg> {
         let id = menu.id();
         let open = self.list.menu == Some(menu);
@@ -87,7 +95,7 @@ impl Desktop {
                 trigger = trigger.attr("aria-describedby", "sort-value").child(
                     el("span")
                         .id("sort-value")
-                        .child(el("bdi").text(SORT_MODES[self.list.sort])),
+                        .child(el("bdi").text(self.sort_label(self.list.sort))),
                 );
             }
             trigger = trigger.child(chevron_down());
@@ -116,76 +124,88 @@ impl Desktop {
     fn popup(&self, menu: VaultMenu) -> El<Msg> {
         let mut choices = Vec::new();
         let mut collections = 0;
+        let mut kinds = 0;
         let popup = el("div").class("choice-menu");
-        let popup =
-            match menu {
-                VaultMenu::Add => {
-                    choices.extend(RecordKind::ALL.map(|kind| Choice {
-                        id: format!("add-{}", kind.id()),
-                        label: kind.label().into(),
-                        action: if kind == RecordKind::Login {
-                            Msg::BeginEdit(None)
-                        } else {
-                            Msg::Workflow(WorkflowMsg::OpenTypedCreate(kind))
-                        },
-                        checked: None,
-                        glyph: Some(kind.icon()),
-                    }));
-                    popup.class("add-item-options")
-                }
-                VaultMenu::Sort => {
-                    choices.extend(SORT_MODES.into_iter().enumerate().map(|(i, name)| Choice {
-                        id: format!("sort-{i}"),
-                        label: name.into(),
-                        action: Msg::Sort(i),
-                        checked: Some(i == self.list.sort),
-                        glyph: None,
-                    }));
-                    popup.class("sort-menu").style("width:13rem")
-                }
-                VaultMenu::Filter => {
-                    choices.extend(self.collections().into_iter().enumerate().map(|(i, c)| {
-                        Choice {
+        let popup = match menu {
+            VaultMenu::Add => {
+                choices.extend(RecordKind::ALL.map(|kind| Choice {
+                    id: format!("add-{}", kind.id()),
+                    label: kind.label().into(),
+                    action: if kind == RecordKind::Login {
+                        Msg::BeginEdit(None)
+                    } else {
+                        Msg::Workflow(WorkflowMsg::OpenTypedCreate(kind))
+                    },
+                    checked: None,
+                    glyph: Some(kind.icon()),
+                }));
+                popup.class("add-item-options")
+            }
+            VaultMenu::Sort => {
+                choices.extend((0..SORT_MODES.len()).map(|i| Choice {
+                    id: format!("sort-{i}"),
+                    label: self.sort_label(i).into(),
+                    action: Msg::Sort(i),
+                    checked: Some(i == self.list.sort),
+                    glyph: None,
+                }));
+                popup.class("sort-menu").style("width:13rem")
+            }
+            VaultMenu::Filter => {
+                choices.extend(
+                    self.collections()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, c)| Choice {
                             id: format!("filter-{i}"),
                             label: c.label().into(),
                             checked: Some(c == self.list.collection && !self.list.flagged),
                             action: Msg::Collection(c),
                             glyph: None,
-                        }
-                    }));
-                    collections = choices.len();
+                        }),
+                );
+                collections = choices.len();
+                choices.push(Choice {
+                    id: "kind-filter-all".into(),
+                    label: "All types".into(),
+                    checked: Some(self.list.kind_filter.is_none()),
+                    action: Msg::KindFilter(None),
+                    glyph: None,
+                });
+                choices.extend(
+                    RecordKind::ALL
+                        .into_iter()
+                        .filter(|kind| {
+                            !self.store.backed_by_vault()
+                                || *kind == RecordKind::Login
+                                || (*kind == RecordKind::SecureNote && self.store.supports_notes)
+                        })
+                        .map(|kind| Choice {
+                            id: format!("kind-filter-{}", kind.id()),
+                            label: kind.label().into(),
+                            action: Msg::KindFilter(Some(kind)),
+                            checked: Some(self.list.kind_filter == Some(kind)),
+                            glyph: Some(kind.icon()),
+                        }),
+                );
+                kinds = choices.len() - collections;
+                if self.store.allows_folders() && self.bulk.is_none() && !self.list.pinned_list {
                     choices.push(Choice {
-                        id: "kind-filter-all".into(),
-                        label: "All types".into(),
-                        checked: Some(self.list.kind_filter.is_none()),
-                        action: Msg::KindFilter(None),
+                        id: "toggle-folder-form".into(),
+                        label: if self.workflows.folder_panel_open {
+                            "Close folder tools"
+                        } else {
+                            "Manage folders"
+                        }
+                        .into(),
+                        action: Msg::Workflow(WorkflowMsg::ToggleFolderPanel),
+                        checked: None,
                         glyph: None,
                     });
-                    choices.extend(RecordKind::ALL.map(|kind| Choice {
-                        id: format!("kind-filter-{}", kind.id()),
-                        label: kind.label().into(),
-                        action: Msg::KindFilter(Some(kind)),
-                        checked: Some(self.list.kind_filter == Some(kind)),
-                        glyph: Some(kind.icon()),
-                    }));
-                    if self.store.allows_folders() && self.bulk.is_none() && !self.list.pinned_list
-                    {
-                        choices.push(Choice {
-                            id: "toggle-folder-form".into(),
-                            label: if self.workflows.folder_panel_open {
-                                "Close folder tools"
-                            } else {
-                                "Manage folders"
-                            }
-                            .into(),
-                            action: Msg::Workflow(WorkflowMsg::ToggleFolderPanel),
-                            checked: None,
-                            glyph: None,
-                        });
-                    }
-                    popup.class("filter-options")
                 }
-            };
+                popup.class("filter-options")
+            }
+        };
         let mut buttons = choice_buttons(menu, choices);
         if menu != VaultMenu::Filter {
             return popup.children(buttons);
@@ -200,9 +220,7 @@ impl Desktop {
             el("div")
                 .class("filter-options-scroll")
                 .child(group("Collections").children(buttons.by_ref().take(collections)))
-                .child(
-                    group("Item type").children(buttons.by_ref().take(1 + RecordKind::ALL.len())),
-                )
+                .child(group("Item type").children(buttons.by_ref().take(kinds)))
                 .children(buttons),
         )
     }

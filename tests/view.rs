@@ -126,7 +126,9 @@ fn hover_covers_the_target_and_its_ancestors_and_moves_with_the_pointer() {
     for n in [ids.a, ids.bar, v.doc.root()] {
         assert!(v.doc.state(n).contains(State::HOVER), "{n}");
     }
+    let revision = v.doc.revision();
     move_over(&mut v, ids.b);
+    assert_eq!(v.doc.revision() - revision, 2);
     assert!(!v.doc.state(ids.a).contains(State::HOVER));
     assert!(v.doc.state(ids.b).contains(State::HOVER));
     send(&mut v, Event::PointerLeft);

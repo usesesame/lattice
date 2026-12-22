@@ -22,8 +22,7 @@ pub fn dispatch<M: TextMeasure>(rt: &mut Runtime<Desktop, M>, event: &Event) -> 
     let editing = rt.program.editing() || matches!(focused, Some(SEARCH_ID | "tag-name"));
     if !editing
         && rt.program.bulk.is_some()
-        && !rt.program.list.filter_open
-        && !rt.program.list.sort_open
+        && rt.program.list.menu.is_none()
         && matches!(event,Event::Key(e) if e.pressed && !e.repeat && (e.modifiers.ctrl || e.modifiers.logo) && !e.modifiers.alt && matches!(e.key,Key::Char('a'|'A')))
         && let Some(n) = node(rt, "select-all")
     {
@@ -31,8 +30,7 @@ pub fn dispatch<M: TextMeasure>(rt: &mut Runtime<Desktop, M>, event: &Event) -> 
     }
     if matches!(event,Event::Key(e) if plain(e) && e.key==Key::Char('/'))
         && rt.program.account_menu.is_none()
-        && !rt.program.list.filter_open
-        && !rt.program.list.sort_open
+        && rt.program.list.menu.is_none()
         && !editing
         && let Some(search) = node(rt, SEARCH_ID)
     {

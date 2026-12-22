@@ -36,6 +36,10 @@ pub(super) struct Store {
 }
 
 impl Store {
+    pub(super) fn searching(&self) -> bool {
+        self.searching.is_some()
+    }
+
     pub(super) fn backed_by_vault(&self) -> bool {
         self.worker.is_some()
     }
@@ -341,8 +345,8 @@ impl Desktop {
                 .cloned()
                 .map_or(Collection::All, Collection::Stored);
         }
-        if self.list.filter_open {
-            self.list.filter_open = false;
+        if self.list.menu == Some(VaultMenu::Filter) {
+            self.list.menu = None;
             cx.focus("filter");
         }
         let removed = Rc::new(Login {

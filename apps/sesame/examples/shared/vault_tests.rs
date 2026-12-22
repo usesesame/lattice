@@ -1876,6 +1876,7 @@ fn editor_deep_second_card_rename_resize_folder_escape_and_back() {
 #[test]
 fn editor_create_retry_search_edit_out_of_results_and_discard() {
     let mut rt = bulk_fixture(2000);
+    activate(&mut rt, "add-item");
     activate(&mut rt, "add-login");
     activate(&mut rt, "save-login");
     assert!(rt.program.editor_error());
@@ -1928,6 +1929,7 @@ fn editor_create_retry_search_edit_out_of_results_and_discard() {
 fn editor_ime_enter_secret_retirement_and_late_reply() {
     use platform::ime::{ImeEvent, Preedit};
     let mut rt = bulk_fixture(100);
+    activate(&mut rt, "add-item");
     activate(&mut rt, "add-login");
     assert!(rt.text_input().is_some());
     send(
@@ -1971,6 +1973,7 @@ fn editor_ime_enter_secret_retirement_and_late_reply() {
     rt.advance(std::time::Duration::from_secs(2));
     update(&mut rt);
     assert_eq!(rt.program.entry_count(), 100);
+    activate(&mut rt, "add-item");
     activate(&mut rt, "add-login");
     accessible_click(&mut rt, handle.generation());
     assert!(
@@ -1988,6 +1991,7 @@ fn editor_ime_enter_secret_retirement_and_late_reply() {
 #[test]
 fn editor_full_schedule_retains_input_and_can_retry() {
     let mut rt = bulk_fixture(100);
+    activate(&mut rt, "add-item");
     activate(&mut rt, "add-login");
     edit_field(&mut rt, "login-title", "Cypress");
     let timers: Vec<_> = (0..latticeui::ui::TIMER_CAPACITY)
@@ -2079,6 +2083,7 @@ fn editor_cycles_release_controls_handlers_and_scheduled_work() {
 #[test]
 fn editor_repeated_enter_and_replayed_input_do_not_resubmit() {
     let mut rt = bulk_fixture(100);
+    activate(&mut rt, "add-item");
     activate(&mut rt, "add-login");
     edit_field(&mut rt, "login-title", "Pine");
     send(
@@ -2111,6 +2116,7 @@ fn idle_and_manual_lock_retire_the_open_editor_and_queued_work() {
     use std::time::Duration;
     let mut rt = bulk_fixture(100);
     for manual in [false, true] {
+        activate(&mut rt, "add-item");
         activate(&mut rt, "add-login");
         edit_field(&mut rt, "login-title", "Fictional page");
         let sender = rt.sender();
@@ -2182,6 +2188,7 @@ fn navigation_obeys_modal_and_session_boundaries() {
         message(&mut rt, Msg::Navigate(page));
         assert_eq!(rt.program.page(), Some(page));
     }
+    activate(&mut rt, "add-item");
     activate(&mut rt, "add-login");
     message(&mut rt, Msg::Navigate(Page::Security));
     assert_eq!(rt.program.page(), Some(Page::Vault));

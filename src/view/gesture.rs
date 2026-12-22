@@ -486,8 +486,16 @@ impl<M: TextMeasure> View<M> {
             ) || matches!(event,Event::Key(k) if !k.modifiers.ctrl && !k.modifiers.logo);
         }
         let inside = |x, y| {
-            self.hit_test(x, y)
-                .is_some_and(|n| crate::overlay::within(&self.doc, n, root.id()))
+            self.hit_test(x, y).is_some_and(|n| {
+                crate::overlay::within(&self.doc, n, root.id())
+                    || (matches!(
+                        event,
+                        Event::PointerButton {
+                            button: Button::Left,
+                            ..
+                        } | Event::TouchDown { .. }
+                    ) && o.sibling_trigger(&self.doc, n))
+            })
         };
         match event {
             Event::PointerButton {

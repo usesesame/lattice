@@ -483,6 +483,7 @@ fn attached_capable_vault_routes_folders_bulk_favourite_and_presence_gated_relea
 
     assert!(input::node(&rt, "folder-name-input").is_none());
     assert!(input::node(&rt, "kind-filter-all").is_none());
+    click(&mut rt, "filter");
     click(&mut rt, "toggle-folder-form");
     type_into(&mut rt, "folder-name-input", "Finance");
     click(&mut rt, "create-folder");
@@ -656,7 +657,9 @@ fn attached_capable_vault_routes_folders_bulk_favourite_and_presence_gated_relea
         Some("f-work")
     );
 
-    click(&mut rt, "new-typed-item");
+    assert!(input::node(&rt, "add-item").is_none());
+    assert!(input::node(&rt, "add-secure-note").is_none());
+    assert!(input::node(&rt, "add-login").is_some());
     assert!(rt.program.workflows.typed_create.is_none());
     assert_eq!(rt.program.entry_count(), 2);
 
@@ -746,8 +749,12 @@ fn all_nine_record_types_and_locked_note_and_document_attachments() {
     ];
 
     for (kind, title, primary, secondary, extra, secret) in kinds {
-        click(&mut rt, "new-typed-item");
-        click(&mut rt, &format!("create-kind-{}", kind.id()));
+        click(&mut rt, "add-item");
+        click(&mut rt, &format!("add-{}", kind.id()));
+        assert_eq!(
+            rt.program.workflows.typed_create.as_ref().unwrap().kind,
+            kind
+        );
         type_into(&mut rt, "typed-title", title);
         type_into(&mut rt, "typed-primary", primary);
         if !secondary.is_empty() {
@@ -769,7 +776,7 @@ fn all_nine_record_types_and_locked_note_and_document_attachments() {
         click(&mut rt, "back");
     }
 
-    click(&mut rt, "toggle-kind-filter");
+    click(&mut rt, "filter");
     click(&mut rt, "kind-filter-secure-note");
     assert_eq!(rt.program.shown_count(), 1);
     let note_idx = rt.program.shown_indices()[0];
@@ -796,7 +803,7 @@ fn all_nine_record_types_and_locked_note_and_document_attachments() {
 
     type_secret(&mut rt, PASSWORD_ID, "fictional-pass");
     click(&mut rt, "unlock-vault");
-    click(&mut rt, "toggle-kind-filter");
+    click(&mut rt, "filter");
     click(&mut rt, "kind-filter-wifi");
     let wifi_idx = rt.program.shown_indices()[0];
     click(&mut rt, &format!("account-{wifi_idx}"));
@@ -817,7 +824,7 @@ fn all_nine_record_types_and_locked_note_and_document_attachments() {
         Some("updated-wifi-secret-99")
     );
     click(&mut rt, "back");
-    click(&mut rt, "toggle-kind-filter");
+    click(&mut rt, "filter");
     click(&mut rt, "kind-filter-document");
     assert_eq!(rt.program.shown_count(), 1);
     let doc_idx = rt.program.shown_indices()[0];
@@ -1291,6 +1298,7 @@ fn attached_lifecycle_unlock_methods_and_folder_rename_delete() {
         .send(Msg::Collection(Collection::Stored(work_folder)))
         .unwrap();
     rt.advance(Duration::ZERO);
+    click(&mut rt, "filter");
     click(&mut rt, "toggle-folder-form");
     type_into(&mut rt, "folder-name-input", "Engineering");
     click(&mut rt, "rename-folder");
@@ -1483,7 +1491,9 @@ fn round1_regressions_live_audit_timeouts_csv_totp_retirement_and_default_caps()
         }],
     };
     let mut def_rt = make_runtime(Desktop::with_records(false, snap, DefaultCapsVault).unwrap());
+    click(&mut def_rt, "filter");
     assert!(input::node(&def_rt, "toggle-folder-form").is_none());
+    send_key(&mut def_rt, Key::Escape);
     assert!(input::node(&def_rt, "folder-name-input").is_none());
     assert!(input::node(&def_rt, "create-folder").is_none());
     click(&mut def_rt, "account-0");
@@ -1641,7 +1651,7 @@ fn round2_fixes_lifecycle_guards_typed_edit_preservation_and_totp_catchup() {
     );
     rt.program.refresh_shown();
 
-    click(&mut rt, "toggle-kind-filter");
+    click(&mut rt, "filter");
     click(&mut rt, "kind-filter-identity");
     click(&mut rt, &format!("account-{id_idx}"));
     click(&mut rt, "edit-login");
@@ -1662,7 +1672,7 @@ fn round2_fixes_lifecycle_guards_typed_edit_preservation_and_totp_catchup() {
     }
 
     click(&mut rt, "back");
-    click(&mut rt, "toggle-kind-filter");
+    click(&mut rt, "filter");
     click(&mut rt, "kind-filter-secure-note");
     click(&mut rt, &format!("account-{note_idx}"));
     click(&mut rt, "edit-login");
@@ -1771,6 +1781,542 @@ fn all_workflow_views_render_at_desktop_and_phone_in_light_and_dark() {
                 let areas = rt.view_mut().draw(&mut canvas);
                 assert!(!areas.is_empty(), "empty draw for {scene} {w}x{h}");
             }
+        }
+    }
+}
+
+fn vault_nodes(rt: &TestRt, class: &str) -> Vec<usize> {
+    let doc = &rt.view().doc;
+    doc.descendants(doc.root())
+        .into_iter()
+        .filter(|&n| doc.element(n).is_some_and(|e| e.has_class(class)))
+        .collect()
+}
+
+#[test]
+fn vault_design_lock_delay_and_security_summary_follow_the_model() {
+    let mut model = Desktop::scene(false, false, "grid");
+    model.findings_count = 1;
+    model.workflows.security_prefs.auto_lock_minutes = 10;
+    let mut rt = make_runtime(model);
+    let lock = vault_nodes(&rt, "lock-button")[0];
+    let security = input::node(&rt, "nav-security").unwrap();
+    let doc = &rt.view().doc;
+    let delay = input::node(&rt, "lock-delay").unwrap();
+    assert!(doc.descendants(lock).contains(&delay));
+    assert!(
+        doc.children(delay)
+            .iter()
+            .any(|&n| doc.text(n) == Some("Auto-lock after 10 min"))
+    );
+    assert!(
+        doc.element(lock)
+            .unwrap()
+            .get_attr("aria-keyshortcuts")
+            .is_some()
+    );
+    assert_eq!(
+        doc.element(lock).unwrap().get_attr("aria-describedby"),
+        Some("lock-delay")
+    );
+    assert!(vault_nodes(&rt, "sidebar-build").is_empty());
+    assert_eq!(
+        doc.element(security).unwrap().get_attr("aria-label"),
+        Some("Security, 1 finding")
+    );
+    let tree = rt.accessibility("Preview", true);
+    let lock_node = tree
+        .nodes
+        .iter()
+        .map(|(_, n)| n)
+        .find(|n| n.label() == Some("Lock vault"))
+        .unwrap();
+    assert_eq!(lock_node.description(), Some("Auto-lock after 10 min"));
+    assert_eq!(
+        lock_node.keyboard_shortcut(),
+        Some(if cfg!(target_os = "macos") {
+            "Meta+L"
+        } else {
+            "Control+L"
+        })
+    );
+    let summary = vault_nodes(&rt, "security-summary-button")[0];
+    rt.apply(vec![Action::Click(summary)]);
+    assert_eq!(rt.program.page(), Some(Page::Security));
+    let lock = vault_nodes(&rt, "lock-button")[0];
+    rt.apply(vec![Action::Click(lock)]);
+    assert!(rt.program.page().is_none());
+}
+
+#[test]
+fn vault_design_rows_keep_warnings_and_record_icons_with_the_right_item() {
+    let mut model = Desktop::scene(false, false, "list");
+    let items = Rc::make_mut(&mut model.logins);
+    let first = Rc::make_mut(&mut items[0]);
+    first.needs_work = true;
+    first.username = "Very long fictional username".repeat(12);
+    let note = Rc::make_mut(&mut items[1]);
+    note.kind = RecordKind::SecureNote;
+    note.site.clear();
+    note.username.clear();
+    let mut rt = make_runtime(model);
+    let doc = &rt.view().doc;
+    let row = input::node(&rt, "account-0").unwrap();
+    let details = vault_nodes(&rt, "entry-details")
+        .into_iter()
+        .find(|&n| doc.parent(n) == Some(row))
+        .unwrap();
+    for class in ["entry-title", "entry-warning"] {
+        assert!(
+            vault_nodes(&rt, class)
+                .iter()
+                .any(|&n| doc.parent(n) == Some(details))
+        );
+    }
+    let warning = vault_nodes(&rt, "entry-warning")
+        .into_iter()
+        .find(|&n| doc.parent(n) == Some(details))
+        .unwrap();
+    assert!(
+        vault_nodes(&rt, "entry-warning-label")
+            .iter()
+            .any(|&n| doc.parent(n) == Some(warning))
+    );
+    assert!(
+        vault_nodes(&rt, "website-icon-content")
+            .iter()
+            .any(|&n| doc.descendants(row).contains(&n))
+    );
+    let row = input::node(&rt, "account-1").unwrap();
+    assert!(
+        doc.element(row)
+            .unwrap()
+            .get_attr("aria-label")
+            .unwrap()
+            .ends_with(", Secure note")
+    );
+    assert!(
+        doc.descendants(row)
+            .iter()
+            .any(|&n| doc.text(n) == Some("Secure note"))
+    );
+    let expected = crate::icons::graphic("note").unwrap();
+    let avatar = vault_nodes(&rt, "entry-avatar")
+        .into_iter()
+        .find(|&n| doc.parent(n) == Some(row))
+        .unwrap();
+    assert!(doc.descendants(avatar).iter().any(|&n| {
+        doc.element(n)
+            .is_some_and(|e| e.graphic.as_ref() == Some(&expected))
+    }));
+    click(&mut rt, "account-1");
+    let avatar = vault_nodes(&rt, "large-entry")[0];
+    let doc = &rt.view().doc;
+    assert!(doc.descendants(avatar).iter().any(|&n| {
+        doc.element(n)
+            .is_some_and(|e| e.graphic.as_ref() == Some(&expected))
+    }));
+}
+
+#[test]
+fn vault_design_one_add_trigger_supports_keyboard_and_lock() {
+    let sheet = Stylesheet::parse(
+        "
+        .app-chrome,.sidebar,.sr-only,.panel-heading{display:none}
+        .vault-view-header,.vault-list-tools{display:flex;height:48px}
+        .choice-menu{position:absolute;display:grid;align-content:start}
+        button{height:32px;width:140px}
+    ",
+    );
+    let mut rt = Application::new(Desktop::scene(false, true, "grid")).into_runtime(
+        stylist(sheet, 1120., 760., false),
+        latticeui::layout::FixedAdvance,
+    );
+    rt.view_mut().update().unwrap();
+    assert!(input::node(&rt, "new-typed-item").is_none());
+    assert!(input::node(&rt, "toggle-folder-form").is_none());
+    click(&mut rt, "add-item");
+    assert_eq!(rt.view().focused(), input::node(&rt, "add-login"));
+    send_key(&mut rt, Key::End);
+    assert_eq!(rt.view().focused(), input::node(&rt, "add-custom-record"));
+    send_key(&mut rt, Key::Escape);
+    assert_eq!(rt.view().focused(), input::node(&rt, "add-item"));
+    click(&mut rt, "add-item");
+    click(&mut rt, "sort");
+    assert!(input::node(&rt, "add-login").is_none());
+    assert!(input::node(&rt, "sort-0").is_some());
+    click(&mut rt, "filter");
+    assert!(input::node(&rt, "sort-0").is_none());
+    assert!(input::node(&rt, "kind-filter-all").is_some());
+    send_key(&mut rt, Key::Escape);
+    click(&mut rt, "select");
+    assert!(
+        rt.view()
+            .doc
+            .element(input::node(&rt, "add-item").unwrap())
+            .unwrap()
+            .get_attr("disabled")
+            .is_some()
+    );
+    click(&mut rt, "select");
+    click(&mut rt, "add-item");
+    rt.sender().send(Msg::Lock).unwrap();
+    rt.advance(Duration::ZERO);
+    assert!(input::node(&rt, "add-login").is_none());
+    assert!(rt.program.page().is_none());
+}
+
+#[test]
+fn vault_design_filter_recovery_keeps_the_search() {
+    let mut rt = make_runtime(Desktop::scene(false, true, "grid"));
+    type_into(&mut rt, "vault-search", "google");
+    click(&mut rt, "filter");
+    click(&mut rt, "filter-1");
+    click(&mut rt, "filter");
+    click(&mut rt, "kind-filter-secure-note");
+    assert_eq!(rt.program.shown_count(), 0);
+    click(&mut rt, "clear-kind-filter");
+    assert_eq!(rt.program.list.collection, Collection::Favourites);
+    assert_eq!(rt.program.shown_count(), 1);
+    click(&mut rt, "filter");
+    click(&mut rt, "kind-filter-secure-note");
+    click(&mut rt, "clear-collection-filter");
+    assert_eq!(rt.program.list.kind_filter, Some(RecordKind::SecureNote));
+    assert_eq!(rt.program.shown_count(), 0);
+    click(&mut rt, "reset-results");
+    assert_eq!(rt.program.query(), "google");
+    assert_eq!(rt.program.shown_count(), 2);
+    assert!(rt.program.list.kind_filter.is_none());
+    click(&mut rt, "filter");
+    click(&mut rt, "filter-1");
+    click(&mut rt, "filter");
+    click(&mut rt, "kind-filter-secure-note");
+    click(&mut rt, "reset-results");
+    assert_eq!(rt.program.list.collection, Collection::All);
+    assert_eq!(rt.program.shown_count(), 2);
+    click(&mut rt, "filter");
+    click(&mut rt, "kind-filter-secure-note");
+    rt.sender().send(Msg::Lock).unwrap();
+    rt.advance(Duration::ZERO);
+    assert!(rt.program.list.kind_filter.is_none());
+}
+
+#[test]
+fn vault_design_retired_preview_rebuilds_cleared_results() {
+    let mut rt = make_runtime(Desktop::scene(false, true, "grid"));
+    let expected = rt.program.list.order.keys().to_vec();
+    assert!(!expected.is_empty());
+    type_into(&mut rt, "vault-search", "google");
+    click(&mut rt, "filter");
+    click(&mut rt, "kind-filter-secure-note");
+    assert_eq!(rt.program.shown_count(), 0);
+    rt.program.document_retired();
+    assert!(rt.program.query().is_empty());
+    assert!(rt.program.list.kind_filter.is_none());
+    assert_eq!(rt.program.list.order.keys(), expected);
+}
+
+#[test]
+fn vault_design_retired_connected_vault_discards_rows() {
+    let (vault, snap, _state) = CapableVault::new();
+    let mut model = Desktop::with_records(false, snap, vault).unwrap();
+    assert_eq!(model.shown_count(), 2);
+    model.document_retired();
+    assert!(model.logins.is_empty());
+    assert_eq!(model.shown_count(), 0);
+}
+
+#[test]
+fn vault_design_empty_vault_saves_a_first_note() {
+    let mut rt = make_runtime(Desktop::overview(true, true, 0));
+    click(&mut rt, "add-item");
+    click(&mut rt, "add-secure-note");
+    type_into(&mut rt, "typed-title", "Archive");
+    type_into(&mut rt, "typed-primary", "Fictional note");
+    click(&mut rt, "typed-save");
+    assert_eq!(rt.program.shown_count(), 1);
+    let body = input::node(&rt, "secure-note-plain").unwrap();
+    let doc = &rt.view().doc;
+    assert!(
+        doc.descendants(body)
+            .into_iter()
+            .any(|n| doc.text(n) == Some("Fictional note"))
+    );
+}
+
+#[test]
+fn vault_design_empty_connected_vault_only_offers_login() {
+    let (vault, mut snap, state) = CapableVault::new();
+    state.lock().unwrap().records.clear();
+    snap.records.clear();
+    let model = Desktop::with_records(false, snap, vault).unwrap();
+    let (mut rt, _host) = make_monitored_runtime(model);
+    assert_eq!(vault_nodes(&rt, "empty-workspace").len(), 1);
+    assert!(input::node(&rt, "add-item").is_none());
+    click(&mut rt, "add-login");
+    assert!(rt.program.editing());
+}
+
+#[test]
+fn vault_design_empty_vault_offers_a_first_login() {
+    let mut rt = make_runtime(Desktop::overview(false, false, 0));
+    assert!(input::node(&rt, "vault-search").is_none());
+    assert!(input::node(&rt, "filter").is_none());
+    assert_eq!(vault_nodes(&rt, "empty-workspace").len(), 1);
+    click(&mut rt, "add-item");
+    click(&mut rt, "add-login");
+    assert!(rt.program.editing());
+}
+
+#[test]
+fn vault_design_warning_replaces_only_the_narrow_flagged_subtitle() {
+    let mut model = Desktop::scene(false, false, "list");
+    let items = Rc::make_mut(&mut model.logins);
+    Rc::make_mut(&mut items[0]).needs_work = true;
+    Rc::make_mut(&mut items[1]).needs_work = false;
+    let sheet = Stylesheet::parse(
+        "
+        .app-chrome,.sidebar,.sr-only,.panel-heading{display:none}
+        .entry-details{display:flex;width:200px;container-type:inline-size}
+        .entry-row{display:flex;height:56px}.entry-row-main{display:flex;width:280px}
+        .entry-list{height:400px;overflow:auto}
+    ",
+    );
+    let mut style = stylist(sheet, 390., 800., false);
+    style.add_stylesheet(Stylesheet::parse(include_str!("../compact.css")));
+    let mut rt = Application::new(model).into_runtime(style, latticeui::layout::FixedAdvance);
+    rt.view_mut().update().unwrap();
+    let opacity = |rt: &TestRt, index| {
+        let row = input::node(rt, &format!("account-{index}")).unwrap();
+        let doc = &rt.view().doc;
+        let subtitle = doc
+            .descendants(row)
+            .into_iter()
+            .find(|&n| {
+                doc.element(n)
+                    .is_some_and(|e| e.has_class("entry-subtitle"))
+            })
+            .unwrap();
+        rt.view()
+            .frame()
+            .unwrap()
+            .styles
+            .style(subtitle)
+            .unwrap()
+            .opacity
+    };
+    for index in 0..=1 {
+        let row = input::node(&rt, &format!("account-{index}")).unwrap();
+        rt.view_mut().focus(Some(row), true);
+        rt.view_mut().update().unwrap();
+        assert_eq!(opacity(&rt, 0), index as f32);
+        assert_eq!(opacity(&rt, 1), 1.);
+    }
+}
+
+#[test]
+fn vault_design_saved_note_has_no_empty_account_message() {
+    let mut rt = make_runtime(Desktop::scene(false, true, "grid"));
+    click(&mut rt, "filter");
+    click(&mut rt, "kind-filter-login");
+    click(&mut rt, "add-item");
+    click(&mut rt, "add-secure-note");
+    type_into(&mut rt, "typed-title", "Archive");
+    type_into(&mut rt, "typed-primary", "Fictional note");
+    click(&mut rt, "typed-save");
+    let doc = &rt.view().doc;
+    assert!(input::node(&rt, "secure-note-plain").is_some());
+    assert!(
+        !doc.descendants(doc.root())
+            .into_iter()
+            .any(|n| doc.text(n) == Some("No notes saved for this account."))
+    );
+    click(&mut rt, "back");
+    assert_eq!(
+        rt.program.store.notice,
+        Some("This item doesn't match the current filters.")
+    );
+}
+
+#[test]
+fn vault_design_sidebar_hover_follows_motion_preference() {
+    use latticeui::{raster::Canvas, style::value::Rgba};
+    for reduced in [false, true] {
+        let sheet = Stylesheet::parse(
+            "
+            :root {--t-fast:140ms}
+            .app-chrome,.sidebar-brand,.sr-only,.workspace {display:none}
+            .sidebar nav button {display:block;width:160px;height:40px;background:white}
+            .sidebar nav button:hover {background:green}
+            .sidebar svg {height:16px;width:16px}
+        ",
+        );
+        let mut style = stylist(sheet, 1120., 760., false);
+        style.add_stylesheet(Stylesheet::parse(include_str!("../compact.css")));
+        style.env.reduced_motion = reduced;
+        let mut rt = Application::new(Desktop::scene(false, true, "list"))
+            .into_runtime(style, latticeui::layout::FixedAdvance);
+        let mut c = Canvas::new(1120, 760, 1., Rgba::WHITE);
+        rt.view_mut().draw(&mut c);
+        let nav = input::node(&rt, "nav-security").unwrap();
+        let b = rt
+            .view()
+            .frame()
+            .unwrap()
+            .layout
+            .get(nav)
+            .unwrap()
+            .border_box;
+        rt.event(&Event::PointerMoved {
+            x: b.x + b.width * 0.5,
+            y: b.y + b.height * 0.5,
+        });
+        rt.view_mut().draw(&mut c);
+        assert!(
+            rt.view()
+                .doc
+                .state(nav)
+                .contains(latticeui::dom::State::HOVER)
+        );
+        assert_eq!(rt.view().motion().transition_count() > 0, !reduced);
+        rt.advance(Duration::from_secs(1));
+        rt.view_mut().draw(&mut c);
+        assert_eq!(rt.view().motion().transition_count(), 0);
+    }
+}
+
+#[test]
+fn vault_design_long_title_wraps_before_the_detail_actions() {
+    let mut model = Desktop::scene(false, false, "detail");
+    let i = model.list.selected.unwrap();
+    let login = Rc::make_mut(&mut Rc::make_mut(&mut model.logins)[i]);
+    login.title = "Archive".repeat(12);
+    let mut style=stylist(Stylesheet::parse("
+        .app-chrome,.sidebar,.sr-only,.vault-view-header,.entry-list-panel,.panel-resizer {display:none}
+        .login-title-row{display:flex;width:220px;align-items:center;gap:8px}
+        .login-title-row > div:nth-child(2){min-width:0}
+        .login-title-row h2{margin:0;font-size:18px;line-height:24px}
+        .entry-avatar{flex:none;width:24px}
+        .login-title-actions{display:flex;flex:none}
+        .login-title-actions button{width:32px;height:32px}
+    "),320.,600.,false);
+    style.add_stylesheet(Stylesheet::parse(include_str!("../compact.css")));
+    let mut rt = Application::new(model).into_runtime(style, latticeui::text::SystemText::new());
+    rt.view_mut().update().unwrap();
+    let view = rt.view();
+    let doc = &view.doc;
+    let title = doc
+        .descendants(doc.root())
+        .into_iter()
+        .find(|&n| {
+            doc.element(n).is_some_and(|el| el.tag == "h2")
+                && doc.ancestors(n).any(|p| {
+                    doc.element(p)
+                        .is_some_and(|el| el.has_class("login-title-row"))
+                })
+        })
+        .unwrap();
+    let rect = view.frame().unwrap().layout.get(title).unwrap().border_box;
+    assert!(rect.height > 24.);
+    for id in ["toggle-favourite", "edit-login"] {
+        let n = input::node(&rt, id).unwrap();
+        let bounds = view.visible_bounds(n).unwrap();
+        assert!(rect.x + rect.width <= bounds.x && bounds.x + bounds.width <= 320.);
+        let hit = view
+            .hit_test(
+                bounds.x + bounds.width * 0.5,
+                bounds.y + bounds.height * 0.5,
+            )
+            .unwrap();
+        assert!(hit == n || doc.ancestors(hit).any(|p| p == n));
+    }
+}
+
+#[test]
+fn vault_design_real_presses_switch_only_between_menu_triggers() {
+    use latticeui::platform::Button;
+    let sheet = Stylesheet::parse(
+        "
+        .app-chrome,.sidebar,.sr-only,.panel-heading{display:none}
+        .vault-view-header,.vault-list-tools{display:flex;height:48px}
+        .choice-menu{position:absolute;width:168px;display:grid;align-content:start}
+        button{height:32px;width:140px;overflow:hidden}
+        svg{width:16px;height:16px;pointer-events:none}
+        #add-item,#sort,#filter,#select{position:fixed;top:8px}
+        #add-item{left:10px}#sort{left:210px}#filter{left:410px}#select{left:610px}
+    ",
+    );
+    let mut rt = Application::new(Desktop::scene(false, true, "grid")).into_runtime(
+        stylist(sheet, 1120., 760., false),
+        latticeui::layout::FixedAdvance,
+    );
+    rt.view_mut().update().unwrap();
+    let press = |rt: &mut TestRt, id: &str, touch: bool| {
+        let n = input::node(rt, id).unwrap();
+        let b = rt.view().visible_bounds(n).unwrap();
+        let (x, y) = (b.x + b.width * 0.5, b.y + b.height * 0.5);
+        let hit = rt.view().hit_test(x, y).unwrap();
+        assert!(
+            hit == n || rt.view().doc.ancestors(hit).any(|p| p == n),
+            "{id} {b:?} hit {:?}",
+            rt.view().doc.element(hit).unwrap().id
+        );
+        if touch {
+            rt.event(&Event::TouchDown { id: 1, x, y });
+            rt.event(&Event::TouchUp { id: 1 });
+        } else {
+            rt.event(&Event::PointerMoved { x, y });
+            for pressed in [true, false] {
+                rt.event(&Event::PointerButton {
+                    button: Button::Left,
+                    pressed,
+                });
+            }
+        }
+        rt.view_mut().update().unwrap();
+    };
+    press(&mut rt, "add-item", false);
+    assert_eq!(rt.program.list.menu, Some(VaultMenu::Add));
+    press(&mut rt, "filter", false);
+    assert_eq!(rt.program.list.menu, Some(VaultMenu::Filter));
+    let add = input::node(&rt, "add-item").unwrap();
+    let bounds = rt.view().visible_bounds(add).unwrap();
+    rt.event(&Event::TouchDown {
+        id: 1,
+        x: bounds.x + 10.,
+        y: bounds.y + 10.,
+    });
+    rt.event(&Event::TouchCancel);
+    rt.event(&Event::TouchUp { id: 1 });
+    assert_eq!(rt.program.list.menu, Some(VaultMenu::Filter));
+    press(&mut rt, "sort", true);
+    assert_eq!(rt.program.list.menu, Some(VaultMenu::Sort));
+    press(&mut rt, "select", false);
+    assert_eq!(rt.program.list.menu, None);
+    assert!(rt.program.bulk.is_none());
+    press(&mut rt, "select", false);
+    assert!(rt.program.bulk.is_some());
+    press(&mut rt, "filter", false);
+    press(&mut rt, "add-item", false);
+    assert_eq!(rt.program.list.menu, None);
+    assert!(!rt.program.editing());
+    assert!(rt.program.bulk.is_some());
+}
+
+#[test]
+fn vault_design_accessibility_describes_only_the_flagged_row() {
+    for wide in [false, true] {
+        let mut model = Desktop::scene(false, wide, "grid");
+        let items = Rc::make_mut(&mut model.logins);
+        Rc::make_mut(&mut items[0]).needs_work = true;
+        Rc::make_mut(&mut items[1]).needs_work = false;
+        let mut rt = make_runtime(model);
+        let tree = rt.accessibility("Preview", true);
+        for (index, expected) in [(0, Some("Needs attention")), (1, None)] {
+            let n = input::node(&rt, &format!("account-{index}")).unwrap();
+            let id = rt.view().doc.handle(n).unwrap().generation();
+            let (_, button) = tree.nodes.iter().find(|(node, _)| node.0 == id).unwrap();
+            assert_eq!(button.description(), expected);
         }
     }
 }

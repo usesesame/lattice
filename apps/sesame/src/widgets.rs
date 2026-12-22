@@ -21,6 +21,20 @@ pub(super) fn icon(name: &str, size: u32, stroke_width: f32) -> El<Msg> {
     svg
 }
 
+pub(super) fn entry_avatar(item: &Login, large: bool) -> El<Msg> {
+    el("span")
+        .class("entry-avatar")
+        .class_if("large-entry", large)
+        .attr("aria-hidden", "true")
+        .child(if item.kind == backend::RecordKind::Login {
+            el("span")
+                .class("website-icon-content")
+                .text(vault_text(&item.initials))
+        } else {
+            icon(item.kind.icon(), if large { 20 } else { 16 }, 1.8)
+        })
+}
+
 pub(super) fn chevron_down() -> El<Msg> {
     let mut svg = el("svg")
         .class("menu-chevron")

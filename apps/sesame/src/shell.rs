@@ -290,7 +290,7 @@ impl Desktop {
                         .attr(
                             "aria-label",
                             &if page == Page::Security && self.findings() > 0 {
-                                format!("{label}, {} findings", self.findings())
+                                format!("{label}, {}", self.findings_label())
                             } else {
                                 label.to_string()
                             },
@@ -322,76 +322,42 @@ impl Desktop {
             )
             .child(nav)
             .child(
-                el("div")
-                    .class("sidebar-bottom")
-                    .child(
-                        el("div")
-                            .class("sidebar-footer")
-                            .child(
-                                el("div")
-                                    .class("sidebar-status")
-                                    .child(
-                                        el("p")
-                                            .child(
-                                                el("span")
-                                                    .class("status-dot")
-                                                    .attr("aria-hidden", "true"),
-                                            )
-                                            .text("Preview mode"),
-                                    )
-                                    .child(el("p").text(format!(
-                                        "Auto-lock after {} min",
-                                        self.workflows.security_prefs.auto_lock_minutes
-                                    ))),
-                            )
-                            .child(
-                                el("p")
-                                    .class("sidebar-build")
-                                    .attr("aria-label", "Sesame desktop version 0.7.1")
-                                    .child(el("span").text("Sesame desktop"))
-                                    .child(el("span").text("v0.7.1 · Beta")),
-                            ),
-                    )
-                    .child(
-                        el("button")
-                            .attr("type", "button")
-                            .class("lock-button")
-                            .attr("aria-label", "Lock vault")
-                            .attr(
-                                "title",
-                                if cfg!(target_os = "macos") {
-                                    "Lock vault (Cmd+L)"
-                                } else {
-                                    "Lock vault (Ctrl+L)"
-                                },
-                            )
-                            .attr(
-                                "aria-keyshortcuts",
-                                if cfg!(target_os = "macos") {
-                                    "Meta+L"
-                                } else {
-                                    "Control+L"
-                                },
-                            )
-                            .on_click(Msg::Lock)
-                            .child(
-                                el("span")
-                                    .class("nav-icon")
-                                    .attr("aria-hidden", "true")
-                                    .child(icon("lock", 15, 1.8)),
-                            )
-                            .child(el("span").class("nav-text").text("Lock vault"))
-                            .child(
-                                el("kbd")
-                                    .class("shortcut-hint")
-                                    .attr("aria-hidden", "true")
-                                    .text(if cfg!(target_os = "macos") {
-                                        "Cmd+L"
-                                    } else {
-                                        "Ctrl+L"
-                                    }),
-                            ),
-                    ),
+                el("div").class("sidebar-bottom").child(
+                    el("button")
+                        .attr("type", "button")
+                        .class("lock-button")
+                        .attr("aria-label", "Lock vault")
+                        .attr(
+                            "title",
+                            if cfg!(target_os = "macos") {
+                                "Lock vault (Cmd+L)"
+                            } else {
+                                "Lock vault (Ctrl+L)"
+                            },
+                        )
+                        .attr(
+                            "aria-keyshortcuts",
+                            if cfg!(target_os = "macos") {
+                                "Meta+L"
+                            } else {
+                                "Control+L"
+                            },
+                        )
+                        .on_click(Msg::Lock)
+                        .child(
+                            el("span")
+                                .class("nav-icon")
+                                .attr("aria-hidden", "true")
+                                .child(icon("lock", 15, 1.8)),
+                        )
+                        .attr("aria-describedby", "lock-delay")
+                        .child(el("span").class("nav-text").text("Lock vault").child(
+                            el("small").id("lock-delay").text(format!(
+                                "Auto-lock after {} min",
+                                self.workflows.security_prefs.auto_lock_minutes
+                            )),
+                        )),
+                ),
             )
     }
 }

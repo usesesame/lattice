@@ -19,7 +19,7 @@ impl Program for Desktop {
 
     fn view(&self) -> El<Msg> {
         let screen = self.screen();
-        let menu = self.list.sort_open || self.list.filter_open;
+        let menu = self.list.menu.is_some();
         let selecting = self.bulk.is_some();
         let detail = self.list.detail;
         let dark = self.dark;
@@ -116,6 +116,8 @@ impl Program for Desktop {
         self.account_menu = None;
         self.clear_open = false;
         self.list.query.clear();
+        self.list.menu = None;
+        self.list.kind_filter = None;
         if self.store.backed_by_vault() {
             self.workflows.retire_all();
             self.integrations.retire_all();
@@ -128,13 +130,12 @@ impl Program for Desktop {
         if self.store.backed_by_vault() {
             self.page = None;
             self.list.collection = Collection::All;
-            self.list.filter_open = false;
             self.list.selected = None;
             self.list.detail = false;
             self.logins = Rc::new(Vec::new());
             self.findings_count = 0;
-            self.refresh_shown();
         }
+        self.refresh_shown();
     }
 
     fn resized(&mut self, width: f32, _height: f32) -> bool {
@@ -342,8 +343,7 @@ impl Program for Desktop {
             Msg::Search(_) | Msg::Password(_) | Msg::Move(Some(_), _) | Msg::MenuFocus(..)
         );
         let was_detail = self.list.detail;
-        let was_sort = std::mem::take(&mut self.list.sort_open);
-        let was_filter = std::mem::take(&mut self.list.filter_open);
+        let previous_menu = self.list.menu.take();
         match msg {
             Msg::TitleBar(_)
             | Msg::CopyResult(..)
@@ -409,11 +409,13 @@ impl Program for Desktop {
             }
             Msg::Search(_)
             | Msg::ClearSearch
+            | Msg::KindFilter(_)
             | Msg::Collection(_)
             | Msg::ClearFilters
             | Msg::ShowFlagged
             | Msg::Sort(_) => {
                 let sorted = matches!(msg, Msg::Sort(_));
+                let kind_filter = matches!(msg, Msg::KindFilter(_));
                 let clicked_collection = self.pointer_action && matches!(msg, Msg::Collection(_));
                 let typing = matches!(msg, Msg::Search(_));
                 match msg {
@@ -426,20 +428,25 @@ impl Program for Desktop {
                         self.list.flagged = false;
                         self.list.collection = c;
                     }
+                    Msg::KindFilter(kind) => self.list.kind_filter = kind,
                     Msg::ClearFilters => {
+                        self.list.kind_filter = None;
                         self.list.flagged = false;
                         self.list.collection = Collection::All;
                     }
                     Msg::ShowFlagged => {
                         self.page = Some(Page::Vault);
                         self.list.flagged = true;
+                        self.list.kind_filter = None;
                         self.list.collection = Collection::All;
                     }
                     Msg::Sort(i) => self.list.sort = i.min(SORT_MODES.len() - 1),
                     _ => unreachable!(),
                 }
                 self.list.detail = self.list.pinned_list;
-                self.search_vault(cx);
+                if !kind_filter {
+                    self.search_vault(cx);
+                }
                 cx.forget_item();
                 self.refresh_shown();
                 if self
@@ -459,11 +466,9 @@ impl Program for Desktop {
                     focus_account(cx, i);
                 } else if sorted {
                     cx.focus("sort")
-                } else if clicked_collection {
-                    if was_filter {
-                        cx.focus("filter")
-                    }
-                } else if !typing || !self.list.pinned_list {
+                } else if kind_filter || previous_menu == Some(VaultMenu::Filter) {
+                    cx.focus("filter")
+                } else if !clicked_collection && (!typing || !self.list.pinned_list) {
                     cx.focus(SEARCH_ID)
                 }
             }
@@ -519,7 +524,7 @@ impl Program for Desktop {
                     .is_some_and(|i| self.result_position(i).is_none())
                 {
                     self.list.selected = None;
-                    self.store.notice = Some("The saved login no longer matches these filters.");
+                    self.store.notice = Some("This item doesn't match the current filters.");
                 }
                 if let Some(i) = self
                     .list
@@ -543,24 +548,28 @@ impl Program for Desktop {
                     focus_account(cx, i);
                 }
             }
-            Msg::ToggleSort | Msg::ToggleFilter | Msg::MenuFocus(..) => {
-                let (filter, index) = match msg {
-                    Msg::MenuFocus(f, i) => (f, i),
-                    Msg::ToggleFilter => (true, 0),
-                    _ => (false, self.list.sort),
-                };
-                let close = matches!(msg, Msg::ToggleSort) && was_sort
-                    || matches!(msg, Msg::ToggleFilter) && was_filter;
-                self.list.filter_open = filter && !close;
-                self.list.sort_open = !filter && !close;
-                let id = if filter { "filter" } else { "sort" };
-                if close {
-                    cx.focus(id)
-                } else {
-                    cx.focus(&format!("{id}-{index}"))
+            Msg::ToggleMenu(menu) => {
+                if previous_menu == Some(menu) {
+                    cx.focus(menu.id())
+                } else if self.page == Some(Page::Vault)
+                    && (menu != VaultMenu::Add
+                        || self.bulk.is_none() && !self.store.backed_by_vault())
+                {
+                    self.list.menu = Some(menu);
+                    cx.focus(&menu.initial(self.list.sort));
                 }
             }
-            Msg::Dismiss => {}
+            Msg::MenuFocus(menu, id) => {
+                if previous_menu == Some(menu) {
+                    self.list.menu = Some(menu);
+                    cx.focus(&id);
+                }
+            }
+            Msg::Dismiss => {
+                if let Some(menu) = previous_menu {
+                    cx.focus(menu.id());
+                }
+            }
             Msg::ToggleFavourite(i) => {
                 if self.bulk.is_none()
                     && let Some(current) = self

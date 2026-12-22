@@ -5,12 +5,12 @@ pub(super) struct VaultList {
     pub(super) selected: Option<usize>,
     pub(super) detail: bool,
     pub(super) sort: usize,
-    pub(super) sort_open: bool,
+    pub(super) kind_filter: Option<backend::RecordKind>,
+    pub(super) menu: Option<VaultMenu>,
     pub(super) flagged: bool,
     pub(super) grid_preferred: bool,
     pub(super) pinned_list: bool,
     pub(super) collection: Collection,
-    pub(super) filter_open: bool,
     pub(super) revision: u64,
     pub(super) order: CollectionOrder,
 }
@@ -22,12 +22,12 @@ impl Default for VaultList {
             selected: None,
             detail: false,
             sort: 0,
-            sort_open: false,
+            kind_filter: None,
+            menu: None,
             flagged: false,
             grid_preferred: true,
             pinned_list: false,
             collection: Collection::All,
-            filter_open: false,
             revision: 0,
             order: CollectionOrder::default(),
         }
@@ -187,7 +187,7 @@ impl Desktop {
             .filter(|i| !self.logins[*i].deleted)
             .filter(|i| self.list.collection.includes(&self.logins[*i]))
             .filter(|i| {
-                self.workflows
+                self.list
                     .kind_filter
                     .is_none_or(|kind| self.logins[*i].kind == kind)
             })
@@ -239,6 +239,14 @@ impl Desktop {
             }),
         }
         shown
+    }
+
+    pub(super) fn findings_label(&self) -> String {
+        match self.findings() {
+            0 => "Checkup".into(),
+            1 => "1 finding".into(),
+            n => format!("{n} findings"),
+        }
     }
 
     pub(super) fn findings(&self) -> usize {

@@ -331,7 +331,7 @@ impl Desktop {
             "search" => p.list.query = "go".into(),
             "empty" => p.list.query = "zzz".into(),
             "sort" => p.list.sort = 2,
-            "sort-open" => p.list.sort_open = true,
+            "sort-open" => p.list.menu = Some(VaultMenu::Sort),
             "setup" => return Self::setup(dark),
             "authenticator" => p.page = Some(Page::Authenticator),
             "tools" => p.page = Some(Page::Tools),

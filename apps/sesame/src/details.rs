@@ -14,8 +14,13 @@ impl Desktop {
             ];
         };
         let login = &self.logins[i];
-        let mut meta = el("div").class("login-meta");
-        meta = meta.child(el("span").class("tag-chip").text(login.kind.label()));
+        let mut meta = el("div").class("login-meta").child(match login.kind {
+            backend::RecordKind::Login if login.site.is_empty() => {
+                el("span").class("site-missing").text("Website not saved")
+            }
+            backend::RecordKind::Login => el("bdi").text(vault_text(&login.site)),
+            kind => el("span").text(kind.label()),
+        });
         if let Some(folder) = &login.folder {
             let collection = match folder {
                 Destination::Named(name) => Collection::Folder(name),
@@ -50,13 +55,7 @@ impl Desktop {
         let favourite = login.favourite;
         let title_row = el("div")
             .class("login-title-row")
-            .child(
-                el("div").class("entry-avatar large-entry").child(
-                    el("span")
-                        .class("website-icon-content")
-                        .text(vault_text(&login.initials)),
-                ),
-            )
+            .child(widgets::entry_avatar(login, true))
             .child(
                 el("div")
                     .child(el("h2").child(el("bdi").text(vault_text(&login.title))))
@@ -626,7 +625,9 @@ impl Desktop {
                     .text(err),
             );
         }
-        cards.push(notes.key("notes"));
+        if login.kind == backend::RecordKind::Login || !login.notes.is_empty() {
+            cards.push(notes.key("notes"));
+        }
         cards
     }
 }

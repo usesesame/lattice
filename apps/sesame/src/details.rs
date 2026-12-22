@@ -720,27 +720,55 @@ impl Desktop {
 pub(super) struct CopyFeedback {
     serial: u64,
     pending: Option<&'static str>,
+    totp_issuer: Option<String>,
     notice: Option<&'static str>,
     timer: Option<latticeui::ui::TimerId>,
 }
 
 impl CopyFeedback {
+    pub(super) fn status(&self) -> Option<El<Msg>> {
+        self.notice.map(|message| {
+            el("p")
+                .id("utility-copy-feedback")
+                .class("utility-feedback")
+                .attr("role", "status")
+                .text(message)
+        })
+    }
+
     pub(super) fn begin(&mut self, label: &'static str) {
         self.serial = self.serial.wrapping_add(1);
         self.pending = Some(label);
+        self.totp_issuer = None;
+    }
+
+    pub(super) fn begin_totp(&mut self, issuer: String) {
+        self.begin("Authenticator code copied");
+        self.totp_issuer = Some(issuer);
     }
 
     pub(super) fn result(&self, success: bool) -> Option<Msg> {
         self.pending.map(|_| Msg::CopyResult(self.serial, success))
     }
 
-    pub(super) fn finish(&mut self, id: u64, success: bool, cx: &mut Context<Msg>) {
+    pub(super) fn finish(
+        &mut self,
+        id: u64,
+        success: bool,
+        cx: &mut Context<Msg>,
+        workflows: &mut workflows::Workflows,
+    ) {
         if id != self.serial {
             return;
         }
         let Some(label) = self.pending.take() else {
             return;
         };
+        if let Some(issuer) = self.totp_issuer.take()
+            && success
+        {
+            workflows.log_activity(backend::ActivityKind::TotpCopied, &issuer, "Copied");
+        }
         if let Ok(timer) = cx.after(std::time::Duration::from_secs(3), Msg::ClearCopy(id)) {
             self.timer = Some(timer);
             self.notice = Some(if success {
@@ -762,6 +790,7 @@ impl CopyFeedback {
             cx.cancel(timer);
         }
         self.pending = None;
+        self.totp_issuer = None;
         self.notice = None;
     }
 }

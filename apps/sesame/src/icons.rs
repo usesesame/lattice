@@ -27,6 +27,14 @@ pub const ICONS: &[(&str, &[Part])] = &[
             Part::Circle(8., 8., 1.),
         ],
     ),
+    (
+        "info",
+        &[
+            Part::Circle(12., 12., 8.5),
+            Part::Path("M12 11v5.5"),
+            Part::Solid(&Part::Circle(12., 7.8, 0.8)),
+        ],
+    ),
     ("list", &[Part::Path("M4 5h16M4 12h16M4 19h16")]),
     (
         "vault",

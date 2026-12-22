@@ -51,6 +51,7 @@ pub fn load(checkout: &Path) -> Result<Loaded, String> {
     css.push_str(include_str!("compact.css"));
     css.push_str(include_str!("editor.css"));
     css.push_str(include_str!("workflows.css"));
+    css.push_str(include_str!("pages.css"));
     if !css.contains(".segment-marker[data-moving]") {
         css.push_str(".segment-marker[data-placed]:not([data-moving]){transition:none}.sidebar nav .segment-marker[data-moving]{transition:transform var(--t-fast) var(--ease-out)}@media(prefers-reduced-motion:reduce){.segment-marker{transition:none!important}}");
     }

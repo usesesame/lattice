@@ -132,7 +132,18 @@ impl Login {
 
     fn replace(&mut self, fields: Fields<Destination>) {
         self.tags = fields.tags();
-        self.title = fields.name;
+        self.folder = fields.folder;
+        self.replace_details(fields.name, fields.website, fields.username, fields.notes);
+    }
+
+    pub(super) fn replace_details(
+        &mut self,
+        title: String,
+        site: String,
+        username: String,
+        notes: String,
+    ) {
+        self.title = title;
         self.title_lower = self.title.to_lowercase();
         self.initials = self
             .title
@@ -141,11 +152,10 @@ impl Login {
             .filter_map(|s| s.chars().next())
             .collect::<String>()
             .to_uppercase();
-        self.site = fields.website;
-        self.username = fields.username;
+        self.site = site;
+        self.username = username;
         self.username_lower = self.username.to_lowercase();
-        self.folder = fields.folder;
-        self.notes = fields.notes;
+        self.notes = notes;
     }
 }
 
@@ -165,6 +175,14 @@ impl Desktop {
             .as_ref()
             .is_some_and(|e| self.store.refresh_required || e.error.is_some())
     }
+    pub(super) fn begin_generated_login(&mut self) {
+        self.begin_edit(None);
+        if let Some(editor) = self.editor.form.as_mut() {
+            editor.password = self.workflows.tools.generated.clone();
+            editor.dirty = true;
+        }
+    }
+
     pub(super) fn begin_edit(&mut self, key: Option<usize>) {
         if self.editor.active() || self.bulk.is_some() || self.page != Some(Page::Vault) {
             return;
@@ -434,6 +452,7 @@ impl Desktop {
         let key = if let Some((i, _)) = form.target {
             let login = Rc::make_mut(&mut items[i]);
             if !self.store.backed_by_vault() {
+                self.workflows.remember_login(i, login, "Before edit");
                 if !form.password.is_empty() {
                     self.passwords.insert(i, form.password);
                 } else {

@@ -472,6 +472,11 @@ fn aliases_and_terminal_approval_wipe_and_clamping() {
 fn sync_pairing_key_rotation_fork_resolution_and_reset_confirmation() {
     let mut rt = make_runtime(Desktop::scene(false, true, "settings-sync"));
 
+    assert!(input::node(&rt, "sync-generate-pairing").is_none());
+    assert!(input::node(&rt, "sync-enable").is_none());
+    click(&mut rt, "sync-open-account");
+    click(&mut rt, "account-link-default");
+    click(&mut rt, "settings-tab-sync");
     rt.program.integrations.sync.server_offers_sync = false;
     click(&mut rt, "sync-enable");
     assert!(!rt.program.integrations.sync.enabled);
@@ -612,7 +617,7 @@ fn sync_pairing_key_rotation_fork_resolution_and_reset_confirmation() {
 
 #[test]
 fn shell_prefs_shortcut_validation_external_urls_and_updates() {
-    let mut rt = make_runtime(Desktop::scene(false, true, "settings-extras"));
+    let mut rt = make_runtime(Desktop::scene(false, true, "settings-general"));
     click(&mut rt, "shell-toggle-tray");
     assert!(!rt.program.integrations.shell.tray_enabled);
     click(&mut rt, "shell-toggle-autostart");
@@ -884,7 +889,7 @@ fn shell_events_and_shell_host_bridge_enforce_lock_and_round2_followups() {
 
     let log = Arc::new(Mutex::new(MockShellLog::default()));
     let model =
-        Desktop::scene(false, true, "settings-extras").with_shell_host(MockShellHost(log.clone()));
+        Desktop::scene(false, true, "settings-general").with_shell_host(MockShellHost(log.clone()));
     let mut rt = make_runtime(model);
     click(&mut rt, "shell-toggle-autostart");
     assert!(rt.program.integrations.shell.autostart_enabled);

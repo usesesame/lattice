@@ -875,6 +875,7 @@ fn authenticator_totp_add_remove_copy_and_wipe_on_lock() {
     rt.view_mut().update().unwrap();
     let initial = rt.program.totp_count();
 
+    click(&mut rt, "totp-show-form");
     type_into(&mut rt, "totp-issuer", "Acme");
     type_into(&mut rt, "totp-account", "alex@acme.test");
     type_secret(&mut rt, "totp-secret", "NOT!BASE32!");
@@ -898,6 +899,7 @@ fn authenticator_totp_add_remove_copy_and_wipe_on_lock() {
     click(&mut rt, &format!("totp-remove-{added_id}"));
     assert_eq!(rt.program.totp_count(), initial);
 
+    click(&mut rt, "totp-show-form");
     type_secret(&mut rt, "totp-secret", "JBSWY3DPEHPK3PXP");
     rt.sender().send(Msg::Lock).unwrap();
     rt.advance(Duration::ZERO);
@@ -948,6 +950,7 @@ fn activity_history_trash_and_backups_workflows() {
     rt.advance(Duration::ZERO);
     assert!(!rt.program.activity_entries().is_empty());
     click(&mut rt, "activity-clear");
+    click(&mut rt, "activity-confirm");
     assert!(rt.program.activity_entries().is_empty());
     click(&mut rt, "retention-off");
     assert_eq!(rt.program.workflows.retention, RetentionPolicy::Off);
@@ -955,6 +958,7 @@ fn activity_history_trash_and_backups_workflows() {
     rt.sender().send(Msg::Navigate(Page::History)).unwrap();
     rt.advance(Duration::ZERO);
     let before_title = rt.program.logins[0].title.clone();
+    click(&mut rt, "history-group-0");
     click(&mut rt, "history-preview-0");
     assert_eq!(rt.program.workflows.history_preview, Some(0));
     click(&mut rt, "history-restore-0");
@@ -966,6 +970,7 @@ fn activity_history_trash_and_backups_workflows() {
     Rc::make_mut(&mut Rc::make_mut(&mut rt.program.logins)[2]).deleted = true;
     rt.sender().send(Msg::Navigate(Page::Trash)).unwrap();
     rt.advance(Duration::ZERO);
+    click(&mut rt, "trash-preview-1");
     click(&mut rt, "trash-restore-1");
     assert!(!rt.program.logins[1].deleted);
 
@@ -2928,4 +2933,559 @@ fn unified_login_save_waits_for_a_pending_pin_change() {
     click(&mut rt, "save-login");
     pump_worker(&mut rt);
     assert_eq!(rt.program.selected_title(), Some("Harbor timetable"));
+}
+
+#[test]
+fn native_pages_activity_requires_current_confirmation() {
+    let mut rt = make_runtime(Desktop::overview(false, true, 4));
+    click(&mut rt, "nav-activity");
+    let count = rt.program.activity_entries().len();
+    click(&mut rt, "retention-off");
+    rt.program
+        .workflows
+        .log_activity(ActivityKind::FieldCopied, "Studio", "Copied");
+    assert_eq!(rt.program.activity_entries().len(), count);
+    click(&mut rt, "retention-on");
+    rt.program
+        .workflows
+        .log_activity(ActivityKind::FieldCopied, "Studio", "Copied");
+    let count = count + 1;
+    assert_eq!(rt.program.activity_entries().len(), count);
+    click(&mut rt, "activity-clear");
+    click(&mut rt, "activity-cancel");
+    assert_eq!(rt.program.activity_entries().len(), count);
+    click(&mut rt, "activity-clear");
+    click(&mut rt, "nav-history");
+    click(&mut rt, "nav-activity");
+    assert!(input::node(&rt, "activity-confirm").is_none());
+    click(&mut rt, "activity-clear");
+    click(&mut rt, "activity-confirm");
+    assert!(rt.program.activity_entries().is_empty());
+}
+
+#[test]
+fn native_pages_revision_requires_preview_and_tracks_local_edits() {
+    let mut rt = make_runtime(Desktop::overview(false, true, 4));
+    let before = rt.program.logins[0].title.clone();
+    click(&mut rt, "account-0");
+    click(&mut rt, "edit-login");
+    type_into(&mut rt, "login-title", "Other studio");
+    click(&mut rt, "save-login");
+    rt.advance(Duration::from_millis(40));
+    assert_eq!(rt.program.logins[0].title, "Other studio");
+    assert_eq!(rt.program.workflows.history[0].title, before);
+    click(&mut rt, "nav-history");
+    click(&mut rt, "history-group-0");
+    for close in [false, true] {
+        if close {
+            click(&mut rt, "history-preview-0");
+            click(&mut rt, "history-group-0");
+        }
+        rt.program
+            .handle_workflow(WorkflowMsg::HistoryRestore(0), &mut Context::default());
+        rt.advance(Duration::ZERO);
+        assert_eq!(rt.program.logins[0].title, "Other studio");
+    }
+    click(&mut rt, "history-group-0");
+    click(&mut rt, "history-preview-0");
+    click(&mut rt, "history-restore-0");
+    assert_eq!(rt.program.logins[0].title, before);
+    assert_eq!(rt.program.logins[0].initials, "NM");
+}
+
+#[test]
+fn native_pages_trash_requires_selection_and_excludes_purged_slots() {
+    let mut model = Desktop::overview(false, true, 4);
+    Rc::make_mut(&mut Rc::make_mut(&mut model.logins)[1]).deleted = true;
+    let mut rt = make_runtime(model);
+    click(&mut rt, "nav-trash");
+    click(&mut rt, "trash-preview-1");
+    click(&mut rt, "trash-close");
+    rt.program
+        .handle_workflow(WorkflowMsg::TrashRestore(1), &mut Context::default());
+    rt.advance(Duration::ZERO);
+    assert!(rt.program.logins[1].deleted);
+    click(&mut rt, "trash-purge-1");
+    click(&mut rt, "trash-confirm-purge-1");
+    assert!(input::node(&rt, "trash-preview-1").is_none());
+    assert!(input::node(&rt, "trash-purge-1").is_none());
+}
+
+#[test]
+fn native_pages_backups_only_offer_real_snapshots_and_cancel_on_leave() {
+    let mut rt = make_runtime(Desktop::overview(false, true, 4));
+    click(&mut rt, "nav-backups");
+    assert_eq!(rt.program.backup_count(), 0);
+    click(&mut rt, "backup-create");
+    let id = rt.program.workflows.backups[0].id.clone();
+    click(&mut rt, &format!("backup-verify-{id}"));
+    assert!(rt.program.workflows.backups[0].verified);
+    click(&mut rt, &format!("backup-restore-{id}"));
+    click(&mut rt, "nav-history");
+    assert!(rt.program.workflows.backup_restore_id.is_none());
+    click(&mut rt, "nav-backups");
+    click(&mut rt, &format!("backup-restore-{id}"));
+    click(&mut rt, "backup-confirm-restore");
+    assert!(rt.program.workflows.history.is_empty());
+}
+
+#[test]
+fn native_pages_authenticator_search_and_dismissal() {
+    let mut rt = make_runtime(Desktop::overview(false, true, 4));
+    click(&mut rt, "nav-authenticator");
+    type_into(&mut rt, "totp-search", "  HARBOR ");
+    assert!(input::node(&rt, "totp-copy-1").is_none());
+    click(&mut rt, "totp-copy-2");
+    rt.sender()
+        .send(rt.program.copy.result(true).unwrap())
+        .unwrap();
+    rt.advance(Duration::ZERO);
+    assert_eq!(rt.program.activity_entries()[0].target, "Harbor Bank");
+    type_into(&mut rt, "totp-search", "EXAMPLE");
+    assert!(input::node(&rt, "totp-copy-1").is_some());
+    type_into(&mut rt, "totp-search", "nobody");
+    assert!(input::node(&rt, "totp-no-results").is_some());
+    type_into(&mut rt, "totp-search", "");
+    click(&mut rt, "totp-remove-1");
+    click(&mut rt, "totp-remove-2");
+    assert!(input::node(&rt, "totp-empty").is_some());
+    for id in ["totp-cancel", "nav-history"] {
+        click(&mut rt, "totp-show-form");
+        type_secret(&mut rt, "totp-secret", "FICTIONAL");
+        click(&mut rt, id);
+        assert!(rt.program.workflows.auth.secret_input.is_empty());
+    }
+}
+
+#[test]
+fn native_pages_settings_picker() {
+    let mut rt = make_runtime(Desktop::overview(false, false, 4));
+    rt.sender().send(Msg::Navigate(Page::Settings)).unwrap();
+    rt.advance(Duration::ZERO);
+    assert!(input::node(&rt, "settings-tab-security").is_none());
+    click(&mut rt, "settings-picker");
+    click(&mut rt, "settings-picker-option-1");
+    assert!(input::node(&rt, "settings-picker-option-1").is_none());
+    assert!(input::node(&rt, "autolock-15").is_some());
+    assert!(input::node(&rt, "settings-tab-security").is_none());
+}
+
+#[test]
+fn native_pages_tools_tabs_strength_and_generation() {
+    let mut rt = make_runtime(Desktop::scene(false, true, "tools"));
+    type_into(&mut rt, "tools-range", "36");
+    assert_eq!(rt.program.workflows.tools.generated.expose().len(), 36);
+    let pw = input::node(&rt, "tools-mode-password").unwrap();
+    rt.view_mut().focus(Some(pw), true);
+    send_key(&mut rt, Key::Right);
+    click(&mut rt, "tools-separator-dot");
+    assert!(rt.program.workflows.tools.generated.expose().contains('.'));
+    type_into(&mut rt, "tools-range", "10");
+    assert_eq!(rt.program.workflows.tools.passphrase_opts.words, 10);
+    let phrase = input::node(&rt, "tools-mode-passphrase").unwrap();
+    rt.view_mut().focus(Some(phrase), true);
+    send_key(&mut rt, Key::End);
+    assert!(input::node(&rt, "tools-copy").is_none());
+    type_secret(&mut rt, "tools-check", "fictional");
+    assert!(!rt.program.workflows.tools.checked.is_empty());
+    click(&mut rt, "tools-mode-password");
+    let mut stale = Secret::new();
+    stale.push_str("fictional");
+    rt.program
+        .handle_workflow(WorkflowMsg::ToolsCheck(stale), &mut Context::default());
+    assert!(rt.program.workflows.tools.checked.is_empty());
+    click(&mut rt, "tools-mode-strength");
+    type_secret(&mut rt, "tools-check", "fictional");
+    click(&mut rt, "nav-activity");
+    assert!(rt.program.workflows.tools.checked.is_empty());
+    click(&mut rt, "nav-tools");
+    click(&mut rt, "tools-mode-strength");
+    type_secret(&mut rt, "tools-check", "fictional");
+    rt.sender().send(Msg::Lock).unwrap();
+    rt.advance(Duration::ZERO);
+    assert!(rt.program.workflows.tools.checked.is_empty());
+}
+
+#[test]
+fn native_pages_generator_opens_an_unsaved_login() {
+    let mut rt = make_runtime(Desktop::scene(false, true, "tools"));
+    let count = rt.program.entry_count();
+    let generated = rt.program.workflows.tools.generated.clone();
+    click(&mut rt, "tools-use");
+    assert!(rt.program.editing());
+    assert_eq!(rt.program.entry_count(), count);
+    assert!(rt.clipboard().is_empty());
+    type_into(&mut rt, "login-title", "Demo studio");
+    click(&mut rt, "save-login");
+    rt.advance(Duration::from_millis(40));
+    assert_eq!(rt.program.entry_count(), count + 1);
+    assert!(rt.program.passwords[&(rt.program.logins.len() - 1)].expose() == generated.expose());
+}
+
+#[test]
+fn native_pages_security_counts_only_live_logins_and_waits_for_scan() {
+    let mut model = Desktop::overview(false, true, 4);
+    let rows = Rc::make_mut(&mut model.logins);
+    Rc::make_mut(&mut rows[0]).kind = RecordKind::SecureNote;
+    Rc::make_mut(&mut rows[1]).deleted = true;
+    let mut rt = make_runtime(model);
+    click(&mut rt, "nav-security");
+    let doc = &rt.view().doc;
+    let summary = input::node(&rt, "security-total").unwrap();
+    assert!(
+        doc.children(summary)
+            .iter()
+            .any(|&node| doc.text(node) == Some("2 logins"))
+    );
+    assert!(vault_nodes(&rt, "breach-check-list").is_empty());
+    click(&mut rt, "breach-start");
+    assert!(vault_nodes(&rt, "breach-check-list").is_empty());
+    rt.advance(Duration::from_millis(120));
+    rt.view_mut().update().unwrap();
+    assert_eq!(vault_nodes(&rt, "breach-check-list").len(), 1);
+    click(&mut rt, "breach-start");
+    click(&mut rt, "breach-cancel");
+    assert!(vault_nodes(&rt, "breach-check-list").is_empty());
+}
+
+#[test]
+fn native_pages_slider_paints_and_handles_keys_in_both_modes() {
+    for (scene, dark, wide, length) in [
+        ("tools", false, true, 21),
+        ("tools-passphrase", true, true, 6),
+        ("tools", true, false, 21),
+        ("tools-passphrase", false, false, 6),
+    ] {
+        let css = concat!(
+            ".tools-view .length-range {appearance:none}",
+            "@media (min-width:1040px) { .tools-view :is(.generator-view, .passphrase-view) .generator-panel {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr)} }",
+            include_str!("../pages.css")
+        );
+        let sheet = if let Some(ui) = std::env::var_os("SESAME_UI") {
+            crate::load(std::path::Path::new(&ui)).unwrap().sheet
+        } else {
+            Stylesheet::parse(css)
+        };
+        let mut rt = Application::new(Desktop::scene(dark, wide, scene)).into_runtime(
+            stylist(sheet, if wide { 1260. } else { 390. }, 844., dark),
+            latticeui::layout::FixedAdvance,
+        );
+        rt.view_mut().update().unwrap();
+        let slider = input::node(&rt, "tools-range").unwrap();
+        assert!(
+            rt.view()
+                .frame()
+                .unwrap()
+                .styles
+                .style(slider)
+                .unwrap()
+                .control
+                .is_some()
+        );
+        let layout = &rt.view().frame().unwrap().layout;
+        let output = layout
+            .get(input::node(&rt, "tools-copy").unwrap())
+            .unwrap()
+            .border_box;
+        let range = layout.get(slider).unwrap().border_box;
+        if wide {
+            assert!(output.x + output.width <= range.x, "{scene}");
+        } else {
+            assert!(output.y + output.height <= range.y, "{scene}");
+        }
+        rt.view_mut().focus(Some(slider), true);
+        send_key(&mut rt, Key::Right);
+        let state = &rt.program.workflows.tools;
+        assert_eq!(
+            if scene == "tools" {
+                state.password_opts.length
+            } else {
+                state.passphrase_opts.words
+            },
+            length
+        );
+    }
+}
+
+#[test]
+fn native_pages_attached_vault_does_not_inherit_samples() {
+    for locked in [false, true] {
+        let (vault, snap, _) = CapableVault::new();
+        let model = if locked {
+            Desktop::locked_records(true, vault)
+        } else {
+            Desktop::with_records(false, snap, vault).unwrap()
+        };
+        assert!(model.activity_entries().is_empty());
+        assert_eq!(model.totp_count(), 0);
+        assert!(model.workflows.history.is_empty());
+        if !locked {
+            let (mut rt, _host) = make_monitored_runtime(model);
+            for (nav, hidden) in [
+                ("nav-authenticator", "totp-show-form"),
+                ("nav-history", "history-group-0"),
+                ("nav-trash", "trash-empty"),
+                ("nav-backups", "backup-create"),
+                ("nav-security", "breach-start"),
+                ("nav-tools", "tools-use"),
+            ] {
+                click(&mut rt, nav);
+                assert!(input::node(&rt, hidden).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn native_pages_restore_confirmation_has_one_target() {
+    let mut rt = make_runtime(Desktop::scene(false, true, "backups"));
+    click(&mut rt, "backup-create");
+    let id = rt.program.workflows.backups[0].id.clone();
+    click(&mut rt, &format!("backup-restore-{id}"));
+    assert!(input::node(&rt, "backup-create").is_none());
+    assert!(input::node(&rt, &format!("backup-restore-{id}")).is_none());
+    click(&mut rt, "backup-cancel-restore");
+    assert!(input::node(&rt, "backup-create").is_some());
+}
+
+#[test]
+fn native_pages_trash_only_purges_confirmed_rows() {
+    let mut rt = make_runtime(Desktop::scene(false, true, "trash"));
+    let title = rt.program.logins[1].title.clone();
+    let shows_title = |rt: &TestRt| {
+        let doc = &rt.view().doc;
+        doc.descendants(doc.root())
+            .into_iter()
+            .any(|n| doc.text(n) == Some(title.as_str()))
+    };
+    assert!(!shows_title(&rt));
+    click(&mut rt, "trash-purge-1");
+    assert!(!shows_title(&rt));
+    click(&mut rt, "trash-cancel-purge");
+    click(&mut rt, "trash-preview-1");
+    assert!(shows_title(&rt));
+    click(&mut rt, "trash-purge-1");
+    assert!(shows_title(&rt));
+    Rc::make_mut(&mut Rc::make_mut(&mut rt.program.logins)[1]).rev += 1;
+    rt.sender().send(Msg::Theme(true)).unwrap();
+    rt.advance(Duration::ZERO);
+    rt.view_mut().update().unwrap();
+    assert!(!shows_title(&rt));
+    click(&mut rt, "trash-confirm-purge-1");
+    assert_eq!(rt.program.logins[1].title, title);
+    click(&mut rt, "trash-empty");
+    Rc::make_mut(&mut Rc::make_mut(&mut rt.program.logins)[0]).deleted = true;
+    click(&mut rt, "trash-confirm-empty");
+    assert_eq!(rt.program.logins[1].title, title);
+    assert!(!rt.program.logins[0].title.is_empty());
+    click(&mut rt, "trash-empty");
+    click(&mut rt, "trash-cancel-empty");
+    assert_eq!(rt.program.logins[1].title, title);
+    click(&mut rt, "trash-empty");
+    click(&mut rt, "trash-confirm-empty");
+    assert!(rt.program.logins[0].title.is_empty());
+    assert!(rt.program.logins[1].title.is_empty());
+    assert!(rt.program.workflows.history.is_empty());
+    assert!(input::node(&rt, "trash-empty").is_none());
+}
+
+#[test]
+fn native_pages_copy_feedback_waits_for_publication() {
+    for (scene, id, message) in [
+        ("authenticator", "totp-copy-1", "Authenticator code copied"),
+        ("tools", "tools-copy", "Generated secret copied"),
+    ] {
+        for success in [true, false] {
+            let mut rt = make_runtime(Desktop::scene(false, true, scene));
+            click(&mut rt, id);
+            assert!(input::node(&rt, "utility-copy-feedback").is_none());
+            rt.sender()
+                .send(rt.program.copy.result(success).unwrap())
+                .unwrap();
+            rt.advance(Duration::ZERO);
+            rt.view_mut().update().unwrap();
+            let feedback = input::node(&rt, "utility-copy-feedback").unwrap();
+            let doc = &rt.view().doc;
+            let expected = if success {
+                message
+            } else {
+                "Couldn't copy. Try again."
+            };
+            let text: Vec<_> = doc
+                .descendants(feedback)
+                .into_iter()
+                .filter_map(|n| doc.text(n))
+                .collect();
+            assert_eq!(text, vec![expected]);
+            click(&mut rt, "nav-history");
+            assert!(input::node(&rt, "utility-copy-feedback").is_none());
+        }
+    }
+}
+
+#[test]
+fn native_pages_purge_removes_only_the_confirmed_items_and_their_secrets() {
+    for empty in [false, true] {
+        let mut model = Desktop::overview(false, true, 3);
+        model.workflows.history.clear();
+        let field = Workflows::secret_field_key(SecretField::Password);
+        for i in 0..3 {
+            let item = Rc::make_mut(&mut Rc::make_mut(&mut model.logins)[i]);
+            item.deleted = i < 2;
+            model.workflows.remember_login(i, item, "Before edit");
+            let mut password = Secret::new();
+            password.push_str(&format!("fictional password {i}"));
+            model.passwords.insert(i, password);
+            let mut value = Secret::new();
+            value.push_str(&format!("fictional field {i}"));
+            model.workflows.field_secrets.insert((i, field), value);
+        }
+        let mut rt = make_runtime(model);
+        click(&mut rt, "nav-trash");
+        if empty {
+            click(&mut rt, "trash-empty");
+            click(&mut rt, "trash-confirm-empty");
+        } else {
+            click(&mut rt, "trash-purge-0");
+            click(&mut rt, "trash-confirm-purge-0");
+        }
+        for i in 0..3 {
+            let removed = i == 0 || (empty && i == 1);
+            let workflows = &rt.program.workflows;
+            assert_eq!(rt.program.logins[i].title.is_empty(), removed);
+            assert_eq!(
+                workflows.history.iter().any(|v| v.record_index == i),
+                !removed
+            );
+            if removed {
+                assert!(!rt.program.passwords.contains_key(&i));
+                assert!(!workflows.field_secrets.keys().any(|&(index, _)| index == i));
+            } else {
+                assert!(rt.program.passwords[&i].expose() == format!("fictional password {i}"));
+                assert!(
+                    workflows.field_secrets[&(i, field)].expose() == format!("fictional field {i}")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn native_pages_code_activity_waits_for_matching_success() {
+    let mut rt = make_runtime(Desktop::overview(false, true, 4));
+    click(&mut rt, "nav-authenticator");
+    let initial = rt.program.activity_entries().len();
+    click(&mut rt, "totp-copy-1");
+    let late = rt.program.copy.result(true).unwrap();
+    rt.sender()
+        .send(rt.program.copy.result(false).unwrap())
+        .unwrap();
+    rt.advance(Duration::ZERO);
+    assert_eq!(rt.program.activity_entries().len(), initial);
+    click(&mut rt, "totp-copy-2");
+    rt.sender().send(late).unwrap();
+    let before_tick = rt.program.workflows.auth.now_secs;
+    rt.advance(Duration::from_secs(1));
+    assert!(rt.program.workflows.auth.now_secs > before_tick);
+    assert_eq!(rt.program.activity_entries().len(), initial);
+    let ok = rt.program.copy.result(true).unwrap();
+    rt.sender().send(ok.clone()).unwrap();
+    rt.sender().send(ok).unwrap();
+    rt.advance(Duration::ZERO);
+    assert_eq!(rt.program.activity_entries().len(), initial + 1);
+    let entry = &rt.program.activity_entries()[0];
+    assert_eq!(entry.kind, ActivityKind::TotpCopied);
+    assert_eq!(entry.target, "Harbor Bank");
+    click(&mut rt, "totp-copy-1");
+    let retired = rt.program.copy.result(true).unwrap();
+    click(&mut rt, "nav-history");
+    rt.sender().send(retired).unwrap();
+    rt.advance(Duration::ZERO);
+    assert_eq!(rt.program.activity_entries().len(), initial + 1);
+}
+
+#[test]
+fn native_pages_history_preserves_the_password_while_updating_initials() {
+    for explicit in [false, true] {
+        let mut rt = make_runtime(Desktop::overview(false, true, 4));
+        if explicit {
+            let mut password = Secret::new();
+            password.push_str("fictional account");
+            rt.program.passwords.insert(0, password);
+        }
+        let before = rt
+            .program
+            .local_secret_for(0, SecretField::Password)
+            .unwrap();
+        click(&mut rt, "nav-history");
+        click(&mut rt, "history-group-0");
+        click(&mut rt, "history-preview-0");
+        click(&mut rt, "history-restore-0");
+        assert_eq!(rt.program.logins[0].initials, "F");
+        let after = rt
+            .program
+            .local_secret_for(0, SecretField::Password)
+            .unwrap();
+        assert!(before.expose() == after.expose());
+    }
+}
+
+#[test]
+fn native_pages_lock_and_navigation_dismiss_every_recovery_selection() {
+    for lock in [false, true] {
+        for (page, actions) in [
+            ("history", &["history-group-0", "history-preview-0"][..]),
+            ("trash", &["trash-preview-1"][..]),
+            ("trash", &["trash-purge-1"][..]),
+            ("trash", &["trash-empty"][..]),
+            ("backups", &["backup-create", "backup-restore-backup-1"][..]),
+            ("activity", &["activity-clear"][..]),
+        ] {
+            let mut rt = make_runtime(Desktop::scene(lock, true, "trash"));
+            let nav = format!("nav-{page}");
+            click(&mut rt, &nav);
+            for &id in actions {
+                click(&mut rt, id);
+            }
+            let has_selection = |state: &Workflows| {
+                state.history_group.is_some()
+                    || state.history_preview.is_some()
+                    || state.trash_preview.is_some()
+                    || state.trash_confirm_purge.is_some()
+                    || state.trash_confirm_empty.is_some()
+                    || state.backup_restore_id.is_some()
+                    || state.backup_rollback_accepted
+                    || state.clearing
+            };
+            assert!(has_selection(&rt.program.workflows));
+            if lock {
+                rt.sender().send(Msg::Lock).unwrap();
+                rt.advance(Duration::ZERO);
+                assert!(rt.program.page.is_none());
+            } else {
+                click(&mut rt, "nav-tools");
+            }
+            assert!(
+                !has_selection(&rt.program.workflows),
+                "{actions:?} lock {lock}"
+            );
+            if lock {
+                type_secret(&mut rt, PASSWORD_ID, "fictional");
+                click(&mut rt, "unlock-vault");
+            }
+            click(&mut rt, &nav);
+            assert!(!has_selection(&rt.program.workflows));
+            assert!(rt.program.logins[1].deleted);
+            for id in [
+                "trash-restore-1",
+                "trash-confirm-empty",
+                "trash-confirm-purge-1",
+                "history-restore-0",
+                "activity-confirm",
+                "backup-confirm-restore",
+            ] {
+                assert!(input::node(&rt, id).is_none());
+            }
+        }
+    }
 }

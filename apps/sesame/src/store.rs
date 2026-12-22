@@ -352,7 +352,7 @@ impl Desktop {
         notes: Option<Box<dyn backend::SecureNotes>>,
     ) -> Self {
         let mut model = Self::from_logins(dark, Vec::new(), ["Personal", "Work"]);
-        model.workflows.security_prefs.recovery_kit.wipe();
+        model.workflows.attach_vault();
         model.integrations = crate::integrations::Integrations::attached();
         model.store.requires_password = true;
         model.store.supports_notes = notes.is_some();
@@ -382,7 +382,7 @@ impl Desktop {
         );
         p.page = Some(Page::Vault);
         p.integrations = crate::integrations::Integrations::attached();
-        p.workflows.security_prefs.recovery_kit.wipe();
+        p.workflows.attach_vault();
         p.store.worker = Some(worker);
         p.store.folders = loaded.folders;
         p

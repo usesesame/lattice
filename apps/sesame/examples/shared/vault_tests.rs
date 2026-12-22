@@ -706,7 +706,17 @@ fn settings_selection_changes_panel_and_lock_removes_every_moving_control() {
     rt.view_mut().focus(Some(general), true);
     key(&mut rt, Key::Down);
     assert_eq!(rt.view().focused(), Some(id(&rt, "settings-tab-security")));
-    assert_eq!(nodes(&rt, "segment-marker").len(), 2);
+    let markers = nodes(&rt, "segment-marker");
+    assert_eq!(markers.len(), 4);
+    for class in ["auto-lock-options", "clipboard-clear-options"] {
+        let group = nodes(&rt, class);
+        assert_eq!(group.len(), 1);
+        assert!(
+            markers
+                .iter()
+                .any(|&marker| rt.view().doc.parent(marker) == Some(group[0]))
+        );
+    }
     let data = id(&rt, "settings-tab-data");
     click(&mut rt, data);
     assert_eq!(rt.view().focused(), Some(id(&rt, "settings-tab-data")));

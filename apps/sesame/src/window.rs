@@ -64,6 +64,7 @@ impl Application {
 
     pub fn window(mut self, stylist: Stylist, text: SystemText) -> Window {
         self.model.wide = stylist.env.width > 960.;
+        self.model.compact_settings = stylist.env.width <= 860.;
         let reduce_motion = stylist.env.reduced_motion;
         Window {
             runtime: self.into_runtime(stylist, text),

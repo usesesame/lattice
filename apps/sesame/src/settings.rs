@@ -15,6 +15,19 @@ pub(super) fn settings_tab_id(data: bool) -> &'static str {
     }
 }
 
+pub(super) fn switch(id: &str, title: &str, enabled: bool, message: Msg) -> El<Msg> {
+    el("button")
+        .id(id)
+        .attr("type", "button")
+        .class("switch")
+        .class_if("active", enabled)
+        .attr("role", "switch")
+        .attr("aria-label", title)
+        .attr("aria-checked", &enabled.to_string())
+        .on_click(message)
+        .child(el("span"))
+}
+
 impl Desktop {
     fn diagnostics(&self) -> El<Msg> {
         let mut detail = el("details")
@@ -119,73 +132,55 @@ impl Desktop {
                             .child(el("span").text(label))
                     }),
             );
-        el("div")
-            .class("settings-groups")
-            .key("general")
+        let appearance = el("div")
+            .class("settings-list")
             .child(
+                el("article")
+                    .child(
+                        el("div")
+                            .class("setting-copy")
+                            .child(el("strong").text("Theme"))
+                            .child(el("p").text("Choose a theme for Sesame.")),
+                    )
+                    .child(themes),
+            )
+            .child(
+                el("article")
+                    .child(
+                        el("div")
+                            .class("setting-copy")
+                            .child(el("strong").text("Website icons"))
+                            .child(
+                                el("p").text(format!("{} cached icons.", prefs.icon_cache_count)),
+                            ),
+                    )
+                    .child(
+                        el("div")
+                            .class("website-icon-actions")
+                            .child(
+                                el("button")
+                                    .id("clear-icon-cache")
+                                    .attr("type", "button")
+                                    .class("text-button")
+                                    .on_click(Msg::Workflow(WorkflowMsg::ClearWebsiteIconCache))
+                                    .text("Clear cache"),
+                            )
+                            .child(switch(
+                                "toggle-website-icons",
+                                "Website icons",
+                                prefs.website_icons,
+                                Msg::Workflow(WorkflowMsg::ToggleWebsiteIcons),
+                            )),
+                    ),
+            );
+        self.desktop_preferences(
+            el("div").class("settings-groups").key("general").child(
                 el("section")
                     .class("settings-group")
                     .child(el("h3").text("Appearance"))
-                    .child(
-                        el("div").class("settings-list").child(
-                            el("article")
-                                .child(
-                                    el("div")
-                                        .class("setting-copy")
-                                        .child(el("strong").text("Theme"))
-                                        .child(el("p").text("Choose a theme for Sesame.")),
-                                )
-                                .child(themes),
-                        ),
-                    ),
-            )
-            .child(
-                el("section")
-                    .class("settings-group")
-                    .child(el("h3").text("Website icons"))
-                    .child(
-                        el("div").class("settings-list").child(
-                            el("article")
-                                .child(
-                                    el("div")
-                                        .class("setting-copy")
-                                        .child(el("strong").text("Website icons"))
-                                        .child(el("p").text(format!(
-                                            "{} cached icons.",
-                                            prefs.icon_cache_count
-                                        ))),
-                                )
-                                .child(
-                                    el("div")
-                                        .class("workflow-actions")
-                                        .child(
-                                            el("button")
-                                                .id("toggle-website-icons")
-                                                .attr("type", "button")
-                                                .class("secondary-button")
-                                                .on_click(Msg::Workflow(
-                                                    WorkflowMsg::ToggleWebsiteIcons,
-                                                ))
-                                                .text(if prefs.website_icons {
-                                                    "Enabled"
-                                                } else {
-                                                    "Disabled"
-                                                }),
-                                        )
-                                        .child(
-                                            el("button")
-                                                .id("clear-icon-cache")
-                                                .attr("type", "button")
-                                                .class("text-button")
-                                                .on_click(Msg::Workflow(
-                                                    WorkflowMsg::ClearWebsiteIconCache,
-                                                ))
-                                                .text("Clear cache"),
-                                        ),
-                                ),
-                        ),
-                    ),
-            )
+                    .child(appearance),
+            ),
+        )
     }
 
     fn security_panel(&self) -> El<Msg> {
@@ -211,7 +206,7 @@ impl Desktop {
             .child(
                 el("section")
                     .class("settings-group")
-                    .child(el("h3").text("Session and clipboard"))
+                    .child(el("h3").text("This device"))
                     .child(
                         el("div")
                             .class("settings-list")
@@ -220,20 +215,20 @@ impl Desktop {
                                     .child(
                                         el("div")
                                             .class("setting-copy")
-                                            .child(el("strong").text("Auto-lock"))
+                                            .child(el("strong").text("Automatic lock"))
                                             .child(el("p").text(format!(
                                                 "Locks after {} minutes of inactivity.",
                                                 prefs.auto_lock_minutes
                                             ))),
                                     )
                                     .child(
-                                        el("div").class("workflow-actions").children(
+                                        el("div").class("auto-lock-options").child(marker()).children(
                                             [5u32, 15, 30].into_iter().map(|m| {
                                                 el("button")
                                                     .key(m)
                                                     .id(&format!("autolock-{m}"))
                                                     .attr("type", "button")
-                                                    .class("workflow-tab")
+                                                    .attr("aria-pressed",&(prefs.auto_lock_minutes==m).to_string())
                                                     .class_if("active", prefs.auto_lock_minutes == m)
                                                     .on_click(Msg::Workflow(
                                                         WorkflowMsg::SetAutoLockMinutes(m),
@@ -248,20 +243,20 @@ impl Desktop {
                                     .child(
                                         el("div")
                                             .class("setting-copy")
-                                            .child(el("strong").text("Clipboard clear"))
+                                            .child(el("strong").text("Clipboard timeout"))
                                             .child(el("p").text(format!(
                                                 "Clears copied secrets after {} seconds.",
                                                 prefs.clipboard_seconds
                                             ))),
                                     )
                                     .child(
-                                        el("div").class("workflow-actions").children(
+                                        el("div").class("clipboard-clear-options").child(marker()).children(
                                             [15u32, 30, 60].into_iter().map(|s| {
                                                 el("button")
                                                     .key(s)
                                                     .id(&format!("clipboard-{s}"))
                                                     .attr("type", "button")
-                                                    .class("workflow-tab")
+                                                    .attr("aria-pressed",&(prefs.clipboard_seconds==s).to_string())
                                                     .class_if("active", prefs.clipboard_seconds == s)
                                                     .on_click(Msg::Workflow(
                                                         WorkflowMsg::SetClipboardSeconds(s),
@@ -282,14 +277,7 @@ impl Desktop {
                                             )),
                                     )
                                     .child(
-                                        el("button")
-                                            .id("toggle-strict-presence")
-                                            .attr("type", "button")
-                                            .class("secondary-button")
-                                            .on_click(Msg::Workflow(
-                                                WorkflowMsg::ToggleStrictPresence,
-                                            ))
-                                            .text(if prefs.strict_presence { "On" } else { "Off" }),
+                                        switch("toggle-strict-presence","Presence confirmation",prefs.strict_presence,Msg::Workflow(WorkflowMsg::ToggleStrictPresence)),
                                     )
                             ))
                             .children((!self.store.has_sign_in()).then(||
@@ -299,22 +287,11 @@ impl Desktop {
                                             .class("setting-copy")
                                             .child(el("strong").text("Screen capture preference"))
                                             .child(el("p").text(
-                                                "Recorded for the native desktop shell host; preview mode does not enforce OS capture blocking.",
+                                                "This preview cannot block screen capture.",
                                             )),
                                     )
                                     .child(
-                                        el("button")
-                                            .id("toggle-screen-capture")
-                                            .attr("type", "button")
-                                            .class("secondary-button")
-                                            .on_click(Msg::Workflow(
-                                                WorkflowMsg::ToggleScreenCapture,
-                                            ))
-                                            .text(if prefs.screen_capture_allowed {
-                                                "Allowed"
-                                            } else {
-                                                "Blocked"
-                                            }),
+                                        switch("toggle-screen-capture","Allow screen capture",prefs.screen_capture_allowed,Msg::Workflow(WorkflowMsg::ToggleScreenCapture)),
                                     )
                             )),
                     ),
@@ -323,7 +300,7 @@ impl Desktop {
             .children((!self.store.has_sign_in()).then(||
                 el("section")
                     .class("settings-group")
-                    .child(el("h3").text("Master password and sign-in"))
+                    .child(el("h3").text("Your vault key"))
                     .child(
                         el("div")
                             .class("workflow-form")
@@ -689,40 +666,72 @@ impl Desktop {
 
     pub(super) fn settings(&self) -> El<Msg> {
         let active = self.workflows.settings_tab;
-        let tabs = el("div")
-            .class("settings-sections")
-            .attr("role", "tablist")
-            .attr("aria-label", "Settings sections")
-            .attr("aria-orientation", "vertical")
-            .child(marker())
-            .children(SettingsTab::ALL.into_iter().map(|tab| {
-                let selected = active == tab;
-                el("button")
-                    .id(tab.id())
-                    .attr("type", "button")
-                    .attr("role", "tab")
-                    .class_if("active", selected)
-                    .attr("aria-selected", &selected.to_string())
-                    .attr("aria-controls", "settings-panel")
-                    .attr("tabindex", if selected { "0" } else { "-1" })
-                    .on_key(move |e| match e.key {
-                        Key::Down | Key::Right => {
-                            Some(Msg::Workflow(WorkflowMsg::SelectSettingsTab(tab.next())))
-                        }
-                        Key::Up | Key::Left => {
-                            Some(Msg::Workflow(WorkflowMsg::SelectSettingsTab(tab.prev())))
-                        }
-                        Key::Home => Some(Msg::Workflow(WorkflowMsg::SelectSettingsTab(
-                            SettingsTab::General,
-                        ))),
-                        Key::End => Some(Msg::Workflow(WorkflowMsg::SelectSettingsTab(
-                            SettingsTab::About,
-                        ))),
-                        _ => None,
-                    })
-                    .on_click(Msg::Workflow(WorkflowMsg::SelectSettingsTab(tab)))
-                    .child(el("span").text(tab.label()))
-            }));
+        let panel_id = |tab: SettingsTab| tab.id().replace("-tab-", "-panel-");
+        let tabs = if self.compact_settings {
+            let picker = self.workflows.settings_picker.view_with(
+                Some(&active),
+                |e| Msg::Workflow(WorkflowMsg::PickSettings(e)),
+                |option, _| {
+                    option.child(el("span").class("menu-check").child(icon("check", 16, 1.8)))
+                },
+            );
+            el("div")
+                .class("sort-control")
+                .child(
+                    picker
+                        .trigger
+                        .class("sort-select-trigger")
+                        .child(chevron_down()),
+                )
+                .children(picker.popup.map(|p| p.class("choice-menu sort-menu")))
+        } else {
+            el("div")
+                .class("settings-sections")
+                .attr("role", "tablist")
+                .attr("aria-label", "Settings sections")
+                .attr("aria-orientation", "vertical")
+                .child(marker())
+                .children(SettingsTab::ALL.into_iter().map(|tab| {
+                    let selected = active == tab;
+                    let glyph = match tab {
+                        SettingsTab::General => "monitor",
+                        SettingsTab::Security => "lock",
+                        SettingsTab::Account => "user",
+                        SettingsTab::Sync => "refresh",
+                        SettingsTab::Browser => "browser",
+                        SettingsTab::Extras => "plus",
+                        SettingsTab::Data => "folder",
+                        SettingsTab::About => "info",
+                    };
+                    el("button")
+                        .id(tab.id())
+                        .attr("type", "button")
+                        .attr("role", "tab")
+                        .class_if("active", selected)
+                        .attr("aria-selected", &selected.to_string())
+                        .attr("aria-controls", &panel_id(tab))
+                        .attr("tabindex", if selected { "0" } else { "-1" })
+                        .on_key(move |e| match e.key {
+                            Key::Down | Key::Right => {
+                                Some(Msg::Workflow(WorkflowMsg::SelectSettingsTab(tab.next())))
+                            }
+                            Key::Up | Key::Left => {
+                                Some(Msg::Workflow(WorkflowMsg::SelectSettingsTab(tab.prev())))
+                            }
+                            Key::Home => Some(Msg::Workflow(WorkflowMsg::SelectSettingsTab(
+                                SettingsTab::General,
+                            ))),
+                            Key::End => Some(Msg::Workflow(WorkflowMsg::SelectSettingsTab(
+                                SettingsTab::About,
+                            ))),
+                            _ => None,
+                        })
+                        .on_click(Msg::Workflow(WorkflowMsg::SelectSettingsTab(tab)))
+                        .class_if("about-section", tab == SettingsTab::About)
+                        .child(icon(glyph, 16, 1.8))
+                        .child(el("span").text(tab.label()))
+                }))
+        };
         let content = match active {
             SettingsTab::General => self.general_panel(),
             SettingsTab::Security => self.security_panel(),
@@ -735,9 +744,23 @@ impl Desktop {
         };
         let panel = el("div")
             .class("settings-panel")
-            .id("settings-panel")
-            .attr("role", "tabpanel")
-            .attr("aria-labelledby", active.id())
+            .id(&panel_id(active))
+            .attr(
+                "role",
+                if self.compact_settings {
+                    "region"
+                } else {
+                    "tabpanel"
+                },
+            )
+            .attr(
+                "aria-labelledby",
+                if self.compact_settings {
+                    "settings-picker"
+                } else {
+                    active.id()
+                },
+            )
             .child(content);
         el("section").class("workspace utility-workspace").child(
             el("section")

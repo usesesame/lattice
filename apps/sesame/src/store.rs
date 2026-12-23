@@ -355,6 +355,7 @@ impl Desktop {
         model.workflows.attach_vault();
         model.integrations = crate::integrations::Integrations::attached();
         model.store.requires_password = true;
+        model.workflows.security_prefs.windows_hello_available = vault.supports_windows_hello();
         model.store.supports_notes = notes.is_some();
         model.store.worker = Some(Worker::with_sign_in(Indexed::locked(vault, notes), access));
         model
@@ -713,6 +714,7 @@ impl Desktop {
                         return;
                     }
                     self.unlock.error = Some("Incorrect PIN. Try again.");
+                    cx.focus("unlock-pin");
                     return;
                 }
                 self.unlock.error = Some(match result {
@@ -730,9 +732,7 @@ impl Desktop {
                     Err(Failure::Busy) => "The vault is busy. Try again.",
                     _ => "Sesame couldn't open the vault. Try again.",
                 });
-                if self.workflows.unlock_method == UnlockMethod::Password {
-                    cx.focus(PASSWORD_ID);
-                }
+                cx.focus(self.unlock_target());
             } else {
                 self.unlock.error = Some("The test vault couldn't reopen.");
             }

@@ -354,6 +354,7 @@ fn browser_pairing_approvals_never_save_pending_changes_and_lock_cancel() {
 fn aliases_and_terminal_approval_wipe_and_clamping() {
     let mut rt = make_runtime(Desktop::scene(false, true, "settings-extras"));
 
+    click(&mut rt, "alias-toggle");
     type_into(&mut rt, "alias-endpoint", "http://insecure.example");
     type_into(&mut rt, "alias-token", "tok-fictional-001");
     click(&mut rt, "alias-save");
@@ -385,12 +386,22 @@ fn aliases_and_terminal_approval_wipe_and_clamping() {
     assert!(!rt.program.integrations.aliases.configured);
     assert!(rt.program.integrations.aliases.saved_token.is_empty());
 
+    click(&mut rt, "alias-toggle");
     type_into(&mut rt, "alias-endpoint", "https://alias.example");
     type_into(&mut rt, "alias-token", "tok-fictional-002");
     click(&mut rt, "alias-save");
     assert!(rt.program.integrations.aliases.configured);
 
     let mut cx = Context::default();
+    rt.program
+        .integrations
+        .terminal
+        .permissions
+        .push(TerminalPermission {
+            id: "sample".into(),
+            label: "Example terminal".into(),
+            scope: "Read-only field copy".into(),
+        });
     rt.program
         .handle_integration(IntegrationMsg::TerminalClipboardSecs(5), &mut cx);
     assert_eq!(rt.program.integrations.terminal.clipboard_clear_secs, 10);
@@ -624,6 +635,7 @@ fn shell_prefs_shortcut_validation_external_urls_and_updates() {
     assert!(rt.program.integrations.shell.autostart_enabled);
     click(&mut rt, "shell-toggle-minimized");
     assert!(rt.program.integrations.shell.start_minimized);
+    click(&mut rt, "shell-edit-shortcut");
 
     for bad in [
         "S",
@@ -895,6 +907,7 @@ fn shell_events_and_shell_host_bridge_enforce_lock_and_round2_followups() {
     assert!(rt.program.integrations.shell.autostart_enabled);
     click(&mut rt, "shell-toggle-minimized");
     assert!(rt.program.integrations.shell.start_minimized);
+    click(&mut rt, "shell-edit-shortcut");
     type_into(&mut rt, "shell-shortcut-input", "ctrl+alt+q");
     click(&mut rt, "shell-apply-shortcut");
     assert_eq!(
@@ -1081,6 +1094,7 @@ fn round1_regressions_attached_guards_reveal_timer_during_modal_and_retirement()
     assert!(!reveal_rt.program.has_revealed_secret());
 
     let mut retire_rt = make_runtime(Desktop::scene(false, true, "settings-extras"));
+    click(&mut retire_rt, "alias-toggle");
     type_into(&mut retire_rt, "alias-endpoint", "https://alias.example");
     type_into(&mut retire_rt, "alias-token", "tok-retire-999");
     click(&mut retire_rt, "alias-save");

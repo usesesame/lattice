@@ -189,6 +189,10 @@ impl Program for Desktop {
                 self.copy.expire(id, cx);
                 return;
             }
+            Msg::Theme(dark) if !cx.from_input() => {
+                self.dark = dark;
+                return;
+            }
             Msg::TitleBar(state) => {
                 if !cx.from_input() {
                     self.title_bar = state;
@@ -265,12 +269,6 @@ impl Program for Desktop {
                 Msg::CopyWebsite(_) | Msg::CopyPassword(_) | Msg::CopyUsername(_)
             )
         {
-            return;
-        }
-        if let Msg::Theme(dark) = msg
-            && !cx.from_input()
-        {
-            self.dark = dark;
             return;
         }
         if matches!(msg, Msg::ShellQuickAccess | Msg::FocusSearch) && !self.can_focus_search() {
@@ -462,6 +460,7 @@ impl Program for Desktop {
             Msg::Lock => self.lock(cx),
             Msg::ShellQuickAccess => {
                 self.workflows.clear_settings_inputs();
+                self.integrations.close_settings_forms();
                 self.retire_release(cx);
                 self.integrations.about.link_error = None;
                 self.workflows.leave_page();
@@ -475,6 +474,7 @@ impl Program for Desktop {
             }
             Msg::Navigate(view) => {
                 self.workflows.clear_settings_inputs();
+                self.integrations.close_settings_forms();
                 self.bulk = None;
                 self.retire_release(cx);
                 self.integrations.about.link_error = None;
@@ -698,9 +698,17 @@ impl Program for Desktop {
                 }
             }
             Msg::ToggleClear => self.clear_open = !self.clear_open,
-            Msg::Theme(dark) => self.dark = dark,
+            Msg::Theme(dark) => {
+                self.follow_system = false;
+                self.dark = dark;
+            }
+            Msg::FollowSystem => {
+                self.follow_system = true;
+                self.dark = self.system_dark;
+            }
             Msg::DataTab(data) => {
                 self.workflows.clear_settings_inputs();
+                self.integrations.close_settings_forms();
                 self.preferences.data_tab = data;
                 self.workflows.settings_tab = if data {
                     workflows::SettingsTab::Data

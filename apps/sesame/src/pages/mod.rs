@@ -68,7 +68,7 @@ fn quantity(n: usize, noun: &str) -> String {
     format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
-fn setting(title: &str, detail: &str) -> El<Msg> {
+pub(super) fn setting(title: &str, detail: &str) -> El<Msg> {
     el("div")
         .class("setting-copy")
         .child(el("strong").text(title))

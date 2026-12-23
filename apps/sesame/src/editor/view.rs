@@ -45,7 +45,7 @@ impl Editor {
         self.label(id, label, input)
     }
 
-    fn form(&self, folder: El<Msg>) -> El<Msg> {
+    fn form(&self, folder: El<Msg>, aliases: bool) -> El<Msg> {
         let serial = self.serial;
         let f = &self.fields;
         let password = el("input")
@@ -76,13 +76,21 @@ impl Editor {
             .child(self.input(Field::Name, &f.name, "e.g. Northwind"))
             .child(self.input(Field::Website, &f.website, "e.g. northwind.example"))
             .child(self.input(Field::Username, &f.username, ""))
+            .children((aliases && f.username.is_empty()).then(|| {
+                el("button")
+                    .id("login-create-alias")
+                    .attr("type", "button")
+                    .class("text-button")
+                    .on_click(self.msg(Action::CreateAlias))
+                    .text("Create email alias")
+            }))
             .child(self.label("login-password", "Password", password))
             .child(self.label("login-folder", "Folder", folder))
             .child(self.input(Field::Tags, &f.tags, "Separate tags with commas"))
             .child(self.input(Field::Notes, &f.notes, ""))
     }
 
-    pub(super) fn dialog(&self, refresh_required: bool) -> El<Msg> {
+    pub(super) fn dialog(&self, refresh_required: bool, aliases: bool) -> El<Msg> {
         let folder = self.folders.view(
             (!self.missing_folder).then_some(&self.fields.folder),
             |event| self.msg(Action::Folder(event)),
@@ -139,7 +147,8 @@ impl Editor {
                         ))
                         .child(self.label("confirm-password", "Test vault password", input))
                 } else {
-                    self.form(folder.trigger).attr_if("hidden", "", discard)
+                    self.form(folder.trigger, aliases)
+                        .attr_if("hidden", "", discard)
                 })
                 .children(discard.then(|| {
                     el("p")

@@ -76,14 +76,12 @@
   --rock: #8c9f79;
   --snow: #fff0bc;
   --meadow: #a4b86e;
-  --foliage: #406849;
 }
 :root[data-theme="dark"] .opening-scene {
   --ridge: #718877;
   --rock: #526e64;
   --snow: #b4cab0;
   --meadow: #81975c;
-  --foliage: #628a62;
 }
 .opening-scene .night, .opening-scene .rim, :root[data-theme="dark"] .opening-scene .day { display: none; }
 :root[data-theme="dark"] .opening-scene .night { display: block; }
@@ -103,10 +101,7 @@
   .arriving .peaks { animation: rise var(--t-mid) var(--ease-out) backwards; }
   .arriving .hills, .arriving .valley, .arriving .trees { animation: rise var(--t-slow) var(--ease-out) backwards; }
   .arriving .river { animation: follow-river var(--t-slow) var(--ease-inout) backwards; }
-  .arriving .branch { animation: unfurl var(--t-slow) var(--ease-out) backwards; }
-  .arriving .left { transform-origin: 28.89% 92.39%; animation-delay: calc(var(--t-fast) / 2); }
-  .arriving .right { transform-origin: 71.39% 92.39%; animation-delay: var(--t-fast); --sway: -12deg; }
-  .arriving .seeds, .arriving .stars, .arriving .birds {
+  .arriving .sparkles, .arriving .stars, .arriving .birds {
     animation: appear var(--t-mid) var(--ease-out) var(--t-mid) backwards;
   }
   .arriving .birds { animation-name: glide; animation-duration: calc(2 * var(--t-mid)); }
@@ -130,10 +125,6 @@
 @keyframes follow-river {
   from { height: 0%; }
   to { height: 100%; }
-}
-@keyframes unfurl {
-  from { opacity: 0; transform: rotate(var(--sway, 12deg)) scale(.72, .46); }
-  68% { opacity: 1; transform: rotate(0) scale(1, 1.015); }
 }
 @keyframes appear { from { opacity: 0; } }
 @keyframes glide { from { opacity: 0; transform: translate(-10px, 5px); } }

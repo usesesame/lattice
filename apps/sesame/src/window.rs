@@ -102,7 +102,10 @@ impl App for Window {
     }
 
     fn system_theme_changed(&mut self, dark: bool) -> Reply {
-        if !self.follow_system || self.runtime.program.dark == dark {
+        let model = &mut self.runtime.program;
+        model.system_dark = dark;
+        model.follow_system = self.follow_system;
+        if !self.follow_system {
             return Reply::default();
         }
         if self.runtime.sender().send(crate::Msg::Theme(dark)).is_err() {
@@ -161,11 +164,8 @@ impl App for Window {
                 }),
             );
         }
-        let dark = self.runtime.program.dark;
         let reply = crate::dispatch(&mut self.runtime, event);
-        if self.runtime.program.dark != dark {
-            self.follow_system = false;
-        }
+        self.follow_system = self.runtime.program.follow_system;
         reply
     }
 
@@ -200,7 +200,8 @@ impl App for Window {
     }
 
     fn connect(&mut self, waker: platform::Waker) {
-        self.runtime.connect(waker)
+        self.runtime.connect(waker);
+        self.system_theme_changed(self.runtime.program.system_dark);
     }
 
     fn shutdown(&mut self) {

@@ -118,19 +118,41 @@ impl Desktop {
             .attr("aria-label", "Theme")
             .child(marker())
             .children(
-                [(false, "Light", "sun"), (true, "Dark", "moon")]
-                    .into_iter()
-                    .map(|(dark, label, glyph)| {
-                        el("button")
-                            .id(if dark { "theme-dark" } else { "theme-light" })
-                            .attr("type", "button")
-                            .class_if("active", dark == self.dark)
-                            .attr("aria-pressed", &(dark == self.dark).to_string())
-                            .attr("aria-label", label)
-                            .on_click(Msg::Theme(dark))
-                            .child(icon(glyph, 15, 1.8))
-                            .child(el("span").text(label))
-                    }),
+                [
+                    (
+                        "theme-light",
+                        "Light",
+                        "sun",
+                        Msg::Theme(false),
+                        !self.follow_system && !self.dark,
+                    ),
+                    (
+                        "theme-system",
+                        "System",
+                        "monitor",
+                        Msg::FollowSystem,
+                        self.follow_system,
+                    ),
+                    (
+                        "theme-dark",
+                        "Dark",
+                        "moon",
+                        Msg::Theme(true),
+                        !self.follow_system && self.dark,
+                    ),
+                ]
+                .into_iter()
+                .map(|(id, label, glyph, message, active)| {
+                    el("button")
+                        .id(id)
+                        .attr("type", "button")
+                        .class_if("active", active)
+                        .attr("aria-pressed", &active.to_string())
+                        .attr("aria-label", label)
+                        .on_click(message)
+                        .child(icon(glyph, 18, 1.8))
+                        .child(el("span").text(label))
+                }),
             );
         let appearance = el("div")
             .class("settings-list")
@@ -140,26 +162,31 @@ impl Desktop {
                         el("div")
                             .class("setting-copy")
                             .child(el("strong").text("Theme"))
-                            .child(el("p").text("Choose a theme for Sesame.")),
+                            .child(el("p").text("System follows your device's appearance.")),
                     )
                     .child(themes),
             )
-            .child(
+            .child(if self.store.backed_by_vault() {
+                el("article").child(pages::setting(
+                    "Website icons",
+                    "Website icons are unavailable for this vault.",
+                ))
+            } else {
+                let count = prefs.icon_cache_count;
+                let description = match count {
+                    0 => "The preview has no sample icons.".into(),
+                    1 => "The preview has one sample icon.".into(),
+                    _ => format!("The preview has {count} sample icons."),
+                };
                 el("article")
-                    .child(
-                        el("div")
-                            .class("setting-copy")
-                            .child(el("strong").text("Website icons"))
-                            .child(
-                                el("p").text(format!("{} cached icons.", prefs.icon_cache_count)),
-                            ),
-                    )
+                    .child(pages::setting("Website icons", &description))
                     .child(
                         el("div")
                             .class("website-icon-actions")
                             .child(
                                 el("button")
                                     .id("clear-icon-cache")
+                                    .attr_if("disabled", "", count == 0)
                                     .attr("type", "button")
                                     .class("text-button")
                                     .on_click(Msg::Workflow(WorkflowMsg::ClearWebsiteIconCache))
@@ -171,8 +198,8 @@ impl Desktop {
                                 prefs.website_icons,
                                 Msg::Workflow(WorkflowMsg::ToggleWebsiteIcons),
                             )),
-                    ),
-            );
+                    )
+            });
         self.desktop_preferences(
             el("div").class("settings-groups").key("general").child(
                 el("section")
@@ -423,13 +450,6 @@ impl Desktop {
                             .children((!self.store.backed_by_vault()).then(||
                                 el("div")
                                     .class("workflow-actions")
-                                    .child(el("span").class("workflow-meta").text(
-                                        if prefs.windows_hello_available {
-                                            "Windows Hello: available on Windows"
-                                        } else {
-                                            "Windows Hello: unavailable on this OS"
-                                        },
-                                    ))
                                     .child(
                                         el("button")
                                             .id("settings-export-recovery")
@@ -691,7 +711,7 @@ impl Desktop {
                 .attr("aria-label", "Settings sections")
                 .attr("aria-orientation", "vertical")
                 .child(marker())
-                .children(SettingsTab::ALL.into_iter().map(|tab| {
+                .children(SettingsTab::ALL.into_iter().flat_map(|tab| {
                     let selected = active == tab;
                     let glyph = match tab {
                         SettingsTab::General => "monitor",
@@ -703,7 +723,7 @@ impl Desktop {
                         SettingsTab::Data => "folder",
                         SettingsTab::About => "info",
                     };
-                    el("button")
+                    let button = el("button")
                         .id(tab.id())
                         .attr("type", "button")
                         .attr("role", "tab")
@@ -727,9 +747,12 @@ impl Desktop {
                             _ => None,
                         })
                         .on_click(Msg::Workflow(WorkflowMsg::SelectSettingsTab(tab)))
-                        .class_if("about-section", tab == SettingsTab::About)
                         .child(icon(glyph, 16, 1.8))
-                        .child(el("span").text(tab.label()))
+                        .child(el("span").text(tab.label()));
+                    (tab == SettingsTab::About)
+                        .then(|| el("hr").attr("aria-hidden", "true"))
+                        .into_iter()
+                        .chain([button])
                 }))
         };
         let content = match active {

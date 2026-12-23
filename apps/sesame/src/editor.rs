@@ -58,6 +58,7 @@ impl Field {
 
 #[derive(Clone, Debug)]
 pub enum Action {
+    CreateAlias,
     Change(Field, String),
     Password(Secret),
     Proof(Secret),
@@ -277,6 +278,27 @@ impl Desktop {
                 }
                 form.fields.folder = folder;
                 form.missing_folder = false;
+            }
+            Action::CreateAlias => {
+                if self.store.backed_by_vault()
+                    || !self.integrations.aliases.configured
+                    || !form.fields.username.is_empty()
+                {
+                    return;
+                }
+                let label = if form.fields.name.trim().is_empty() {
+                    "login"
+                } else {
+                    &form.fields.name
+                };
+                match self.integrations.aliases.create(label) {
+                    Ok(alias) => form.fields.username = alias,
+                    Err(message) => {
+                        form.error = Some(("login-username", message));
+                        return;
+                    }
+                }
+                cx.focus("login-username");
             }
             Action::Change(field, value) => *field.value(&mut form.fields) = value,
             Action::Password(value) => form.password = value,
@@ -533,10 +555,12 @@ impl Editor {
 
 impl Desktop {
     pub(super) fn editor_view(&self) -> Option<El<Msg>> {
-        self.editor
-            .form
-            .as_ref()
-            .map(|form| form.dialog(self.store.refresh_required))
+        self.editor.form.as_ref().map(|form| {
+            form.dialog(
+                self.store.refresh_required,
+                !self.store.backed_by_vault() && self.integrations.aliases.configured,
+            )
+        })
     }
 }
 

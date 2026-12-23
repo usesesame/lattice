@@ -179,6 +179,12 @@ pub fn validate_quick_access_shortcut(raw: &str) -> Result<String, &'static str>
             | "Ctrl+L"
             | "Ctrl+K"
             | "Ctrl+J"
+            | "Ctrl+N"
+            | "Ctrl+E"
+            | "Ctrl+F"
+            | "Super+N"
+            | "Super+E"
+            | "Super+F"
             | "Ctrl+T"
             | "Ctrl+Q"
             | "Super+L"
@@ -341,6 +347,7 @@ pub enum IntegrationMsg {
     BrowserGoBackPendingChange(u64),
     BrowserDiscardPendingChange(u64),
 
+    AliasSetup(bool),
     AliasProvider(String),
     AliasEndpoint(String),
     AliasToken(Secret),
@@ -349,6 +356,7 @@ pub enum IntegrationMsg {
     AliasDraftLabel(String),
     AliasCreate,
 
+    TerminalOptions,
     TerminalToggle,
     TerminalClipboardSecs(u32),
     TerminalEnqueue(String, String),
@@ -359,6 +367,7 @@ pub enum IntegrationMsg {
     ShellToggleTray,
     ShellToggleAutostart,
     ShellToggleMinimized,
+    ShellEditShortcut(bool),
     ShellShortcutInput(String),
     ShellApplyShortcut,
 
@@ -472,6 +481,7 @@ impl Default for BrowserState {
 }
 
 pub(super) struct AliasState {
+    pub(super) editing: bool,
     pub(super) provider: String,
     pub(super) endpoint: String,
     pub(super) token_input: Secret,
@@ -484,9 +494,48 @@ pub(super) struct AliasState {
     pub(super) error: Option<&'static str>,
 }
 
+impl AliasState {
+    fn close_form(&mut self) {
+        self.editing = false;
+        self.token_input.wipe();
+        self.draft_label.clear();
+        self.error = None;
+        self.notice = None;
+        if !self.configured {
+            *self = Self::default();
+        }
+    }
+
+    pub(super) fn create(&mut self, label: &str) -> Result<String, &'static str> {
+        if !self.configured {
+            return Err("Save email alias settings before creating an alias.");
+        }
+        if label.trim().is_empty() {
+            return Err("Enter a label for the new alias.");
+        }
+        if std::mem::take(&mut self.fail_next_create) {
+            return Err("Alias service unreachable. Draft preserved for retry.");
+        }
+        let slug = label
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(16)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let alias = format!(
+            "{}.{}@alias.example",
+            if slug.is_empty() { "item" } else { &slug },
+            self.created_aliases.len() + 101
+        );
+        self.created_aliases.insert(0, alias.clone());
+        Ok(alias)
+    }
+}
+
 impl Default for AliasState {
     fn default() -> Self {
         Self {
+            editing: false,
             provider: "SimpleLogin".into(),
             endpoint: "https://app.simplelogin.io".into(),
             token_input: Secret::new(),
@@ -502,6 +551,7 @@ impl Default for AliasState {
 }
 
 pub(super) struct TerminalState {
+    pub(super) options: bool,
     pub(super) enabled: bool,
     pub(super) clipboard_clear_secs: u32,
     pub(super) pending_request: Option<PendingTerminalRequest>,
@@ -514,13 +564,10 @@ impl Default for TerminalState {
     fn default() -> Self {
         Self {
             enabled: true,
+            options: false,
             clipboard_clear_secs: 30,
             pending_request: None,
-            permissions: vec![TerminalPermission {
-                id: "perm-1".into(),
-                label: "sesame-cli on tty1".into(),
-                scope: "Read-only field copy".into(),
-            }],
+            permissions: Vec::new(),
             next_id: 1,
             notice: None,
         }
@@ -532,6 +579,7 @@ pub(super) struct ShellPrefs {
     pub(super) autostart_enabled: bool,
     pub(super) start_minimized: bool,
     pub(super) quick_access_shortcut: String,
+    pub(super) shortcut_editing: bool,
     pub(super) shortcut_input: String,
     pub(super) shortcut_error: Option<&'static str>,
     pub(super) notice: Option<String>,
@@ -544,6 +592,7 @@ impl Default for ShellPrefs {
             autostart_enabled: false,
             start_minimized: false,
             quick_access_shortcut: DEFAULT_QUICK_ACCESS_SHORTCUT.into(),
+            shortcut_editing: false,
             shortcut_input: DEFAULT_QUICK_ACCESS_SHORTCUT.into(),
             shortcut_error: None,
             notice: None,
@@ -605,13 +654,21 @@ impl Integrations {
         self.browser.pending_approval.is_some() || self.terminal.pending_request.is_some()
     }
 
+    pub(super) fn close_settings_forms(&mut self) {
+        self.terminal.options = false;
+        self.aliases.close_form();
+        self.shell.shortcut_editing = false;
+        self.shell
+            .shortcut_input
+            .clone_from(&self.shell.quick_access_shortcut);
+        self.shell.shortcut_error = None;
+    }
+
     pub(super) fn wipe_transient(&mut self) {
+        self.close_settings_forms();
         self.browser.pending_approval = None;
         self.terminal.pending_request = None;
-        self.aliases.token_input.wipe();
-        self.aliases.saved_token.wipe();
-        self.aliases.configured = false;
-        self.aliases.error = None;
+        self.aliases = AliasState::default();
         if let Some(mut code) = self.sync.pairing_code.take() {
             code.wipe();
         }
@@ -626,8 +683,6 @@ impl Integrations {
 
     pub(super) fn retire_all(&mut self) {
         self.wipe_transient();
-        self.aliases.draft_label.clear();
-        self.aliases.created_aliases.clear();
         self.browser.pending_changes.clear();
         self.browser.never_save_input.clear();
         self.terminal.permissions.clear();
@@ -684,14 +739,17 @@ impl Desktop {
                         Some("Browser host transport is not connected to this vault yet.");
                     return;
                 }
-                IntegrationMsg::AliasSave
+                IntegrationMsg::AliasSetup(_)
+                | IntegrationMsg::AliasToken(_)
+                | IntegrationMsg::AliasSave
                 | IntegrationMsg::AliasRemove
                 | IntegrationMsg::AliasCreate => {
                     self.integrations.aliases.error =
                         Some("Email alias transport is not connected to this vault yet.");
                     return;
                 }
-                IntegrationMsg::TerminalToggle
+                IntegrationMsg::TerminalOptions
+                | IntegrationMsg::TerminalToggle
                 | IntegrationMsg::TerminalClipboardSecs(_)
                 | IntegrationMsg::TerminalEnqueue(..)
                 | IntegrationMsg::TerminalResolve(..)
@@ -705,6 +763,7 @@ impl Desktop {
                 IntegrationMsg::ShellToggleTray
                 | IntegrationMsg::ShellToggleAutostart
                 | IntegrationMsg::ShellToggleMinimized
+                | IntegrationMsg::ShellEditShortcut(_)
                 | IntegrationMsg::ShellApplyShortcut
                     if self.shell_host.is_none() =>
                 {
@@ -1139,6 +1198,18 @@ impl Desktop {
                     .retain(|c| c.id != id);
                 self.integrations.browser.notice = Some("Discarded pending browser change.".into());
             }
+            IntegrationMsg::AliasSetup(editing) => {
+                let aliases = &mut self.integrations.aliases;
+                aliases.close_form();
+                aliases.editing = editing;
+                cx.focus(if editing {
+                    "alias-token"
+                } else if aliases.configured {
+                    "alias-replace"
+                } else {
+                    "alias-toggle"
+                });
+            }
             IntegrationMsg::AliasProvider(v) => {
                 self.integrations.aliases.provider = v;
                 self.integrations.aliases.error = None;
@@ -1148,6 +1219,9 @@ impl Desktop {
                 self.integrations.aliases.error = None;
             }
             IntegrationMsg::AliasToken(v) => {
+                if !self.integrations.aliases.editing {
+                    return;
+                }
                 self.integrations.aliases.token_input = v;
                 self.integrations.aliases.error = None;
             }
@@ -1160,26 +1234,25 @@ impl Desktop {
                         return;
                     }
                 };
-                if self.integrations.aliases.token_input.is_empty()
-                    && self.integrations.aliases.saved_token.is_empty()
-                {
+                if !self.integrations.aliases.editing {
+                    return;
+                }
+                if self.integrations.aliases.token_input.is_empty() {
                     self.integrations.aliases.error = Some("Enter an API token.");
                     return;
                 }
                 self.integrations.aliases.endpoint = endpoint;
-                if !self.integrations.aliases.token_input.is_empty() {
-                    self.integrations.aliases.saved_token =
-                        std::mem::take(&mut self.integrations.aliases.token_input);
-                }
+                self.integrations.aliases.saved_token =
+                    std::mem::take(&mut self.integrations.aliases.token_input);
                 self.integrations.aliases.configured = true;
+                self.integrations.aliases.editing = false;
+                cx.focus("alias-replace");
                 self.integrations.aliases.error = None;
                 self.integrations.aliases.notice = Some("Email alias settings saved.".into());
             }
             IntegrationMsg::AliasRemove => {
-                self.integrations.aliases.token_input.wipe();
-                self.integrations.aliases.saved_token.wipe();
-                self.integrations.aliases.configured = false;
-                self.integrations.aliases.error = None;
+                self.integrations.aliases = AliasState::default();
+                cx.focus("alias-toggle");
                 self.integrations.aliases.notice = Some("Email alias settings removed.".into());
             }
             IntegrationMsg::AliasDraftLabel(v) => {
@@ -1187,39 +1260,21 @@ impl Desktop {
                 self.integrations.aliases.error = None;
             }
             IntegrationMsg::AliasCreate => {
-                if !self.integrations.aliases.configured {
-                    self.integrations.aliases.error =
-                        Some("Save email alias settings before creating an alias.");
-                    return;
-                }
-                let label = self.integrations.aliases.draft_label.trim();
-                if label.is_empty() {
-                    self.integrations.aliases.error = Some("Enter a label for the new alias.");
-                    return;
-                }
-                if std::mem::take(&mut self.integrations.aliases.fail_next_create) {
-                    self.integrations.aliases.error =
-                        Some("Alias service unreachable. Draft preserved for retry.");
-                    return;
-                }
-                let slug: String = label
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric())
-                    .take(16)
-                    .collect::<String>()
-                    .to_ascii_lowercase();
-                let alias = format!(
-                    "{}.{}@alias.example",
-                    if slug.is_empty() { "item" } else { &slug },
-                    self.integrations.aliases.created_aliases.len() + 101
-                );
-                self.integrations
-                    .aliases
-                    .created_aliases
-                    .insert(0, alias.clone());
+                let state = &mut self.integrations.aliases;
+                let label = state.draft_label.clone();
+                let alias = match state.create(&label) {
+                    Ok(alias) => alias,
+                    Err(message) => {
+                        state.error = Some(message);
+                        return;
+                    }
+                };
                 self.integrations.aliases.draft_label.clear();
                 self.integrations.aliases.error = None;
                 self.integrations.aliases.notice = Some(format!("Created alias {alias}."));
+            }
+            IntegrationMsg::TerminalOptions => {
+                self.integrations.terminal.options = !self.integrations.terminal.options
             }
             IntegrationMsg::TerminalToggle => {
                 self.integrations.terminal.enabled = !self.integrations.terminal.enabled;
@@ -1252,12 +1307,17 @@ impl Desktop {
                     return;
                 }
                 if approve {
+                    let scope = format!("Approved for {}", req.item_label);
+                    self.integrations
+                        .terminal
+                        .permissions
+                        .retain(|p| p.label != req.command || p.scope != scope);
                     self.integrations.terminal.permissions.insert(
                         0,
                         TerminalPermission {
                             id: format!("perm-{}", id + 10),
                             label: req.command.clone(),
-                            scope: format!("Approved for {}", req.item_label),
+                            scope,
                         },
                     );
                     self.integrations.terminal.notice =
@@ -1272,18 +1332,18 @@ impl Desktop {
                     .terminal
                     .permissions
                     .retain(|p| p.id != id);
-                self.integrations.terminal.notice = Some("Revoked terminal permission.".into());
+                self.integrations.terminal.notice = Some("Removed the sample approval.".into());
             }
             IntegrationMsg::TerminalForgetAll => {
                 self.integrations.terminal.permissions.clear();
-                self.integrations.terminal.notice = Some("Forgot all terminal permissions.".into());
+                self.integrations.terminal.notice = Some("Removed all sample approvals.".into());
             }
             IntegrationMsg::ShellToggleTray => {
                 self.integrations.shell.tray_enabled = !self.integrations.shell.tray_enabled;
                 self.integrations.shell.notice = Some(if self.integrations.shell.tray_enabled {
-                    "System tray icon enabled.".into()
+                    "The preview tray setting is on.".into()
                 } else {
-                    "System tray icon disabled.".into()
+                    "The preview tray setting is off.".into()
                 });
             }
             IntegrationMsg::ShellToggleAutostart => {
@@ -1329,6 +1389,20 @@ impl Desktop {
                     self.integrations.shell.start_minimized = next_min;
                 }
             }
+            IntegrationMsg::ShellEditShortcut(edit) => {
+                let shell = &mut self.integrations.shell;
+                shell.shortcut_editing = edit;
+                shell
+                    .shortcut_input
+                    .clone_from(&shell.quick_access_shortcut);
+                shell.shortcut_error = None;
+                shell.notice = None;
+                cx.focus(if edit {
+                    "shell-shortcut-input"
+                } else {
+                    "shell-edit-shortcut"
+                });
+            }
             IntegrationMsg::ShellShortcutInput(v) => {
                 self.integrations.shell.shortcut_input = v;
                 self.integrations.shell.shortcut_error = None;
@@ -1343,11 +1417,16 @@ impl Desktop {
                                 Some("Desktop shell rejected the Quick Access shortcut.");
                             return;
                         }
+                        self.integrations.shell.shortcut_editing = false;
+                        cx.focus("shell-edit-shortcut");
                         self.integrations.shell.quick_access_shortcut = shortcut.clone();
                         self.integrations.shell.shortcut_input = shortcut.clone();
                         self.integrations.shell.shortcut_error = None;
-                        self.integrations.shell.notice =
-                            Some(format!("Quick Access shortcut set to {shortcut}."));
+                        self.integrations.shell.notice = Some(if self.shell_host.is_some() {
+                            format!("The preferred shortcut is {shortcut}.")
+                        } else {
+                            format!("The preview shortcut is {shortcut}.")
+                        });
                     }
                     Err(err) => {
                         self.integrations.shell.shortcut_error = Some(err);

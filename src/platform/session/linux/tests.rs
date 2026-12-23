@@ -314,3 +314,310 @@ fn unlock_request_cannot_override_a_locked_hint() {
     assert!(monitor.take() && !monitor.blocked());
     assert_eq!(monitor.gate().generation(), Some(3));
 }
+
+const USER_OBJECT: &str = "/org/freedesktop/login1/user/_1000";
+
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.login1")]
+enum LookupError {
+    #[zbus(name = "NoSessionForPID")]
+    NoSession(String),
+    Denied(String),
+    #[zbus(error)]
+    Bus(zbus::Error),
+}
+
+struct Managed(bool);
+#[zbus::interface(name = "org.freedesktop.login1.Manager")]
+impl Managed {
+    #[zbus(name = "GetSessionByPID")]
+    fn session(&self, _pid: u32) -> Result<OwnedObjectPath, LookupError> {
+        Err(if self.0 {
+            LookupError::Denied("denied".into())
+        } else {
+            LookupError::NoSession("no session".into())
+        })
+    }
+    #[zbus(name = "GetUserByPID")]
+    fn user(&self, pid: u32) -> OwnedObjectPath {
+        assert_eq!(pid, std::process::id());
+        USER_OBJECT.try_into().unwrap()
+    }
+    #[zbus(property)]
+    fn preparing_for_sleep(&self) -> bool {
+        false
+    }
+}
+
+struct DesktopUser(bool);
+#[zbus::interface(name = "org.freedesktop.login1.User")]
+impl DesktopUser {
+    #[zbus(property)]
+    fn display(&self) -> (String, OwnedObjectPath) {
+        ("c1".into(), OBJECT.try_into().unwrap())
+    }
+    #[zbus(property)]
+    fn sessions(&self) -> Vec<(String, OwnedObjectPath)> {
+        let mut sessions = vec![("c2".into(), OTHER.try_into().unwrap())];
+        if self.0 {
+            sessions.push(self.display());
+        }
+        sessions
+    }
+}
+
+struct DesktopSession(&'static str, bool, &'static str);
+#[zbus::interface(name = "org.freedesktop.login1.Session")]
+impl DesktopSession {
+    #[zbus(property)]
+    fn class(&self) -> &str {
+        self.0
+    }
+    #[zbus(property)]
+    fn remote(&self) -> bool {
+        self.1
+    }
+    #[zbus(property, name = "Type")]
+    fn kind(&self) -> &str {
+        self.2
+    }
+    #[zbus(property)]
+    fn active(&self) -> bool {
+        true
+    }
+    #[zbus(property)]
+    fn locked_hint(&self) -> bool {
+        false
+    }
+}
+
+impl Bus {
+    fn managed(
+        &self,
+        denied: bool,
+        remote: bool,
+        kind: &'static str,
+        other: &'static str,
+    ) -> Connection {
+        self.display_service(
+            denied,
+            true,
+            Some(DesktopSession("user", remote, kind)),
+            other,
+        )
+    }
+
+    fn display_service(
+        &self,
+        denied: bool,
+        present: bool,
+        selected: Option<DesktopSession>,
+        other: &'static str,
+    ) -> Connection {
+        let builder = self
+            .builder()
+            .name(LOGIN)
+            .unwrap()
+            .serve_at(PATH, Managed(denied))
+            .unwrap()
+            .serve_at(USER_OBJECT, DesktopUser(present))
+            .unwrap()
+            .serve_at(OTHER, DesktopSession(other, false, "unspecified"))
+            .unwrap();
+        let builder = if let Some(display) = selected {
+            builder.serve_at(OBJECT, display).unwrap()
+        } else {
+            builder
+        };
+        builder.build().unwrap()
+    }
+}
+
+#[test]
+fn managed_window_watches_the_display_and_loses_access_on_session_change() {
+    for new_session in [true, false] {
+        let bus = Bus::new();
+        let service = bus.managed(false, false, "wayland", "manager");
+        assert!(Monitor::connect(bus.builder()).is_err());
+        let monitor = Monitor::connect_display(bus.builder(), true).unwrap();
+        let (tx, rx) = mpsc::channel();
+        monitor.attach(Waker(Arc::new(move || {
+            let _ = tx.send(());
+        })));
+        assert_eq!(monitor.gate().generation(), Some(0));
+        service
+            .emit_signal(None::<&str>, OBJECT, SESSION, "Lock", &())
+            .unwrap();
+        wait(&rx);
+        assert!(monitor.take() && monitor.blocked());
+        service
+            .emit_signal(None::<&str>, OBJECT, SESSION, "Unlock", &())
+            .unwrap();
+        wait(&rx);
+        assert!(monitor.take() && !monitor.blocked());
+        if new_session {
+            service
+                .emit_signal(
+                    None::<&str>,
+                    PATH,
+                    MANAGER,
+                    "SessionNew",
+                    &("c3", OwnedObjectPath::try_from(OTHER).unwrap()),
+                )
+                .unwrap();
+        } else {
+            service
+                .emit_signal(
+                    None::<&str>,
+                    USER_OBJECT,
+                    PROPERTIES,
+                    "PropertiesChanged",
+                    &(
+                        "org.freedesktop.login1.User",
+                        HashMap::<&str, Value>::new(),
+                        vec!["Display"],
+                    ),
+                )
+                .unwrap();
+        }
+        wait(&rx);
+        assert!(monitor.take() && monitor.blocked());
+        assert_eq!(monitor.gate().generation(), None);
+    }
+}
+
+#[test]
+fn display_lookup_rejects_denied_remote_text_and_ambiguous_sessions() {
+    for (denied, remote, kind, other) in [
+        (true, false, "wayland", "manager"),
+        (false, true, "x11", "manager"),
+        (false, false, "tty", "manager"),
+        (false, false, "wayland", "user"),
+        (false, false, "wayland", "background"),
+    ] {
+        let bus = Bus::new();
+        let _service = bus.managed(denied, remote, kind, other);
+        assert!(Monitor::connect_display(bus.builder(), true).is_err());
+    }
+}
+
+#[test]
+fn managed_window_retires_when_its_selected_session_changes() {
+    for (key, value) in [
+        ("Type", Some(Value::from("tty"))),
+        ("Display", Some(Value::from(":1"))),
+        ("Remote", Some(Value::Bool(true))),
+        ("Class", Some(Value::from("background"))),
+        ("Type", None),
+        ("Display", None),
+    ] {
+        let bus = Bus::new();
+        let service = bus.managed(false, false, "x11", "manager");
+        let monitor = Monitor::connect_display(bus.builder(), true).unwrap();
+        let (tx, rx) = mpsc::channel();
+        monitor.attach(Waker(Arc::new(move || {
+            let _ = tx.send(());
+        })));
+        if let Some(value) = value {
+            hint(&service, key, value);
+        } else {
+            service
+                .emit_signal(
+                    None::<&str>,
+                    OBJECT,
+                    PROPERTIES,
+                    "PropertiesChanged",
+                    &(SESSION, HashMap::<&str, Value>::new(), vec![key]),
+                )
+                .unwrap();
+        }
+        service
+            .emit_signal(None::<&str>, PATH, MANAGER, "PrepareForSleep", &(false,))
+            .unwrap();
+        wait(&rx);
+        assert!(monitor.take());
+        assert_eq!(monitor.gate().generation(), None, "changed {key}");
+        assert!(monitor.blocked());
+    }
+}
+
+#[test]
+fn managed_window_requires_a_readable_user_display_in_the_session_list() {
+    for (listed, display) in [
+        (false, Some(DesktopSession("user", false, "wayland"))),
+        (true, Some(DesktopSession("greeter", false, "wayland"))),
+        (true, None),
+    ] {
+        let bus = Bus::new();
+        let _service = bus.display_service(false, listed, display, "manager");
+        assert!(Monitor::connect_display(bus.builder(), true).is_err());
+    }
+}
+
+#[test]
+fn managed_window_retires_on_display_replacement_or_session_list_invalidation() {
+    for replacement in [true, false] {
+        let bus = Bus::new();
+        let service = bus.managed(false, false, "x11", "manager");
+        let monitor = Monitor::connect_display(bus.builder(), true).unwrap();
+        let (tx, rx) = mpsc::channel();
+        monitor.attach(Waker(Arc::new(move || {
+            let _ = tx.send(());
+        })));
+        let (changed, invalid) = if replacement {
+            (
+                HashMap::from([(
+                    "Display",
+                    Value::from(("c2", OwnedObjectPath::try_from(OTHER).unwrap())),
+                )]),
+                Vec::new(),
+            )
+        } else {
+            (HashMap::new(), vec!["Sessions"])
+        };
+        service
+            .emit_signal(
+                None::<&str>,
+                USER_OBJECT,
+                PROPERTIES,
+                "PropertiesChanged",
+                &(USER, changed, invalid),
+            )
+            .unwrap();
+        service
+            .emit_signal(None::<&str>, PATH, MANAGER, "PrepareForSleep", &(false,))
+            .unwrap();
+        wait(&rx);
+        assert!(monitor.take() && monitor.blocked());
+        assert_eq!(monitor.gate().generation(), None);
+    }
+}
+
+#[test]
+fn managed_window_retires_when_either_session_is_removed() {
+    for (id, object) in [("c1", OBJECT), ("c2", OTHER)] {
+        let bus = Bus::new();
+        let service = bus.managed(false, false, "wayland", "manager");
+        let monitor = Monitor::connect_display(bus.builder(), true).unwrap();
+        let (tx, rx) = mpsc::channel();
+        monitor.attach(Waker(Arc::new(move || {
+            let _ = tx.send(());
+        })));
+        assert_eq!(monitor.gate().generation(), Some(0));
+        service
+            .emit_signal(
+                None::<&str>,
+                PATH,
+                MANAGER,
+                "SessionRemoved",
+                &(id, OwnedObjectPath::try_from(object).unwrap()),
+            )
+            .unwrap();
+        service
+            .emit_signal(None::<&str>, PATH, MANAGER, "PrepareForSleep", &(false,))
+            .unwrap();
+        wait(&rx);
+        assert!(monitor.take() && monitor.blocked());
+        assert_eq!(monitor.gate().generation(), None);
+    }
+}

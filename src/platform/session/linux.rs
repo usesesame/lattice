@@ -9,6 +9,7 @@ const BUS_PATH: &str = "/org/freedesktop/DBus";
 const LOGIN: &str = "org.freedesktop.login1";
 const MANAGER: &str = "org.freedesktop.login1.Manager";
 const PATH: &str = "/org/freedesktop/login1";
+const USER: &str = "org.freedesktop.login1.User";
 const SESSION: &str = "org.freedesktop.login1.Session";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
@@ -22,10 +23,18 @@ impl Monitor {
         Self::connect(Builder::system()?)
     }
 
+    pub fn system_or_user_display() -> zbus::Result<Self> {
+        Self::connect_display(Builder::system()?, true)
+    }
+
     fn connect(builder: Builder<'_>) -> zbus::Result<Self> {
+        Self::connect_display(builder, false)
+    }
+
+    fn connect_display(builder: Builder<'_>, allow_display: bool) -> zbus::Result<Self> {
         let conn = builder.method_timeout(Duration::from_secs(3)).build()?;
         let messages = MessageIterator::from(&conn);
-        let mut source = Source::subscribe(&conn)?;
+        let mut source = Source::subscribe(&conn, allow_display)?;
         let gate = Gate::new();
         if source.blocked() {
             gate.publish(true);
@@ -68,6 +77,7 @@ impl Drop for Listener {
 struct Source {
     owner: String,
     path: OwnedObjectPath,
+    display_user: Option<OwnedObjectPath>,
     sleeping: bool,
     active: bool,
     locked: bool,
@@ -79,7 +89,7 @@ impl Source {
         self.sleeping || !self.active || self.locked || self.requested
     }
 
-    fn subscribe(conn: &Connection) -> zbus::Result<Self> {
+    fn subscribe(conn: &Connection, allow_display: bool) -> zbus::Result<Self> {
         let bus = |method: &str, arg: &str| {
             conn.call_method(Some(BUS), BUS_PATH, Some(BUS), method, &(arg,))
         };
@@ -94,40 +104,71 @@ impl Source {
             "AddMatch",
             &format!("type='signal',sender='{owner}',path_namespace='{PATH}'"),
         )?;
-        let path: OwnedObjectPath = conn
-            .call_method(
+        let lookup = |method: &str| -> zbus::Result<OwnedObjectPath> {
+            conn.call_method(
                 Some(owner.as_str()),
                 PATH,
                 Some(MANAGER),
-                "GetSessionByPID",
+                method,
                 &(std::process::id(),),
             )?
             .body()
-            .deserialize()?;
+            .deserialize()
+        };
+        let get = |object: &str, interface: &str, key: &str| -> zbus::Result<OwnedValue> {
+            conn.call_method(
+                Some(owner.as_str()),
+                object,
+                Some(PROPERTIES),
+                "Get",
+                &(interface, key),
+            )?
+            .body()
+            .deserialize()
+        };
+        let (path, display_user) = match lookup("GetSessionByPID") {
+            Ok(path) => (path, None),
+            Err(zbus::Error::MethodError(name, _, _))
+                if allow_display && name.as_str() == "org.freedesktop.login1.NoSessionForPID" =>
+            {
+                let user = lookup("GetUserByPID")?;
+                let display: (String, OwnedObjectPath) = get(&user, USER, "Display")?.try_into()?;
+                let sessions: Vec<(String, OwnedObjectPath)> =
+                    get(&user, USER, "Sessions")?.try_into()?;
+                if !sessions.contains(&display)
+                    || sessions.len() > 2
+                    || String::try_from(get(&display.1, SESSION, "Class")?)? != "user"
+                    || bool::try_from(get(&display.1, SESSION, "Remote")?)?
+                    || !matches!(
+                        String::try_from(get(&display.1, SESSION, "Type")?)?.as_str(),
+                        "wayland" | "x11"
+                    )
+                {
+                    return Err(zbus::Error::Failure("no local graphical session".into()));
+                }
+                for session in sessions {
+                    if session != display
+                        && String::try_from(get(&session.1, SESSION, "Class")?)? != "manager"
+                    {
+                        return Err(zbus::Error::Failure("ambiguous graphical session".into()));
+                    }
+                }
+                (display.1, Some(user))
+            }
+            Err(error) => return Err(error),
+        };
         if !path
             .as_str()
             .starts_with("/org/freedesktop/login1/session/")
         {
             return Err(zbus::Error::Failure("invalid session path".into()));
         }
-        let property = |object: &str, interface: &str, key: &str| -> zbus::Result<bool> {
-            let v: OwnedValue = conn
-                .call_method(
-                    Some(owner.as_str()),
-                    object,
-                    Some(PROPERTIES),
-                    "Get",
-                    &(interface, key),
-                )?
-                .body()
-                .deserialize()?;
-            Ok(bool::try_from(v)?)
-        };
         Ok(Self {
-            sleeping: property(PATH, MANAGER, "PreparingForSleep")?,
-            active: property(&path, SESSION, "Active")?,
+            sleeping: bool::try_from(get(PATH, MANAGER, "PreparingForSleep")?)?,
+            active: bool::try_from(get(&path, SESSION, "Active")?)?,
             requested: false,
-            locked: property(&path, SESSION, "LockedHint")?,
+            locked: bool::try_from(get(&path, SESSION, "LockedHint")?)?,
+            display_user,
             owner,
             path,
         })
@@ -157,6 +198,22 @@ impl Source {
         if sender.as_str() != self.owner {
             return Ok(false);
         }
+        if let Some(user) = &self.display_user {
+            if matches!(event, (PATH, MANAGER, "SessionNew" | "SessionRemoved")) {
+                return Err(zbus::Error::Failure("session list changed".into()));
+            }
+            if event == (user.as_str(), PROPERTIES, "PropertiesChanged") {
+                let (interface, values, invalid): (&str, HashMap<&str, OwnedValue>, Vec<&str>) =
+                    body.deserialize()?;
+                if interface == USER
+                    && ["Display", "Sessions"]
+                        .iter()
+                        .any(|key| values.contains_key(key) || invalid.contains(key))
+                {
+                    return Err(zbus::Error::Failure("display changed".into()));
+                }
+            }
+        }
         match event {
             (PATH, MANAGER, "PrepareForSleep") => self.sleeping = body.deserialize::<bool>()?,
             (PATH, MANAGER, "SessionRemoved") => {
@@ -181,6 +238,13 @@ impl Source {
                     body.deserialize()?;
                 if interface != SESSION {
                     return Ok(false);
+                }
+                if self.display_user.is_some()
+                    && ["Type", "Display", "Remote", "Class"]
+                        .iter()
+                        .any(|key| values.contains_key(key) || invalid.contains(key))
+                {
+                    return Err(zbus::Error::Failure("graphical session changed".into()));
                 }
                 if invalid
                     .iter()

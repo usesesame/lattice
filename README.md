@@ -175,7 +175,7 @@ fn idle_reset(&self) -> Option<(std::time::Duration, Msg)> {
 
 The runtime arms the deadline when the program enables it. A key press, pointer press, touch down, scroll, accepted accessibility action or input method edit renews it. Key repeats, pointer motion, window focus changes and worker messages leave it alone. On expiry the runtime resets the session before sending the message. An explicit host reset takes priority. Return `None` on the signed out screen. A policy that remains enabled after reset waits for fresh activity before starting again.
 
-On Windows and Linux, opt in before starting the window. Windows uses a [separate listener](PLATFORMS.md#check-windows-session-locking) for session and power changes. Linux subscribes to logind on the system bus for the session that owns this process. If monitoring is required, handle a startup error before showing private data.
+On Windows and Linux, opt in before starting the window. Windows uses a [separate listener](PLATFORMS.md#check-windows-session-locking) for session and power changes. Linux subscribes to logind on the system bus for the session that owns this process. Apps started by the Linux user manager can opt into `Monitor::system_or_user_display()`. If the process has no session, this accepts only the caller's single local Wayland or X11 login. Starting or ending any login session on the system, or changing the display, ends fallback monitoring and blocks access until restart. If monitoring is required, handle a startup error before showing private data.
 
 ```rust
 let monitor = latticeui::platform::session::Monitor::system()?;

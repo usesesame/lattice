@@ -66,12 +66,6 @@ pub(crate) struct Key {
     bidi: u8,
 }
 
-impl Drop for Key {
-    fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.text);
-    }
-}
-
 impl Key {
     pub(crate) fn new(text: &str, style: &ComputedStyle) -> Key {
         Self::with_budget(text, style, MAX_TEXT_BYTES)
@@ -595,8 +589,7 @@ impl SystemText {
                     }
                 }
             }
-            let (layout, mut text) = b.build();
-            zeroize::Zeroize::zeroize(&mut text);
+            let (layout, _) = b.build();
             self.flow_cache.insert(key.clone(), layout);
         }
         self.flow_cache
@@ -641,34 +634,8 @@ fn finite_width(w: Option<f32>) -> Option<f32> {
     w.filter(|w| w.is_finite()).map(|w| w.max(0.0))
 }
 
-fn blank<B: parley::Brush>(
-    fonts: &mut FontContext,
-    layouts: &mut LayoutContext<B>,
-    layout: &mut Layout<B>,
-) {
-    let blanks = " ".repeat(layout.text_len());
-    let mut builder = layouts.style_run_builder(fonts, 1.0, true);
-    for _ in 0..layout.styles().len().max(1) {
-        builder.push_style(TextStyle::default(), None);
-    }
-    builder.push_style_run(0, 0..blanks.len());
-    builder.build_into(layout, &blanks);
-}
-
-impl Drop for SystemText {
-    fn drop(&mut self) {
-        self.forget();
-    }
-}
-
 impl TextMeasure for SystemText {
     fn forget(&mut self) {
-        for layout in self.cache.values_mut() {
-            blank(&mut self.fonts, &mut self.layouts, layout);
-        }
-        for layout in self.flow_cache.values_mut() {
-            blank(&mut self.fonts, &mut self.flows, layout);
-        }
         self.cache.clear();
         self.flow_cache.clear();
         self.layouts = LayoutContext::new();

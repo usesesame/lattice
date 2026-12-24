@@ -1619,9 +1619,6 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
         if changed {
             self.refresh_idle(reset);
         }
-        if std::mem::take(&mut self.context.forget_text) {
-            self.view.measure.forget();
-        }
         if std::mem::take(&mut self.context.cancel_press) {
             self.view.cancel_press();
             reply.redraw = true;
@@ -1648,6 +1645,10 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
                 self.last_dispatch.view_rebuilt = true;
             }
             reply.redraw |= revision != self.view.doc.revision();
+        }
+        if std::mem::take(&mut self.context.forget_text) {
+            self.view.measure.forget();
+            let _ = self.view.update();
         }
         let restore = previous
             .filter(|_| self.view.doc.overlay().is_none() && self.context.focus.is_none())

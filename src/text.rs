@@ -1086,6 +1086,13 @@ mod forgetting_tests {
     }
 
     #[test]
+    fn a_hidden_value_leaves_the_last_frame_before_the_next_one_is_drawn() {
+        let runtime = click("hide");
+        assert!(runtime.view().measure.remembers(LABEL));
+        assert!(!runtime.view().measure.remembers(SHOWN));
+    }
+
+    #[test]
     fn forgetting_text_keeps_registered_fonts_and_measurements() {
         let mut text = SystemText::new();
         let style = ComputedStyle::default();

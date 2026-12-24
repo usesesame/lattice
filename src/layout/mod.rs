@@ -32,6 +32,8 @@ pub trait TextMeasure {
         0
     }
 
+    fn forget(&mut self) {}
+
     fn inline(
         &mut self,
         input: &inline::InlineInput<'_>,

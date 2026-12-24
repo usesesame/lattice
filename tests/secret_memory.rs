@@ -1,13 +1,16 @@
 use accesskit_consumer::{NodeRef, Tree, TreeChangeHandler};
 use latticeui::accesskit as ak;
 use latticeui::css::sheet::{MediaEnv, Stylesheet};
-use latticeui::layout::FixedAdvance;
+use latticeui::layout::inline::{InlineInput, InlineItem};
+use latticeui::layout::{FixedAdvance, TextMeasure};
 use latticeui::platform::{App, Event, Key, KeyEvent, Modifiers, access_request};
 use latticeui::raster::Canvas;
 use latticeui::secret::Secret;
 use latticeui::style::cascade::Stylist;
+use latticeui::style::computed::ComputedStyle;
 use latticeui::style::value::Rgba;
 use latticeui::svg::{Graphic, ViewBox};
+use latticeui::text::SystemText;
 use latticeui::ui::{Context, El, Program, Runtime, el};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -378,6 +381,7 @@ fn run_session(css: &str, motion: bool) {
 
 #[test]
 fn freed_memory_never_holds_a_typed_password() {
+    forgets();
     let plain = hits_during(|| {
         let s: String = (0..4).map(marker).collect();
         drop(s);
@@ -615,4 +619,38 @@ fn pastes() {
         drop(got);
         drop(reader);
     }
+}
+
+fn forgets() {
+    let style = ComputedStyle::default();
+    let shown = marked(0, 24);
+    let items = || {
+        vec![
+            InlineItem::Text {
+                node: 0,
+                style: &style,
+                text: "Shown ",
+            },
+            InlineItem::Text {
+                node: 1,
+                style: &style,
+                text: &shown,
+            },
+        ]
+    };
+    let draw = |text: &mut SystemText| {
+        text.measure(&shown, &style, None);
+        text.inline(
+            &InlineInput {
+                root: &style,
+                items: items(),
+            },
+            None,
+        );
+    };
+    let mut text = SystemText::new();
+    draw(&mut text);
+    assert_eq!(hits_during(|| text.forget()), 0, "forgotten text was freed");
+    draw(&mut text);
+    assert_eq!(hits_during(|| drop(text)), 0, "dropped text was freed");
 }

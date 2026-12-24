@@ -405,6 +405,9 @@ pub trait App {
     fn windows_title_bar(&self) -> Option<TitleBar> {
         None
     }
+    fn excluded_from_capture(&self) -> bool {
+        false
+    }
     fn title_bar_changed(&mut self, _state: TitleBarState) {}
     fn take_window_command(&mut self) -> Option<WindowCommand> {
         None

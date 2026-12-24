@@ -692,6 +692,7 @@ impl<M: TextMeasure> View<M> {
         self.last_frame_key = None;
         self.base = None;
         self.frame = None;
+        self.measure.forget();
     }
 
     pub(crate) fn sync_document(&mut self) {

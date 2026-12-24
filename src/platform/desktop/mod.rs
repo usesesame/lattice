@@ -40,6 +40,23 @@ fn handle(window: &Window) -> Result<windows_sys::Win32::Foundation::HWND, Platf
     Ok(raw.hwnd.get() as _)
 }
 
+#[cfg(target_os = "windows")]
+fn exclude_from_capture(window: &Window) -> Result<(), PlatformError> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    };
+    let hwnd = handle(window)?;
+    let mut affinity = WDA_NONE;
+    let excluded = unsafe {
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0
+            && GetWindowDisplayAffinity(hwnd, &mut affinity) != 0
+            && affinity != WDA_NONE
+    };
+    excluded.then_some(()).ok_or_else(|| {
+        error("Windows did not keep this window out of screenshots, so it stays closed")
+    })
+}
+
 struct Frames {
     info: Option<SurfaceInfo>,
     hidden: bool,
@@ -497,6 +514,12 @@ impl ApplicationHandler for Host<'_> {
             Ok(window) => Arc::new(window),
             Err(e) => return self.fail(el, error(e)),
         };
+        #[cfg(target_os = "windows")]
+        if self.app.excluded_from_capture()
+            && let Err(e) = exclude_from_capture(&window)
+        {
+            return self.fail(el, e);
+        }
         #[cfg(target_os = "windows")]
         if let Some(bar) = bar
             && let Err(e) = title_bar::install(&window, bar)

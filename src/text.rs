@@ -647,9 +647,12 @@ fn blank<B: parley::Brush>(
     layout: &mut Layout<B>,
 ) {
     let blanks = " ".repeat(layout.text_len());
-    layouts
-        .ranged_builder(fonts, &blanks, 1.0, true)
-        .build_into(layout, &blanks);
+    let mut builder = layouts.style_run_builder(fonts, 1.0, true);
+    for _ in 0..layout.styles().len().max(1) {
+        builder.push_style(TextStyle::default(), None);
+    }
+    builder.push_style_run(0, 0..blanks.len());
+    builder.build_into(layout, &blanks);
 }
 
 impl Drop for SystemText {

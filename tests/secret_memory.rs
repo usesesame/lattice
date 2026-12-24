@@ -39,7 +39,9 @@ unsafe impl GlobalAlloc for Watch {
             }
         }
         unsafe {
-            std::ptr::write_bytes(ptr, 0, layout.size());
+            for i in 0..layout.size() {
+                std::ptr::write_volatile(ptr.add(i), 0);
+            }
             System.dealloc(ptr, layout);
         }
     }
@@ -640,6 +642,7 @@ fn forgets() {
     };
     let draw = |text: &mut SystemText| {
         text.measure(&shown, &style, None);
+        text.measure("", &style, None);
         text.inline(
             &InlineInput {
                 root: &style,
@@ -649,7 +652,11 @@ fn forgets() {
         );
     };
     let mut text = SystemText::new();
-    draw(&mut text);
+    assert_eq!(
+        hits_during(|| draw(&mut text)),
+        0,
+        "drawing text freed a copy"
+    );
     assert_eq!(hits_during(|| text.forget()), 0, "forgotten text was freed");
     draw(&mut text);
     assert_eq!(hits_during(|| drop(text)), 0, "dropped text was freed");

@@ -84,7 +84,7 @@ pub(super) enum Grab {
 pub(super) struct Drag {
     pointer: Option<(f32, f32)>,
     last: Option<(u32, f32, f32)>,
-    held: bool,
+    held: Option<Grab>,
 }
 
 impl Drag {
@@ -103,7 +103,7 @@ impl Drag {
         drags_window: impl FnOnce(f32, f32) -> bool,
     ) -> Option<Grab> {
         let at = self.pointer.filter(|&(x, y)| drags_window(x, y));
-        self.held = at.is_some();
+        self.held = None;
         let last = std::mem::replace(&mut self.last, at.map(|(x, y)| (time, x, y)));
         let (x, y) = at?;
         let double = last.is_some_and(|(then, left, top)| {
@@ -111,15 +111,17 @@ impl Drag {
                 && (x - left).abs() <= DOUBLE_CLICK_DISTANCE
                 && (y - top).abs() <= DOUBLE_CLICK_DISTANCE
         });
-        if double && maximize {
+        self.held = Some(if double && maximize {
             self.last = None;
-            return Some(Grab::ToggleMaximize);
-        }
-        Some(Grab::Move)
+            Grab::ToggleMaximize
+        } else {
+            Grab::Move
+        });
+        self.held
     }
 
-    pub(super) fn release(&mut self) -> bool {
-        std::mem::take(&mut self.held)
+    pub(super) fn release(&mut self) -> Option<Grab> {
+        self.held.take()
     }
 
     pub(super) fn forget(&mut self) {
@@ -135,7 +137,8 @@ pub(super) struct Bar {
 
 pub(super) enum Delivery {
     App(Reply),
-    Window(Option<Grab>),
+    Taken(Grab),
+    Released(Grab),
 }
 
 impl Bar {
@@ -156,7 +159,7 @@ impl Bar {
                 .drag
                 .press(time, maximize, |x, y| app.drags_window(x, y))
         {
-            return Delivery::Window(Some(grab));
+            return Delivery::Taken(grab);
         }
         let released = matches!(
             event,
@@ -165,8 +168,8 @@ impl Bar {
                 pressed: false,
             }
         );
-        if released && self.drag.release() {
-            return Delivery::Window(None);
+        if released && let Some(grab) = self.drag.release() {
+            return Delivery::Released(grab);
         }
         Delivery::App(dispatch(app, event))
     }
@@ -376,8 +379,10 @@ mod tests {
             let sent = bar.deliver(app, &event, pressed.then_some(time), maximize, |app, ev| {
                 app.event(ev)
             });
-            if let Delivery::Window(Some(taken)) = sent {
-                grab = Some(taken);
+            match sent {
+                Delivery::Taken(taken) => grab = Some(taken),
+                Delivery::Released(released) => assert_eq!(grab, Some(released)),
+                Delivery::App(_) => assert_eq!(grab, None),
             }
         }
         grab
@@ -460,15 +465,19 @@ mod tests {
     #[test]
     fn a_press_the_window_takes_never_leaves_the_app_holding_a_button() {
         let mut drag = at(100.0, 20.0);
-        assert!(!drag.release());
+        assert_eq!(drag.release(), None);
         assert_eq!(drag.press(1_000, true, header), Some(Grab::Move));
-        assert!(drag.release(), "the app never saw the press");
-        assert!(!drag.release());
+        assert_eq!(
+            drag.release(),
+            Some(Grab::Move),
+            "the app never saw the press"
+        );
+        assert_eq!(drag.release(), None);
 
         assert_eq!(drag.press(2_000, true, header), Some(Grab::Move));
         drag.track(&Event::PointerMoved { x: 100.0, y: 80.0 });
         assert_eq!(drag.press(2_100, true, header), None);
-        assert!(!drag.release(), "the app saw this press");
+        assert_eq!(drag.release(), None, "the app saw this press");
         drag.track(&Event::PointerMoved { x: 100.0, y: 20.0 });
         assert_eq!(drag.press(2_200, true, header), Some(Grab::Move));
 

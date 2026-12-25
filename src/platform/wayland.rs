@@ -9,7 +9,7 @@ use super::transfer::{
 use super::xkb::{Keyboard, MAX_KEYMAP_BYTES};
 use super::{
     App, Button, ClipboardRequest, Cursor, Event, KeyEvent, PlatformError, PresenterChoice,
-    RendererChoice, TitleBarState, WindowOptions, select_presenter,
+    RendererChoice, TitleBarState, WindowButtons, WindowOptions, select_presenter,
 };
 #[cfg(any(feature = "gpu", test))]
 use super::{GpuPrepareStep, prepare_for_gpu};
@@ -125,6 +125,26 @@ struct Toplevel {
     maximized: bool,
     server_side: bool,
     capabilities: Option<Capabilities>,
+}
+
+#[derive(Default)]
+struct Configure {
+    current: Toplevel,
+    pending: Toplevel,
+}
+
+impl Configure {
+    fn commit(&mut self) {
+        self.current = self.pending;
+    }
+
+    fn title_bar(&self, layout: Option<WindowButtons>) -> TitleBarState {
+        TitleBarState {
+            maximized: self.current.maximized,
+            buttons: window_buttons(layout, self.current.support()),
+            ..TitleBarState::default()
+        }
+    }
 }
 
 impl Toplevel {
@@ -545,8 +565,7 @@ struct State {
     wheel_steps: [i32; 2],
     cursor: Cursor,
     configured: bool,
-    toplevel: Toplevel,
-    pending_toplevel: Toplevel,
+    toplevel: Configure,
     presses: Vec<Press>,
     size: (i32, i32),
     pending_size: Option<(i32, i32)>,
@@ -846,12 +865,8 @@ impl State {
     }
 
     fn title_bar_state(&self) -> TitleBarState {
-        let layout = self.settings.as_ref().and_then(|s| s.buttons());
-        TitleBarState {
-            maximized: self.toplevel.maximized,
-            buttons: window_buttons(layout, self.toplevel.support()),
-            ..TitleBarState::default()
-        }
+        self.toplevel
+            .title_bar(self.settings.as_ref().and_then(|s| s.buttons()))
     }
 
     fn title_bar_stale(&self) -> bool {
@@ -1136,8 +1151,7 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         wheel_steps: [0; 2],
         cursor: Cursor::Default,
         configured: false,
-        toplevel: Toplevel::default(),
-        pending_toplevel: Toplevel::default(),
+        toplevel: Configure::default(),
         presses: Vec::new(),
         size: fallback,
         pending_size: None,
@@ -1343,7 +1357,7 @@ fn event_loop(
             if state.input_blocked && requires_presented_target(&event) {
                 continue;
             }
-            let maximize = state.toplevel.support().maximize;
+            let maximize = state.toplevel.current.support().maximize;
             let (clip, qh) = (&mut state.clip, &state.qh);
             let sent = state.session.bar.deliver(
                 app,
@@ -1358,18 +1372,17 @@ fn event_loop(
             );
             let r = match sent {
                 Delivery::App(reply) => reply,
-                Delivery::Window(grab) => {
-                    match (grab, &state.seat, press) {
-                        (Some(Grab::Move), Some(seat), Some(press)) => {
-                            toplevel._move(seat, press.serial);
-                        }
-                        (Some(Grab::ToggleMaximize), ..) => {
-                            toggle_maximized(toplevel, state.toplevel.maximized);
-                        }
-                        _ => {}
+                Delivery::Taken(Grab::Move) => {
+                    if let (Some(seat), Some(press)) = (&state.seat, press) {
+                        toplevel._move(seat, press.serial);
                     }
                     continue;
                 }
+                Delivery::Taken(Grab::ToggleMaximize) => {
+                    toggle_maximized(toplevel, state.toplevel.current.maximized);
+                    continue;
+                }
+                Delivery::Released(_) => continue,
             };
             reply.session_reset |= r.session_reset;
             reply.redraw |= r.redraw;
@@ -1388,7 +1401,7 @@ fn event_loop(
                     toplevel.set_minimized();
                 }
                 super::WindowCommand::ToggleMaximize => {
-                    toggle_maximized(toplevel, state.toplevel.maximized);
+                    toggle_maximized(toplevel, state.toplevel.current.maximized);
                 }
                 super::WindowCommand::ShowAndFocus => {
                     state.dirty = true;
@@ -1761,7 +1774,7 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
             if let Some(size) = state.pending_size.take() {
                 state.size = size;
             }
-            state.toplevel = state.pending_toplevel;
+            state.toplevel.commit();
             state.configured = true;
             state.note_resize();
         }
@@ -1790,7 +1803,7 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for Sta
         _: &QueueHandle<Self>,
     ) {
         if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
-            state.pending_toplevel.server_side =
+            state.toplevel.pending.server_side =
                 mode == WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide);
         }
     }
@@ -1812,10 +1825,10 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
                 states,
             } => {
                 state.pending_size = Some(clamp_logical(width, height, state.size));
-                state.pending_toplevel.maximized = toplevel_states_has_maximized(&states);
+                state.toplevel.pending.maximized = toplevel_states_has_maximized(&states);
             }
             xdg_toplevel::Event::WmCapabilities { capabilities } => {
-                state.pending_toplevel.capabilities = Some(Capabilities::parse(&capabilities));
+                state.toplevel.pending.capabilities = Some(Capabilities::parse(&capabilities));
             }
             xdg_toplevel::Event::Close => state.events.push(Event::CloseRequested),
             _ => {}
@@ -2629,6 +2642,27 @@ mod tests {
             |_| unreachable!(),
         );
         assert!(exhausted.is_err());
+    }
+
+    #[test]
+    fn the_buttons_follow_what_the_compositor_says_once_it_configures_the_window() {
+        use crate::platform::WindowCommand::Close;
+        let mut toplevel = Configure::default();
+        let usual = TitleBarState::default();
+        assert_eq!(toplevel.title_bar(None), usual);
+        toplevel.pending = Toplevel {
+            maximized: true,
+            server_side: true,
+            capabilities: Some(Capabilities {
+                minimize: false,
+                maximize: false,
+            }),
+        };
+        assert_eq!(toplevel.title_bar(None), usual);
+        toplevel.commit();
+        let told = toplevel.title_bar(None);
+        assert!(told.maximized);
+        assert_eq!(told.buttons, WindowButtons::new([], [Close]));
     }
 
     #[test]

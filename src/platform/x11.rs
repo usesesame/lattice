@@ -73,6 +73,7 @@ const XA_STRING: Atom = 31;
 
 const NET_WM_STATE_TOGGLE: c_long = 2;
 const NET_WM_MOVERESIZE_MOVE: c_long = 8;
+const NET_WM_MOVERESIZE_CANCEL: c_long = 11;
 const FROM_APPLICATION: c_long = 1;
 const MAX_PROPERTY_VALUES: c_long = 1024;
 const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
@@ -788,6 +789,13 @@ impl X11Window {
         self.ask_window_manager(self.net_wm_moveresize, move_request(press));
     }
 
+    fn cancel_move(&self) {
+        self.ask_window_manager(
+            self.net_wm_moveresize,
+            [0, 0, NET_WM_MOVERESIZE_CANCEL, 0, FROM_APPLICATION],
+        );
+    }
+
     fn clear_clipboard_ownership(&self) {
         if self.connection_lost {
             return;
@@ -1101,6 +1109,38 @@ impl Frame {
             ..TitleBarState::default()
         }
     }
+
+    fn follow(&mut self, changed: bool, read: impl FnOnce() -> Frame) {
+        if changed {
+            *self = read();
+        }
+    }
+}
+
+fn push_button(events: &mut Vec<Event>, press: XButtonEvent, pressed: bool) {
+    let button = match press.button {
+        1 => Button::Left,
+        2 => Button::Middle,
+        3 => Button::Right,
+        wheel @ 4..=7 => {
+            let (dx, dy) = match wheel {
+                4 => (0.0, -SCROLL_STEP),
+                5 => (0.0, SCROLL_STEP),
+                6 => (-SCROLL_STEP, 0.0),
+                _ => (SCROLL_STEP, 0.0),
+            };
+            events.extend(pressed.then_some(Event::Scroll { dx, dy }));
+            return;
+        }
+        other => Button::Other(other),
+    };
+    if pressed {
+        events.push(Event::PointerMoved {
+            x: press.x as f32,
+            y: press.y as f32,
+        });
+    }
+    events.push(Event::PointerButton { button, pressed });
 }
 
 fn move_request(press: XButtonEvent) -> [c_long; 5] {
@@ -1448,44 +1488,8 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
                         state.modifiers = next_mods;
                         pending_events.push(Event::Modifiers(state.modifiers));
                     }
-                    match b.button {
-                        1 => {
-                            presses.extend(pressed.then_some(b));
-                            pending_events.push(Event::PointerButton {
-                                button: Button::Left,
-                                pressed,
-                            });
-                        }
-                        2 => pending_events.push(Event::PointerButton {
-                            button: Button::Middle,
-                            pressed,
-                        }),
-                        3 => pending_events.push(Event::PointerButton {
-                            button: Button::Right,
-                            pressed,
-                        }),
-                        4 if pressed => pending_events.push(Event::Scroll {
-                            dx: 0.0,
-                            dy: -SCROLL_STEP,
-                        }),
-                        5 if pressed => pending_events.push(Event::Scroll {
-                            dx: 0.0,
-                            dy: SCROLL_STEP,
-                        }),
-                        6 if pressed => pending_events.push(Event::Scroll {
-                            dx: -SCROLL_STEP,
-                            dy: 0.0,
-                        }),
-                        7 if pressed => pending_events.push(Event::Scroll {
-                            dx: SCROLL_STEP,
-                            dy: 0.0,
-                        }),
-                        4..=7 => {}
-                        other => pending_events.push(Event::PointerButton {
-                            button: Button::Other(other),
-                            pressed,
-                        }),
-                    }
+                    presses.extend((pressed && b.button == 1).then_some(b));
+                    push_button(&mut pending_events, b, pressed);
                 }
                 KEY_PRESS | KEY_RELEASE => {
                     let mut k = unsafe { raw.key };
@@ -1532,9 +1536,7 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
             }
         }
 
-        if frame_changed {
-            frame = win.frame();
-        }
+        frame.follow(frame_changed, || win.frame());
         let title_bar = frame.title_bar(desktop_settings.as_ref().and_then(|s| s.buttons()));
         state.needs_redraw |= state.bar.notice.tell(app, title_bar);
 
@@ -1606,14 +1608,21 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
             );
             let reply = match sent {
                 Delivery::App(reply) => reply,
-                Delivery::Window(grab) => {
-                    match (grab, press) {
-                        (Some(Grab::Move), Some(press)) => win.start_move(press),
-                        (Some(Grab::ToggleMaximize), _) => win.toggle_maximize(),
-                        _ => {}
+                Delivery::Taken(Grab::Move) => {
+                    if let Some(press) = press {
+                        win.start_move(press);
                     }
                     continue;
                 }
+                Delivery::Released(Grab::Move) => {
+                    win.cancel_move();
+                    continue;
+                }
+                Delivery::Taken(Grab::ToggleMaximize) => {
+                    win.toggle_maximize();
+                    continue;
+                }
+                Delivery::Released(Grab::ToggleMaximize) => continue,
             };
             state.needs_redraw |= reply.redraw;
             if reply.session_reset {
@@ -1902,6 +1911,94 @@ mod tests {
         assert!(state.awaiting_session && state.needs_redraw && !state.presented_once);
         assert!(state.last_frame_start.is_none());
         assert!(state.bar.notice.stale(TitleBarState::default()));
+    }
+
+    fn left_press_at(x: c_int, y: c_int) -> XButtonEvent {
+        let mut press: XButtonEvent = unsafe { std::mem::zeroed() };
+        (press.x, press.y, press.button) = (x, y, 1);
+        press
+    }
+
+    #[test]
+    fn a_still_double_click_maximizes_after_the_window_manager_took_the_pointer() {
+        use crate::platform::title_bar::Drag;
+        let press = left_press_at(40, 12);
+        let mut drag = Drag::default();
+        let mut click = |time| {
+            let mut events = Vec::new();
+            push_button(&mut events, press, true);
+            events.iter().for_each(|event| drag.track(event));
+            let grab = drag.press(time, true, |x, y| (x, y) == (40.0, 12.0));
+            drag.track(&Event::PointerLeft);
+            grab
+        };
+        assert_eq!(click(1_000), Some(Grab::Move));
+        assert_eq!(click(1_200), Some(Grab::ToggleMaximize));
+    }
+
+    #[test]
+    fn mouse_buttons_and_the_wheel_become_the_right_events() {
+        let sent = |button, pressed| {
+            let mut events = Vec::new();
+            let mut press = left_press_at(5, 6);
+            press.button = button;
+            push_button(&mut events, press, pressed);
+            events
+        };
+        for (number, button) in [
+            (1, Button::Left),
+            (2, Button::Middle),
+            (3, Button::Right),
+            (8, Button::Other(8)),
+        ] {
+            assert!(matches!(
+                sent(number, true)[..],
+                [Event::PointerMoved { x: 5.0, y: 6.0 }, Event::PointerButton { button: b, pressed: true }] if b == button
+            ));
+            assert!(matches!(
+                sent(number, false)[..],
+                [Event::PointerButton { button: b, pressed: false }] if b == button
+            ));
+        }
+        for (number, way) in [
+            (4, (0.0, -SCROLL_STEP)),
+            (5, (0.0, SCROLL_STEP)),
+            (6, (-SCROLL_STEP, 0.0)),
+            (7, (SCROLL_STEP, 0.0)),
+        ] {
+            assert!(
+                matches!(sent(number, true)[..], [Event::Scroll { dx, dy }] if (dx, dy) == way)
+            );
+            assert!(sent(number, false).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_buttons_follow_the_window_manager_when_its_hints_change() {
+        let all = Support {
+            minimize: true,
+            maximize: true,
+            title_bar: false,
+        };
+        let mut frame = Frame {
+            maximized: false,
+            support: all,
+        };
+        let framed = Frame {
+            maximized: true,
+            support: Support {
+                title_bar: true,
+                ..all
+            },
+        };
+        let usual = frame.title_bar(None);
+        assert_eq!(usual, TitleBarState::default());
+        frame.follow(false, || unreachable!());
+        assert_eq!(frame.title_bar(None), usual);
+        frame.follow(true, || framed);
+        let told = frame.title_bar(None);
+        assert!(told.maximized);
+        assert_eq!(told.buttons, WindowButtons::new([], []));
     }
 
     #[test]

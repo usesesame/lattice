@@ -1591,18 +1591,14 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
             let session_blocked = app
                 .session_monitor()
                 .is_some_and(|monitor| monitor.blocked());
-            let withheld = (session_blocked || state.awaiting_session) && ev.is_session_input();
-            if withheld || (!state.presented_once && requires_presented_target(&ev)) {
-                if state.bar.released(&ev) == Some(Grab::Move) {
-                    win.cancel_move();
-                }
-                continue;
-            }
+            let withheld = (session_blocked || state.awaiting_session) && ev.is_session_input()
+                || (!state.presented_once && requires_presented_target(&ev));
             let sent = state.bar.deliver(
                 app,
                 &ev,
                 press.map(|press| press.time as u32),
                 frame.support.maximize,
+                withheld,
                 |app, ev| {
                     let Event::Key(key_event) = ev else {
                         return app.event(ev);
@@ -1641,7 +1637,7 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
                     win.toggle_maximize();
                     continue;
                 }
-                Delivery::Released(Grab::ToggleMaximize) => continue,
+                Delivery::Released(Grab::ToggleMaximize) | Delivery::Withheld => continue,
             };
             state.needs_redraw |= reply.redraw;
             if reply.session_reset {

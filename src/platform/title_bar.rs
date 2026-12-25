@@ -139,6 +139,7 @@ pub(super) enum Delivery {
     App(Reply),
     Taken(Grab),
     Released(Grab),
+    Withheld,
 }
 
 impl Bar {
@@ -152,22 +153,29 @@ impl Bar {
         event: &Event,
         pressed_at: Option<u32>,
         maximize: bool,
+        withheld: bool,
         dispatch: impl FnOnce(&mut dyn App, &Event) -> Reply,
     ) -> Delivery {
-        if let Some(time) = pressed_at
-            && let Some(grab) = self
+        if let Some(time) = pressed_at {
+            if withheld {
+                self.drag.release();
+            } else if let Some(grab) = self
                 .drag
                 .press(time, maximize, |x, y| app.drags_window(x, y))
-        {
-            return Delivery::Taken(grab);
+            {
+                return Delivery::Taken(grab);
+            }
         }
         if let Some(grab) = self.released(event) {
             return Delivery::Released(grab);
         }
+        if withheld {
+            return Delivery::Withheld;
+        }
         Delivery::App(dispatch(app, event))
     }
 
-    pub(super) fn released(&mut self, event: &Event) -> Option<Grab> {
+    fn released(&mut self, event: &Event) -> Option<Grab> {
         let released = matches!(
             event,
             Event::PointerButton {
@@ -380,13 +388,19 @@ mod tests {
                 pressed,
             };
             bar.track(&event);
-            let sent = bar.deliver(app, &event, pressed.then_some(time), maximize, |app, ev| {
-                app.event(ev)
-            });
+            let sent = bar.deliver(
+                app,
+                &event,
+                pressed.then_some(time),
+                maximize,
+                false,
+                |app, ev| app.event(ev),
+            );
             match sent {
                 Delivery::Taken(taken) => grab = Some(taken),
                 Delivery::Released(released) => assert_eq!(grab, Some(released)),
                 Delivery::App(_) => assert_eq!(grab, None),
+                Delivery::Withheld => unreachable!(),
             }
         }
         grab
@@ -427,27 +441,67 @@ mod tests {
         assert_eq!(click(&mut bar, &mut app, 1_100, true), Some(Grab::Move));
     }
 
+    fn button(bar: &mut Bar, time: u32, pressed: bool, withheld: bool) -> Delivery {
+        bar.deliver(
+            &mut Probe::default(),
+            &Event::PointerButton {
+                button: Button::Left,
+                pressed,
+            },
+            pressed.then_some(time),
+            true,
+            withheld,
+            |_, _| unreachable!(),
+        )
+    }
+
     #[test]
     fn a_release_during_a_reset_still_ends_the_move() {
-        let mut app = Probe::default();
         let mut bar = Bar::default();
-        let button = |pressed| Event::PointerButton {
-            button: Button::Left,
-            pressed,
-        };
         bar.track(&Event::PointerMoved { x: 100.0, y: 20.0 });
-        let sent = bar.deliver(
-            &mut app,
-            &button(true),
-            Some(1_000),
+        assert!(matches!(
+            button(&mut bar, 1_000, true, false),
+            Delivery::Taken(Grab::Move)
+        ));
+        bar.reset();
+        let left = bar.deliver(
+            &mut Probe::default(),
+            &Event::PointerLeft,
+            None,
+            true,
             true,
             |_, _| unreachable!(),
         );
-        assert!(matches!(sent, Delivery::Taken(Grab::Move)));
+        assert!(matches!(left, Delivery::Withheld));
+        assert!(matches!(
+            button(&mut bar, 1_100, false, true),
+            Delivery::Released(Grab::Move)
+        ));
+        assert!(matches!(
+            button(&mut bar, 1_200, false, true),
+            Delivery::Withheld
+        ));
+    }
+
+    #[test]
+    fn a_click_during_a_reset_reaches_neither_the_app_nor_the_window() {
+        let mut bar = Bar::default();
+        bar.track(&Event::PointerMoved { x: 100.0, y: 20.0 });
+        assert!(matches!(
+            button(&mut bar, 1_000, true, false),
+            Delivery::Taken(Grab::Move)
+        ));
         bar.reset();
-        assert_eq!(bar.released(&Event::PointerLeft), None);
-        assert_eq!(bar.released(&button(false)), Some(Grab::Move));
-        assert_eq!(bar.released(&button(false)), None);
+        for pressed in [true, false] {
+            assert!(matches!(
+                button(&mut bar, 1_100, pressed, true),
+                Delivery::Withheld
+            ));
+        }
+        assert!(matches!(
+            button(&mut bar, 1_200, true, false),
+            Delivery::Taken(Grab::Move)
+        ));
     }
 
     fn at(x: f32, y: f32) -> Drag {

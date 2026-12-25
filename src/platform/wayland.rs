@@ -1381,6 +1381,7 @@ fn event_loop(
                 &event,
                 press.as_ref().map(|press| press.time),
                 maximize,
+                false,
                 |app, event| {
                     dispatch_wayland_event(app, event, &mut |text| {
                         clip.copy(qh, text.clone(), false, None)
@@ -1399,7 +1400,7 @@ fn event_loop(
                     toggle_maximized(toplevel, state.toplevel.current.maximized);
                     continue;
                 }
-                Delivery::Released(_) => continue,
+                Delivery::Released(_) | Delivery::Withheld => continue,
             };
             reply.session_reset |= r.session_reset;
             reply.redraw |= r.redraw;

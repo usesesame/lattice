@@ -122,6 +122,7 @@ pub(super) fn state(window: &Window) -> TitleBarState {
             HTCLOSE => Some(WindowCommand::Close),
             _ => None,
         },
+        ..TitleBarState::default()
     }
 }
 

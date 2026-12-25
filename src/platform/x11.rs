@@ -1,7 +1,8 @@
+use super::title_bar::{Notice, Support, window_buttons};
 use super::{
     App, Button, ClipboardRequest, Event, FrameBackend, KeyEvent, Modifiers, PlatformError,
-    RendererChoice, Waker, WindowCommand, WindowOptions, access, requires_presented_target,
-    settings, xkb,
+    RendererChoice, TitleBarState, Waker, WindowButtons, WindowCommand, WindowOptions, access,
+    requires_presented_target, settings, xkb,
 };
 use crate::raster::Canvas;
 use crate::secret::Secret;
@@ -37,6 +38,7 @@ const FOCUS_IN: c_int = 9;
 const FOCUS_OUT: c_int = 10;
 const EXPOSE: c_int = 12;
 const CONFIGURE_NOTIFY: c_int = 22;
+const PROPERTY_NOTIFY: c_int = 28;
 const SELECTION_CLEAR: c_int = 29;
 const SELECTION_REQUEST: c_int = 30;
 const SELECTION_NOTIFY: c_int = 31;
@@ -53,6 +55,7 @@ const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
 const SUBSTRUCTURE_NOTIFY_MASK: c_long = 1 << 19;
 const SUBSTRUCTURE_REDIRECT_MASK: c_long = 1 << 20;
 const FOCUS_CHANGE_MASK: c_long = 1 << 21;
+const PROPERTY_CHANGE_MASK: c_long = 1 << 22;
 
 const SHIFT_MASK: c_uint = 1 << 0;
 const LOCK_MASK: c_uint = 1 << 1;
@@ -65,8 +68,10 @@ const Z_PIXMAP: c_int = 2;
 const CURRENT_TIME: Time = 0;
 const ANY_PROPERTY_TYPE: Atom = 0;
 const XA_ATOM: Atom = 4;
+const XA_CARDINAL: Atom = 6;
 const XA_STRING: Atom = 31;
 
+const MAX_PROPERTY_VALUES: c_long = 1024;
 const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
 const PASTE_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME_PACE_INTERVAL: Duration = Duration::from_micros(16_667);
@@ -158,6 +163,19 @@ struct XConfigureEvent {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct XPropertyEvent {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: Bool,
+    display: *mut Display,
+    window: Window,
+    atom: Atom,
+    time: Time,
+    state: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct XClientMessageEvent {
     type_: c_int,
     serial: c_ulong,
@@ -205,6 +223,7 @@ union XEvent {
     button: XButtonEvent,
     motion: XMotionEvent,
     configure: XConfigureEvent,
+    property: XPropertyEvent,
     client: XClientMessageEvent,
     selection_request: XSelectionRequestEvent,
     selection: XSelectionEvent,
@@ -440,6 +459,9 @@ struct X11Window {
     net_wm_state: Atom,
     net_wm_state_max_horz: Atom,
     net_wm_state_max_vert: Atom,
+    net_wm_action_minimize: Atom,
+    net_supported: Atom,
+    net_frame_extents: Atom,
     clipboard: Atom,
     targets: Atom,
     utf8_string: Atom,
@@ -490,6 +512,9 @@ impl X11Window {
         let net_wm_state = intern(c"_NET_WM_STATE");
         let net_wm_state_max_horz = intern(c"_NET_WM_STATE_MAXIMIZED_HORZ");
         let net_wm_state_max_vert = intern(c"_NET_WM_STATE_MAXIMIZED_VERT");
+        let net_wm_action_minimize = intern(c"_NET_WM_ACTION_MINIMIZE");
+        let net_supported = intern(c"_NET_SUPPORTED");
+        let net_frame_extents = intern(c"_NET_FRAME_EXTENTS");
         let clipboard = intern(c"CLIPBOARD");
         let targets = intern(c"TARGETS");
         let utf8_string = intern(c"UTF8_STRING");
@@ -522,8 +547,10 @@ impl X11Window {
                     | LEAVE_WINDOW_MASK
                     | FOCUS_CHANGE_MASK
                     | EXPOSURE_MASK
-                    | STRUCTURE_NOTIFY_MASK,
+                    | STRUCTURE_NOTIFY_MASK
+                    | PROPERTY_CHANGE_MASK,
             );
+            (lib.select_input)(display, root, PROPERTY_CHANGE_MASK);
             (lib.map_window)(display, window);
             if options.start_minimized {
                 (lib.iconify_window)(display, window, screen);
@@ -546,6 +573,9 @@ impl X11Window {
                 net_wm_state,
                 net_wm_state_max_horz,
                 net_wm_state_max_vert,
+                net_wm_action_minimize,
+                net_supported,
+                net_frame_extents,
                 clipboard,
                 targets,
                 utf8_string,
@@ -636,6 +666,67 @@ impl X11Window {
             (self.lib.flush)(self.display);
         }
         Ok(())
+    }
+
+    fn property(&self, window: Window, property: Atom, kind: Atom) -> Vec<c_ulong> {
+        if self.connection_lost {
+            return Vec::new();
+        }
+        let mut actual_type: Atom = 0;
+        let mut actual_format: c_int = 0;
+        let mut nitems: c_ulong = 0;
+        let mut bytes_after: c_ulong = 0;
+        let mut data: *mut u8 = null_mut();
+        let status = unsafe {
+            (self.lib.get_window_property)(
+                self.display,
+                window,
+                property,
+                0,
+                MAX_PROPERTY_VALUES,
+                0,
+                kind,
+                &mut actual_type,
+                &mut actual_format,
+                &mut nitems,
+                &mut bytes_after,
+                &mut data,
+            )
+        };
+        if status != 0 || data.is_null() {
+            return Vec::new();
+        }
+        let values = if actual_type == kind && actual_format == 32 {
+            unsafe { std::slice::from_raw_parts(data.cast::<c_ulong>(), nitems as usize) }.to_vec()
+        } else {
+            Vec::new()
+        };
+        unsafe {
+            (self.lib.free)(data.cast());
+        }
+        values
+    }
+
+    fn describes_frame(&self, change: XPropertyEvent) -> bool {
+        (change.window == self.root && change.atom == self.net_supported)
+            || (change.window == self.window
+                && (change.atom == self.net_wm_state || change.atom == self.net_frame_extents))
+    }
+
+    fn frame(&self) -> Frame {
+        let maximize = [self.net_wm_state_max_horz, self.net_wm_state_max_vert];
+        Frame {
+            maximized: has_all(
+                &self.property(self.window, self.net_wm_state, XA_ATOM),
+                &maximize,
+            ),
+            support: frame_support(
+                &self.property(self.root, self.net_supported, XA_ATOM),
+                self.net_wm_action_minimize,
+                &maximize,
+                &self.property(self.window, self.net_frame_extents, XA_CARDINAL),
+            ),
+        }
     }
 
     fn toggle_maximize(&self) {
@@ -971,6 +1062,39 @@ impl X11Clipboard {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Frame {
+    maximized: bool,
+    support: Support,
+}
+
+impl Frame {
+    fn title_bar(self, layout: Option<WindowButtons>) -> TitleBarState {
+        TitleBarState {
+            maximized: self.maximized,
+            buttons: window_buttons(layout, self.support),
+            ..TitleBarState::default()
+        }
+    }
+}
+
+fn has_all(values: &[Atom], wanted: &[Atom]) -> bool {
+    wanted.iter().all(|atom| values.contains(atom))
+}
+
+fn frame_support(
+    supported: &[Atom],
+    minimize: Atom,
+    maximize: &[Atom],
+    extents: &[c_ulong],
+) -> Support {
+    Support {
+        minimize: supported.contains(&minimize),
+        maximize: has_all(supported, maximize),
+        title_bar: matches!(extents, [_, _, top, bottom] if top > bottom),
+    }
+}
+
 pub(crate) fn clamp_x11_size(width: u32, height: u32) -> (u32, u32) {
     let mut w = u64::from(width.clamp(1, MAX_DIM));
     let mut h = u64::from(height.clamp(1, MAX_DIM));
@@ -1042,6 +1166,7 @@ fn drain_fd(fd: BorrowedFd<'_>) {
 }
 
 struct SessionState {
+    title_bar: Notice,
     modifiers: Modifiers,
     presented_once: bool,
     awaiting_session: bool,
@@ -1067,6 +1192,7 @@ fn reset_session_host(
     if let Some(gpu) = gpu_surface.as_mut() {
         gpu.scrub_session();
     }
+    state.title_bar.forget();
     state.modifiers = Modifiers::default();
     state.presented_once = false;
     state.awaiting_session = true;
@@ -1117,6 +1243,7 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
     let _ = RendererChoice::from_env();
 
     let mut state = SessionState {
+        title_bar: Notice::default(),
         modifiers: Modifiers::default(),
         presented_once: false,
         awaiting_session: false,
@@ -1124,6 +1251,7 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
         redraw_retry: None,
         last_frame_start: None,
     };
+    let mut frame = win.frame();
     let mut focused = false;
     let mut running = true;
     let mut pending_events = Vec::new();
@@ -1199,6 +1327,7 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
             acc.drain(&mut pending_events);
         }
 
+        let mut frame_changed = false;
         while unsafe { (win.lib.pending)(win.display) } > 0 {
             let mut raw = XEvent { pad: [0; 24] };
             unsafe {
@@ -1217,6 +1346,9 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
                 }
                 EXPOSE => {
                     state.needs_redraw = true;
+                }
+                PROPERTY_NOTIFY => {
+                    frame_changed |= win.describes_frame(unsafe { raw.property });
                 }
                 CONFIGURE_NOTIFY => {
                     let cfg = unsafe { raw.configure };
@@ -1359,6 +1491,12 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
             }
         }
 
+        if frame_changed {
+            frame = win.frame();
+        }
+        let title_bar = frame.title_bar(desktop_settings.as_ref().and_then(|s| s.buttons()));
+        state.needs_redraw |= state.title_bar.tell(app, title_bar);
+
         let pre_tick = app.tick(Instant::now());
         state.needs_redraw |= pre_tick.redraw;
         if pre_tick.session_reset {
@@ -1490,6 +1628,10 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
                     }
                 }
             }
+        }
+
+        if state.title_bar.stale(title_bar) {
+            continue;
         }
 
         if !state.needs_redraw
@@ -1676,5 +1818,38 @@ mod tests {
         let enter = decode_x11_key(xkbcommon_dl::keysyms::Return, Modifiers::default(), true);
         assert_eq!(enter.key, Key::Enter);
         assert!(enter.text.is_none());
+    }
+
+    #[test]
+    fn x11_support_comes_from_the_window_manager_hints() {
+        const MINIMIZE: Atom = 7;
+        const MAXIMIZE: [Atom; 2] = [8, 9];
+        let support = |minimize, maximize, title_bar| Support {
+            minimize,
+            maximize,
+            title_bar,
+        };
+        for (supported, extents, expected) in [
+            (
+                &[1, 7, 8, 9][..],
+                &[4, 4, 30, 4][..],
+                support(true, true, true),
+            ),
+            (&[9, 8, 7], &[0, 0, 0, 0], support(true, true, false)),
+            (&[9, 8, 7], &[2, 2, 2, 2], support(true, true, false)),
+            (&[8, 9], &[], support(false, true, false)),
+            (&[7, 8], &[], support(true, false, false)),
+            (&[1, 2], &[1, 1, 1], support(false, false, false)),
+            (&[], &[0, 0, 30, 0, 0], support(false, false, false)),
+            (&[], &[0, 0, 0, 30], support(false, false, false)),
+        ] {
+            assert_eq!(
+                frame_support(supported, MINIMIZE, &MAXIMIZE, extents),
+                expected,
+                "{supported:?} {extents:?}"
+            );
+        }
+        assert!(!has_all(&[8], &MAXIMIZE));
+        assert!(has_all(&[9, 3, 8], &MAXIMIZE));
     }
 }

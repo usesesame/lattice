@@ -315,6 +315,7 @@ mod tests {
             .send(Msg::TitleBar(TitleBarState {
                 maximized: true,
                 hovered: Some(WindowCommand::ToggleMaximize),
+                ..TitleBarState::default()
             }))
             .unwrap();
         sender.send(Msg::Window(WindowCommand::Close)).unwrap();

@@ -1,0 +1,26 @@
+:root {
+  --surface: #fffefa;
+  --bar: #f2f1ec;
+  --line: #dcdad1;
+  --text: #273329;
+  --hover: #e2e0d6;
+  --focus: #497953;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface: #23221e;
+    --bar: #2c2b26;
+    --line: #403f38;
+    --text: #edf2e8;
+    --hover: #403f38;
+    --focus: #97cba2;
+  }
+}
+main {box-sizing:border-box;height:100vh;display:flex;flex-direction:column;color:var(--text);background:var(--surface);font:14px sans-serif}
+header {box-sizing:border-box;flex:none;height:36px;display:flex;align-items:center;gap:8px;padding:0 6px;background:var(--bar);border-bottom:1px solid var(--line)}
+span {flex:1;padding:0 6px;font-weight:600}
+div {display:flex;gap:4px}
+button {height:26px;padding:0 10px;border:0;border-radius:6px;color:inherit;background:transparent;font:13px sans-serif}
+button:hover {background:var(--hover)}
+button:focus-visible {outline:2px solid var(--focus);outline-offset:-2px}
+p {margin:auto;font-size:16px}

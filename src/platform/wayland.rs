@@ -1,6 +1,7 @@
 use super::access::Access;
 use super::ime::{Purpose, Request, Session};
 use super::requires_presented_target;
+use super::title_bar::{Drag, Grab, Notice, Support, window_buttons};
 use super::transfer::{
     MAX_WRITERS, Owner, PasteFrom, Pump, Reader, Writer, add_mime, copy_target, data_for,
     offered_mimes, paste_from,
@@ -8,7 +9,7 @@ use super::transfer::{
 use super::xkb::{Keyboard, MAX_KEYMAP_BYTES};
 use super::{
     App, Button, ClipboardRequest, Cursor, Event, KeyEvent, PlatformError, PresenterChoice,
-    RendererChoice, WindowOptions, select_presenter,
+    RendererChoice, TitleBarState, WindowOptions, select_presenter,
 };
 #[cfg(any(feature = "gpu", test))]
 use super::{GpuPrepareStep, prepare_for_gpu};
@@ -96,6 +97,44 @@ fn widen(a: PixelRect, width: usize) -> PixelRect {
         PixelRect { x: 0, width, ..a }
     } else {
         a
+    }
+}
+
+struct Press {
+    serial: u32,
+    time: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Capabilities {
+    minimize: bool,
+    maximize: bool,
+}
+
+impl Capabilities {
+    fn parse(values: &[u8]) -> Self {
+        Self {
+            minimize: has_value(values, xdg_toplevel::WmCapabilities::Minimize as u32),
+            maximize: has_value(values, xdg_toplevel::WmCapabilities::Maximize as u32),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Toplevel {
+    maximized: bool,
+    server_side: bool,
+    capabilities: Option<Capabilities>,
+}
+
+impl Toplevel {
+    fn support(self) -> Support {
+        let announced = self.capabilities;
+        Support {
+            minimize: announced.is_none_or(|c| c.minimize),
+            maximize: announced.is_none_or(|c| c.maximize),
+            title_bar: self.server_side && announced.is_some_and(|c| c.minimize),
+        }
     }
 }
 
@@ -483,6 +522,7 @@ struct State {
     viewport: Option<wp_viewport::WpViewport>,
     cursor_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     touch: Option<wl_touch::WlTouch>,
+    seat: Option<wl_seat::WlSeat>,
     seat_name: Option<u32>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -492,7 +532,11 @@ struct State {
     wheel_steps: [i32; 2],
     cursor: Cursor,
     configured: bool,
-    maximized: bool,
+    toplevel: Toplevel,
+    pending_toplevel: Toplevel,
+    title_bar: Notice,
+    drag: Drag,
+    presses: Vec<Press>,
     size: (i32, i32),
     pending_size: Option<(i32, i32)>,
     fractional_scale: Option<f64>,
@@ -790,8 +834,23 @@ impl State {
         self.dirty = true;
     }
 
+    fn title_bar_state(&self) -> TitleBarState {
+        let layout = self.settings.as_ref().and_then(|s| s.buttons());
+        TitleBarState {
+            maximized: self.toplevel.maximized,
+            buttons: window_buttons(layout, self.toplevel.support()),
+            ..TitleBarState::default()
+        }
+    }
+
+    fn title_bar_stale(&self) -> bool {
+        self.configured && self.title_bar.stale(self.title_bar_state())
+    }
+
     fn reset_session(&mut self) {
         self.awaiting_session = true;
+        self.title_bar.forget();
+        self.drag.forget();
         self.repeat = None;
         self.clip.reset_session();
         if let Some(kb) = &self.xkb {
@@ -1053,6 +1112,7 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         viewport,
         cursor_manager,
         touch: None,
+        seat: seat.clone(),
         seat_name: globals
             .contents()
             .clone_list()
@@ -1067,7 +1127,11 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         wheel_steps: [0; 2],
         cursor: Cursor::Default,
         configured: false,
-        maximized: false,
+        toplevel: Toplevel::default(),
+        pending_toplevel: Toplevel::default(),
+        title_bar: Notice::default(),
+        drag: Drag::default(),
+        presses: Vec::new(),
         size: fallback,
         pending_size: None,
         fractional_scale: None,
@@ -1200,6 +1264,14 @@ impl WakeFd {
     }
 }
 
+fn toggle_maximized(toplevel: &xdg_toplevel::XdgToplevel, maximized: bool) {
+    if maximized {
+        toplevel.unset_maximized();
+    } else {
+        toplevel.set_maximized();
+    }
+}
+
 fn session_pending(app: &dyn App) -> bool {
     app.session_monitor()
         .is_some_and(super::session::Monitor::pending)
@@ -1237,8 +1309,21 @@ fn event_loop(
         if let Some(a) = state.access.as_mut() {
             a.drain(&mut state.events);
         }
+        if state.configured {
+            let title_bar = state.title_bar_state();
+            state.dirty |= state.title_bar.tell(app, title_bar);
+        }
         let mut reply = app.tick(Instant::now());
+        let mut presses = std::mem::take(&mut state.presses).into_iter();
         for event in std::mem::take(&mut state.events) {
+            state.drag.track(&event);
+            let press = match event {
+                Event::PointerButton {
+                    button: Button::Left,
+                    pressed: true,
+                } => presses.next(),
+                _ => None,
+            };
             if let (Event::Focus(focused), Some(a)) = (&event, state.access.as_mut()) {
                 a.window_focus(*focused);
             }
@@ -1249,6 +1334,35 @@ fn event_loop(
                 continue;
             }
             if state.input_blocked && requires_presented_target(&event) {
+                continue;
+            }
+            if let Some(press) = press {
+                let maximize = state.toplevel.support().maximize;
+                match state
+                    .drag
+                    .press(press.time, maximize, |x, y| app.drags_window(x, y))
+                {
+                    Some(Grab::Move) => {
+                        if let Some(seat) = &state.seat {
+                            toplevel._move(seat, press.serial);
+                        }
+                        continue;
+                    }
+                    Some(Grab::ToggleMaximize) => {
+                        toggle_maximized(toplevel, state.toplevel.maximized);
+                        continue;
+                    }
+                    None => {}
+                }
+            }
+            let released = matches!(
+                event,
+                Event::PointerButton {
+                    button: Button::Left,
+                    pressed: false,
+                }
+            );
+            if released && state.drag.release() {
                 continue;
             }
             let r = dispatch_wayland_event(app, &event, &mut |text| {
@@ -1271,11 +1385,7 @@ fn event_loop(
                     toplevel.set_minimized();
                 }
                 super::WindowCommand::ToggleMaximize => {
-                    if state.maximized {
-                        toplevel.unset_maximized();
-                    } else {
-                        toplevel.set_maximized();
-                    }
+                    toggle_maximized(toplevel, state.toplevel.maximized);
                 }
                 super::WindowCommand::ShowAndFocus => {
                     state.dirty = true;
@@ -1313,6 +1423,9 @@ fn event_loop(
         {
             state.cursor = c;
             state.apply_cursor();
+        }
+        if state.title_bar_stale() {
+            continue;
         }
         if state.should_draw(app.frame_deadline(), Instant::now()) {
             state.draw(app, presenter)?;
@@ -1398,6 +1511,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
             && state.seat_name == Some(name)
         {
             state.stop_repeat();
+            state.seat = None;
             state.seat_name = None;
             state.touch = None;
             state.pointer = None;
@@ -1413,7 +1527,6 @@ delegate_noop!(State: ignore wl_compositor::WlCompositor);
 delegate_noop!(State: ignore wl_shm::WlShm);
 delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(State: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
-delegate_noop!(State: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
 delegate_noop!(State: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
 delegate_noop!(State: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 delegate_noop!(State: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
@@ -1645,19 +1758,39 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
             if let Some(size) = state.pending_size.take() {
                 state.size = size;
             }
+            state.toplevel = state.pending_toplevel;
             state.configured = true;
             state.note_resize();
         }
     }
 }
 
-fn toplevel_states_has_maximized(states: &[u8]) -> bool {
-    let target = xdg_toplevel::State::Maximized as u32;
-    states
+fn has_value(values: &[u8], target: u32) -> bool {
+    values
         .as_chunks::<4>()
         .0
         .iter()
         .any(|&chunk| u32::from_ne_bytes(chunk) == target)
+}
+
+fn toplevel_states_has_maximized(states: &[u8]) -> bool {
+    has_value(states, xdg_toplevel::State::Maximized as u32)
+}
+
+impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+        event: zxdg_toplevel_decoration_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
+            state.pending_toplevel.server_side =
+                mode == WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        }
+    }
 }
 
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
@@ -1676,7 +1809,10 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
                 states,
             } => {
                 state.pending_size = Some(clamp_logical(width, height, state.size));
-                state.maximized = toplevel_states_has_maximized(&states);
+                state.pending_toplevel.maximized = toplevel_states_has_maximized(&states);
+            }
+            xdg_toplevel::Event::WmCapabilities { capabilities } => {
+                state.pending_toplevel.capabilities = Some(Capabilities::parse(&capabilities));
             }
             xdg_toplevel::Event::Close => state.events.push(Event::CloseRequested),
             _ => {}
@@ -1829,10 +1965,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             wl_pointer::Event::Button {
                 button,
                 serial,
+                time,
                 state: WEnum::Value(pressed),
-                ..
             } => {
                 state.clip.input_serial = Some(serial);
+                if button == BTN_LEFT && pressed == wl_pointer::ButtonState::Pressed {
+                    state.presses.push(Press { serial, time });
+                }
                 state.events.push(Event::PointerButton {
                     button: match button {
                         BTN_LEFT => Button::Left,
@@ -2669,5 +2808,69 @@ mod tests {
         raw.extend_from_slice(&(xdg_toplevel::State::Maximized as u32).to_ne_bytes());
         assert!(toplevel_states_has_maximized(&raw));
         assert!(!toplevel_states_has_maximized(&[1, 0, 0]));
+    }
+
+    #[test]
+    fn window_support_comes_from_capabilities_and_the_decoration_mode() {
+        use xdg_toplevel::WmCapabilities::{Fullscreen, Maximize, Minimize, WindowMenu};
+        let bytes = |values: &[u32]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|value| value.to_ne_bytes())
+                .collect()
+        };
+        let all = bytes(&[WindowMenu, Maximize, Fullscreen, Minimize].map(|c| c as u32));
+        let no_minimize = bytes(&[Fullscreen, Maximize].map(|c| c as u32));
+        let mut torn = no_minimize.clone();
+        torn.extend_from_slice(&(Minimize as u32).to_ne_bytes()[..3]);
+        let support = |minimize, maximize, title_bar| Support {
+            minimize,
+            maximize,
+            title_bar,
+        };
+        for (name, capabilities, server_side, expected) in [
+            ("GNOME", Some(&all), false, support(true, true, false)),
+            ("KDE", Some(&all), true, support(true, true, true)),
+            (
+                "Hyprland",
+                Some(&no_minimize),
+                true,
+                support(false, true, false),
+            ),
+            (
+                "sway",
+                Some(&bytes(&[Fullscreen as u32])),
+                true,
+                support(false, false, false),
+            ),
+            ("silent", None, false, support(true, true, false)),
+            ("silent tiling", None, true, support(true, true, false)),
+            (
+                "empty",
+                Some(&Vec::new()),
+                true,
+                support(false, false, false),
+            ),
+            (
+                "unknown",
+                Some(&bytes(&[0, 99, u32::MAX])),
+                true,
+                support(false, false, false),
+            ),
+            ("torn", Some(&torn), true, support(false, true, false)),
+            (
+                "one byte",
+                Some(&vec![4]),
+                true,
+                support(false, false, false),
+            ),
+        ] {
+            let toplevel = Toplevel {
+                maximized: false,
+                server_side,
+                capabilities: capabilities.map(|values| Capabilities::parse(values)),
+            };
+            assert_eq!(toplevel.support(), expected, "{name}");
+        }
     }
 }

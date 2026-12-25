@@ -33,6 +33,7 @@ pub(crate) struct Placed {
     pub origin: (f32, f32),
     pub width: usize,
     pub height: usize,
+    #[cfg_attr(not(feature = "gpu"), expect(dead_code))]
     pub step: [u8; 2],
     local: Matrix,
     offset: (f32, f32),

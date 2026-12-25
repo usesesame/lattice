@@ -24,6 +24,26 @@ struct Probe {
     shutdowns: usize,
     activation_deadline: Option<Instant>,
     accessibility_updates: usize,
+    #[cfg(target_os = "windows")]
+    excluded_before_shown: bool,
+}
+
+const TITLE: &str = "Lattice window test";
+
+#[cfg(target_os = "windows")]
+fn excluded_and_hidden() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetWindowDisplayAffinity, IsWindowVisible, WDA_EXCLUDEFROMCAPTURE,
+    };
+    let title: Vec<u16> = TITLE.encode_utf16().chain([0]).collect();
+    let mut affinity = 0;
+    unsafe {
+        let window = FindWindowW(std::ptr::null(), title.as_ptr());
+        !window.is_null()
+            && IsWindowVisible(window) == 0
+            && GetWindowDisplayAffinity(window, &mut affinity) != 0
+            && affinity == WDA_EXCLUDEFROMCAPTURE
+    }
 }
 
 impl Probe {
@@ -53,7 +73,15 @@ impl App for Probe {
         self.waker = Some(waker);
     }
 
+    fn excluded_from_capture(&self) -> bool {
+        true
+    }
+
     fn event(&mut self, event: &Event) -> Reply {
+        #[cfg(target_os = "windows")]
+        if matches!(event, Event::Settings(_)) && !self.resized {
+            self.excluded_before_shown |= excluded_and_hidden();
+        }
         if let Event::Resized {
             width,
             height,
@@ -142,8 +170,7 @@ impl App for Probe {
 }
 
 fn main() {
-    let mut options =
-        WindowOptions::new("Lattice window test", "dev.lattice.window-test", 320, 240);
+    let mut options = WindowOptions::new(TITLE, "dev.lattice.window-test", 320, 240);
     options.start_minimized = platform::shell::launched_minimized(std::env::args_os().skip(1));
     let require_access = std::env::args().any(|arg| arg == "--require-accessibility");
     let mut probe = Probe {
@@ -161,6 +188,11 @@ fn main() {
     assert!(probe.redrawn && probe.timer.is_some_and(|t| Instant::now() >= t));
     assert_eq!(probe.shutdowns, 1);
     assert!(probe.frames.len() >= 2);
+    #[cfg(target_os = "windows")]
+    assert!(
+        probe.excluded_before_shown,
+        "the window was shown before it left screenshots"
+    );
     println!("Presented frames using {:?}", probe.frames);
     if std::env::args().any(|arg| arg == "--require-gpu") {
         assert!(

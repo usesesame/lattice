@@ -1049,6 +1049,7 @@ pub struct Context<Msg = ()> {
     from_input: bool,
     cancel_press: bool,
     session_reset: bool,
+    forget_text: bool,
     close: bool,
     clipboard: Vec<ClipboardRequest>,
 }
@@ -1068,6 +1069,7 @@ impl<Msg> Context<Msg> {
             from_input: false,
             cancel_press: false,
             session_reset: false,
+            forget_text: false,
             close: false,
             clipboard: Vec::new(),
         }
@@ -1092,6 +1094,10 @@ impl<Msg> Context<Msg> {
         self.focus = None;
         self.clipboard.clear();
         self.from_input = false;
+    }
+
+    pub fn forget_text(&mut self) {
+        self.forget_text = true;
     }
 
     pub fn cancel_press(&mut self) {
@@ -1639,6 +1645,10 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
                 self.last_dispatch.view_rebuilt = true;
             }
             reply.redraw |= revision != self.view.doc.revision();
+        }
+        if std::mem::take(&mut self.context.forget_text) {
+            self.view.measure.forget();
+            let _ = self.view.update();
         }
         let restore = previous
             .filter(|_| self.view.doc.overlay().is_none() && self.context.focus.is_none())

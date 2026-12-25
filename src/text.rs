@@ -195,11 +195,20 @@ impl SystemText {
             .collection
             .register_fonts(parley::fontique::Blob::new(std::sync::Arc::new(data)), info);
         if !added.is_empty() {
-            self.cache.clear();
-            self.flow_cache.clear();
+            self.forget();
             self.generation = GENERATIONS.fetch_add(1, Ordering::Relaxed);
         }
         added.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remembers(&self, text: &str) -> bool {
+        self.cache.keys().any(|key| key.text.contains(text))
+            || self.flow_cache.keys().any(|key| {
+                key.parts
+                    .iter()
+                    .any(|part| matches!(part, Part::Text(key) if key.text.contains(text)))
+            })
     }
 
     fn layout(&mut self, text: &str, style: &ComputedStyle) -> &mut Layout<()> {
@@ -626,6 +635,13 @@ fn finite_width(w: Option<f32>) -> Option<f32> {
 }
 
 impl TextMeasure for SystemText {
+    fn forget(&mut self) {
+        self.cache.clear();
+        self.flow_cache.clear();
+        self.layouts = LayoutContext::new();
+        self.flows = LayoutContext::new();
+    }
+
     fn min_content(&mut self, text: &str, style: &ComputedStyle) -> (f32, f32) {
         let layout = self.layout(text, style);
         let min = layout.calculate_content_widths().min;
@@ -995,5 +1011,96 @@ mod wrapping_tests {
         };
         let k = flow_key(&input);
         assert!(matches!(&k.parts[1], Part::Text(item) if item.text == "M"));
+    }
+}
+
+#[cfg(test)]
+mod forgetting_tests {
+    use super::*;
+    use crate::{css::sheet::MediaEnv, style::cascade::Stylist, ui::*, view::Action};
+
+    const SHOWN: &str = "fictional-shown-value";
+    const LABEL: &str = "Fictional label";
+
+    #[derive(Clone, Copy)]
+    enum Msg {
+        Hide,
+        Lock,
+    }
+
+    struct Page {
+        shown: bool,
+    }
+
+    impl Program for Page {
+        type Msg = Msg;
+        fn view(&self) -> El<Msg> {
+            let mut root = el("main")
+                .child(el("button").id("hide").on_click(Msg::Hide).text("Hide"))
+                .child(el("button").id("lock").on_click(Msg::Lock).text("Lock"))
+                .child(el("p").text(LABEL));
+            if self.shown {
+                root = root
+                    .child(el("p").text(SHOWN))
+                    .child(el("p").text("A ").child(el("b").text(SHOWN)));
+            }
+            root
+        }
+        fn update(&mut self, msg: Msg, cx: &mut Context<Msg>) {
+            self.shown = false;
+            match msg {
+                Msg::Hide => cx.forget_text(),
+                Msg::Lock => cx.reset_session(),
+            }
+        }
+    }
+
+    fn click(id: &str) -> Runtime<Page, SystemText> {
+        let stylist = Stylist::new(MediaEnv {
+            width: 400.,
+            height: 300.,
+            ..Default::default()
+        });
+        let mut runtime = Runtime::new(Page { shown: true }, stylist, SystemText::new());
+        runtime.view_mut().update().unwrap();
+        assert!(runtime.view().measure.remembers(SHOWN));
+        let doc = &runtime.view().doc;
+        let button = doc
+            .descendants(doc.root())
+            .into_iter()
+            .find(|&n| doc.element(n).is_some_and(|e| e.id.as_deref() == Some(id)))
+            .unwrap();
+        runtime.apply(vec![Action::Click(button)]);
+        runtime
+    }
+
+    #[test]
+    fn a_locked_or_hidden_value_leaves_no_text_behind() {
+        for id in ["hide", "lock"] {
+            let mut runtime = click(id);
+            assert!(!runtime.view().measure.remembers(SHOWN), "{id}");
+            runtime.view_mut().update().unwrap();
+            assert!(!runtime.view().measure.remembers(SHOWN), "{id}");
+            assert!(runtime.view().measure.remembers(LABEL), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_value_leaves_the_last_frame_before_the_next_one_is_drawn() {
+        let runtime = click("hide");
+        assert!(runtime.view().measure.remembers(LABEL));
+        assert!(!runtime.view().measure.remembers(SHOWN));
+    }
+
+    #[test]
+    fn forgetting_text_keeps_registered_fonts_and_measurements() {
+        let mut text = SystemText::new();
+        let style = ComputedStyle::default();
+        let before = text.measure(LABEL, &style, None);
+        let generation = text.generation();
+        text.forget();
+        assert!(!text.remembers(LABEL));
+        assert_eq!(text.measure(LABEL, &style, None), before);
+        assert_eq!(text.generation(), generation);
     }
 }

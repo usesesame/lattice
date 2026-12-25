@@ -138,6 +138,10 @@ In the journal example, change the name and press Escape. Press Escape again to 
 
 Use a password input with `.secret_value` and `.on_secret_input` for sensitive text. Keep validation and save authorization in the program. Clear drafts when dismissing the dialog and in `Program::document_retired` for document replacement and shutdown.
 
+Lattice caches the text it has shaped. Call `Context::forget_text` when a visible secret is hidden, so the caches and the last layout drop it even while the window is minimized. A session reset does this itself. Forgotten text, document nodes and drawn pixels are freed without being wiped, so an app that shows secrets should install a global allocator that wipes memory as it is freed.
+
+Wrap the `Runtime` in your own `App` and return true from `App::excluded_from_capture` to keep a window out of screenshots on Windows. Lattice sets this before it shows the window and returns an error without showing it if Windows refuses. Other systems ignore it.
+
 ## Editing text
 
 Run `cargo run --locked --release --example editing`. Add `-- dark` for the dark palette. The example saves one entry in memory until the window closes.

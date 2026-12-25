@@ -161,6 +161,13 @@ impl Bar {
         {
             return Delivery::Taken(grab);
         }
+        if let Some(grab) = self.released(event) {
+            return Delivery::Released(grab);
+        }
+        Delivery::App(dispatch(app, event))
+    }
+
+    pub(super) fn released(&mut self, event: &Event) -> Option<Grab> {
         let released = matches!(
             event,
             Event::PointerButton {
@@ -168,10 +175,7 @@ impl Bar {
                 pressed: false,
             }
         );
-        if released && let Some(grab) = self.drag.release() {
-            return Delivery::Released(grab);
-        }
-        Delivery::App(dispatch(app, event))
+        if released { self.drag.release() } else { None }
     }
 
     pub(super) fn reset(&mut self) {
@@ -421,6 +425,29 @@ mod tests {
         assert!(bar.notice.tell(&mut app, usual));
         assert_eq!(app.0, [usual]);
         assert_eq!(click(&mut bar, &mut app, 1_100, true), Some(Grab::Move));
+    }
+
+    #[test]
+    fn a_release_during_a_reset_still_ends_the_move() {
+        let mut app = Probe::default();
+        let mut bar = Bar::default();
+        let button = |pressed| Event::PointerButton {
+            button: Button::Left,
+            pressed,
+        };
+        bar.track(&Event::PointerMoved { x: 100.0, y: 20.0 });
+        let sent = bar.deliver(
+            &mut app,
+            &button(true),
+            Some(1_000),
+            true,
+            |_, _| unreachable!(),
+        );
+        assert!(matches!(sent, Delivery::Taken(Grab::Move)));
+        bar.reset();
+        assert_eq!(bar.released(&Event::PointerLeft), None);
+        assert_eq!(bar.released(&button(false)), Some(Grab::Move));
+        assert_eq!(bar.released(&button(false)), None);
     }
 
     fn at(x: f32, y: f32) -> Drag {

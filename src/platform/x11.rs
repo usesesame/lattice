@@ -75,6 +75,7 @@ const NET_WM_STATE_TOGGLE: c_long = 2;
 const NET_WM_MOVERESIZE_MOVE: c_long = 8;
 const NET_WM_MOVERESIZE_CANCEL: c_long = 11;
 const FROM_APPLICATION: c_long = 1;
+const CANCEL_MOVE: [c_long; 5] = [0, 0, NET_WM_MOVERESIZE_CANCEL, 0, FROM_APPLICATION];
 const MAX_PROPERTY_VALUES: c_long = 1024;
 const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
 const PASTE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -717,9 +718,14 @@ impl X11Window {
     }
 
     fn describes_frame(&self, change: XPropertyEvent) -> bool {
-        (change.window == self.root && change.atom == self.net_supported)
-            || (change.window == self.window
-                && (change.atom == self.net_wm_state || change.atom == self.net_frame_extents))
+        FrameHints {
+            root: self.root,
+            window: self.window,
+            supported: self.net_supported,
+            state: self.net_wm_state,
+            extents: self.net_frame_extents,
+        }
+        .changed(change.window, change.atom)
     }
 
     fn frame(&self) -> Frame {
@@ -790,10 +796,7 @@ impl X11Window {
     }
 
     fn cancel_move(&self) {
-        self.ask_window_manager(
-            self.net_wm_moveresize,
-            [0, 0, NET_WM_MOVERESIZE_CANCEL, 0, FROM_APPLICATION],
-        );
+        self.ask_window_manager(self.net_wm_moveresize, CANCEL_MOVE);
     }
 
     fn clear_clipboard_ownership(&self) {
@@ -1092,6 +1095,21 @@ impl X11Clipboard {
             (win.lib.free)(data.cast());
         }
         result
+    }
+}
+
+struct FrameHints {
+    root: Window,
+    window: Window,
+    supported: Atom,
+    state: Atom,
+    extents: Atom,
+}
+
+impl FrameHints {
+    fn changed(&self, window: Window, atom: Atom) -> bool {
+        (window == self.root && atom == self.supported)
+            || (window == self.window && (atom == self.state || atom == self.extents))
     }
 }
 
@@ -1573,10 +1591,11 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
             let session_blocked = app
                 .session_monitor()
                 .is_some_and(|monitor| monitor.blocked());
-            if (session_blocked || state.awaiting_session) && ev.is_session_input() {
-                continue;
-            }
-            if !state.presented_once && requires_presented_target(&ev) {
+            let withheld = (session_blocked || state.awaiting_session) && ev.is_session_input();
+            if withheld || (!state.presented_once && requires_presented_target(&ev)) {
+                if state.bar.released(&ev) == Some(Grab::Move) {
+                    win.cancel_move();
+                }
                 continue;
             }
             let sent = state.bar.deliver(
@@ -1974,6 +1993,31 @@ mod tests {
     }
 
     #[test]
+    fn each_window_manager_hint_is_noticed_on_its_own_window() {
+        const ROOT: Window = 1;
+        const APP: Window = 2;
+        let hints = FrameHints {
+            root: ROOT,
+            window: APP,
+            supported: 10,
+            state: 11,
+            extents: 12,
+        };
+        for (window, atom, noticed) in [
+            (ROOT, 10, true),
+            (APP, 11, true),
+            (APP, 12, true),
+            (APP, 10, false),
+            (ROOT, 11, false),
+            (ROOT, 12, false),
+            (APP, 13, false),
+            (3, 11, false),
+        ] {
+            assert_eq!(hints.changed(window, atom), noticed, "{window} {atom}");
+        }
+    }
+
+    #[test]
     fn the_buttons_follow_the_window_manager_when_its_hints_change() {
         let all = Support {
             minimize: true,
@@ -2008,6 +2052,7 @@ mod tests {
         (press.x_root, press.y_root) = (640, 212);
         press.button = 1;
         assert_eq!(move_request(press), [640, 212, 8, 1, 1]);
+        assert_eq!(CANCEL_MOVE, [0, 0, 11, 0, 1]);
     }
 
     #[test]

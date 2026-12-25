@@ -134,6 +134,23 @@ struct Configure {
 }
 
 impl Configure {
+    fn decorated(&mut self, mode: WEnum<zxdg_toplevel_decoration_v1::Mode>) {
+        self.pending.server_side =
+            mode == WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+    }
+
+    fn describe(&mut self, event: &xdg_toplevel::Event) {
+        match event {
+            xdg_toplevel::Event::Configure { states, .. } => {
+                self.pending.maximized = toplevel_states_has_maximized(states);
+            }
+            xdg_toplevel::Event::WmCapabilities { capabilities } => {
+                self.pending.capabilities = Some(Capabilities::parse(capabilities));
+            }
+            _ => {}
+        }
+    }
+
     fn commit(&mut self) {
         self.current = self.pending;
     }
@@ -1803,8 +1820,7 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for Sta
         _: &QueueHandle<Self>,
     ) {
         if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
-            state.toplevel.pending.server_side =
-                mode == WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+            state.toplevel.decorated(mode);
         }
     }
 }
@@ -1818,17 +1834,10 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        state.toplevel.describe(&event);
         match event {
-            xdg_toplevel::Event::Configure {
-                width,
-                height,
-                states,
-            } => {
+            xdg_toplevel::Event::Configure { width, height, .. } => {
                 state.pending_size = Some(clamp_logical(width, height, state.size));
-                state.toplevel.pending.maximized = toplevel_states_has_maximized(&states);
-            }
-            xdg_toplevel::Event::WmCapabilities { capabilities } => {
-                state.toplevel.pending.capabilities = Some(Capabilities::parse(&capabilities));
             }
             xdg_toplevel::Event::Close => state.events.push(Event::CloseRequested),
             _ => {}
@@ -2647,22 +2656,45 @@ mod tests {
     #[test]
     fn the_buttons_follow_what_the_compositor_says_once_it_configures_the_window() {
         use crate::platform::WindowCommand::Close;
+        use xdg_toplevel::WmCapabilities::{Maximize, Minimize};
+        use zxdg_toplevel_decoration_v1::Mode::{ClientSide, ServerSide};
+        let values = |values: &[u32]| values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let states = |maximized: bool| xdg_toplevel::Event::Configure {
+            width: 640,
+            height: 400,
+            states: values(if maximized {
+                &[xdg_toplevel::State::Maximized as u32]
+            } else {
+                &[]
+            }),
+        };
+        let can = |list: &[xdg_toplevel::WmCapabilities]| xdg_toplevel::Event::WmCapabilities {
+            capabilities: values(&list.iter().map(|&c| c as u32).collect::<Vec<_>>()),
+        };
         let mut toplevel = Configure::default();
         let usual = TitleBarState::default();
         assert_eq!(toplevel.title_bar(None), usual);
-        toplevel.pending = Toplevel {
-            maximized: true,
-            server_side: true,
-            capabilities: Some(Capabilities {
-                minimize: false,
-                maximize: false,
-            }),
-        };
+
+        toplevel.describe(&can(&[]));
+        toplevel.describe(&states(true));
         assert_eq!(toplevel.title_bar(None), usual);
         toplevel.commit();
         let told = toplevel.title_bar(None);
         assert!(told.maximized);
         assert_eq!(told.buttons, WindowButtons::new([], [Close]));
+
+        toplevel.describe(&can(&[Minimize, Maximize]));
+        toplevel.describe(&states(false));
+        toplevel.decorated(WEnum::Value(ServerSide));
+        assert_eq!(toplevel.title_bar(None), told);
+        toplevel.commit();
+        let framed = toplevel.title_bar(None);
+        assert!(!framed.maximized);
+        assert_eq!(framed.buttons, WindowButtons::new([], []));
+
+        toplevel.decorated(WEnum::Value(ClientSide));
+        toplevel.commit();
+        assert_eq!(toplevel.title_bar(None), usual);
     }
 
     #[test]

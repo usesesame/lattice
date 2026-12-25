@@ -1,4 +1,5 @@
-use super::{App, Event, Reply, Settings};
+use super::title_bar::parse_layout;
+use super::{App, Event, Reply, Settings, WindowButtons};
 use crate::motion::blink::BlinkSettings;
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::pipe::{PipeFlags, pipe_with};
@@ -10,10 +11,12 @@ const PATH: &str = "/org/freedesktop/portal/desktop";
 const INTERFACE: &str = "org.freedesktop.portal.Settings";
 pub(crate) const APPEARANCE: &str = "org.freedesktop.appearance";
 pub(crate) const INTERFACE_SETTINGS: &str = "org.gnome.desktop.interface";
+const WINDOW_MANAGER: &str = "org.gnome.desktop.wm.preferences";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Desktop {
     dark: Option<bool>,
+    buttons: Option<WindowButtons>,
     pub reduced_motion: Option<u32>,
     pub enable_animations: Option<bool>,
     pub cursor_blink: Option<bool>,
@@ -48,6 +51,9 @@ impl Desktop {
             (INTERFACE_SETTINGS, "cursor-blink-time") => self.cursor_blink_time = as_int(value),
             (INTERFACE_SETTINGS, "cursor-blink-timeout") => {
                 self.cursor_blink_timeout = as_int(value)
+            }
+            (WINDOW_MANAGER, "button-layout") => {
+                self.buttons = as_str(value).and_then(parse_layout)
             }
             _ => return false,
         }
@@ -94,13 +100,21 @@ fn as_int(value: &Value<'_>) -> Option<i64> {
     }
 }
 
-const KEYS: [(&str, &str); 6] = [
+fn as_str<'a>(value: &'a Value<'_>) -> Option<&'a str> {
+    match value {
+        Value::Str(v) => Some(v.as_str()),
+        _ => None,
+    }
+}
+
+const KEYS: [(&str, &str); 7] = [
     (APPEARANCE, "color-scheme"),
     (APPEARANCE, "reduced-motion"),
     (INTERFACE_SETTINGS, "enable-animations"),
     (INTERFACE_SETTINGS, "cursor-blink"),
     (INTERFACE_SETTINGS, "cursor-blink-time"),
     (INTERFACE_SETTINGS, "cursor-blink-timeout"),
+    (WINDOW_MANAGER, "button-layout"),
 ];
 
 struct Shared {
@@ -122,6 +136,7 @@ pub(crate) struct Watcher {
     shared: Arc<Shared>,
     read: OwnedFd,
     last_dark: Option<bool>,
+    buttons: Option<WindowButtons>,
 }
 
 impl Watcher {
@@ -150,11 +165,16 @@ impl Watcher {
             shared,
             read,
             last_dark: None,
+            buttons: None,
         })
     }
 
     pub(crate) fn fd(&self) -> BorrowedFd<'_> {
         self.read.as_fd()
+    }
+
+    pub(crate) fn buttons(&self) -> Option<WindowButtons> {
+        self.buttons
     }
 
     pub(crate) fn dispatch(&mut self, app: &mut dyn App, reply: &mut Reply) {
@@ -164,6 +184,7 @@ impl Watcher {
         let Some(desktop) = self.take() else {
             return;
         };
+        self.buttons = desktop.buttons;
         let mut merge = |next: Reply| {
             reply.session_reset |= next.session_reset;
             reply.redraw |= next.redraw;
@@ -241,6 +262,8 @@ fn watch(conn: &zbus::blocking::Connection, shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::title_bar::{Notice, Support, window_buttons};
+    use crate::platform::{TitleBarState, WindowCommand};
 
     #[test]
     fn reduced_motion_key_wins_over_enable_animations() {
@@ -352,9 +375,14 @@ mod tests {
     struct ThemeProbe {
         themes: Vec<bool>,
         settings: Vec<Settings>,
+        title_bars: Vec<TitleBarState>,
     }
 
     impl App for ThemeProbe {
+        fn title_bar_changed(&mut self, state: TitleBarState) {
+            self.title_bars.push(state);
+        }
+
         fn system_theme_changed(&mut self, dark: bool) -> Reply {
             self.themes.push(dark);
             Reply {
@@ -536,6 +564,90 @@ mod tests {
         );
         let s = wait_for(&mut watcher, |s| (s.blink.period - 1.1).abs() < 1e-9);
         assert!(s.blink.enabled, "the old owner no longer counts");
+    }
+
+    #[test]
+    fn only_a_text_layout_moves_the_window_buttons() {
+        let mut d = Desktop::default();
+        let close = Some(WindowButtons::new([], [WindowCommand::Close]));
+        for (value, expected) in [
+            (Value::from("appmenu:close"), close),
+            (Value::U32(3), None),
+            (Value::Value(Box::new(Value::from(":close"))), close),
+            (Value::from("close"), None),
+            (Value::from(":"), Some(WindowButtons::new([], []))),
+            (Value::from(vec!["close"]), None),
+        ] {
+            d.set(WINDOW_MANAGER, "button-layout", &value);
+            assert_eq!(d.buttons, expected, "{value:?}");
+        }
+        assert!(!d.set(INTERFACE_SETTINGS, "button-layout", &Value::from(":close")));
+        assert!(!d.set(WINDOW_MANAGER, "button-layout", &Value::from(false)));
+    }
+
+    #[test]
+    fn a_late_button_layout_reaches_the_app_once() {
+        let (_bus, address) = private_bus();
+        let portal = zbus::blocking::connection::Builder::address(address.as_str())
+            .unwrap()
+            .name(DESTINATION)
+            .unwrap()
+            .serve_at(PATH, AppearancePortal)
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut watcher = Watcher::start_with(move || Ok(connect(&address))).unwrap();
+        let mut app = ThemeProbe::default();
+        let mut notice = Notice::default();
+        let support = Support {
+            minimize: false,
+            maximize: true,
+            title_bar: false,
+        };
+        let mut settle = |marker: Option<i32>, expected: &[WindowButtons]| {
+            if let Some(ms) = marker {
+                emit(
+                    &portal,
+                    INTERFACE_SETTINGS,
+                    "cursor-blink-time",
+                    Value::I32(ms),
+                );
+            }
+            let start = std::time::Instant::now();
+            let arrived = |app: &ThemeProbe| {
+                app.settings.last().is_some_and(|s| {
+                    marker.is_none_or(|ms| (s.blink.period - f64::from(ms) / 1000.0).abs() < 1e-9)
+                })
+            };
+            while !arrived(&app) {
+                watcher.dispatch(&mut app, &mut Reply::default());
+                for _ in 0..2 {
+                    let state = TitleBarState {
+                        buttons: window_buttons(watcher.buttons(), support),
+                        ..Default::default()
+                    };
+                    notice.tell(&mut app, state);
+                }
+                assert!(start.elapsed().as_secs() < 5, "no portal update");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let told: Vec<_> = app.title_bars.iter().map(|state| state.buttons).collect();
+            assert_eq!(told, expected);
+        };
+        let layout = |text: &'static str| {
+            emit(&portal, WINDOW_MANAGER, "button-layout", Value::from(text));
+        };
+        let (maximize, close) = (WindowCommand::ToggleMaximize, WindowCommand::Close);
+        let usual = WindowButtons::new([], [maximize, close]);
+        let left = WindowButtons::new([close], [maximize]);
+        settle(None, &[usual]);
+        layout("close:minimize,maximize");
+        settle(Some(700), &[usual, left]);
+        layout("close:maximize,minimize");
+        layout("close:maximize");
+        settle(Some(800), &[usual, left]);
+        layout("close:minimize:maximize");
+        settle(Some(900), &[usual, left, usual]);
     }
 
     #[test]

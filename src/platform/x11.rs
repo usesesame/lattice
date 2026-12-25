@@ -1,7 +1,8 @@
+use super::title_bar::{Bar, Delivery, Grab, Support, window_buttons};
 use super::{
     App, Button, ClipboardRequest, Event, FrameBackend, KeyEvent, Modifiers, PlatformError,
-    RendererChoice, Waker, WindowCommand, WindowOptions, access, requires_presented_target,
-    settings, xkb,
+    RendererChoice, TitleBarState, Waker, WindowButtons, WindowCommand, WindowOptions, access,
+    requires_presented_target, settings, xkb,
 };
 use crate::raster::Canvas;
 use crate::secret::Secret;
@@ -37,6 +38,7 @@ const FOCUS_IN: c_int = 9;
 const FOCUS_OUT: c_int = 10;
 const EXPOSE: c_int = 12;
 const CONFIGURE_NOTIFY: c_int = 22;
+const PROPERTY_NOTIFY: c_int = 28;
 const SELECTION_CLEAR: c_int = 29;
 const SELECTION_REQUEST: c_int = 30;
 const SELECTION_NOTIFY: c_int = 31;
@@ -53,6 +55,7 @@ const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
 const SUBSTRUCTURE_NOTIFY_MASK: c_long = 1 << 19;
 const SUBSTRUCTURE_REDIRECT_MASK: c_long = 1 << 20;
 const FOCUS_CHANGE_MASK: c_long = 1 << 21;
+const PROPERTY_CHANGE_MASK: c_long = 1 << 22;
 
 const SHIFT_MASK: c_uint = 1 << 0;
 const LOCK_MASK: c_uint = 1 << 1;
@@ -65,8 +68,15 @@ const Z_PIXMAP: c_int = 2;
 const CURRENT_TIME: Time = 0;
 const ANY_PROPERTY_TYPE: Atom = 0;
 const XA_ATOM: Atom = 4;
+const XA_CARDINAL: Atom = 6;
 const XA_STRING: Atom = 31;
 
+const NET_WM_STATE_TOGGLE: c_long = 2;
+const NET_WM_MOVERESIZE_MOVE: c_long = 8;
+const NET_WM_MOVERESIZE_CANCEL: c_long = 11;
+const FROM_APPLICATION: c_long = 1;
+const CANCEL_MOVE: [c_long; 5] = [0, 0, NET_WM_MOVERESIZE_CANCEL, 0, FROM_APPLICATION];
+const MAX_PROPERTY_VALUES: c_long = 1024;
 const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
 const PASTE_TIMEOUT: Duration = Duration::from_secs(5);
 const FRAME_PACE_INTERVAL: Duration = Duration::from_micros(16_667);
@@ -158,6 +168,19 @@ struct XConfigureEvent {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct XPropertyEvent {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: Bool,
+    display: *mut Display,
+    window: Window,
+    atom: Atom,
+    time: Time,
+    state: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct XClientMessageEvent {
     type_: c_int,
     serial: c_ulong,
@@ -205,6 +228,7 @@ union XEvent {
     button: XButtonEvent,
     motion: XMotionEvent,
     configure: XConfigureEvent,
+    property: XPropertyEvent,
     client: XClientMessageEvent,
     selection_request: XSelectionRequestEvent,
     selection: XSelectionEvent,
@@ -280,6 +304,7 @@ struct X11Lib {
     flush: unsafe extern "C" fn(*mut Display) -> c_int,
     pending: unsafe extern "C" fn(*mut Display) -> c_int,
     next_event: unsafe extern "C" fn(*mut Display, *mut XEvent) -> c_int,
+    ungrab_pointer: unsafe extern "C" fn(*mut Display, Time) -> c_int,
     send_event: unsafe extern "C" fn(*mut Display, Window, Bool, c_long, *mut XEvent) -> c_int,
     lookup_keysym: unsafe extern "C" fn(*mut XKeyEvent, c_int) -> KeySym,
     create_image: unsafe extern "C" fn(
@@ -394,6 +419,7 @@ impl X11Lib {
                 flush: load_sym(handle, c"XFlush")?,
                 pending: load_sym(handle, c"XPending")?,
                 next_event: load_sym(handle, c"XNextEvent")?,
+                ungrab_pointer: load_sym(handle, c"XUngrabPointer")?,
                 send_event: load_sym(handle, c"XSendEvent")?,
                 lookup_keysym: load_sym(handle, c"XLookupKeysym")?,
                 create_image: load_sym(handle, c"XCreateImage")?,
@@ -440,6 +466,10 @@ struct X11Window {
     net_wm_state: Atom,
     net_wm_state_max_horz: Atom,
     net_wm_state_max_vert: Atom,
+    net_wm_action_minimize: Atom,
+    net_supported: Atom,
+    net_frame_extents: Atom,
+    net_wm_moveresize: Atom,
     clipboard: Atom,
     targets: Atom,
     utf8_string: Atom,
@@ -490,6 +520,10 @@ impl X11Window {
         let net_wm_state = intern(c"_NET_WM_STATE");
         let net_wm_state_max_horz = intern(c"_NET_WM_STATE_MAXIMIZED_HORZ");
         let net_wm_state_max_vert = intern(c"_NET_WM_STATE_MAXIMIZED_VERT");
+        let net_wm_action_minimize = intern(c"_NET_WM_ACTION_MINIMIZE");
+        let net_supported = intern(c"_NET_SUPPORTED");
+        let net_frame_extents = intern(c"_NET_FRAME_EXTENTS");
+        let net_wm_moveresize = intern(c"_NET_WM_MOVERESIZE");
         let clipboard = intern(c"CLIPBOARD");
         let targets = intern(c"TARGETS");
         let utf8_string = intern(c"UTF8_STRING");
@@ -522,8 +556,10 @@ impl X11Window {
                     | LEAVE_WINDOW_MASK
                     | FOCUS_CHANGE_MASK
                     | EXPOSURE_MASK
-                    | STRUCTURE_NOTIFY_MASK,
+                    | STRUCTURE_NOTIFY_MASK
+                    | PROPERTY_CHANGE_MASK,
             );
+            (lib.select_input)(display, root, PROPERTY_CHANGE_MASK);
             (lib.map_window)(display, window);
             if options.start_minimized {
                 (lib.iconify_window)(display, window, screen);
@@ -546,6 +582,10 @@ impl X11Window {
                 net_wm_state,
                 net_wm_state_max_horz,
                 net_wm_state_max_vert,
+                net_wm_action_minimize,
+                net_supported,
+                net_frame_extents,
+                net_wm_moveresize,
                 clipboard,
                 targets,
                 utf8_string,
@@ -638,7 +678,73 @@ impl X11Window {
         Ok(())
     }
 
-    fn toggle_maximize(&self) {
+    fn property(&self, window: Window, property: Atom, kind: Atom) -> Vec<c_ulong> {
+        if self.connection_lost {
+            return Vec::new();
+        }
+        let mut actual_type: Atom = 0;
+        let mut actual_format: c_int = 0;
+        let mut nitems: c_ulong = 0;
+        let mut bytes_after: c_ulong = 0;
+        let mut data: *mut u8 = null_mut();
+        let status = unsafe {
+            (self.lib.get_window_property)(
+                self.display,
+                window,
+                property,
+                0,
+                MAX_PROPERTY_VALUES,
+                0,
+                kind,
+                &mut actual_type,
+                &mut actual_format,
+                &mut nitems,
+                &mut bytes_after,
+                &mut data,
+            )
+        };
+        if status != 0 || data.is_null() {
+            return Vec::new();
+        }
+        let values = if actual_type == kind && actual_format == 32 {
+            unsafe { std::slice::from_raw_parts(data.cast::<c_ulong>(), nitems as usize) }.to_vec()
+        } else {
+            Vec::new()
+        };
+        unsafe {
+            (self.lib.free)(data.cast());
+        }
+        values
+    }
+
+    fn describes_frame(&self, change: XPropertyEvent) -> bool {
+        FrameHints {
+            root: self.root,
+            window: self.window,
+            supported: self.net_supported,
+            state: self.net_wm_state,
+            extents: self.net_frame_extents,
+        }
+        .changed(change.window, change.atom)
+    }
+
+    fn frame(&self) -> Frame {
+        let maximize = [self.net_wm_state_max_horz, self.net_wm_state_max_vert];
+        Frame {
+            maximized: has_all(
+                &self.property(self.window, self.net_wm_state, XA_ATOM),
+                &maximize,
+            ),
+            support: frame_support(
+                &self.property(self.root, self.net_supported, XA_ATOM),
+                self.net_wm_action_minimize,
+                &maximize,
+                &self.property(self.window, self.net_frame_extents, XA_CARDINAL),
+            ),
+        }
+    }
+
+    fn ask_window_manager(&self, message: Atom, data: [c_long; 5]) {
         if self.connection_lost {
             return;
         }
@@ -649,15 +755,9 @@ impl X11Window {
                 send_event: 1,
                 display: self.display,
                 window: self.window,
-                message_type: self.net_wm_state,
+                message_type: message,
                 format: 32,
-                data: [
-                    2,
-                    self.net_wm_state_max_horz as c_long,
-                    self.net_wm_state_max_vert as c_long,
-                    1,
-                    0,
-                ],
+                data,
             },
         };
         unsafe {
@@ -670,6 +770,33 @@ impl X11Window {
             );
             (self.lib.flush)(self.display);
         }
+    }
+
+    fn toggle_maximize(&self) {
+        self.ask_window_manager(
+            self.net_wm_state,
+            [
+                NET_WM_STATE_TOGGLE,
+                self.net_wm_state_max_horz as c_long,
+                self.net_wm_state_max_vert as c_long,
+                FROM_APPLICATION,
+                0,
+            ],
+        );
+    }
+
+    fn start_move(&self, press: XButtonEvent) {
+        if self.connection_lost {
+            return;
+        }
+        unsafe {
+            (self.lib.ungrab_pointer)(self.display, press.time);
+        }
+        self.ask_window_manager(self.net_wm_moveresize, move_request(press));
+    }
+
+    fn cancel_move(&self) {
+        self.ask_window_manager(self.net_wm_moveresize, CANCEL_MOVE);
     }
 
     fn clear_clipboard_ownership(&self) {
@@ -971,6 +1098,96 @@ impl X11Clipboard {
     }
 }
 
+struct FrameHints {
+    root: Window,
+    window: Window,
+    supported: Atom,
+    state: Atom,
+    extents: Atom,
+}
+
+impl FrameHints {
+    fn changed(&self, window: Window, atom: Atom) -> bool {
+        (window == self.root && atom == self.supported)
+            || (window == self.window && (atom == self.state || atom == self.extents))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Frame {
+    maximized: bool,
+    support: Support,
+}
+
+impl Frame {
+    fn title_bar(self, layout: Option<WindowButtons>) -> TitleBarState {
+        TitleBarState {
+            maximized: self.maximized,
+            buttons: window_buttons(layout, self.support),
+            ..TitleBarState::default()
+        }
+    }
+
+    fn follow(&mut self, changed: bool, read: impl FnOnce() -> Frame) {
+        if changed {
+            *self = read();
+        }
+    }
+}
+
+fn push_button(events: &mut Vec<Event>, press: XButtonEvent, pressed: bool) {
+    let button = match press.button {
+        1 => Button::Left,
+        2 => Button::Middle,
+        3 => Button::Right,
+        wheel @ 4..=7 => {
+            let (dx, dy) = match wheel {
+                4 => (0.0, -SCROLL_STEP),
+                5 => (0.0, SCROLL_STEP),
+                6 => (-SCROLL_STEP, 0.0),
+                _ => (SCROLL_STEP, 0.0),
+            };
+            events.extend(pressed.then_some(Event::Scroll { dx, dy }));
+            return;
+        }
+        other => Button::Other(other),
+    };
+    if pressed {
+        events.push(Event::PointerMoved {
+            x: press.x as f32,
+            y: press.y as f32,
+        });
+    }
+    events.push(Event::PointerButton { button, pressed });
+}
+
+fn move_request(press: XButtonEvent) -> [c_long; 5] {
+    [
+        c_long::from(press.x_root),
+        c_long::from(press.y_root),
+        NET_WM_MOVERESIZE_MOVE,
+        c_long::from(press.button),
+        FROM_APPLICATION,
+    ]
+}
+
+fn has_all(values: &[Atom], wanted: &[Atom]) -> bool {
+    wanted.iter().all(|atom| values.contains(atom))
+}
+
+fn frame_support(
+    supported: &[Atom],
+    minimize: Atom,
+    maximize: &[Atom],
+    extents: &[c_ulong],
+) -> Support {
+    Support {
+        minimize: supported.contains(&minimize),
+        maximize: has_all(supported, maximize),
+        title_bar: matches!(extents, [_, _, top, bottom] if top > bottom),
+    }
+}
+
 pub(crate) fn clamp_x11_size(width: u32, height: u32) -> (u32, u32) {
     let mut w = u64::from(width.clamp(1, MAX_DIM));
     let mut h = u64::from(height.clamp(1, MAX_DIM));
@@ -1041,13 +1258,27 @@ fn drain_fd(fd: BorrowedFd<'_>) {
     while matches!(rustix::io::read(fd, &mut buf), Ok(n) if n > 0) {}
 }
 
+#[derive(Default)]
 struct SessionState {
+    bar: Bar,
     modifiers: Modifiers,
     presented_once: bool,
     awaiting_session: bool,
     needs_redraw: bool,
     redraw_retry: Option<Instant>,
     last_frame_start: Option<Instant>,
+}
+
+impl SessionState {
+    fn reset(&mut self) {
+        self.bar.reset();
+        self.modifiers = Modifiers::default();
+        self.presented_once = false;
+        self.awaiting_session = true;
+        self.needs_redraw = true;
+        self.redraw_retry = None;
+        self.last_frame_start = None;
+    }
 }
 
 fn reset_session_host(
@@ -1067,12 +1298,7 @@ fn reset_session_host(
     if let Some(gpu) = gpu_surface.as_mut() {
         gpu.scrub_session();
     }
-    state.modifiers = Modifiers::default();
-    state.presented_once = false;
-    state.awaiting_session = true;
-    state.needs_redraw = true;
-    state.redraw_retry = None;
-    state.last_frame_start = None;
+    state.reset();
 }
 
 pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformError> {
@@ -1117,13 +1343,10 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
     let _ = RendererChoice::from_env();
 
     let mut state = SessionState {
-        modifiers: Modifiers::default(),
-        presented_once: false,
-        awaiting_session: false,
         needs_redraw: true,
-        redraw_retry: None,
-        last_frame_start: None,
+        ..SessionState::default()
     };
+    let mut frame = win.frame();
     let mut focused = false;
     let mut running = true;
     let mut pending_events = Vec::new();
@@ -1199,6 +1422,8 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
             acc.drain(&mut pending_events);
         }
 
+        let mut frame_changed = false;
+        let mut presses = Vec::new();
         while unsafe { (win.lib.pending)(win.display) } > 0 {
             let mut raw = XEvent { pad: [0; 24] };
             unsafe {
@@ -1217,6 +1442,9 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
                 }
                 EXPOSE => {
                     state.needs_redraw = true;
+                }
+                PROPERTY_NOTIFY => {
+                    frame_changed |= win.describes_frame(unsafe { raw.property });
                 }
                 CONFIGURE_NOTIFY => {
                     let cfg = unsafe { raw.configure };
@@ -1278,41 +1506,8 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
                         state.modifiers = next_mods;
                         pending_events.push(Event::Modifiers(state.modifiers));
                     }
-                    match b.button {
-                        1 => pending_events.push(Event::PointerButton {
-                            button: Button::Left,
-                            pressed,
-                        }),
-                        2 => pending_events.push(Event::PointerButton {
-                            button: Button::Middle,
-                            pressed,
-                        }),
-                        3 => pending_events.push(Event::PointerButton {
-                            button: Button::Right,
-                            pressed,
-                        }),
-                        4 if pressed => pending_events.push(Event::Scroll {
-                            dx: 0.0,
-                            dy: -SCROLL_STEP,
-                        }),
-                        5 if pressed => pending_events.push(Event::Scroll {
-                            dx: 0.0,
-                            dy: SCROLL_STEP,
-                        }),
-                        6 if pressed => pending_events.push(Event::Scroll {
-                            dx: -SCROLL_STEP,
-                            dy: 0.0,
-                        }),
-                        7 if pressed => pending_events.push(Event::Scroll {
-                            dx: SCROLL_STEP,
-                            dy: 0.0,
-                        }),
-                        4..=7 => {}
-                        other => pending_events.push(Event::PointerButton {
-                            button: Button::Other(other),
-                            pressed,
-                        }),
-                    }
+                    presses.extend((pressed && b.button == 1).then_some(b));
+                    push_button(&mut pending_events, b, pressed);
                 }
                 KEY_PRESS | KEY_RELEASE => {
                     let mut k = unsafe { raw.key };
@@ -1359,6 +1554,10 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
             }
         }
 
+        frame.follow(frame_changed, || win.frame());
+        let title_bar = frame.title_bar(desktop_settings.as_ref().and_then(|s| s.buttons()));
+        state.needs_redraw |= state.bar.notice.tell(app, title_bar);
+
         let pre_tick = app.tick(Instant::now());
         state.needs_redraw |= pre_tick.redraw;
         if pre_tick.session_reset {
@@ -1376,36 +1575,69 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
             break;
         }
 
+        let mut presses = presses.into_iter();
         for ev in pending_events.drain(..) {
+            state.bar.track(&ev);
+            let press = match ev {
+                Event::PointerButton {
+                    button: Button::Left,
+                    pressed: true,
+                } => presses.next(),
+                _ => None,
+            };
             if ev.interrupts_paste() {
                 clipboard.cancel_paste(&win);
             }
             let session_blocked = app
                 .session_monitor()
                 .is_some_and(|monitor| monitor.blocked());
-            if (session_blocked || state.awaiting_session) && ev.is_session_input() {
-                continue;
-            }
-            if !state.presented_once && requires_presented_target(&ev) {
-                continue;
-            }
-            let reply = if let Event::Key(ref key_event) = ev
-                && key_event.pressed
-                && crate::view::clipboard_key(key_event) == Some(crate::view::Clip::Cut)
-            {
-                let mut wrote = None;
-                let mut write_cb = |secret: &Secret| {
-                    let ok = clipboard.set(&win, secret.clone(), false, None);
-                    wrote = Some(ok);
-                    ok
-                };
-                let cut_reply = app.cut_selection(key_event, &mut write_cb);
-                if let Some(ok) = wrote {
-                    app.clipboard_written(ok);
+            let withheld = (session_blocked || state.awaiting_session) && ev.is_session_input()
+                || (!state.presented_once && requires_presented_target(&ev));
+            let sent = state.bar.deliver(
+                app,
+                &ev,
+                press.map(|press| press.time as u32),
+                frame.support.maximize,
+                withheld,
+                |app, ev| {
+                    let Event::Key(key_event) = ev else {
+                        return app.event(ev);
+                    };
+                    if !key_event.pressed
+                        || crate::view::clipboard_key(key_event) != Some(crate::view::Clip::Cut)
+                    {
+                        return app.event(ev);
+                    }
+                    let mut wrote = None;
+                    let mut write_cb = |secret: &Secret| {
+                        let ok = clipboard.set(&win, secret.clone(), false, None);
+                        wrote = Some(ok);
+                        ok
+                    };
+                    let cut_reply = app.cut_selection(key_event, &mut write_cb);
+                    if let Some(ok) = wrote {
+                        app.clipboard_written(ok);
+                    }
+                    cut_reply
+                },
+            );
+            let reply = match sent {
+                Delivery::App(reply) => reply,
+                Delivery::Taken(Grab::Move) => {
+                    if let Some(press) = press {
+                        win.start_move(press);
+                    }
+                    continue;
                 }
-                cut_reply
-            } else {
-                app.event(&ev)
+                Delivery::Released(Grab::Move) => {
+                    win.cancel_move();
+                    continue;
+                }
+                Delivery::Taken(Grab::ToggleMaximize) => {
+                    win.toggle_maximize();
+                    continue;
+                }
+                Delivery::Released(Grab::ToggleMaximize) | Delivery::Withheld => continue,
             };
             state.needs_redraw |= reply.redraw;
             if reply.session_reset {
@@ -1490,6 +1722,10 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
                     }
                 }
             }
+        }
+
+        if state.bar.notice.stale(title_bar) {
+            continue;
         }
 
         if !state.needs_redraw
@@ -1676,5 +1912,175 @@ mod tests {
         let enter = decode_x11_key(xkbcommon_dl::keysyms::Return, Modifiers::default(), true);
         assert_eq!(enter.key, Key::Enter);
         assert!(enter.text.is_none());
+    }
+
+    #[test]
+    fn a_reset_waits_for_a_frame_and_repeats_the_title_bar() {
+        let mut state = SessionState {
+            presented_once: true,
+            last_frame_start: Some(Instant::now()),
+            ..SessionState::default()
+        };
+        assert!(!state.bar.notice.stale(TitleBarState::default()));
+        state.reset();
+        assert!(state.awaiting_session && state.needs_redraw && !state.presented_once);
+        assert!(state.last_frame_start.is_none());
+        assert!(state.bar.notice.stale(TitleBarState::default()));
+    }
+
+    fn left_press_at(x: c_int, y: c_int) -> XButtonEvent {
+        let mut press: XButtonEvent = unsafe { std::mem::zeroed() };
+        (press.x, press.y, press.button) = (x, y, 1);
+        press
+    }
+
+    #[test]
+    fn a_still_double_click_maximizes_after_the_window_manager_took_the_pointer() {
+        use crate::platform::title_bar::Drag;
+        let press = left_press_at(40, 12);
+        let mut drag = Drag::default();
+        let mut click = |time| {
+            let mut events = Vec::new();
+            push_button(&mut events, press, true);
+            events.iter().for_each(|event| drag.track(event));
+            let grab = drag.press(time, true, |x, y| (x, y) == (40.0, 12.0));
+            drag.track(&Event::PointerLeft);
+            grab
+        };
+        assert_eq!(click(1_000), Some(Grab::Move));
+        assert_eq!(click(1_200), Some(Grab::ToggleMaximize));
+    }
+
+    #[test]
+    fn mouse_buttons_and_the_wheel_become_the_right_events() {
+        let sent = |button, pressed| {
+            let mut events = Vec::new();
+            let mut press = left_press_at(5, 6);
+            press.button = button;
+            push_button(&mut events, press, pressed);
+            events
+        };
+        for (number, button) in [
+            (1, Button::Left),
+            (2, Button::Middle),
+            (3, Button::Right),
+            (8, Button::Other(8)),
+        ] {
+            assert!(matches!(
+                sent(number, true)[..],
+                [Event::PointerMoved { x: 5.0, y: 6.0 }, Event::PointerButton { button: b, pressed: true }] if b == button
+            ));
+            assert!(matches!(
+                sent(number, false)[..],
+                [Event::PointerButton { button: b, pressed: false }] if b == button
+            ));
+        }
+        for (number, way) in [
+            (4, (0.0, -SCROLL_STEP)),
+            (5, (0.0, SCROLL_STEP)),
+            (6, (-SCROLL_STEP, 0.0)),
+            (7, (SCROLL_STEP, 0.0)),
+        ] {
+            assert!(
+                matches!(sent(number, true)[..], [Event::Scroll { dx, dy }] if (dx, dy) == way)
+            );
+            assert!(sent(number, false).is_empty());
+        }
+    }
+
+    #[test]
+    fn each_window_manager_hint_is_noticed_on_its_own_window() {
+        const ROOT: Window = 1;
+        const APP: Window = 2;
+        let hints = FrameHints {
+            root: ROOT,
+            window: APP,
+            supported: 10,
+            state: 11,
+            extents: 12,
+        };
+        for (window, atom, noticed) in [
+            (ROOT, 10, true),
+            (APP, 11, true),
+            (APP, 12, true),
+            (APP, 10, false),
+            (ROOT, 11, false),
+            (ROOT, 12, false),
+            (APP, 13, false),
+            (3, 11, false),
+        ] {
+            assert_eq!(hints.changed(window, atom), noticed, "{window} {atom}");
+        }
+    }
+
+    #[test]
+    fn the_buttons_follow_the_window_manager_when_its_hints_change() {
+        let all = Support {
+            minimize: true,
+            maximize: true,
+            title_bar: false,
+        };
+        let mut frame = Frame {
+            maximized: false,
+            support: all,
+        };
+        let framed = Frame {
+            maximized: true,
+            support: Support {
+                title_bar: true,
+                ..all
+            },
+        };
+        let usual = frame.title_bar(None);
+        assert_eq!(usual, TitleBarState::default());
+        frame.follow(false, || unreachable!());
+        assert_eq!(frame.title_bar(None), usual);
+        frame.follow(true, || framed);
+        let told = frame.title_bar(None);
+        assert!(told.maximized);
+        assert_eq!(told.buttons, WindowButtons::new([], []));
+    }
+
+    #[test]
+    fn a_move_request_names_the_pressed_button_and_its_place_on_screen() {
+        let mut press: XButtonEvent = unsafe { std::mem::zeroed() };
+        (press.x, press.y) = (40, 12);
+        (press.x_root, press.y_root) = (640, 212);
+        press.button = 1;
+        assert_eq!(move_request(press), [640, 212, 8, 1, 1]);
+        assert_eq!(CANCEL_MOVE, [0, 0, 11, 0, 1]);
+    }
+
+    #[test]
+    fn x11_support_comes_from_the_window_manager_hints() {
+        const MINIMIZE: Atom = 7;
+        const MAXIMIZE: [Atom; 2] = [8, 9];
+        let support = |minimize, maximize, title_bar| Support {
+            minimize,
+            maximize,
+            title_bar,
+        };
+        for (supported, extents, expected) in [
+            (
+                &[1, 7, 8, 9][..],
+                &[4, 4, 30, 4][..],
+                support(true, true, true),
+            ),
+            (&[9, 8, 7], &[0, 0, 0, 0], support(true, true, false)),
+            (&[9, 8, 7], &[2, 2, 2, 2], support(true, true, false)),
+            (&[8, 9], &[], support(false, true, false)),
+            (&[7, 8], &[], support(true, false, false)),
+            (&[1, 2], &[1, 1, 1], support(false, false, false)),
+            (&[], &[0, 0, 30, 0, 0], support(false, false, false)),
+            (&[], &[0, 0, 0, 30], support(false, false, false)),
+        ] {
+            assert_eq!(
+                frame_support(supported, MINIMIZE, &MAXIMIZE, extents),
+                expected,
+                "{supported:?} {extents:?}"
+            );
+        }
+        assert!(!has_all(&[8], &MAXIMIZE));
+        assert!(has_all(&[9, 3, 8], &MAXIMIZE));
     }
 }

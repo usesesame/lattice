@@ -99,6 +99,12 @@ Move the window between monitors with different display scales. Check the button
 
 Other windows keep the system frame by default. To draw a Windows title bar, implement `App::windows_title_bar` and reserve three equal buttons on the right for Minimize, Maximize or Restore, and Close. The height and button width are logical pixels. The [Windows host](src/platform/desktop/title_bar.rs) uses [native hit testing](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-nchittest) for mouse actions. Use `title_bar_changed` for hover and maximize state and `take_window_command` for commands from keyboard or accessibility actions.
 
+## Check the Linux window buttons
+
+Run `cargo run --example title_bar`. The [example](examples/title_bar.rs) draws one title bar and prints the buttons Lattice asks it to show. The list follows the button layout from the [desktop settings portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html) and leaves out anything the compositor or window manager cannot do. It is empty when the system draws a title bar with buttons. sway and Hyprland offer to draw the frame but have no buttons for it, so the example keeps Close there. Change the layout while the example is open and the buttons should move without a restart. Drag the bar to move the window and double-click it to maximize.
+
+To draw the buttons in your app, read `TitleBarState::buttons` in `App::title_bar_changed`, show `left` and `right` in order, and return each press from `App::take_window_command`. Return true from `App::drags_window` for the empty part of the bar.
+
 ## Check the Windows clipboard
 
 Use fictional text. Press Ctrl+K, type a search, select it with Ctrl+A and try Ctrl+C, Ctrl+X and Ctrl+V. Ctrl+Insert copies, Shift+Delete cuts and Shift+Insert pastes. A failed cut should leave the selection intact. Try pasting a name with accents and an emoji.

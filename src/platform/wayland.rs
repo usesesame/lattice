@@ -1,7 +1,7 @@
 use super::access::Access;
 use super::ime::{Purpose, Request, Session};
 use super::requires_presented_target;
-use super::title_bar::{Drag, Grab, Notice, Support, window_buttons};
+use super::title_bar::{Bar, Delivery, Grab, Support, window_buttons};
 use super::transfer::{
     MAX_WRITERS, Owner, PasteFrom, Pump, Reader, Writer, add_mime, copy_target, data_for,
     offered_mimes, paste_from,
@@ -135,6 +135,19 @@ impl Toplevel {
             maximize: announced.is_none_or(|c| c.maximize),
             title_bar: self.server_side && announced.is_some_and(|c| c.minimize),
         }
+    }
+}
+
+#[derive(Default)]
+struct SessionHost {
+    awaiting: bool,
+    bar: Bar,
+}
+
+impl SessionHost {
+    fn reset(&mut self) {
+        self.awaiting = true;
+        self.bar.reset();
     }
 }
 
@@ -534,8 +547,6 @@ struct State {
     configured: bool,
     toplevel: Toplevel,
     pending_toplevel: Toplevel,
-    title_bar: Notice,
-    drag: Drag,
     presses: Vec<Press>,
     size: (i32, i32),
     pending_size: Option<(i32, i32)>,
@@ -545,7 +556,7 @@ struct State {
     frame_pending: bool,
     starved: bool,
     input_blocked: bool,
-    awaiting_session: bool,
+    session: SessionHost,
     dirty: bool,
     settings: Option<super::settings::Watcher>,
     events: Vec<Event>,
@@ -844,13 +855,11 @@ impl State {
     }
 
     fn title_bar_stale(&self) -> bool {
-        self.configured && self.title_bar.stale(self.title_bar_state())
+        self.configured && self.session.bar.notice.stale(self.title_bar_state())
     }
 
     fn reset_session(&mut self) {
-        self.awaiting_session = true;
-        self.title_bar.forget();
-        self.drag.forget();
+        self.session.reset();
         self.repeat = None;
         self.clip.reset_session();
         if let Some(kb) = &self.xkb {
@@ -908,11 +917,11 @@ impl State {
         if session_pending(app) {
             self.dirty = true;
             self.input_blocked = true;
-            self.awaiting_session = true;
+            self.session.awaiting = true;
             presenter.reset_session();
             return Ok(());
         }
-        apply_draw_gate(outcome, &mut self.input_blocked, &mut self.awaiting_session);
+        apply_draw_gate(outcome, &mut self.input_blocked, &mut self.session.awaiting);
         if self.input_blocked && app.event(&Event::TouchCancel).session_reset {
             self.reset_session();
             presenter.reset_session();
@@ -1129,8 +1138,6 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         configured: false,
         toplevel: Toplevel::default(),
         pending_toplevel: Toplevel::default(),
-        title_bar: Notice::default(),
-        drag: Drag::default(),
         presses: Vec::new(),
         size: fallback,
         pending_size: None,
@@ -1140,7 +1147,7 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         frame_pending: false,
         starved: false,
         input_blocked: false,
-        awaiting_session: false,
+        session: SessionHost::default(),
         settings: super::settings::Watcher::start(),
         dirty: true,
         events: Vec::new(),
@@ -1311,12 +1318,12 @@ fn event_loop(
         }
         if state.configured {
             let title_bar = state.title_bar_state();
-            state.dirty |= state.title_bar.tell(app, title_bar);
+            state.dirty |= state.session.bar.notice.tell(app, title_bar);
         }
         let mut reply = app.tick(Instant::now());
         let mut presses = std::mem::take(&mut state.presses).into_iter();
         for event in std::mem::take(&mut state.events) {
-            state.drag.track(&event);
+            state.session.bar.track(&event);
             let press = match event {
                 Event::PointerButton {
                     button: Button::Left,
@@ -1330,44 +1337,40 @@ fn event_loop(
             if reply.close {
                 break;
             }
-            if (state.awaiting_session || reply.session_reset) && event.is_session_input() {
+            if (state.session.awaiting || reply.session_reset) && event.is_session_input() {
                 continue;
             }
             if state.input_blocked && requires_presented_target(&event) {
                 continue;
             }
-            if let Some(press) = press {
-                let maximize = state.toplevel.support().maximize;
-                match state
-                    .drag
-                    .press(press.time, maximize, |x, y| app.drags_window(x, y))
-                {
-                    Some(Grab::Move) => {
-                        if let Some(seat) = &state.seat {
+            let maximize = state.toplevel.support().maximize;
+            let (clip, qh) = (&mut state.clip, &state.qh);
+            let sent = state.session.bar.deliver(
+                app,
+                &event,
+                press.as_ref().map(|press| press.time),
+                maximize,
+                |app, event| {
+                    dispatch_wayland_event(app, event, &mut |text| {
+                        clip.copy(qh, text.clone(), false, None)
+                    })
+                },
+            );
+            let r = match sent {
+                Delivery::App(reply) => reply,
+                Delivery::Window(grab) => {
+                    match (grab, &state.seat, press) {
+                        (Some(Grab::Move), Some(seat), Some(press)) => {
                             toplevel._move(seat, press.serial);
                         }
-                        continue;
+                        (Some(Grab::ToggleMaximize), ..) => {
+                            toggle_maximized(toplevel, state.toplevel.maximized);
+                        }
+                        _ => {}
                     }
-                    Some(Grab::ToggleMaximize) => {
-                        toggle_maximized(toplevel, state.toplevel.maximized);
-                        continue;
-                    }
-                    None => {}
+                    continue;
                 }
-            }
-            let released = matches!(
-                event,
-                Event::PointerButton {
-                    button: Button::Left,
-                    pressed: false,
-                }
-            );
-            if released && state.drag.release() {
-                continue;
-            }
-            let r = dispatch_wayland_event(app, &event, &mut |text| {
-                state.clip.copy(&state.qh, text.clone(), false, None)
-            });
+            };
             reply.session_reset |= r.session_reset;
             reply.redraw |= r.redraw;
             reply.close |= r.close;
@@ -2089,7 +2092,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 state: WEnum::Value(key_state),
                 ..
             } => {
-                if state.awaiting_session {
+                if state.session.awaiting {
                     return;
                 }
                 state.clip.input_serial = Some(serial);
@@ -2626,6 +2629,16 @@ mod tests {
             |_| unreachable!(),
         );
         assert!(exhausted.is_err());
+    }
+
+    #[test]
+    fn a_session_reset_waits_for_a_frame_and_repeats_the_title_bar() {
+        let mut session = SessionHost::default();
+        assert!(!session.awaiting);
+        assert!(!session.bar.notice.stale(TitleBarState::default()));
+        session.reset();
+        assert!(session.awaiting);
+        assert!(session.bar.notice.stale(TitleBarState::default()));
     }
 
     #[test]

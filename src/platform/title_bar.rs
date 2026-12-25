@@ -1,4 +1,4 @@
-use super::{App, Event, TitleBarState, WindowButtons, WindowCommand};
+use super::{App, Button, Event, Reply, TitleBarState, WindowButtons, WindowCommand};
 
 const DOUBLE_CLICK_MS: u32 = 400;
 const DOUBLE_CLICK_DISTANCE: f32 = 5.0;
@@ -127,11 +127,61 @@ impl Drag {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Bar {
+    pub notice: Notice,
+    drag: Drag,
+}
+
+pub(super) enum Delivery {
+    App(Reply),
+    Window(Option<Grab>),
+}
+
+impl Bar {
+    pub(super) fn track(&mut self, event: &Event) {
+        self.drag.track(event);
+    }
+
+    pub(super) fn deliver(
+        &mut self,
+        app: &mut dyn App,
+        event: &Event,
+        pressed_at: Option<u32>,
+        maximize: bool,
+        dispatch: impl FnOnce(&mut dyn App, &Event) -> Reply,
+    ) -> Delivery {
+        if let Some(time) = pressed_at
+            && let Some(grab) = self
+                .drag
+                .press(time, maximize, |x, y| app.drags_window(x, y))
+        {
+            return Delivery::Window(Some(grab));
+        }
+        let released = matches!(
+            event,
+            Event::PointerButton {
+                button: Button::Left,
+                pressed: false,
+            }
+        );
+        if released && self.drag.release() {
+            return Delivery::Window(None);
+        }
+        Delivery::App(dispatch(app, event))
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.notice.forget();
+        self.drag.forget();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::WindowCommand::{Close, Minimize, ToggleMaximize};
     use super::*;
-    use crate::platform::{Button, ClipboardRequest, Reply};
+    use crate::platform::ClipboardRequest;
 
     fn buttons(left: &[WindowCommand], right: &[WindowCommand]) -> WindowButtons {
         WindowButtons::new(left.iter().copied(), right.iter().copied())
@@ -244,15 +294,22 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Probe(Vec<TitleBarState>);
+    struct Probe(Vec<TitleBarState>, Vec<bool>);
 
     impl App for Probe {
         fn title_bar_changed(&mut self, state: TitleBarState) {
             self.0.push(state);
         }
 
-        fn event(&mut self, _: &Event) -> Reply {
-            unreachable!()
+        fn drags_window(&self, x: f32, y: f32) -> bool {
+            header(x, y)
+        }
+
+        fn event(&mut self, event: &Event) -> Reply {
+            if let Event::PointerButton { pressed, .. } = event {
+                self.1.push(*pressed);
+            }
+            Reply::default()
         }
 
         fn draw(&mut self, _: &mut crate::raster::Canvas) -> Vec<crate::raster::PixelRect> {
@@ -306,6 +363,59 @@ mod tests {
         notice.forget();
         assert!(notice.tell(&mut app, usual));
         assert_eq!(app.0, [maximized, maximized, usual]);
+    }
+
+    fn click(bar: &mut Bar, app: &mut Probe, time: u32, maximize: bool) -> Option<Grab> {
+        let mut grab = None;
+        for pressed in [true, false] {
+            let event = Event::PointerButton {
+                button: Button::Left,
+                pressed,
+            };
+            bar.track(&event);
+            let sent = bar.deliver(app, &event, pressed.then_some(time), maximize, |app, ev| {
+                app.event(ev)
+            });
+            if let Delivery::Window(Some(taken)) = sent {
+                grab = Some(taken);
+            }
+        }
+        grab
+    }
+
+    #[test]
+    fn the_app_sees_whole_clicks_and_the_window_keeps_its_own() {
+        let mut app = Probe::default();
+        let mut bar = Bar::default();
+        bar.track(&Event::PointerMoved { x: 100.0, y: 20.0 });
+        assert_eq!(click(&mut bar, &mut app, 1_000, true), Some(Grab::Move));
+        assert!(app.1.is_empty());
+        assert_eq!(
+            click(&mut bar, &mut app, 1_200, true),
+            Some(Grab::ToggleMaximize)
+        );
+        assert!(app.1.is_empty());
+        assert_eq!(click(&mut bar, &mut app, 3_000, false), Some(Grab::Move));
+        assert_eq!(click(&mut bar, &mut app, 3_100, false), Some(Grab::Move));
+        assert!(app.1.is_empty());
+
+        bar.track(&Event::PointerMoved { x: 100.0, y: 80.0 });
+        assert_eq!(click(&mut bar, &mut app, 4_000, true), None);
+        assert_eq!(app.1, [true, false]);
+    }
+
+    #[test]
+    fn a_reset_tells_the_app_again_and_ends_a_double_click() {
+        let mut app = Probe::default();
+        let mut bar = Bar::default();
+        let usual = TitleBarState::default();
+        assert!(!bar.notice.tell(&mut app, usual));
+        bar.track(&Event::PointerMoved { x: 100.0, y: 20.0 });
+        assert_eq!(click(&mut bar, &mut app, 1_000, true), Some(Grab::Move));
+        bar.reset();
+        assert!(bar.notice.tell(&mut app, usual));
+        assert_eq!(app.0, [usual]);
+        assert_eq!(click(&mut bar, &mut app, 1_100, true), Some(Grab::Move));
     }
 
     fn at(x: f32, y: f32) -> Drag {

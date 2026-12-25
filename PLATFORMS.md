@@ -101,7 +101,7 @@ Other windows keep the system frame by default. To draw a Windows title bar, imp
 
 ## Check the Linux window buttons
 
-Run `cargo run --example title_bar`. The [example](examples/title_bar.rs) draws one title bar and prints the buttons Lattice asks it to show. The list follows the button layout from the [desktop settings portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html) and leaves out anything the compositor or window manager cannot do. It is empty when the system draws its own title bar. Change the layout while the example is open and the buttons should move without a restart. Drag the bar to move the window and double-click it to maximize.
+Run `cargo run --example title_bar`. The [example](examples/title_bar.rs) draws one title bar and prints the buttons Lattice asks it to show. The list follows the button layout from the [desktop settings portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html) and leaves out anything the compositor or window manager cannot do. It is empty when the system draws a title bar with buttons. sway and Hyprland offer to draw the frame but have no buttons for it, so the example keeps Close there. Change the layout while the example is open and the buttons should move without a restart. Drag the bar to move the window and double-click it to maximize.
 
 To draw the buttons in your app, read `TitleBarState::buttons` in `App::title_bar_changed`, show `left` and `right` in order, and return each press from `App::take_window_command`. Return true from `App::drags_window` for the empty part of the bar.
 

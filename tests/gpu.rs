@@ -1039,6 +1039,31 @@ fn a_moving_picture_is_drawn_once_for_each_quarter_pixel() {
 }
 
 #[test]
+fn a_reused_picture_keeps_its_colours_when_its_scale_differs_by_a_hair() {
+    use latticeui::svg::Drawing;
+    use std::sync::Arc;
+
+    let picture = Arc::new(logo(180, 90));
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    for scale in [0.20004339218139644, 0.20004339218139647] {
+        let dl = list(vec![Item::Graphic(Box::new(Drawing {
+            graphic: picture.clone(),
+            map: Matrix([scale, 0.0, 0.0, scale, 4.0, 4.0]),
+            paints: Vec::new(),
+        }))]);
+        assert_parity(
+            &mut renderer,
+            &dl,
+            SurfaceInfo::new(48, 48, 1.0, Rgba::WHITE),
+            4,
+            "reused picture",
+        );
+    }
+    assert_eq!(renderer.atlas_entry_count(), 1);
+}
+
+#[test]
 fn a_full_atlas_keeps_every_picture_and_a_lock_drops_them() {
     use latticeui::gpu::MAX_LAYER_VRAM_BYTES;
     use latticeui::svg::Drawing;

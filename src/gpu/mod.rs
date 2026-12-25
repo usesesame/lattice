@@ -2096,8 +2096,8 @@ impl GpuRenderer {
                                     placed.origin.0,
                                     placed.origin.1,
                                     AtlasEntry {
-                                        width: w,
-                                        height: h,
+                                        width: entry.width / 2,
+                                        height: entry.height / 2,
                                         ..entry
                                     },
                                     [1.0; 4],

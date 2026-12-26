@@ -74,7 +74,11 @@ pub fn render_scrolled(
     finish(
         doc,
         stylist.compute(doc),
-        (None, visibility::Visibility::default(), Vec::new()),
+        (
+            Previous::Nothing,
+            visibility::Visibility::default(),
+            Vec::new(),
+        ),
         viewport,
         (measure, generation),
         offsets,
@@ -307,7 +311,11 @@ fn render_styled_inner(
         return finish(
             doc,
             styles,
-            (None, visibility::Visibility::default(), Vec::new()),
+            (
+                Previous::Nothing,
+                visibility::Visibility::default(),
+                Vec::new(),
+            ),
             viewport,
             (measure, generation),
             offsets,
@@ -324,7 +332,11 @@ fn render_styled_inner(
         && previous.measure_generation == generation
         && same_styles;
     let anchors = scroll::anchors(doc, &previous.styles, &previous.layout, offsets);
-    let kept = reusable.then_some(previous.layout);
+    let kept = if reusable {
+        Previous::Current(previous.layout)
+    } else {
+        Previous::Outdated(previous.layout)
+    };
     finish(
         doc,
         styles,
@@ -340,15 +352,17 @@ fn render_styled_inner(
     )
 }
 
+enum Previous {
+    Nothing,
+    Current(LayoutResult),
+    Outdated(LayoutResult),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish(
     doc: &Document,
     mut styles: StyleResult,
-    (kept, mut visibility, mut anchors): (
-        Option<LayoutResult>,
-        visibility::Visibility,
-        Vec<scroll::Anchor>,
-    ),
+    (kept, mut visibility, mut anchors): (Previous, visibility::Visibility, Vec<scroll::Anchor>),
     viewport: (f32, f32),
     (measure, measure_generation): (&mut dyn TextMeasure, u64),
     offsets: &mut scroll::Offsets,
@@ -381,11 +395,11 @@ fn finish(
     };
     let mut layout_reused = false;
     let mut layout = match kept {
-        Some(l) if l.skipped == skips => {
+        Previous::Current(l) if l.skipped == skips => {
             layout_reused = true;
             l
         }
-        Some(mut l) => {
+        Previous::Current(mut l) => {
             let old = l.skipped.clone();
             if layout::patch_skips(&mut l, doc, &styles, measure, &old, &skips)? {
                 layout_reused = true;
@@ -395,15 +409,19 @@ fn finish(
                 {
                     layout_passes += 1;
                 }
-                layout::layout_skipping(doc, &styles, viewport, measure, &skips)?
+                layout::layout_again(doc, &styles, viewport, measure, &skips, Some(l))?
             }
         }
-        None => {
+        outdated => {
             #[cfg(feature = "bench-metrics")]
             {
                 layout_passes += 1;
             }
-            layout::layout_skipping(doc, &styles, viewport, measure, &skips)?
+            let previous = match outdated {
+                Previous::Outdated(l) => Some(l),
+                _ => None,
+            };
+            layout::layout_again(doc, &styles, viewport, measure, &skips, previous)?
         }
     };
     scroll::apply_windows(Some(doc), &mut layout, &styles, offsets);
@@ -430,7 +448,7 @@ fn finish(
             {
                 layout_passes += 1;
             }
-            layout = layout::layout_skipping(doc, &styles, viewport, measure, &skips)?;
+            layout = layout::layout_again(doc, &styles, viewport, measure, &skips, Some(layout))?;
             layout_reused = false;
         }
         scroll::apply_windows(Some(doc), &mut layout, &styles, offsets);
@@ -499,7 +517,7 @@ fn finish(
             {
                 layout_passes += 1;
             }
-            layout = layout::layout_skipping(doc, &styles, viewport, measure, &skips)?;
+            layout = layout::layout_again(doc, &styles, viewport, measure, &skips, Some(layout))?;
             layout_reused = false;
             scroll::apply_windows(Some(doc), &mut layout, &styles, offsets);
             scroll::hold(doc, &styles, &mut layout, offsets, &mut anchors);
@@ -525,7 +543,14 @@ fn finish(
                     {
                         layout_passes += 1;
                     }
-                    layout = layout::layout_skipping(doc, &styles, viewport, measure, &skips)?;
+                    layout = layout::layout_again(
+                        doc,
+                        &styles,
+                        viewport,
+                        measure,
+                        &skips,
+                        Some(layout),
+                    )?;
                 }
                 scroll::apply_windows(Some(doc), &mut layout, &styles, offsets);
                 scroll::hold(doc, &styles, &mut layout, offsets, &mut anchors);

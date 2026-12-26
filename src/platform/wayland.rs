@@ -915,6 +915,8 @@ impl State {
                     Cursor::NotAllowed => Shape::NotAllowed,
                     Cursor::Grab => Shape::Grab,
                     Cursor::Move => Shape::Move,
+                    Cursor::ColResize => Shape::ColResize,
+                    Cursor::RowResize => Shape::RowResize,
                 },
             );
         }
@@ -1353,6 +1355,7 @@ fn event_loop(
         }
         let mut reply = app.tick(Instant::now());
         let mut presses = std::mem::take(&mut state.presses).into_iter();
+        super::merge_moves(&mut state.events);
         for event in std::mem::take(&mut state.events) {
             state.session.bar.track(&event);
             let press = match event {

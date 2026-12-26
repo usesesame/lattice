@@ -260,6 +260,8 @@ pub enum Cursor {
     NotAllowed,
     Grab,
     Move,
+    ColResize,
+    RowResize,
 }
 
 impl Cursor {
@@ -270,9 +272,26 @@ impl Cursor {
             "not-allowed" => Cursor::NotAllowed,
             "grab" => Cursor::Grab,
             "move" => Cursor::Move,
+            "col-resize" => Cursor::ColResize,
+            "row-resize" => Cursor::RowResize,
             _ => Cursor::Default,
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn merge_moves(events: &mut Vec<Event>) {
+    events.dedup_by(|later, kept| match (&*later, &mut *kept) {
+        (Event::PointerMoved { .. }, Event::PointerMoved { .. }) => {
+            std::mem::swap(later, kept);
+            true
+        }
+        (Event::TouchMoved { id, .. }, Event::TouchMoved { id: held, .. }) if id == held => {
+            std::mem::swap(later, kept);
+            true
+        }
+        _ => false,
+    });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -697,6 +716,54 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn waiting_moves_become_one_and_keep_their_place() {
+        let at = |x: f32| Event::PointerMoved { x, y: 5. };
+        let touch = |id: i32, x: f32| Event::TouchMoved { id, x, y: 5. };
+        let press = |pressed| Event::PointerButton {
+            button: Button::Left,
+            pressed,
+        };
+        let mut events = vec![
+            at(1.),
+            at(2.),
+            press(true),
+            at(3.),
+            at(4.),
+            at(5.),
+            press(false),
+            Event::PointerLeft,
+            at(6.),
+            touch(1, 1.),
+            touch(1, 2.),
+            touch(2, 3.),
+            touch(1, 4.),
+        ];
+        merge_moves(&mut events);
+        assert_eq!(
+            events,
+            [
+                at(2.),
+                press(true),
+                at(5.),
+                press(false),
+                Event::PointerLeft,
+                at(6.),
+                touch(1, 2.),
+                touch(2, 3.),
+                touch(1, 4.),
+            ]
+        );
+    }
+
+    #[test]
+    fn resize_cursors_come_from_their_css_names() {
+        assert_eq!(Cursor::from_css("col-resize"), Cursor::ColResize);
+        assert_eq!(Cursor::from_css("row-resize"), Cursor::RowResize);
+        assert_eq!(Cursor::from_css("unknown-resize"), Cursor::Default);
+    }
 
     #[test]
     fn renderer_choice_parses_env_values_deterministically() {

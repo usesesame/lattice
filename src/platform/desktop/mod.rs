@@ -136,6 +136,7 @@ struct Host<'a> {
     frames: Frames,
     modifiers: Modifiers,
     focused: bool,
+    moved: Option<(f32, f32)>,
     composition: input::Composition,
     pending: Arc<AtomicBool>,
     failure: Option<PlatformError>,
@@ -158,6 +159,7 @@ impl Host<'_> {
         self.presenter.reset_session();
         self.clipboard.reset();
         self.modifiers = Modifiers::default();
+        self.moved = None;
         if let Some(tree) = self.access.retire()
             && let Some(adapter) = &mut self.adapter
         {
@@ -210,6 +212,8 @@ impl Host<'_> {
                     Cursor::NotAllowed => CursorIcon::NotAllowed,
                     Cursor::Grab => CursorIcon::Grab,
                     Cursor::Move => CursorIcon::Move,
+                    Cursor::ColResize => CursorIcon::ColResize,
+                    Cursor::RowResize => CursorIcon::RowResize,
                 });
             }
             let input = (self.focused && self.frames.visible() && !self.frames.awaiting_session)
@@ -365,7 +369,21 @@ impl Host<'_> {
         Ok(())
     }
 
+    fn deliver_move(&mut self, el: &ActiveEventLoop) {
+        if let Some((x, y)) = self.moved.take()
+            && self.frames.visible()
+        {
+            self.dispatch(el, Event::PointerMoved { x, y });
+        }
+    }
+
     fn handle(&mut self, el: &ActiveEventLoop, event: WindowEvent) -> Result<(), PlatformError> {
+        if !matches!(event, WindowEvent::CursorMoved { .. }) {
+            self.deliver_move(el);
+            if el.exiting() {
+                return Ok(());
+            }
+        }
         let window = self.window.as_ref().unwrap();
         if let Some(adapter) = &mut self.adapter {
             adapter.process_event(window, &event);
@@ -437,7 +455,7 @@ impl Host<'_> {
             WindowEvent::CursorMoved { position, .. } => {
                 let p = position.to_logical::<f32>(window.scale_factor());
                 if p.x.is_finite() && p.y.is_finite() {
-                    self.dispatch(el, Event::PointerMoved { x: p.x, y: p.y });
+                    self.moved = Some((p.x, p.y));
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => self.dispatch(
@@ -584,6 +602,10 @@ impl ApplicationHandler for Host<'_> {
         if el.exiting() {
             return;
         }
+        self.deliver_move(el);
+        if el.exiting() {
+            return;
+        }
         if let Some(text) = self.clipboard.pasted(Instant::now())
             && self
                 .window
@@ -636,6 +658,7 @@ pub(super) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
         frames: Frames::default(),
         modifiers: Modifiers::default(),
         focused: false,
+        moved: None,
         composition: input::Composition::default(),
         pending,
         failure: None,

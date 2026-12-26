@@ -37,6 +37,7 @@ const KIND_LINEAR_GRADIENT: u32 = 1u;
 const KIND_BORDER: u32 = 2u;
 const KIND_SHADOW: u32 = 3u;
 const KIND_MASK: u32 = 4u;
+const KIND_PICTURE: u32 = 5u;
 
 const FLAG_IDENTITY: u32 = 1u;
 const FLAG_SHADOW_INSET: u32 = 2u;
@@ -265,7 +266,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     let kind = prim.meta0.x;
-    if (kind == KIND_MASK) {
+    if (kind == KIND_MASK || kind == KIND_PICTURE) {
         let ix = i32(floor(px - prim.rect.x));
         let iy = i32(floor(py - prim.rect.y));
         let mw = i32(prim.rect.z);
@@ -275,6 +276,15 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
         let texel = vec2<i32>(i32(prim.aux_rect.x) + ix, i32(prim.aux_rect.y) + iy);
         let cov = textureLoad(atlas_tex, texel, 0).r;
+        if (kind == KIND_PICTURE) {
+            let color = vec4<f32>(
+                cov,
+                textureLoad(atlas_tex, texel + vec2<i32>(mw, 0), 0).r,
+                textureLoad(atlas_tex, texel + vec2<i32>(0, mh), 0).r,
+                textureLoad(atlas_tex, texel + vec2<i32>(mw, mh), 0).r,
+            );
+            return color * clip_cov;
+        }
         if (cov <= 0.0) {
             discard;
         }

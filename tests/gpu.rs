@@ -842,13 +842,13 @@ fn svg_graphics_filled_stroked_and_transformed_match_cpu() {
     .spun { width: 24px; height: 24px; color: #2f7d4b; fill: currentColor; stroke: none; transform: rotate(28deg) }
     ";
     let mut doc = Document::new();
-    let mut a = Element::new("span").class("filled");
+    let mut a = Element::new("svg").class("filled");
     a.graphic = Some(fill_icon.clone());
     doc.append(doc.root(), a);
-    let mut b = Element::new("span").class("stroked");
+    let mut b = Element::new("svg").class("stroked");
     b.graphic = Some(stroke_icon);
     doc.append(doc.root(), b);
-    let mut c = Element::new("span").class("spun");
+    let mut c = Element::new("svg").class("spun");
     c.graphic = Some(fill_icon);
     doc.append(doc.root(), c);
 
@@ -860,6 +860,9 @@ fn svg_graphics_filled_stroked_and_transformed_match_cpu() {
     stylist.add_stylesheet(Stylesheet::parse(css));
     let frame =
         latticeui::render(&doc, &stylist, (140.0, 64.0), &mut FixedAdvance).expect("render");
+
+    let drawn = |item: &&Item| matches!(item, Item::Graphic(_));
+    assert_eq!(frame.display_list.items.iter().filter(drawn).count(), 3);
 
     let mut renderer =
         GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
@@ -927,6 +930,171 @@ fn svg_shared_graphic_with_differing_paints_uses_true_shape_index() {
         "shared svg graphic differing paints",
     );
     assert_eq!(renderer.atlas_entry_count(), 2);
+}
+
+fn logo(side: u32, tint: u8) -> latticeui::svg::Graphic {
+    let middle = side as f32 / 2.0;
+    let rgba: Vec<u8> = (0..side)
+        .flat_map(|y| (0..side).map(move |x| (x, y)))
+        .flat_map(|(x, y)| {
+            let away = (x as f32 + 0.5 - middle).hypot(y as f32 + 0.5 - middle);
+            let share = |v: u32| (v * 255 / side) as u8;
+            let alpha = ((middle - away).clamp(0.0, 1.0) * 255.0) as u8;
+            [share(x), share(y), tint, alpha]
+        })
+        .collect();
+    latticeui::svg::Graphic::picture(side, side, &rgba).expect("picture")
+}
+
+#[test]
+fn pictures_match_cpu_at_every_scale_turned_faded_and_clipped() {
+    use std::sync::Arc;
+
+    let css = "
+    main { display: flex; gap: 12px; padding: 10px }
+    svg, .tile { width: 36px; height: 36px }
+    .turned { transform: rotate(28deg) scale(1.1) }
+    .faded { opacity: .4 }
+    .tile { overflow: hidden; border-radius: 10px }
+    .odd { width: 21.5px; height: 30px; object-fit: fill }
+    ";
+    let mut doc = Document::new();
+    let page = doc.append(doc.root(), Element::new("main"));
+    let picture = Arc::new(logo(180, 60));
+    for class in ["plain", "turned", "faded", "tile", "odd"] {
+        if class == "tile" {
+            let tile = doc.append(page, Element::new("div").class(class));
+            doc.append(tile, Element::new("svg").graphic(logo(16, 200)));
+        } else {
+            let mut element = Element::new("svg").class(class);
+            element.graphic = Some(picture.clone());
+            doc.append(page, element);
+        }
+    }
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 260.0,
+        height: 64.0,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(css));
+    let frame =
+        latticeui::render(&doc, &stylist, (260.0, 64.0), &mut FixedAdvance).expect("render");
+    let pictures = |item: &&Item| matches!(item, Item::Graphic(_));
+    assert_eq!(frame.display_list.items.iter().filter(pictures).count(), 5);
+
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    for (w, h, scale) in [(260, 64, 1.0), (390, 96, 1.5), (520, 128, 2.0)] {
+        let surface = SurfaceInfo::new(w, h, scale, Rgba::WHITE);
+        let shown = assert_parity(
+            &mut renderer,
+            &frame.display_list,
+            surface,
+            2,
+            "picture parity",
+        );
+        let at = |x: f32, y: f32| {
+            let i = ((y * scale) as usize * w + (x * scale) as usize) * 4;
+            shown.premul_bgra()[i..i + 3].to_vec()
+        };
+        let middle = at(28.0, 28.0);
+        assert!(
+            middle[0].abs_diff(60) < 4
+                && middle[1].abs_diff(128) < 8
+                && middle[2].abs_diff(128) < 8,
+            "{middle:?}"
+        );
+        for (x, blue) in [(76.0, 60), (172.0, 200), (212.0, 60)] {
+            assert!(at(x, 28.0)[0].abs_diff(blue) < 6, "{x}: {:?}", at(x, 28.0));
+        }
+        let faded = at(124.0, 28.0);
+        assert!(faded[0].abs_diff(177) < 6, "{faded:?}");
+        assert_eq!(at(10.5, 10.5), [255, 255, 255]);
+    }
+}
+
+#[test]
+fn a_moving_picture_is_drawn_once_for_each_quarter_pixel() {
+    use latticeui::svg::Drawing;
+    use std::sync::Arc;
+
+    let picture = Arc::new(logo(96, 90));
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    for i in 0..60 {
+        let dl = list(vec![Item::Graphic(Box::new(Drawing {
+            graphic: picture.clone(),
+            map: Matrix([0.375, 0.0, 0.0, 0.375, 4.0, 2.0 + f64::from(i) * 0.31]),
+            paints: Vec::new(),
+        }))]);
+        assert_parity(
+            &mut renderer,
+            &dl,
+            SurfaceInfo::new(48, 64, 1.0, Rgba::WHITE),
+            2,
+            "moving picture",
+        );
+    }
+    assert_eq!(renderer.atlas_entry_count(), 4);
+}
+
+#[test]
+fn a_reused_picture_keeps_its_colours_when_its_scale_differs_by_a_hair() {
+    use latticeui::svg::Drawing;
+    use std::sync::Arc;
+
+    let picture = Arc::new(logo(180, 90));
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    for scale in [0.20004339218139644, 0.20004339218139647] {
+        let dl = list(vec![Item::Graphic(Box::new(Drawing {
+            graphic: picture.clone(),
+            map: Matrix([scale, 0.0, 0.0, scale, 4.0, 4.0]),
+            paints: Vec::new(),
+        }))]);
+        assert_parity(
+            &mut renderer,
+            &dl,
+            SurfaceInfo::new(48, 48, 1.0, Rgba::WHITE),
+            4,
+            "reused picture",
+        );
+    }
+    assert_eq!(renderer.atlas_entry_count(), 1);
+}
+
+#[test]
+fn a_full_atlas_keeps_every_picture_and_a_lock_drops_them() {
+    use latticeui::gpu::MAX_LAYER_VRAM_BYTES;
+    use latticeui::svg::Drawing;
+    use std::sync::Arc;
+
+    let items = (0..24)
+        .map(|i| {
+            Item::Graphic(Box::new(Drawing {
+                graphic: Arc::new(logo(48, i * 10)),
+                map: Matrix([
+                    0.5,
+                    0.0,
+                    0.0,
+                    0.5,
+                    f64::from(i % 6) * 26.0,
+                    f64::from(i / 6) * 26.0,
+                ]),
+                paints: Vec::new(),
+            }))
+        })
+        .collect();
+    let dl = list(items);
+    let surface = SurfaceInfo::new(160, 108, 1.0, Rgba::WHITE);
+    let mut renderer = GpuRenderer::with_limits(GpuFormat::Rgba8Unorm, 128, MAX_LAYER_VRAM_BYTES)
+        .expect("small atlas renderer");
+    assert_parity(&mut renderer, &dl, surface, 2, "pictures through eviction");
+    assert!(renderer.atlas_evictions() >= 1);
+    assert!(renderer.atlas_entry_count() > 0);
+    renderer.scrub_session();
+    assert_eq!(renderer.atlas_entry_count(), 0);
+    assert_parity(&mut renderer, &dl, surface, 2, "pictures after a lock");
 }
 
 #[test]
@@ -1202,7 +1370,7 @@ fn real_card_and_task_picker_screens_match_cpu_in_light_dark_and_hidpi() {
             }
             let row = doc.append(card, Element::new("div").class("row"));
             doc.append(row, Element::new("div").class("badge"));
-            let mut ic = Element::new("span").class("icon");
+            let mut ic = Element::new("svg").class("icon");
             ic.graphic = Some(icon.clone());
             doc.append(row, ic);
             let title = doc.append(row, Element::new("span"));

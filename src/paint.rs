@@ -582,6 +582,8 @@ struct Painter<'a> {
     clips: Vec<ClipShape>,
     clip_snapshot: Option<Clips>,
     clip_starts: Vec<(usize, crate::transform::Matrix)>,
+    just_closed: Vec<(usize, crate::transform::Matrix, ClipShape)>,
+    closed_at: usize,
 }
 
 struct Deferred {
@@ -719,7 +721,37 @@ impl<'a> Painter<'a> {
         }
     }
 
+    fn reopen_clip(&mut self, shape: ClipShape) -> bool {
+        if self.closed_at != self.out.items.len()
+            || !self
+                .just_closed
+                .last()
+                .is_some_and(|(_, matrix, closed)| *matrix == self.matrix && *closed == shape)
+        {
+            return false;
+        }
+        let Some((start, matrix, _)) = self.just_closed.pop() else {
+            return false;
+        };
+        self.out.items.pop();
+        self.closed_at = self.out.items.len();
+        self.clip_starts.push((start, matrix));
+        true
+    }
+
+    fn cut_items(&mut self, at: usize) {
+        self.out.items.truncate(at);
+        if at < self.closed_at {
+            self.just_closed.clear();
+        }
+    }
+
     fn push_clip(&mut self, shape: ClipShape) {
+        if self.reopen_clip(shape) {
+            self.clips.push(shape);
+            self.clip_snapshot = None;
+            return;
+        }
         self.clip_starts.push((self.out.items.len(), self.matrix));
         if shape.matrix != self.matrix {
             self.out.items.push(Item::SetTransform(shape.matrix));
@@ -736,7 +768,9 @@ impl<'a> Painter<'a> {
     }
 
     fn pop_clip(&mut self) {
-        let empty = self.clip_starts.pop().filter(|(start, matrix)| {
+        let opened = self.clip_starts.pop();
+        let shape = self.clips.pop();
+        let empty = opened.filter(|(start, matrix)| {
             *matrix == self.matrix
                 && self.out.items[*start..].iter().all(|i| {
                     matches!(
@@ -746,10 +780,18 @@ impl<'a> Painter<'a> {
                 })
         });
         match empty {
-            Some((start, _)) => self.out.items.truncate(start),
-            None => self.out.items.push(Item::PopClip),
+            Some((start, _)) => self.cut_items(start),
+            None => {
+                if self.closed_at != self.out.items.len() {
+                    self.just_closed.clear();
+                }
+                self.out.items.push(Item::PopClip);
+                self.closed_at = self.out.items.len();
+                if let (Some((start, matrix)), Some(shape)) = (opened, shape) {
+                    self.just_closed.push((start, matrix, shape));
+                }
+            }
         }
-        self.clips.pop();
         self.clip_snapshot = None;
     }
 
@@ -1751,7 +1793,7 @@ impl<'a> Painter<'a> {
             if drew_anything {
                 self.out.items.push(Item::PopLayer);
             } else {
-                self.out.items.truncate(layer_start);
+                self.cut_items(layer_start);
             }
         }
         if self.matrix != previous {
@@ -1955,6 +1997,8 @@ pub(crate) fn paint_with_areas(
         clips: Vec::new(),
         clip_snapshot: None,
         clip_starts: Vec::new(),
+        just_closed: Vec::new(),
+        closed_at: 0,
     };
     let none: Clips = Rc::from(Vec::new());
     let root_clip = layout

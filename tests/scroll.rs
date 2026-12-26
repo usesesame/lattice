@@ -1505,3 +1505,190 @@ fn hovered_track_uses_displayed_alpha_before_the_next_frame() {
     );
     assert_eq!(v.scroll_offset(node).1, 87.5);
 }
+
+struct Frames {
+    at: std::time::Duration,
+}
+
+impl Frames {
+    const EACH: std::time::Duration = std::time::Duration::from_micros(6944);
+
+    fn next(&mut self, v: &mut View<FixedAdvance>) {
+        self.at += Self::EACH;
+        v.tick(v.origin() + self.at);
+        v.prepare(latticeui::raster::SurfaceInfo::new(
+            400,
+            300,
+            1.0,
+            Rgba::WHITE,
+        ));
+    }
+}
+
+fn notch(v: &mut View<FixedAdvance>, dy: f32) -> bool {
+    v.handle(&Event::Wheel { dx: 0.0, dy }, &mut Vec::new())
+        .redraw
+}
+
+fn gliding_view(css: &str) -> (View<FixedAdvance>, NodeId, Vec<NodeId>, Frames) {
+    let mut boxed = 0;
+    let mut items = Vec::new();
+    let mut v = view_with(css, |d| {
+        (boxed, items) = list(d, d.root(), "box", 40);
+    });
+    let mut frames = Frames {
+        at: std::time::Duration::ZERO,
+    };
+    send(&mut v, Event::PointerMoved { x: 50.0, y: 10.0 });
+    frames.next(&mut v);
+    (v, boxed, items, frames)
+}
+
+#[test]
+fn a_wheel_notch_glides_in_whole_pixels_and_arrives_exactly() {
+    let (mut v, boxed, _, mut frames) = gliding_view(CSS);
+    assert!(notch(&mut v, 48.0));
+    assert_eq!(v.scroll_offset(boxed).1, 0.0);
+    let mut seen = vec![0.0];
+    for _ in 0..60 {
+        frames.next(&mut v);
+        let now = v.scroll_offset(boxed).1;
+        assert_eq!(now.fract(), 0.0);
+        assert!(now >= *seen.last().unwrap(), "{seen:?} then {now}");
+        if now == 48.0 {
+            assert!(v.wake_time().is_none_or(|at| at > v.clock() + 0.02));
+            break;
+        }
+        assert!(v.wake_time().is_some_and(|at| at <= v.clock() + 0.02));
+        seen.push(now);
+    }
+    assert_eq!(v.scroll_offset(boxed).1, 48.0);
+    assert!(seen[1] > 0.0, "the first frame has to move: {seen:?}");
+    assert!((8..40).contains(&seen.len()), "{seen:?}");
+    let largest = seen.windows(2).map(|w| w[1] - w[0]).fold(0.0, f32::max);
+    assert!(largest <= 10.0, "{seen:?}");
+}
+
+#[test]
+fn notches_add_up_and_turning_back_turns_at_once() {
+    let (mut v, boxed, _, mut frames) = gliding_view(CSS);
+    for _ in 0..4 {
+        notch(&mut v, 48.0);
+        frames.next(&mut v);
+    }
+    let reached = v.scroll_offset(boxed).1;
+    assert!(reached > 0.0 && reached < 192.0);
+    notch(&mut v, -48.0);
+    for _ in 0..60 {
+        frames.next(&mut v);
+        assert!(v.scroll_offset(boxed).1 <= reached);
+    }
+    assert_eq!(v.scroll_offset(boxed).1, (reached - 48.0).max(0.0));
+    for _ in 0..4 {
+        notch(&mut v, 48.0);
+        frames.next(&mut v);
+    }
+    for _ in 0..60 {
+        frames.next(&mut v);
+    }
+    assert_eq!(
+        v.scroll_offset(boxed).1,
+        (reached - 48.0).max(0.0) + 4.0 * 48.0
+    );
+}
+
+#[test]
+fn reduced_motion_takes_the_whole_notch_at_once() {
+    let (mut v, boxed, _, _) = gliding_view(CSS);
+    v.handle(
+        &Event::Settings(latticeui::platform::Settings {
+            reduced_motion: true,
+            blink: Default::default(),
+        }),
+        &mut Vec::new(),
+    );
+    assert!(notch(&mut v, 48.0));
+    assert_eq!(v.scroll_offset(boxed).1, 48.0);
+}
+
+#[test]
+fn a_glide_yields_to_any_other_scroll_and_to_a_removed_list() {
+    let (mut v, boxed, _, mut frames) = gliding_view(CSS);
+    notch(&mut v, 480.0);
+    frames.next(&mut v);
+    assert!(v.scroll_to(boxed, 0.0, 7.0));
+    for _ in 0..20 {
+        frames.next(&mut v);
+    }
+    assert_eq!(v.scroll_offset(boxed).1, 7.0);
+    notch(&mut v, 480.0);
+    frames.next(&mut v);
+    v.doc.remove(boxed).unwrap();
+    for _ in 0..3 {
+        frames.next(&mut v);
+    }
+    assert!(v.wake_time().is_none_or(|at| at > v.clock() + 0.02));
+}
+
+#[test]
+fn a_glide_stops_at_the_end_and_the_next_notch_moves_the_page() {
+    let css = format!("{CSS} .outer {{ height: 200px; overflow: auto }}");
+    let (mut outer, mut inner) = (0, 0);
+    let mut v = view_with(&css, |d| {
+        outer = d.append(d.root(), Element::new("div").class("outer"));
+        inner = list(d, outer, "box", 5).0;
+        for _ in 0..7 {
+            d.append(outer, Element::new("div").class("item"));
+        }
+    });
+    let mut frames = Frames {
+        at: std::time::Duration::ZERO,
+    };
+    send(&mut v, Event::PointerMoved { x: 50.0, y: 10.0 });
+    assert!(notch(&mut v, 480.0));
+    for _ in 0..60 {
+        frames.next(&mut v);
+    }
+    assert_eq!(v.scroll_offset(inner).1, 50.0);
+    assert_eq!(v.scroll_offset(outer).1, 0.0);
+    assert!(notch(&mut v, 48.0));
+    for _ in 0..60 {
+        frames.next(&mut v);
+    }
+    assert_eq!(v.scroll_offset(outer).1, 48.0);
+    assert!(notch(&mut v, 480.0));
+    for _ in 0..90 {
+        frames.next(&mut v);
+    }
+    assert_eq!(v.scroll_offset(outer).1, 110.0);
+    assert!(!notch(&mut v, 48.0));
+}
+
+#[test]
+fn hover_follows_a_glide_and_is_right_when_it_ends() {
+    let (mut v, _, items, mut frames) = gliding_view(CSS);
+    assert!(v.doc.state(items[0]).contains(State::HOVER));
+    notch(&mut v, 300.0);
+    let mut hovered = 0;
+    for _ in 0..80 {
+        frames.next(&mut v);
+        let now = items
+            .iter()
+            .position(|&n| v.doc.state(n).contains(State::HOVER))
+            .unwrap();
+        assert!(now >= hovered);
+        hovered = now;
+    }
+    assert_eq!(hovered, 10);
+}
+
+#[test]
+fn bad_or_blocked_notches_do_nothing() {
+    let (mut v, boxed, _, mut frames) = gliding_view(CSS);
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(!notch(&mut v, bad));
+    }
+    assert!(!notch(&mut v, -48.0));
+    frames.next(&mut v);
+    assert_eq!(v.scroll_offset(boxed), (0.0, 0.0));
+}

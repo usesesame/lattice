@@ -1190,7 +1190,7 @@ fn push_button(events: &mut Vec<Event>, press: XButtonEvent, pressed: bool) {
                 6 => (-SCROLL_STEP, 0.0),
                 _ => (SCROLL_STEP, 0.0),
             };
-            events.extend(pressed.then_some(Event::Scroll { dx, dy }));
+            events.extend(pressed.then_some(Event::Wheel { dx, dy }));
             return;
         }
         other => Button::Other(other),
@@ -2045,9 +2045,7 @@ mod tests {
             (6, (-SCROLL_STEP, 0.0)),
             (7, (SCROLL_STEP, 0.0)),
         ] {
-            assert!(
-                matches!(sent(number, true)[..], [Event::Scroll { dx, dy }] if (dx, dy) == way)
-            );
+            assert!(matches!(sent(number, true)[..], [Event::Wheel { dx, dy }] if (dx, dy) == way));
             assert!(sent(number, false).is_empty());
         }
     }

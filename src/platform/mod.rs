@@ -100,6 +100,7 @@ pub enum Event {
     TouchCancel,
     PointerButton { button: Button, pressed: bool },
     Scroll { dx: f32, dy: f32 },
+    Wheel { dx: f32, dy: f32 },
     Key(KeyEvent),
     Modifiers(Modifiers),
     Focus(bool),

@@ -1136,7 +1136,9 @@ fn user_activity(event: &platform::Event, redraw: bool, actions: &[Action]) -> b
         Event::Key(key) => key.pressed && !key.repeat,
         Event::PointerButton { pressed, .. } => *pressed,
         Event::TouchDown { x, y, .. } => x.is_finite() && y.is_finite(),
-        Event::Scroll { dx, dy } => dx.is_finite() && dy.is_finite() && (*dx != 0. || *dy != 0.),
+        Event::Scroll { dx, dy } | Event::Wheel { dx, dy } => {
+            dx.is_finite() && dy.is_finite() && (*dx != 0. || *dy != 0.)
+        }
         Event::Access(_) => redraw,
         Event::Ime(platform::ime::ImeEvent::Done { .. }) => {
             actions.iter().any(|a| matches!(a, Action::Input { .. }))

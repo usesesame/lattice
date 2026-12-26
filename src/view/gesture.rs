@@ -460,7 +460,7 @@ impl<M: TextMeasure> View<M> {
                 self.reset_inputs();
                 return false;
             }
-            Event::Scroll { .. } => {
+            Event::Scroll { .. } | Event::Wheel { .. } => {
                 self.cancel_press();
                 return false;
             }

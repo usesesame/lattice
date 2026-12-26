@@ -44,13 +44,18 @@ pub(super) fn button(button: MouseButton) -> Button {
 }
 
 pub(super) fn scroll(delta: MouseScrollDelta, scale: f32) -> Option<Event> {
-    let (dx, dy) = match delta {
-        MouseScrollDelta::LineDelta(x, y) => (-x * 48., -y * 48.),
-        MouseScrollDelta::PixelDelta(p) => (-p.x as f32 / scale, -p.y as f32 / scale),
+    let (dx, dy, notched) = match delta {
+        MouseScrollDelta::LineDelta(x, y) => (-x * 48., -y * 48., true),
+        MouseScrollDelta::PixelDelta(p) => (-p.x as f32 / scale, -p.y as f32 / scale, false),
     };
-    (dx.is_finite() && dy.is_finite()).then(|| Event::Scroll {
-        dx: dx.clamp(-960., 960.),
-        dy: dy.clamp(-960., 960.),
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    let (dx, dy) = (dx.clamp(-960., 960.), dy.clamp(-960., 960.));
+    Some(if notched {
+        Event::Wheel { dx, dy }
+    } else {
+        Event::Scroll { dx, dy }
     })
 }
 

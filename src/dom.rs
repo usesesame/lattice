@@ -686,6 +686,7 @@ impl Document {
         if let Some(old) = old_parent
             && old != parent
         {
+            self.record_change(ChangeKind::Inserted(id));
             self.record_change(ChangeKind::Children(old));
         }
         Ok(())

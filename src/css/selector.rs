@@ -551,7 +551,12 @@ pub(crate) struct MatchCache {
 }
 
 impl MatchCache {
-    fn has_descendant_class(&mut self, doc: &Document, node: NodeId, class: &str) -> bool {
+    pub(crate) fn has_descendant_class(
+        &mut self,
+        doc: &Document,
+        node: NodeId,
+        class: &str,
+    ) -> bool {
         if self.subtree_ranges.is_empty() {
             self.subtree_ranges.resize(doc.len(), 0..0);
             let mut stack = vec![(doc.root(), false)];

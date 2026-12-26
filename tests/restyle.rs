@@ -811,3 +811,216 @@ fn a_description_restyles_only_when_a_selector_reads_it() {
         }
     }
 }
+
+const TREE_CSS: &str = "
+.box { color: rgb(1, 1, 1) }
+.box:empty { padding: 3px }
+.box:empty + .box { color: rgb(2, 2, 2) }
+.tools > :nth-child(2) { margin-left: 5px }
+.tools :last-child { margin-right: 6px }
+.rows .box:nth-child(odd) { background-color: rgb(3, 3, 3) }
+.rows > .box:first-child { border-top-width: 4px }
+.rows .mark ~ .box { opacity: 0.5 }
+.mark + .plain { width: 7px }
+.box:has(.mark) { height: 8px }
+.box:has(.mark) + .box { height: 9px }
+.box:not(:empty) .plain { min-width: 11px }
+:is(.tools, .side) > .plain:only-child { min-height: 12px }
+.side .box:nth-last-child(2) { max-width: 13px }
+";
+
+fn tree_stylist() -> Stylist {
+    let mut s = Stylist::new(MediaEnv::default());
+    let sheet = Stylesheet::parse(TREE_CSS);
+    assert!(sheet.warnings.is_empty(), "{:?}", sheet.warnings);
+    s.add_stylesheet(sheet);
+    s
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % sides as u64) as usize
+    }
+}
+
+#[test]
+fn random_tree_edits_restyle_like_a_full_cascade() {
+    const NAMES: [&str; 6] = ["box", "box mark", "plain", "mark", "rows box", "side"];
+    let s = tree_stylist();
+    for seed in 1..=12u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut doc = Document::new();
+        for name in ["tools", "rows", "side"] {
+            let part = doc.append(doc.root(), Element::new("div").class(name));
+            for _ in 0..3 {
+                doc.append(part, Element::new("div").class("box"));
+            }
+        }
+        let mut prev = s.compute(&doc);
+        for step in 0..120 {
+            for _ in 0..=dice.roll(2) {
+                let root = doc.root();
+                let all: Vec<NodeId> = doc
+                    .descendants(root)
+                    .into_iter()
+                    .filter(|&n| n != root && doc.element(n).is_some())
+                    .collect();
+                let node = all[dice.roll(all.len())];
+                let place = all[dice.roll(all.len())];
+                let name = NAMES[dice.roll(NAMES.len())];
+                match dice.roll(6) {
+                    0 | 1 if all.len() < 60 => {
+                        let children = doc.children(place).to_vec();
+                        let before = children.get(dice.roll(children.len() + 1)).copied();
+                        doc.insert_before(place, Element::new("div").class(name), before)
+                            .unwrap();
+                    }
+                    2 if all.len() > 12 && doc.descendants(node).len() < 5 => {
+                        doc.remove(node).unwrap();
+                    }
+                    3 if !doc.descendants(node).contains(&place) => {
+                        let children = doc.children(place).to_vec();
+                        let before = children
+                            .get(dice.roll(children.len() + 1))
+                            .copied()
+                            .filter(|&n| n != node);
+                        doc.move_before(node, place, before).unwrap();
+                    }
+                    4 => {
+                        doc.append_text(node, ["", "words"][dice.roll(2)]);
+                    }
+                    _ => {
+                        let classes: Vec<String> = name.split(' ').map(str::to_string).collect();
+                        doc.set_classes(node, &classes);
+                    }
+                }
+            }
+            let next = s.restyle(&doc, &prev);
+            let whole = s.compute(&doc);
+            for n in doc.descendants(doc.root()) {
+                assert_eq!(
+                    next.style(n),
+                    whole.style(n),
+                    "seed {seed} step {step} node {n}"
+                );
+            }
+            prev = next;
+        }
+    }
+}
+
+#[test]
+fn a_node_moved_to_another_parent_takes_the_styles_of_its_new_place() {
+    let mut s = Stylist::new(MediaEnv::default());
+    s.add_stylesheet(Stylesheet::parse(
+        ".warm { color: rgb(200, 0, 0) } .cold { color: rgb(0, 0, 200) }",
+    ));
+    let mut doc = Document::new();
+    let warm = doc.append(doc.root(), Element::new("div").class("warm"));
+    let cold = doc.append(doc.root(), Element::new("div").class("cold"));
+    let note = doc.append(warm, Element::new("p"));
+    let inner = doc.append(note, Element::new("b"));
+    let prev = s.compute(&doc);
+    doc.move_before(note, cold, None).unwrap();
+    let next = s.restyle(&doc, &prev);
+    for node in [note, inner] {
+        assert_eq!(
+            next.style(node).map(|s| s.color),
+            next.style(cold).map(|s| s.color)
+        );
+    }
+}
+
+fn long_list(extra: &str) -> (Stylist, Document, NodeId, Vec<NodeId>) {
+    let s = stylist(extra);
+    let mut doc = Document::new();
+    let list = doc.append(doc.root(), Element::new("div").class("list"));
+    let rows = (0..200)
+        .map(|_| {
+            let row = doc.append(list, Element::new("div").class("row"));
+            doc.append(row, Element::new("span").class("label"));
+            row
+        })
+        .collect();
+    (s, doc, list, rows)
+}
+
+#[test]
+fn a_new_row_leaves_the_others_alone_when_rules_about_place_are_about_other_boxes() {
+    for extra in [
+        "",
+        ".toolbar > :nth-child(2) { margin-left: 5px }",
+        ".toolbar :last-child { margin-left: 5px }",
+        ".note:empty { display: none }",
+        ".note:has(.row) { padding: 3px }",
+        ".toolbar > * + * { margin-left: 5px }",
+    ] {
+        let (s, mut doc, list, rows) = long_list(extra);
+        let prev = s.compute(&doc);
+        doc.remove(rows[0]).unwrap();
+        let row = doc.append(list, Element::new("div").class("row"));
+        doc.append(row, Element::new("span").class("label"));
+        let next = s.restyle(&doc, &prev);
+        assert!(
+            next.restyled() < 8,
+            "{} restyled for {extra:?}",
+            next.restyled()
+        );
+        for n in doc.descendants(doc.root()) {
+            assert_eq!(
+                next.style(n),
+                s.compute(&doc).style(n),
+                "{extra:?} node {n}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_rule_about_place_still_reaches_every_row_it_names() {
+    let (s, mut doc, _, rows) = long_list(".list > .row:nth-child(2n) { margin-top: 3px }");
+    let prev = s.compute(&doc);
+    doc.remove(rows[0]).unwrap();
+    let next = s.restyle(&doc, &prev);
+    assert!(next.restyled() >= 199);
+    let whole = s.compute(&doc);
+    for &row in &rows[1..] {
+        assert_eq!(next.style(row), whole.style(row));
+    }
+}
+
+#[test]
+fn the_first_child_ends_an_empty_box_and_the_next_one_changes_nothing() {
+    let mut s = Stylist::new(MediaEnv::default());
+    s.add_stylesheet(Stylesheet::parse(
+        "div:empty { padding: 9px } div:empty + p { margin-top: 4px }",
+    ));
+    let mut doc = Document::new();
+    let holder = doc.append(doc.root(), Element::new("div"));
+    let after = doc.append(doc.root(), Element::new("p"));
+    let mut prev = s.compute(&doc);
+    let alone = prev.style(after).cloned();
+    for (expected, changes_place) in [(true, true), (false, false)] {
+        doc.append(holder, Element::new("i"));
+        let next = s.restyle(&doc, &prev);
+        let whole = s.compute(&doc);
+        assert_eq!(next.style(holder), whole.style(holder));
+        assert_eq!(next.style(after), whole.style(after));
+        assert_eq!(
+            next.style(after).cloned() != prev.style(after).cloned(),
+            changes_place
+        );
+        assert_eq!(next.restyled() > 1, expected);
+        prev = next;
+    }
+    for child in doc.children(holder).to_vec() {
+        doc.remove(child).unwrap();
+    }
+    let next = s.restyle(&doc, &prev);
+    assert_eq!(next.style(after).cloned(), alone);
+}

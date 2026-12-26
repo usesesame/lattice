@@ -14,7 +14,7 @@ use crate::css::sheet::{
     parse_declarations,
 };
 use crate::css::token::{Tok, words};
-use crate::dom::{ChangeKind, Document, NodeId, State};
+use crate::dom::{ChangeKind, Document, NodeId, NodeRef, State};
 use crate::motion::value::Prop;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -121,6 +121,7 @@ pub struct StyleResult {
     generations: Rc<Vec<Option<u64>>>,
     focused_ancestors: Vec<NodeId>,
     states: Rc<Vec<State>>,
+    relations: Rc<HashMap<NodeRef, Vec<bool>>>,
     restyled: usize,
     full_cascade: bool,
 }
@@ -165,6 +166,7 @@ impl StyleResult {
             generations: self.generations.clone(),
             focused_ancestors: self.focused_ancestors.clone(),
             states: self.states.clone(),
+            relations: self.relations.clone(),
             restyled: self.restyled,
             full_cascade: self.full_cascade,
         }
@@ -394,6 +396,74 @@ fn symmetric_diff(a: &[NodeId], b: &[NodeId]) -> Vec<NodeId> {
     out
 }
 
+#[derive(Clone, Debug)]
+struct Relation {
+    subject: Compound,
+    classes: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+enum Holder {
+    Any,
+    Parent(Compound),
+    Ancestor(Compound),
+}
+
+impl Holder {
+    fn of(sel: &Selector, part: usize, host: Option<&Holder>) -> Holder {
+        for (at, (_, combinator)) in sel.parts.iter().enumerate().skip(part) {
+            let left = sel.parts.get(at + 1).map(|(compound, _)| compound.clone());
+            match (combinator, left) {
+                (Some(Combinator::NextSibling | Combinator::SubsequentSibling), _) => {}
+                (Some(Combinator::Child), Some(left)) => return Holder::Parent(left),
+                (Some(Combinator::Descendant), Some(left)) => return Holder::Ancestor(left),
+                _ => break,
+            }
+        }
+        let beside_host = sel.parts.iter().take(part).all(|(_, combinator)| {
+            matches!(
+                combinator,
+                Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+            )
+        });
+        match host {
+            Some(host) if beside_host => host.clone(),
+            _ => Holder::Any,
+        }
+    }
+
+    fn may_hold(&self, doc: &Document, parent: NodeId) -> bool {
+        match self {
+            Holder::Any => true,
+            Holder::Parent(compound) => compound.may_match(doc, parent),
+            Holder::Ancestor(compound) => std::iter::once(parent)
+                .chain(doc.ancestors(parent))
+                .any(|node| compound.may_match(doc, node)),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Placed {
+    subject: Compound,
+    holder: Holder,
+    follows: bool,
+}
+
+fn depends_on_siblings(pseudo: &Pseudo) -> bool {
+    matches!(
+        pseudo,
+        Pseudo::FirstChild
+            | Pseudo::LastChild
+            | Pseudo::OnlyChild
+            | Pseudo::FirstOfType
+            | Pseudo::LastOfType
+            | Pseudo::NthChild(..)
+            | Pseudo::NthLastChild(..)
+            | Pseudo::NthOfType(..)
+    )
+}
+
 #[derive(Clone, Debug, Default)]
 struct StateReach {
     siblings: State,
@@ -402,8 +472,9 @@ struct StateReach {
     focus_within: bool,
     within_ancestors: Vec<Compound>,
     within_anywhere: bool,
-    has_empty: bool,
-    relational: Vec<Compound>,
+    empties: Vec<Compound>,
+    positional: Vec<Placed>,
+    relational: Vec<Relation>,
     has_subsequent_sibling: bool,
     max_next_sibling_chain: usize,
     descriptions: HashSet<u64>,
@@ -419,13 +490,20 @@ impl StateReach {
             within: bool,
             within_ancestors: &'a mut Vec<Compound>,
             within_anywhere: bool,
-            empty: bool,
-            relational: &'a mut Vec<Compound>,
+            empties: &'a mut Vec<Compound>,
+            positional: &'a mut Vec<Placed>,
+            relational: &'a mut Vec<Relation>,
             subsequent_sibling: bool,
             next_sibling_count: usize,
             descriptions: &'a mut HashSet<u64>,
         }
-        fn walk(sel: &Selector, outer: Option<&Compound>, nested: bool, w: &mut Walk<'_>) {
+        fn walk(
+            sel: &Selector,
+            outer: Option<&Compound>,
+            host: Option<(&Compound, &Holder)>,
+            w: &mut Walk<'_>,
+        ) {
+            let nested = host.is_some();
             for (i, (compound, combinator)) in sel.parts.iter().enumerate() {
                 match combinator {
                     Some(Combinator::NextSibling) => {
@@ -449,16 +527,21 @@ impl StateReach {
                     (0, Some(o)) => Some(o),
                     _ => Some(compound),
                 };
-                if compound
-                    .pseudos
-                    .iter()
-                    .any(|p| matches!(p, Pseudo::HasClass(_)))
-                {
-                    w.relational.push(Compound {
-                        tag: compound.tag.clone(),
-                        id: compound.id.clone(),
-                        classes: compound.classes.clone(),
-                        ..Default::default()
+                let subject = if i == 0 {
+                    host.map_or(compound, |(compound, _)| compound)
+                } else {
+                    compound
+                };
+                let holder = Holder::of(sel, i, host.map(|(_, holder)| holder));
+                let follows = matches!(
+                    combinator,
+                    Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+                );
+                if follows || compound.pseudos.iter().any(depends_on_siblings) {
+                    w.positional.push(Placed {
+                        subject: subject.clone(),
+                        holder: holder.clone(),
+                        follows,
                     });
                 }
                 for p in &compound.pseudos {
@@ -480,12 +563,19 @@ impl StateReach {
                         Pseudo::Indeterminate => State::INDETERMINATE,
                         Pseudo::Checked => State::CHECKED,
                         Pseudo::Empty => {
-                            w.empty = true;
+                            w.empties.push(subject.clone());
+                            continue;
+                        }
+                        Pseudo::HasClass(classes) => {
+                            w.relational.push(Relation {
+                                subject: subject.clone(),
+                                classes: classes.clone(),
+                            });
                             continue;
                         }
                         Pseudo::Not(list) | Pseudo::Is(list) | Pseudo::Where(list) => {
                             for inner in list {
-                                walk(inner, reach, true, w);
+                                walk(inner, reach, Some((subject, &holder)), w);
                             }
                             continue;
                         }
@@ -510,20 +600,20 @@ impl StateReach {
             within: false,
             within_ancestors: &mut self.within_ancestors,
             within_anywhere: false,
-            empty: false,
+            empties: &mut self.empties,
+            positional: &mut self.positional,
             relational: &mut self.relational,
             subsequent_sibling: false,
             next_sibling_count: 0,
             descriptions: &mut self.descriptions,
         };
-        walk(sel, None, false, &mut w);
+        walk(sel, None, None, &mut w);
         let (
             states,
             siblings,
             anywhere,
             within,
             within_anywhere,
-            empty,
             subsequent_sibling,
             next_sibling_count,
         ) = (
@@ -532,7 +622,6 @@ impl StateReach {
             w.anywhere,
             w.within,
             w.within_anywhere,
-            w.empty,
             w.subsequent_sibling,
             w.next_sibling_count,
         );
@@ -542,8 +631,6 @@ impl StateReach {
         self.anywhere = self.anywhere.union(anywhere);
         self.focus_within |= within;
         self.within_anywhere |= within_anywhere;
-        self.has_empty |= empty;
-
         self.has_subsequent_sibling |= subsequent_sibling;
         self.max_next_sibling_chain = self.max_next_sibling_chain.max(next_sibling_count);
     }
@@ -1167,11 +1254,23 @@ impl Stylist {
             } else {
                 self.reach.max_next_sibling_chain
             };
+            let followers: Vec<&Compound> = self
+                .reach
+                .positional
+                .iter()
+                .filter(|placed| placed.follows && placed.holder.may_hold(doc, parent))
+                .map(|placed| &placed.subject)
+                .collect();
+            if followers.is_empty() {
+                return;
+            }
             for &sib in &children[pos + 1..] {
                 if doc.element(sib).is_none() {
                     continue;
                 }
-                dirty_trees.insert(sib);
+                if followers.iter().any(|subject| subject.may_match(doc, sib)) {
+                    dirty_trees.insert(sib);
+                }
                 rem -= 1;
                 if rem == 0 {
                     break;
@@ -1179,6 +1278,19 @@ impl Stylist {
             }
         };
         let mut structural_change = false;
+        let inserted: HashSet<NodeId> = doc
+            .changes_since(prev.doc_revision)
+            .filter_map(|kind| match kind {
+                ChangeKind::Inserted(node) => Some(node),
+                _ => None,
+            })
+            .collect();
+        let may_have_been_empty = |parent: NodeId| {
+            self.may_be_empty(doc, parent)
+                && doc
+                    .element_children(parent)
+                    .all(|child| inserted.contains(&child))
+        };
         for kind in doc.changes_since(prev.doc_revision) {
             match kind {
                 ChangeKind::State(node) => {
@@ -1204,14 +1316,36 @@ impl Stylist {
                     }
                 }
                 ChangeKind::Text(parent) => {
-                    if self.reach.has_empty && doc.is_live(parent) {
+                    if doc.is_live(parent) && may_have_been_empty(parent) {
                         dirty_trees.insert(parent);
+                        mark_following(&mut dirty_trees, parent);
                     }
                 }
                 ChangeKind::Children(parent) => {
                     structural_change = true;
-                    if doc.is_live(parent) {
+                    if !doc.is_live(parent) {
+                        continue;
+                    }
+                    if may_have_been_empty(parent) {
                         dirty_trees.insert(parent);
+                        mark_following(&mut dirty_trees, parent);
+                    } else if doc.element(parent).is_some_and(|e| e.tag == "fieldset") {
+                        dirty_trees.insert(parent);
+                    } else {
+                        let placed: Vec<&Compound> = self
+                            .reach
+                            .positional
+                            .iter()
+                            .filter(|placed| placed.holder.may_hold(doc, parent))
+                            .map(|placed| &placed.subject)
+                            .collect();
+                        if !placed.is_empty() {
+                            dirty_trees.extend(
+                                doc.element_children(parent).filter(|&child| {
+                                    placed.iter().any(|c| c.may_match(doc, child))
+                                }),
+                            );
+                        }
                     }
                 }
                 ChangeKind::Inserted(node) => {
@@ -1232,29 +1366,25 @@ impl Stylist {
                 ChangeKind::NoStyle => {}
             }
         }
-        if !self.reach.relational.is_empty() {
-            let mut seen = HashSet::new();
-            for node in doc
-                .changes_since(prev.doc_revision)
-                .filter_map(|kind| match kind {
-                    ChangeKind::Children(n) => Some(n),
-                    ChangeKind::Classes(n) | ChangeKind::ElementMut(n) if doc.is_live(n) => {
-                        doc.parent(n)
-                    }
-                    _ => None,
-                })
-                .filter(|&n| doc.is_live(n))
-            {
-                if std::iter::once(node)
-                    .chain(doc.ancestors(node))
-                    .take_while(|&n| seen.insert(n))
-                    .any(|n| self.reach.relational.iter().any(|c| c.may_match(doc, n)))
-                {
-                    dirty_trees.insert(doc.root());
-                    break;
+        let relations = self.moved_relations(doc, prev);
+        for &(node, _) in &relations {
+            dirty_trees.insert(node.id());
+            mark_following(&mut dirty_trees, node.id());
+        }
+        let relations = if relations.is_empty() {
+            prev.relations.clone()
+        } else {
+            let mut kept = (*prev.relations).clone();
+            kept.retain(|&node, _| doc.resolve(node).is_some());
+            for (node, answers) in relations {
+                if answers.is_empty() {
+                    kept.remove(&node);
+                } else {
+                    kept.insert(node, answers);
                 }
             }
-        }
+            Rc::new(kept)
+        };
         removed_raw.sort_unstable();
         removed_raw.dedup();
         let removed_nodes: Vec<NodeId> = removed_raw
@@ -1323,7 +1453,11 @@ impl Stylist {
                 }
             }
         }
-        if dirty_nodes.is_empty() && dirty_trees.is_empty() && removed_nodes.is_empty() {
+        if dirty_nodes.is_empty()
+            && dirty_trees.is_empty()
+            && removed_nodes.is_empty()
+            && !structural_change
+        {
             let mut out = prev.clone();
             if !state_nodes.is_empty() {
                 let mut states = (*prev.states).clone();
@@ -1357,7 +1491,7 @@ impl Stylist {
             });
             return self.cascade(doc, Some(current_focus), Rc::new(kept_sizes));
         }
-        self.restyle_incremental(
+        let mut next = self.restyle_incremental(
             doc,
             prev,
             dirty_nodes,
@@ -1368,7 +1502,64 @@ impl Stylist {
             structural_change,
             None,
             &[],
-        )
+        );
+        if !next.full_cascade {
+            next.relations = relations;
+        }
+        next
+    }
+
+    fn may_be_empty(&self, doc: &Document, node: NodeId) -> bool {
+        self.reach.empties.iter().any(|c| c.may_match(doc, node))
+    }
+
+    fn relations(&self, doc: &Document, node: NodeId, matcher: &mut MatchCache) -> Vec<bool> {
+        let mut answers = Vec::new();
+        for (i, relation) in self.reach.relational.iter().enumerate() {
+            if relation.subject.may_match(doc, node) {
+                answers.resize(self.reach.relational.len(), false);
+                answers[i] = relation
+                    .classes
+                    .iter()
+                    .any(|class| matcher.has_descendant_class(doc, node, class));
+            }
+        }
+        answers
+    }
+
+    fn moved_relations(&self, doc: &Document, prev: &StyleResult) -> Vec<(NodeRef, Vec<bool>)> {
+        if self.reach.relational.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = HashSet::new();
+        let mut moved = Vec::new();
+        let mut matcher = MatchCache::default();
+        for start in doc
+            .changes_since(prev.doc_revision)
+            .filter_map(|kind| match kind {
+                ChangeKind::Children(n)
+                | ChangeKind::Classes(n)
+                | ChangeKind::Props(n)
+                | ChangeKind::ElementMut(n) => Some(n),
+                _ => None,
+            })
+            .filter(|&n| doc.is_live(n))
+        {
+            for node in std::iter::once(start)
+                .chain(doc.ancestors(start))
+                .take_while(|&n| seen.insert(n))
+            {
+                let Some(handle) = doc.handle(node) else {
+                    continue;
+                };
+                let now = self.relations(doc, node, &mut matcher);
+                let before = prev.relations.get(&handle).map_or(&[][..], Vec::as_slice);
+                if now != before {
+                    moved.push((handle, now));
+                }
+            }
+        }
+        moved
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1670,6 +1861,7 @@ impl Stylist {
         result.states = Rc::new(states);
         result.generations = Rc::new(generations);
         result.focused_ancestors = current_focus;
+        result.relations = prev.relations.clone();
         result
     }
 
@@ -1809,6 +2001,17 @@ impl Stylist {
         result.states = Rc::new((0..doc.len()).map(|n| doc.state(n)).collect());
         result.generations = Rc::new((0..doc.len()).map(|n| doc.live_generation(n)).collect());
         result.focused_ancestors = focus_chain.unwrap_or_else(|| focused_ancestors(doc));
+        if !self.reach.relational.is_empty() {
+            result.relations = Rc::new(
+                order
+                    .iter()
+                    .filter_map(|&n| {
+                        let answers = self.relations(doc, n, &mut matcher);
+                        (!answers.is_empty()).then_some((doc.handle(n)?, answers))
+                    })
+                    .collect(),
+            );
+        }
         result
     }
 

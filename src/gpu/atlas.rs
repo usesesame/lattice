@@ -36,6 +36,11 @@ pub(crate) enum AtlasKey {
         linear: [u32; 4],
         frac: [u8; 2],
     },
+    Picture {
+        fingerprint: u64,
+        linear: [u32; 4],
+        step: [u8; 2],
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

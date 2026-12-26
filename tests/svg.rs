@@ -129,6 +129,98 @@ fn same_as_full(v: &mut V, c: &mut Canvas, scale: f32, what: &str) -> Vec<PixelR
     areas
 }
 
+fn quarters() -> Graphic {
+    let rgba: Vec<u8> = (0..40 * 20)
+        .flat_map(|i| match (i % 40 < 20, i / 40 < 10) {
+            (true, true) => [255, 0, 0, 255],
+            (false, true) => [0, 255, 0, 255],
+            (true, false) => [0, 0, 255, 255],
+            (false, false) => [0, 0, 0, 0],
+        })
+        .collect();
+    Graphic::picture(40, 20, &rgba).unwrap()
+}
+
+#[test]
+fn a_picture_fills_its_box_keeps_its_shape_and_needs_no_paint() {
+    let (v, id) = one(
+        "svg{display:block;width:80px;height:80px;fill:none;stroke:none}",
+        Element::new("svg").graphic(quarters()),
+    );
+    let c = full(&v, 1.);
+    assert_eq!(c.pixel(20, 30), [255, 0, 0, 255]);
+    assert_eq!(c.pixel(60, 30), [0, 255, 0, 255]);
+    assert_eq!(c.pixel(20, 50), [0, 0, 255, 255]);
+    assert_eq!(c.pixel(60, 50)[3], 0);
+    assert_eq!(ink(&c, 0, 0, 80, 20) + ink(&c, 0, 60, 80, 80), 0);
+    assert_eq!(
+        v.frame().unwrap().layout.get(id).unwrap().border_box.width,
+        80.
+    );
+
+    let (v, _) = one(
+        "svg{display:block;width:80px;object-fit:fill}",
+        Element::new("svg").graphic(quarters()),
+    );
+    let c = full(&v, 1.);
+    assert_eq!(c.pixel(20, 30), [0, 0, 255, 255]);
+    assert_eq!(ink(&c, 0, 40, 80, 80), 0);
+
+    for css in ["svg{visibility:hidden}", "svg{display:none}"] {
+        let (v, _) = one(css, Element::new("svg").graphic(quarters()));
+        assert!(graphics(&v).is_empty(), "{css}");
+    }
+}
+
+#[test]
+fn shapes_draw_above_a_picture() {
+    let badge = Shape::rect(0., 0., 20., 10., None, None)
+        .unwrap()
+        .fill(Paint::Color(Rgba::WHITE))
+        .stroke(Paint::None);
+    let (v, _) = one(
+        "svg{display:block;width:40px}",
+        Element::new("svg").graphic(quarters().with(badge).unwrap()),
+    );
+    let c = full(&v, 1.);
+    assert_eq!(c.pixel(10, 5), [255, 255, 255, 255]);
+    assert_eq!(c.pixel(30, 5), [0, 255, 0, 255]);
+}
+
+#[test]
+fn a_picture_that_does_not_add_up_is_refused() {
+    for (width, height, bytes) in [(4, 4, 63), (4, 4, 65), (0, 4, 0), (257, 4, 257 * 16)] {
+        assert_eq!(
+            Graphic::picture(width, height, &vec![7; bytes]).unwrap_err(),
+            SvgError::Picture
+        );
+    }
+}
+
+#[test]
+fn a_new_picture_repaints_only_its_own_place() {
+    let (mut v, ids) = scene(
+        "body{margin:0}svg{display:block;width:40px;height:20px}",
+        |d| {
+            let mut add = || d.append(d.root(), Element::new("svg").graphic(quarters()));
+            vec![add(), add()]
+        },
+    );
+    let mut shown = canvas(1.);
+    v.draw(&mut shown);
+    let plain = Graphic::picture(1, 1, &[9, 90, 200, 255]).unwrap();
+    v.doc
+        .set_graphic(ids[1], Some(Arc::new(plain.fit(Fit::Stretch))));
+    at(&mut v, 0.1);
+    let areas = v.draw(&mut shown);
+    assert!(!areas.is_empty());
+    for area in &areas {
+        assert!(area.y >= 18 && area.y + area.height <= 42, "{areas:?}");
+    }
+    assert_eq!(shown.pixel(10, 30), [9, 90, 200, 255]);
+    assert_eq!(shown.pixel(10, 5), [255, 0, 0, 255]);
+}
+
 #[test]
 fn every_corpus_icon_builds_and_paints_its_features() {
     assert_eq!(icons::ICONS.len(), 46);

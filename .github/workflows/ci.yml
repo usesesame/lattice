@@ -7,13 +7,24 @@ on:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
   check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build: default
+            features: ''
+          - build: no-default-features
+            features: --no-default-features
+          - build: bench-metrics
+            features: --features bench-metrics
+    name: check (${{ matrix.build }})
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -35,27 +46,19 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: ${{ matrix.build }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Format check
+        if: matrix.build == 'default'
         run: cargo fmt --check
 
-      - name: Clippy default
-        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy
+        run: cargo clippy --locked --all-targets ${{ matrix.features }} -- -D warnings
 
-      - name: Clippy no-default-features
-        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
-
-      - name: Clippy bench-metrics
-        run: cargo clippy --locked --all-targets --features bench-metrics -- -D warnings
-
-      - name: Release tests default
-        run: cargo test --locked --release --no-fail-fast
-
-      - name: Release tests no-default-features
-        run: cargo test --locked --release --no-default-features --no-fail-fast
-
-      - name: Release tests bench-metrics
-        run: cargo test --locked --release --features bench-metrics --no-fail-fast
+      - name: Release tests
+        run: cargo test --locked --release ${{ matrix.features }} --no-fail-fast
 
   native:
     strategy:
@@ -70,6 +73,8 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings

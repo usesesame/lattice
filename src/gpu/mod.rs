@@ -38,6 +38,7 @@ const KIND_LINEAR_GRADIENT: u32 = 1;
 const KIND_BORDER: u32 = 2;
 const KIND_SHADOW: u32 = 3;
 const KIND_MASK: u32 = 4;
+const KIND_PICTURE: u32 = 5;
 
 const FLAG_IDENTITY: u32 = 1;
 const FLAG_SHADOW_INSET: u32 = 2;
@@ -2003,7 +2004,8 @@ impl GpuRenderer {
                                         false,
                                     )?;
                                 }
-                                encode_mask_quad(
+                                encode_atlas_quad(
+                                    KIND_MASK,
                                     &mut pass,
                                     &mut clip_stack,
                                     full_scissor,
@@ -2024,6 +2026,86 @@ impl GpuRenderer {
                             continue;
                         }
                         let device = InkMetrics::graphic_device(scale, matrix, d);
+                        let linear = [
+                            canonical_f32_bits(device.0[0] as f32),
+                            canonical_f32_bits(device.0[1] as f32),
+                            canonical_f32_bits(device.0[2] as f32),
+                            canonical_f32_bits(device.0[3] as f32),
+                        ];
+                        let fingerprint = d.graphic.fingerprint();
+                        if let Some((picture, placed)) = d.placed_picture(device)
+                            && compute_quad(placed.bounds(), Matrix::ID, true, scissor).is_some()
+                        {
+                            let key = AtlasKey::Picture {
+                                fingerprint,
+                                linear,
+                                step: placed.step,
+                            };
+                            let (w, h) = (placed.width as u32, placed.height as u32);
+                            let entry = match self.atlas.get(&key) {
+                                Some(entry) => Some(entry),
+                                None if self.atlas.fits_max_entry(w * 2, h * 2) => {
+                                    let planes = picture_planes(
+                                        &picture.draw(&placed),
+                                        placed.width,
+                                        placed.height,
+                                    );
+                                    self.insert_atlas_entry(
+                                        key,
+                                        w * 2,
+                                        h * 2,
+                                        0,
+                                        0,
+                                        &planes,
+                                        &mut pass,
+                                        &mut clip_stack,
+                                        &mut active_layers,
+                                        main_view,
+                                        (width, height),
+                                        main_clear,
+                                        &mut main_cleared,
+                                    )?
+                                }
+                                None => None,
+                            };
+                            if let Some(entry) = entry {
+                                if needs_pass_flush(
+                                    &pass,
+                                    &clip_stack,
+                                    max_primitives,
+                                    max_stops,
+                                    max_clips,
+                                    0,
+                                ) {
+                                    self.flush_current_target(
+                                        &mut pass,
+                                        &mut clip_stack,
+                                        &mut active_layers,
+                                        main_view,
+                                        (width, height),
+                                        main_clear,
+                                        &mut main_cleared,
+                                        false,
+                                    )?;
+                                }
+                                encode_atlas_quad(
+                                    KIND_PICTURE,
+                                    &mut pass,
+                                    &mut clip_stack,
+                                    full_scissor,
+                                    placed.origin.0,
+                                    placed.origin.1,
+                                    AtlasEntry {
+                                        width: entry.width / 2,
+                                        height: entry.height / 2,
+                                        ..entry
+                                    },
+                                    [1.0; 4],
+                                    max_primitives,
+                                    max_clips,
+                                );
+                            }
+                        }
                         let Some((base_x, step_x)) = quantize_256(device.0[4]) else {
                             i += 1;
                             continue;
@@ -2036,12 +2118,6 @@ impl GpuRenderer {
                             i += 1;
                             continue;
                         }
-                        let linear = [
-                            canonical_f32_bits(device.0[0] as f32),
-                            canonical_f32_bits(device.0[1] as f32),
-                            canonical_f32_bits(device.0[2] as f32),
-                            canonical_f32_bits(device.0[3] as f32),
-                        ];
                         let frac = [step_x, step_y];
                         let local_device = Matrix([
                             device.0[0],
@@ -2051,7 +2127,6 @@ impl GpuRenderer {
                             f64::from(step_x) / 256.0,
                             f64::from(step_y) / 256.0,
                         ]);
-                        let fingerprint = d.graphic.fingerprint();
                         for (shape_index, shape, kind, color) in crate::svg::indexed_inks(d) {
                             let Some(rgba) = sanitize_color(color) else {
                                 continue;
@@ -2157,7 +2232,8 @@ impl GpuRenderer {
                                     false,
                                 )?;
                             }
-                            encode_mask_quad(
+                            encode_atlas_quad(
+                                KIND_MASK,
                                 &mut pass,
                                 &mut clip_stack,
                                 full_scissor,
@@ -2816,6 +2892,11 @@ impl GpuRenderer {
                 }
                 Item::Graphic(d) => {
                     let device = InkMetrics::graphic_device(scale, local_matrix, d);
+                    if let Some((_, placed)) = d.placed_picture(device)
+                        && let Some(q) = compute_quad(placed.bounds(), Matrix::ID, true, scissor)
+                    {
+                        add(q);
+                    }
                     for (shape, kind, _) in crate::svg::inks(d) {
                         if let Some(bounds) =
                             crate::svg::prepare(shape, kind, device).and_then(|p| p.bounds())
@@ -3455,7 +3536,8 @@ fn encode_shadow(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_mask_quad(
+fn encode_atlas_quad(
+    kind: u32,
     pass: &mut PassBuffer,
     clip_stack: &mut [ClipEntry],
     full_scissor: [u32; 4],
@@ -3483,7 +3565,7 @@ fn encode_mask_quad(
     pass.push_primitive(
         scissor,
         PrimitiveGpu {
-            meta0: [KIND_MASK, FLAG_IDENTITY, clip_offset, clip_count],
+            meta0: [kind, FLAG_IDENTITY, clip_offset, clip_count],
             meta1: [0, 0, 0, 0],
             quad,
             rect: [x0, y0, w, h],
@@ -3499,6 +3581,18 @@ fn encode_mask_quad(
             color3: [0.0; 4],
         },
     );
+}
+
+fn picture_planes(pixels: &[[u8; 4]], width: usize, height: usize) -> Vec<u8> {
+    let mut planes = vec![0; width * height * 4];
+    for (i, pixel) in pixels.iter().enumerate() {
+        let (x, y) = (i % width, i / width);
+        for (n, value) in pixel.iter().enumerate() {
+            let (left, top) = (n % 2 * width, n / 2 * height);
+            planes[(top + y) * width * 2 + left + x] = *value;
+        }
+    }
+    planes
 }
 
 fn find_matching_pop_layer(items: &[Item], start: usize) -> Option<usize> {

@@ -133,6 +133,7 @@ impl Drag {
 pub(super) struct Bar {
     pub notice: Notice,
     drag: Drag,
+    paste_ended: bool,
 }
 
 pub(super) enum Delivery {
@@ -163,15 +164,18 @@ impl Bar {
                 .drag
                 .press(time, maximize, |x, y| app.drags_window(x, y))
             {
+                self.paste_ended = true;
                 return Delivery::Taken(grab);
             }
         }
         if let Some(grab) = self.released(event) {
             return Delivery::Released(grab);
         }
-        if withheld {
+        let late_paste = self.paste_ended && matches!(event, Event::Pasted(_));
+        if withheld || late_paste {
             return Delivery::Withheld;
         }
+        self.paste_ended &= !event.interrupts_paste();
         Delivery::App(dispatch(app, event))
     }
 
@@ -502,6 +506,58 @@ mod tests {
             button(&mut bar, 1_200, true, false),
             Delivery::Taken(Grab::Move)
         ));
+    }
+
+    #[test]
+    fn a_press_the_window_takes_ends_an_earlier_paste_and_no_later_one() {
+        use crate::platform::{Key, KeyEvent, Modifiers};
+        let mut bar = Bar::default();
+        let mut reaches_app = |event: Event, pressed_at, withheld| {
+            bar.track(&event);
+            let sent = bar.deliver(
+                &mut Probe::default(),
+                &event,
+                pressed_at,
+                true,
+                withheld,
+                |_, _| Reply::default(),
+            );
+            matches!(sent, Delivery::App(_))
+        };
+        let paste = || Event::Pasted("tide table".into());
+        let paste_key = |pressed| {
+            Event::Key(KeyEvent {
+                key: Key::Char('v'),
+                pressed,
+                repeat: false,
+                text: None,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    ..Modifiers::default()
+                },
+            })
+        };
+        let press = || Event::PointerButton {
+            button: Button::Left,
+            pressed: true,
+        };
+
+        assert!(reaches_app(paste_key(true), None, false));
+        assert!(reaches_app(paste(), None, false));
+
+        assert!(reaches_app(
+            Event::PointerMoved { x: 100.0, y: 20.0 },
+            None,
+            false
+        ));
+        assert!(!reaches_app(press(), Some(1_000), false));
+        assert!(reaches_app(paste_key(false), None, false));
+        assert!(!reaches_app(paste(), None, false));
+        assert!(!reaches_app(paste_key(true), None, true));
+        assert!(!reaches_app(paste(), None, false));
+
+        assert!(reaches_app(paste_key(true), None, false));
+        assert!(reaches_app(paste(), None, false));
     }
 
     fn at(x: f32, y: f32) -> Drag {

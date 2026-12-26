@@ -136,7 +136,7 @@ struct Host<'a> {
     frames: Frames,
     modifiers: Modifiers,
     focused: bool,
-    moved: Option<(f32, f32)>,
+    moves: input::Moves,
     composition: input::Composition,
     pending: Arc<AtomicBool>,
     failure: Option<PlatformError>,
@@ -159,7 +159,7 @@ impl Host<'_> {
         self.presenter.reset_session();
         self.clipboard.reset();
         self.modifiers = Modifiers::default();
-        self.moved = None;
+        self.moves.forget();
         if let Some(tree) = self.access.retire()
             && let Some(adapter) = &mut self.adapter
         {
@@ -369,20 +369,20 @@ impl Host<'_> {
         Ok(())
     }
 
-    fn deliver_move(&mut self, el: &ActiveEventLoop) {
-        if let Some((x, y)) = self.moved.take()
+    fn deliver_move(&mut self, el: &ActiveEventLoop, waited: Option<Event>) {
+        if let Some(event) = waited
             && self.frames.visible()
         {
-            self.dispatch(el, Event::PointerMoved { x, y });
+            self.dispatch(el, event);
         }
     }
 
     fn handle(&mut self, el: &ActiveEventLoop, event: WindowEvent) -> Result<(), PlatformError> {
-        if !matches!(event, WindowEvent::CursorMoved { .. }) {
-            self.deliver_move(el);
-            if el.exiting() {
-                return Ok(());
-            }
+        let scale = self.window.as_ref().unwrap().scale_factor();
+        let waited = self.moves.before(&event, scale);
+        self.deliver_move(el, waited);
+        if el.exiting() {
+            return Ok(());
         }
         let window = self.window.as_ref().unwrap();
         if let Some(adapter) = &mut self.adapter {
@@ -452,12 +452,6 @@ impl Host<'_> {
             }
             WindowEvent::CursorLeft { .. } => self.dispatch(el, Event::PointerLeft),
             _ if !self.frames.visible() => {}
-            WindowEvent::CursorMoved { position, .. } => {
-                let p = position.to_logical::<f32>(window.scale_factor());
-                if p.x.is_finite() && p.y.is_finite() {
-                    self.moved = Some((p.x, p.y));
-                }
-            }
             WindowEvent::MouseInput { state, button, .. } => self.dispatch(
                 el,
                 Event::PointerButton {
@@ -582,6 +576,11 @@ impl ApplicationHandler for Host<'_> {
         if self.access.needs_tree() {
             self.redraw();
         }
+        let waited = self.moves.rest();
+        self.deliver_move(el, waited);
+        if el.exiting() {
+            return;
+        }
         for _ in 0..access::MAX_QUEUED {
             let Some(request) = self.access.pop() else {
                 break;
@@ -602,7 +601,8 @@ impl ApplicationHandler for Host<'_> {
         if el.exiting() {
             return;
         }
-        self.deliver_move(el);
+        let waited = self.moves.rest();
+        self.deliver_move(el, waited);
         if el.exiting() {
             return;
         }
@@ -658,7 +658,7 @@ pub(super) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
         frames: Frames::default(),
         modifiers: Modifiers::default(),
         focused: false,
-        moved: None,
+        moves: input::Moves::default(),
         composition: input::Composition::default(),
         pending,
         failure: None,

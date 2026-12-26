@@ -2319,6 +2319,13 @@ impl<M: TextMeasure> View<M> {
 
     pub fn handle(&mut self, event: &Event, actions: &mut Vec<Action>) -> Reply {
         self.prune();
+        let passed = match *event {
+            Event::PointerPassed { x, y } => Some((x, y)),
+            _ => None,
+        };
+        if passed.is_some() && !self.press_pending() {
+            return Reply::default();
+        }
         if event.interrupts_paste() {
             self.pending_paste = None;
         }
@@ -2338,6 +2345,10 @@ impl<M: TextMeasure> View<M> {
         }
         actions.append(&mut self.queued);
         let mut reply = Reply::default();
+        if let Some((x, y)) = passed {
+            reply.redraw = self.pass_over(x, y);
+            return reply;
+        }
         if self.overlay_event(event, actions) || self.gesture(event, actions) {
             reply.redraw = true;
             return reply;
@@ -3207,6 +3218,7 @@ fn needs_fresh_frame(event: &Event) -> bool {
     matches!(
         event,
         Event::PointerMoved { .. }
+            | Event::PointerPassed { .. }
             | Event::PointerButton { .. }
             | Event::TouchDown { .. }
             | Event::TouchMoved { .. }

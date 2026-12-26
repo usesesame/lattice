@@ -92,6 +92,7 @@ pub enum Button {
 pub enum Event {
     Resized { width: f32, height: f32, scale: f32 },
     PointerMoved { x: f32, y: f32 },
+    PointerPassed { x: f32, y: f32 },
     PointerLeft,
     TouchDown { id: i32, x: f32, y: f32 },
     TouchMoved { id: i32, x: f32, y: f32 },
@@ -280,18 +281,14 @@ impl Cursor {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn merge_moves(events: &mut Vec<Event>) {
-    events.dedup_by(|later, kept| match (&*later, &mut *kept) {
-        (Event::PointerMoved { .. }, Event::PointerMoved { .. }) => {
-            std::mem::swap(later, kept);
-            true
+pub(crate) fn merge_moves(events: &mut [Event]) {
+    for next in 1..events.len() {
+        if let (Event::PointerMoved { x, y }, Event::PointerMoved { .. }) =
+            (&events[next - 1], &events[next])
+        {
+            events[next - 1] = Event::PointerPassed { x: *x, y: *y };
         }
-        (Event::TouchMoved { id, .. }, Event::TouchMoved { id: held, .. }) if id == held => {
-            std::mem::swap(later, kept);
-            true
-        }
-        _ => false,
-    });
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -719,14 +716,15 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn waiting_moves_become_one_and_keep_their_place() {
+    fn only_the_last_waiting_move_counts_and_nothing_changes_its_place() {
         let at = |x: f32| Event::PointerMoved { x, y: 5. };
-        let touch = |id: i32, x: f32| Event::TouchMoved { id, x, y: 5. };
+        let over = |x: f32| Event::PointerPassed { x, y: 5. };
+        let touch = |x: f32| Event::TouchMoved { id: 1, x, y: 5. };
         let press = |pressed| Event::PointerButton {
             button: Button::Left,
             pressed,
         };
-        let mut events = vec![
+        let mut events = [
             at(1.),
             at(2.),
             press(true),
@@ -736,24 +734,24 @@ mod tests {
             press(false),
             Event::PointerLeft,
             at(6.),
-            touch(1, 1.),
-            touch(1, 2.),
-            touch(2, 3.),
-            touch(1, 4.),
+            touch(1.),
+            touch(2.),
         ];
         merge_moves(&mut events);
         assert_eq!(
             events,
             [
+                over(1.),
                 at(2.),
                 press(true),
+                over(3.),
+                over(4.),
                 at(5.),
                 press(false),
                 Event::PointerLeft,
                 at(6.),
-                touch(1, 2.),
-                touch(2, 3.),
-                touch(1, 4.),
+                touch(1.),
+                touch(2.),
             ]
         );
     }

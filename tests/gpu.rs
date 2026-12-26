@@ -2246,3 +2246,155 @@ fn session_scrub_clears_gpu_caches_layers_and_allows_clean_lock_screen() {
     assert_parity(&mut renderer, &lock_screen, surface, 2, "after scrub");
     assert!(renderer.sdf_bind_group_rebuilds() > rebuilds_before);
 }
+
+#[test]
+fn skipping_hidden_parts_draws_the_same_picture() {
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut roll = |sides: u32| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % u64::from(sides)) as f32
+    };
+    for scene in 0..120 {
+        let scale = [1.0, 1.25, 2.0][scene % 3];
+        let mut items = Vec::new();
+        let (mut clips, mut layers) = (0, Vec::new());
+        for _ in 0..14 {
+            let whole = roll(4) == 0.0;
+            let area = if whole {
+                rect(0.0, 0.0, 200.0, 160.0)
+            } else {
+                rect(
+                    roll(120) - 10.0 + roll(4) / 4.0,
+                    roll(100) - 10.0 + roll(4) / 4.0,
+                    20.0 + roll(150),
+                    20.0 + roll(130),
+                )
+            };
+            let radii =
+                Radii([[0.0f32, 0.0, 9.0, 24.0][roll(4) as usize].min(area.height / 2.0); 4]);
+            let alpha = [1.0, 1.0, 1.0, 0.4][roll(4) as usize];
+            let color = Rgba::new(
+                roll(256) / 255.0,
+                roll(256) / 255.0,
+                roll(256) / 255.0,
+                alpha,
+            );
+            match roll(9) as u32 {
+                0..=3 => items.push(Item::Fill {
+                    rect: area,
+                    radii,
+                    color,
+                }),
+                4 => items.push(Item::Border {
+                    rect: area,
+                    radii,
+                    widths: [1.0 + roll(3), 1.0, 2.0, 1.0 + roll(5)],
+                    colors: [color; 4],
+                }),
+                5 => items.push(Item::Shadow {
+                    rect: area,
+                    radii,
+                    blur: roll(2) * 6.0,
+                    color,
+                    inset: roll(4) == 0.0,
+                    clip: rect(area.x + 1.0, area.y - 2.0, area.width - 2.0, area.height),
+                    clip_radii: radii,
+                }),
+                6 => {
+                    items.push(Item::PushClip { rect: area, radii });
+                    clips += 1;
+                }
+                7 if clips > layers.last().copied().unwrap_or(0) => {
+                    items.push(Item::PopClip);
+                    clips -= 1;
+                }
+                7 => {
+                    items.push(Item::PushLayer { opacity: 0.6 });
+                    layers.push(clips);
+                }
+                _ => items.push(Item::SetTransform(match roll(4) as u32 {
+                    0 => Matrix([1.1, 0.0, 0.0, 0.9, 3.0, 5.0]),
+                    1 => Matrix([1.0, 0.0, 0.0, 1.0, f64::from(roll(40)), 4.0]),
+                    _ => Matrix::ID,
+                })),
+            }
+        }
+        while let Some(floor) = layers.pop() {
+            items.extend((floor..clips).map(|_| Item::PopClip));
+            items.push(Item::PopLayer);
+            clips = floor;
+        }
+        items.extend((0..clips).map(|_| Item::PopClip));
+        let surface = SurfaceInfo::new(
+            (200.0 * scale) as usize,
+            (160.0 * scale) as usize,
+            scale,
+            Rgba::new(0.9, 0.95, 1.0, 1.0),
+        );
+        let mut everything = vec![Item::PushLayer { opacity: 1.0 }];
+        everything.extend(items.iter().cloned());
+        everything.push(Item::PopLayer);
+        let mut draw = |items| {
+            renderer
+                .render_offscreen(&list(items), surface)
+                .expect("stacked boxes")
+                .premul_bgra()
+        };
+        let (whole, skipped) = (draw(everything), draw(items));
+        let worst = whole
+            .iter()
+            .zip(&skipped)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max();
+        assert!(worst <= Some(1), "stack {scene} differs by {worst:?}");
+    }
+}
+
+#[test]
+fn text_moving_by_tiny_steps_is_drawn_once_for_each_quarter_pixel() {
+    use latticeui::text::SystemText;
+
+    let mut doc = Document::new();
+    let div = doc.append(doc.root(), Element::new("div"));
+    doc.append_text(div, "moving");
+    let mut stylist = Stylist::new(MediaEnv::default());
+    stylist.add_stylesheet(Stylesheet::parse("div { font-family: sans-serif }"));
+    let rendered =
+        latticeui::render(&doc, &stylist, (240.0, 80.0), &mut SystemText::new()).expect("render");
+    let glyphs = rendered
+        .display_list
+        .items
+        .into_iter()
+        .find(|item| matches!(item, Item::Glyphs { .. }))
+        .expect("shaped text");
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let surface = SurfaceInfo::new(240, 80, 1.0, Rgba::WHITE);
+    for step in 0..400 {
+        let at = f64::from(step) * 0.0371;
+        let dl = list(vec![
+            Item::PushLayer { opacity: 0.8 },
+            Item::SetTransform(Matrix([1.0, 0.0, 0.0, 1.0, 5.0 + at, 9.0 + at * 0.7])),
+            glyphs.clone(),
+            Item::PopLayer,
+        ]);
+        if step % 40 == 0 {
+            assert_parity(&mut renderer, &dl, surface, 2, "moving text");
+        } else {
+            renderer
+                .render_offscreen(&dl, surface)
+                .expect("moving text");
+        }
+    }
+    let kept = renderer.atlas_entry_count();
+    assert!(
+        kept <= "moving".len() * 16,
+        "{kept} pictures of six letters"
+    );
+    renderer.scrub_session();
+    assert_eq!(renderer.atlas_entry_count(), 0);
+}

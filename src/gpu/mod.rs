@@ -1,13 +1,16 @@
 #![deny(unsafe_code)]
 
 mod atlas;
+mod cover;
 mod layers;
 pub(crate) mod surface;
 
 pub use atlas::{ATLAS_SIZE, MAX_ATLAS_BYTES};
 pub use layers::{MAX_LAYER_DEPTH, MAX_LAYER_VRAM_BYTES};
 
-use crate::glyph::{FontCoords, GlyphCache, MAX_GLYPH_PPEM, SUBPIXEL_STEPS, canonical_f32_bits};
+use crate::glyph::{
+    FontCoords, GlyphCache, MAX_GLYPH_PPEM, Moved, SUBPIXEL_STEPS, canonical_f32_bits,
+};
 use crate::layout::Rect;
 use crate::paint::{DisplayList, GradientStop, Item, Radii};
 use crate::raster::{InkMetrics, SurfaceInfo};
@@ -276,13 +279,6 @@ impl PrimitiveGpu {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DrawBatch {
-    scissor: [u32; 4],
-    start: u32,
-    count: u32,
-}
-
 #[derive(Clone, Debug)]
 struct ClipEntry {
     scissor: [u32; 4],
@@ -305,7 +301,6 @@ struct PassBuffer {
     primitives: Vec<PrimitiveGpu>,
     stops: Vec<GradientStopGpu>,
     clips: Vec<ClipShapeGpu>,
-    batches: Vec<DrawBatch>,
 }
 
 impl PassBuffer {
@@ -313,22 +308,21 @@ impl PassBuffer {
         self.primitives.clear();
         self.stops.clear();
         self.clips.clear();
-        self.batches.clear();
     }
 
-    fn push_primitive(&mut self, scissor: [u32; 4], primitive: PrimitiveGpu) {
-        let idx = self.primitives.len() as u32;
-        self.primitives.push(primitive);
-        if let Some(last) = self.batches.last_mut()
-            && last.scissor == scissor
-        {
-            last.count += 1;
-        } else {
-            self.batches.push(DrawBatch {
-                scissor,
-                start: idx,
-                count: 1,
-            });
+    fn push_ring(
+        &mut self,
+        primitive: PrimitiveGpu,
+        hole: Option<[f32; 4]>,
+        max_primitives: usize,
+    ) {
+        let (pieces, count) = cover::around(primitive.quad, hole);
+        if self.primitives.len() + count > max_primitives {
+            self.primitives.push(primitive);
+            return;
+        }
+        for quad in pieces.into_iter().take(count) {
+            self.primitives.push(PrimitiveGpu { quad, ..primitive });
         }
     }
 
@@ -417,10 +411,6 @@ impl PreparedScene {
 
     pub fn clip_count(&self) -> usize {
         self.pass.clips.len()
-    }
-
-    pub fn batch_count(&self) -> usize {
-        self.pass.batches.len()
     }
 
     pub fn encode_buffers(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
@@ -1400,7 +1390,9 @@ impl GpuRenderer {
         main_view: &wgpu::TextureView,
     ) -> Result<(), GpuError> {
         let (width, height, scale) = self.validate_surface(surface)?;
-        let bg = sanitize_color(surface.background).expect("validated background");
+        let hidden = cover::hidden(&list.items, scale, width, height);
+        let bg = sanitize_color(hidden.clear.unwrap_or(surface.background))
+            .expect("validated background");
         let main_clear = [
             f64::from(bg[0] * bg[3]),
             f64::from(bg[1] * bg[3]),
@@ -1419,6 +1411,10 @@ impl GpuRenderer {
         let result = (|| -> Result<(), GpuError> {
             let mut i = 0;
             while i < list.items.len() {
+                if hidden.items[i] {
+                    i += 1;
+                    continue;
+                }
                 match &list.items[i] {
                     Item::SetTransform(m) => {
                         matrix = *m;
@@ -1881,28 +1877,14 @@ impl GpuRenderer {
                                     continue;
                                 }
                                 let placed = if matrix != Matrix::ID {
-                                    let mut m = matrix.device(scale);
-                                    if m.inverse().is_none() {
+                                    let device = matrix.device(scale);
+                                    if device.inverse().is_none() {
                                         continue;
                                     }
-                                    let (tx, ty) = m.point(gx, gy);
-                                    if !tx.is_finite() || !ty.is_finite() {
-                                        continue;
-                                    }
-                                    let Some((base_x, step_x)) = quantize_256(f64::from(tx)) else {
+                                    let Some(moved) = Moved::new(device, gx, gy) else {
                                         continue;
                                     };
-                                    let Some((base_y, step_y)) = quantize_256(f64::from(ty)) else {
-                                        continue;
-                                    };
-                                    m.0[4] = f64::from(step_x) / 256.0;
-                                    m.0[5] = f64::from(step_y) / 256.0;
-                                    let linear = [
-                                        canonical_f32_bits(m.0[0] as f32),
-                                        canonical_f32_bits(m.0[1] as f32),
-                                        canonical_f32_bits(m.0[2] as f32),
-                                        canonical_f32_bits(m.0[3] as f32),
-                                    ];
+                                    let (base_x, base_y) = moved.base;
                                     let key = AtlasKey::TransformedGlyph {
                                         font: run.font.data.id(),
                                         index: run.font.index,
@@ -1911,13 +1893,13 @@ impl GpuRenderer {
                                         coords: FontCoords::from_slice(&run.coords),
                                         skew: canonical_f32_bits(run.skew.unwrap_or(0.0)),
                                         embolden: run.embolden,
-                                        linear,
-                                        frac: [step_x, step_y],
+                                        linear: moved.linear,
+                                        step: moved.step,
                                     };
                                     let entry = if let Some(entry) = self.atlas.get(&key) {
                                         Some(entry)
                                     } else if let Some(mask) =
-                                        crate::glyph::transformed(run, g.id, ppem, m)
+                                        self.glyphs.moved_mask(run, g.id, ppem, &moved)
                                     {
                                         self.insert_atlas_entry(
                                             key,
@@ -2339,7 +2321,7 @@ impl GpuRenderer {
         let Some(tex) = layer.texture.take() else {
             return Ok(());
         };
-        if !pass.batches.is_empty() {
+        if !pass.primitives.is_empty() {
             let clear = (!layer.cleared).then_some([0.0, 0.0, 0.0, 0.0]);
             self.submit_pass(
                 pass,
@@ -2436,7 +2418,7 @@ impl GpuRenderer {
         force_clear: bool,
     ) -> Result<(), GpuError> {
         let top_real = active_layers.iter().rposition(|l| l.texture.is_some());
-        if pass.batches.is_empty() {
+        if pass.primitives.is_empty() {
             if !force_clear {
                 return Ok(());
             }
@@ -2623,29 +2605,11 @@ impl GpuRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if !pass.batches.is_empty() {
+            if !pass.primitives.is_empty() {
                 rpass.set_pipeline(&self.pipeline);
                 rpass.set_bind_group(0, bind_group, &[]);
-                for batch in &pass.batches {
-                    let [gx0, gy0, gx1, gy1] = batch.scissor;
-                    let sx0 = gx0
-                        .saturating_sub(target_origin.0)
-                        .min(target_logical_size.0);
-                    let sy0 = gy0
-                        .saturating_sub(target_origin.1)
-                        .min(target_logical_size.1);
-                    let sx1 = gx1
-                        .saturating_sub(target_origin.0)
-                        .min(target_logical_size.0);
-                    let sy1 = gy1
-                        .saturating_sub(target_origin.1)
-                        .min(target_logical_size.1);
-                    if sx1 <= sx0 || sy1 <= sy0 || batch.count == 0 {
-                        continue;
-                    }
-                    rpass.set_scissor_rect(sx0, sy0, sx1 - sx0, sy1 - sy0);
-                    rpass.draw(0..6, batch.start..batch.start + batch.count);
-                }
+                rpass.set_scissor_rect(0, 0, target_logical_size.0, target_logical_size.1);
+                rpass.draw(0..6, 0..pass.primitives.len() as u32);
             }
         }
         self.last_submission = self.queue.submit(std::iter::once(encoder.finish()));
@@ -3259,25 +3223,22 @@ fn encode_fill(
         return;
     };
     let flags = if is_id { FLAG_IDENTITY } else { 0 };
-    pass.push_primitive(
-        scissor,
-        PrimitiveGpu {
-            meta0: [KIND_FILL, flags, clip_offset, clip_count],
-            meta1: [0, 0, 0, 0],
-            quad,
-            rect: scaled_rect,
-            radii: scaled_radii,
-            aux_rect: [0.0; 4],
-            aux_radii: [0.0; 4],
-            extra: [0.0; 4],
-            inv0,
-            inv1,
-            color0: color,
-            color1: [0.0; 4],
-            color2: [0.0; 4],
-            color3: [0.0; 4],
-        },
-    );
+    pass.primitives.push(PrimitiveGpu {
+        meta0: [KIND_FILL, flags, clip_offset, clip_count],
+        meta1: [0, 0, 0, 0],
+        quad,
+        rect: scaled_rect,
+        radii: scaled_radii,
+        aux_rect: [0.0; 4],
+        aux_radii: [0.0; 4],
+        extra: [0.0; 4],
+        inv0,
+        inv1,
+        color0: color,
+        color1: [0.0; 4],
+        color2: [0.0; 4],
+        color3: [0.0; 4],
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3328,25 +3289,22 @@ fn encode_gradient(
         return;
     };
     let flags = if is_id { FLAG_IDENTITY } else { 0 };
-    pass.push_primitive(
-        scissor,
-        PrimitiveGpu {
-            meta0: [KIND_LINEAR_GRADIENT, flags, clip_offset, clip_count],
-            meta1: [stop_offset, stop_count, 0, 0],
-            quad,
-            rect: scaled_rect,
-            radii: scaled_radii,
-            aux_rect: [cx, cy, dx, dy],
-            aux_radii: [len, if conic { 1. } else { 0. }, angle_deg / 360., 0.0],
-            extra: [0.0; 4],
-            inv0,
-            inv1,
-            color0: [0.0; 4],
-            color1: [0.0; 4],
-            color2: [0.0; 4],
-            color3: [0.0; 4],
-        },
-    );
+    pass.primitives.push(PrimitiveGpu {
+        meta0: [KIND_LINEAR_GRADIENT, flags, clip_offset, clip_count],
+        meta1: [stop_offset, stop_count, 0, 0],
+        quad,
+        rect: scaled_rect,
+        radii: scaled_radii,
+        aux_rect: [cx, cy, dx, dy],
+        aux_radii: [len, if conic { 1. } else { 0. }, angle_deg / 360., 0.0],
+        extra: [0.0; 4],
+        inv0,
+        inv1,
+        color0: [0.0; 4],
+        color1: [0.0; 4],
+        color2: [0.0; 4],
+        color3: [0.0; 4],
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3431,8 +3389,7 @@ fn encode_border(
     if uniform {
         flags |= FLAG_BORDER_UNIFORM;
     }
-    pass.push_primitive(
-        scissor,
+    pass.push_ring(
         PrimitiveGpu {
             meta0: [KIND_BORDER, flags, clip_offset, clip_count],
             meta1: [0, 0, 0, 0],
@@ -3449,6 +3406,8 @@ fn encode_border(
             color2: c2,
             color3: c3,
         },
+        cover::solid_area(inner_rect, inner_radii, m),
+        max_primitives,
     );
 }
 
@@ -3514,8 +3473,8 @@ fn encode_shadow(
     if inset {
         flags |= FLAG_SHADOW_INSET;
     }
-    pass.push_primitive(
-        scissor,
+    let hole = (!inset).then(|| cover::solid_area(clip_rect, clip_radii_scaled, m));
+    pass.push_ring(
         PrimitiveGpu {
             meta0: [KIND_SHADOW, flags, clip_offset, clip_count],
             meta1: [0, 0, 0, 0],
@@ -3532,6 +3491,8 @@ fn encode_shadow(
             color2: [0.0; 4],
             color3: [0.0; 4],
         },
+        hole.flatten(),
+        max_primitives,
     );
 }
 
@@ -3562,25 +3523,22 @@ fn encode_atlas_quad(
     else {
         return;
     };
-    pass.push_primitive(
-        scissor,
-        PrimitiveGpu {
-            meta0: [kind, FLAG_IDENTITY, clip_offset, clip_count],
-            meta1: [0, 0, 0, 0],
-            quad,
-            rect: [x0, y0, w, h],
-            radii: [0.0; 4],
-            aux_rect: [entry.x as f32, entry.y as f32, 0.0, 0.0],
-            aux_radii: [0.0; 4],
-            extra: [0.0; 4],
-            inv0: [1.0, 0.0, 0.0, 0.0],
-            inv1: [0.0, 1.0, 0.0, 0.0],
-            color0: color,
-            color1: [0.0; 4],
-            color2: [0.0; 4],
-            color3: [0.0; 4],
-        },
-    );
+    pass.primitives.push(PrimitiveGpu {
+        meta0: [kind, FLAG_IDENTITY, clip_offset, clip_count],
+        meta1: [0, 0, 0, 0],
+        quad,
+        rect: [x0, y0, w, h],
+        radii: [0.0; 4],
+        aux_rect: [entry.x as f32, entry.y as f32, 0.0, 0.0],
+        aux_radii: [0.0; 4],
+        extra: [0.0; 4],
+        inv0: [1.0, 0.0, 0.0, 0.0],
+        inv1: [0.0, 1.0, 0.0, 0.0],
+        color0: color,
+        color1: [0.0; 4],
+        color2: [0.0; 4],
+        color3: [0.0; 4],
+    });
 }
 
 fn picture_planes(pixels: &[[u8; 4]], width: usize, height: usize) -> Vec<u8> {
@@ -4137,25 +4095,22 @@ mod tests {
 
         assert!(!needs_pass_flush(&pass, &clip_stack, 1, 1, 1, 2));
 
-        pass.push_primitive(
-            [0, 0, 10, 10],
-            PrimitiveGpu {
-                meta0: [KIND_FILL, FLAG_IDENTITY, 0, 0],
-                meta1: [0; 4],
-                quad: [0.0, 0.0, 10.0, 10.0],
-                rect: [0.0, 0.0, 10.0, 10.0],
-                radii: [0.0; 4],
-                aux_rect: [0.0; 4],
-                aux_radii: [0.0; 4],
-                extra: [0.0; 4],
-                inv0: [1.0, 0.0, 0.0, 0.0],
-                inv1: [0.0, 1.0, 0.0, 0.0],
-                color0: [1.0; 4],
-                color1: [0.0; 4],
-                color2: [0.0; 4],
-                color3: [0.0; 4],
-            },
-        );
+        pass.primitives.push(PrimitiveGpu {
+            meta0: [KIND_FILL, FLAG_IDENTITY, 0, 0],
+            meta1: [0; 4],
+            quad: [0.0, 0.0, 10.0, 10.0],
+            rect: [0.0, 0.0, 10.0, 10.0],
+            radii: [0.0; 4],
+            aux_rect: [0.0; 4],
+            aux_radii: [0.0; 4],
+            extra: [0.0; 4],
+            inv0: [1.0, 0.0, 0.0, 0.0],
+            inv1: [0.0, 1.0, 0.0, 0.0],
+            color0: [1.0; 4],
+            color1: [0.0; 4],
+            color2: [0.0; 4],
+            color3: [0.0; 4],
+        });
         assert!(needs_pass_flush(&pass, &clip_stack, 1, 10, 10, 0));
         assert!(!needs_pass_flush(&pass, &clip_stack, 4, 10, 10, 0));
 

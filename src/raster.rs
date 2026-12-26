@@ -1,4 +1,4 @@
-use crate::glyph::{GlyphCache, SUBPIXEL_STEPS};
+use crate::glyph::{GlyphCache, Moved, SUBPIXEL_STEPS};
 use crate::layout::Rect;
 use crate::paint::{DisplayList, GradientStop, Item, Radii};
 use crate::style::value::Rgba;
@@ -129,10 +129,15 @@ impl<'a> InkMetrics<'a> {
 
     pub(crate) fn graphic_device(scale: f32, matrix: Matrix, d: &crate::svg::Drawing) -> Matrix {
         let s = scale as f64;
-        matrix
+        let device = matrix
             .device(scale)
             .compose(Matrix([s, 0., 0., s, 0., 0.]))
-            .compose(d.map)
+            .compose(d.map);
+        if matrix == Matrix::ID {
+            device
+        } else {
+            device.on_quarter_pixels()
+        }
     }
 
     pub fn graphic_ink(&self, scale: f32, matrix: Matrix, d: &crate::svg::Drawing) -> Option<Rect> {
@@ -154,18 +159,15 @@ impl<'a> InkMetrics<'a> {
             return None;
         }
         if matrix != Matrix::ID {
-            let mut m = matrix.device(scale);
-            m.inverse()?;
-            let (x, y) = m.point(gx, gy);
-            if !x.is_finite() || !y.is_finite() {
-                return None;
-            }
-            m.0[4] = (x - x.floor()) as f64;
-            m.0[5] = (y - y.floor()) as f64;
-            let mask = crate::glyph::transformed(run, g.id, run.size * scale, m)?;
+            let device = matrix.device(scale);
+            device.inverse()?;
+            let moved = Moved::new(device, gx, gy)?;
+            let mask = self
+                .glyphs
+                .moved_mask(run, g.id, run.size * scale, &moved)?;
             return Some((
-                x.floor() + mask.left as f32,
-                y.floor() + mask.top as f32,
+                moved.base.0 + mask.left as f32,
+                moved.base.1 + mask.top as f32,
                 mask,
             ));
         }

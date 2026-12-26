@@ -1,4 +1,5 @@
 use crate::text::GlyphRun;
+use crate::transform::{Matrix, PIXEL_STEPS, quarter_pixel};
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
@@ -7,6 +8,7 @@ use std::rc::Rc;
 use zeno::{Command, Mask, Point};
 
 const MAX_CACHED_GLYPHS: usize = 8192;
+const MAX_MOVED_GLYPHS: usize = 4096;
 pub const MAX_GLYPH_PPEM: f32 = 2048.0;
 pub const SUBPIXEL_STEPS: f32 = 4.0;
 
@@ -56,9 +58,57 @@ struct GlyphKey {
     step: u8,
 }
 
+impl GlyphKey {
+    fn new(run: &GlyphRun, glyph: u32, ppem: f32, step: u8) -> GlyphKey {
+        GlyphKey {
+            font: run.font.data.id(),
+            index: run.font.index,
+            glyph,
+            ppem: canonical_f32_bits(ppem),
+            coords: FontCoords::from_slice(&run.coords),
+            skew: canonical_f32_bits(run.skew.unwrap_or(0.0)),
+            embolden: run.embolden,
+            step,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct MovedKey {
+    glyph: GlyphKey,
+    linear: [u32; 4],
+    step: [u8; 2],
+}
+
+pub(crate) struct Moved {
+    pub(crate) base: (f32, f32),
+    pub(crate) step: [u8; 2],
+    pub(crate) linear: [u32; 4],
+    matrix: Matrix,
+}
+
+impl Moved {
+    pub(crate) fn new(device: Matrix, x: f32, y: f32) -> Option<Moved> {
+        let (x, y) = device.point(x, y);
+        let (base_x, step_x) = quarter_pixel(f64::from(x))?;
+        let (base_y, step_y) = quarter_pixel(f64::from(y))?;
+        let mut matrix = device;
+        matrix.0[4] = f64::from(step_x) / PIXEL_STEPS;
+        matrix.0[5] = f64::from(step_y) / PIXEL_STEPS;
+        let [a, b, c, d, ..] = device.0.map(|v| canonical_f32_bits(v as f32));
+        Some(Moved {
+            base: (base_x, base_y),
+            step: [step_x, step_y],
+            linear: [a, b, c, d],
+            matrix,
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct GlyphCache {
     masks: HashMap<GlyphKey, Option<Rc<GlyphMask>>>,
+    moved: HashMap<MovedKey, Option<Rc<GlyphMask>>>,
 }
 
 struct ZenoPen {
@@ -102,6 +152,30 @@ impl OutlinePen for ZenoPen {
 impl GlyphCache {
     pub fn clear(&mut self) {
         self.masks.clear();
+        self.moved.clear();
+    }
+
+    pub(crate) fn moved_mask(
+        &mut self,
+        run: &GlyphRun,
+        glyph: u32,
+        ppem: f32,
+        moved: &Moved,
+    ) -> Option<Rc<GlyphMask>> {
+        let key = MovedKey {
+            glyph: GlyphKey::new(run, glyph, ppem, 0),
+            linear: moved.linear,
+            step: moved.step,
+        };
+        if let Some(found) = self.moved.get(&key) {
+            return found.clone();
+        }
+        if self.moved.len() >= MAX_MOVED_GLYPHS {
+            self.moved.clear();
+        }
+        let mask = transformed(run, glyph, ppem, moved.matrix);
+        self.moved.insert(key, mask.clone());
+        mask
     }
 
     pub fn mask(
@@ -114,16 +188,7 @@ impl GlyphCache {
         if !ppem.is_finite() || ppem <= 0.0 || ppem > MAX_GLYPH_PPEM {
             return None;
         }
-        let key = GlyphKey {
-            font: run.font.data.id(),
-            index: run.font.index,
-            glyph,
-            ppem: canonical_f32_bits(ppem),
-            coords: FontCoords::from_slice(&run.coords),
-            skew: canonical_f32_bits(run.skew.unwrap_or(0.0)),
-            embolden: run.embolden,
-            step,
-        };
+        let key = GlyphKey::new(run, glyph, ppem, step);
         if let Some(found) = self.masks.get(&key) {
             return found.clone();
         }
@@ -136,12 +201,7 @@ impl GlyphCache {
     }
 }
 
-pub(crate) fn transformed(
-    run: &GlyphRun,
-    glyph: u32,
-    ppem: f32,
-    m: crate::transform::Matrix,
-) -> Option<Rc<GlyphMask>> {
+fn transformed(run: &GlyphRun, glyph: u32, ppem: f32, m: Matrix) -> Option<Rc<GlyphMask>> {
     let [a, b, c, d, e, f] = m.0.map(|v| v as f32);
     let extent = ppem * (a.abs() + c.abs()).max(b.abs() + d.abs());
     if !extent.is_finite() || extent <= 0. || extent > MAX_GLYPH_PPEM || ppem > MAX_GLYPH_PPEM {

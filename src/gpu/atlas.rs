@@ -27,7 +27,7 @@ pub(crate) enum AtlasKey {
         skew: u32,
         embolden: bool,
         linear: [u32; 4],
-        frac: [u8; 2],
+        step: [u8; 2],
     },
     Svg {
         fingerprint: u64,

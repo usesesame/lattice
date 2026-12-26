@@ -170,7 +170,7 @@ impl Toplevel {
         Support {
             minimize: announced.is_none_or(|c| c.minimize),
             maximize: announced.is_none_or(|c| c.maximize),
-            title_bar: self.server_side && announced.is_some_and(|c| c.minimize),
+            title_bar: self.server_side && announced.is_none_or(|c| c.minimize),
         }
     }
 }
@@ -2702,6 +2702,29 @@ mod tests {
     }
 
     #[test]
+    fn an_older_compositor_that_draws_the_frame_leaves_no_buttons_to_the_app() {
+        use crate::platform::WindowCommand::Close;
+        use zxdg_toplevel_decoration_v1::Mode::{ClientSide, ServerSide};
+        let mut toplevel = Configure::default();
+        toplevel.decorated(WEnum::Value(ServerSide));
+        toplevel.commit();
+        let none = WindowButtons::new([], []);
+        assert_eq!(toplevel.title_bar(None).buttons, none);
+
+        toplevel.decorated(WEnum::Value(ClientSide));
+        toplevel.commit();
+        assert_eq!(toplevel.title_bar(None), TitleBarState::default());
+
+        toplevel.decorated(WEnum::Value(ServerSide));
+        toplevel.describe(&xdg_toplevel::Event::WmCapabilities {
+            capabilities: Vec::new(),
+        });
+        toplevel.commit();
+        let close = WindowButtons::new([], [Close]);
+        assert_eq!(toplevel.title_bar(None).buttons, close);
+    }
+
+    #[test]
     fn a_session_reset_waits_for_a_frame_and_repeats_the_title_bar() {
         let mut session = SessionHost::default();
         assert!(!session.awaiting);
@@ -2926,8 +2949,8 @@ mod tests {
                 true,
                 support(false, false, false),
             ),
-            ("silent", None, false, support(true, true, false)),
-            ("silent tiling", None, true, support(true, true, false)),
+            ("no frame", None, false, support(true, true, false)),
+            ("Plasma 5", None, true, support(true, true, true)),
             (
                 "empty",
                 Some(&Vec::new()),

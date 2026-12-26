@@ -478,9 +478,7 @@ struct X11Window {
     wm_protocols: Atom,
     wm_delete_window: Atom,
     net_wm_state: Atom,
-    net_wm_state_max_horz: Atom,
-    net_wm_state_max_vert: Atom,
-    net_wm_action_minimize: Atom,
+    net_wm_actions: FrameActions,
     net_supported: Atom,
     net_frame_extents: Atom,
     net_wm_moveresize: Atom,
@@ -532,9 +530,18 @@ impl X11Window {
         let wm_protocols = intern(c"WM_PROTOCOLS");
         let wm_delete_window = intern(c"WM_DELETE_WINDOW");
         let net_wm_state = intern(c"_NET_WM_STATE");
-        let net_wm_state_max_horz = intern(c"_NET_WM_STATE_MAXIMIZED_HORZ");
-        let net_wm_state_max_vert = intern(c"_NET_WM_STATE_MAXIMIZED_VERT");
-        let net_wm_action_minimize = intern(c"_NET_WM_ACTION_MINIMIZE");
+        let net_wm_actions = FrameActions {
+            allowed: intern(c"_NET_WM_ALLOWED_ACTIONS"),
+            minimize: intern(c"_NET_WM_ACTION_MINIMIZE"),
+            maximize: [
+                intern(c"_NET_WM_ACTION_MAXIMIZE_HORZ"),
+                intern(c"_NET_WM_ACTION_MAXIMIZE_VERT"),
+            ],
+            maximized: [
+                intern(c"_NET_WM_STATE_MAXIMIZED_HORZ"),
+                intern(c"_NET_WM_STATE_MAXIMIZED_VERT"),
+            ],
+        };
         let net_supported = intern(c"_NET_SUPPORTED");
         let net_frame_extents = intern(c"_NET_FRAME_EXTENTS");
         let net_wm_moveresize = intern(c"_NET_WM_MOVERESIZE");
@@ -594,9 +601,7 @@ impl X11Window {
                 wm_protocols,
                 wm_delete_window,
                 net_wm_state,
-                net_wm_state_max_horz,
-                net_wm_state_max_vert,
-                net_wm_action_minimize,
+                net_wm_actions,
                 net_supported,
                 net_frame_extents,
                 net_wm_moveresize,
@@ -692,9 +697,9 @@ impl X11Window {
         Ok(())
     }
 
-    fn property(&self, window: Window, property: Atom, kind: Atom) -> Vec<c_ulong> {
+    fn property(&self, window: Window, property: Atom, kind: Atom) -> Option<Vec<c_ulong>> {
         if self.connection_lost {
-            return Vec::new();
+            return None;
         }
         let mut actual_type: Atom = 0;
         let mut actual_format: c_int = 0;
@@ -718,13 +723,11 @@ impl X11Window {
             )
         };
         if status != 0 || data.is_null() {
-            return Vec::new();
+            return None;
         }
-        let values = if actual_type == kind && actual_format == 32 {
+        let values = (actual_type == kind && actual_format == 32).then(|| {
             unsafe { std::slice::from_raw_parts(data.cast::<c_ulong>(), nitems as usize) }.to_vec()
-        } else {
-            Vec::new()
-        };
+        });
         unsafe {
             (self.lib.free)(data.cast());
         }
@@ -737,23 +740,27 @@ impl X11Window {
             window: self.window,
             supported: self.net_supported,
             state: self.net_wm_state,
+            allowed: self.net_wm_actions.allowed,
             extents: self.net_frame_extents,
         }
         .changed(change.window, change.atom)
     }
 
     fn frame(&self) -> Frame {
-        let maximize = [self.net_wm_state_max_horz, self.net_wm_state_max_vert];
+        let own = |property, kind| self.property(self.window, property, kind);
+        let actions = &self.net_wm_actions;
         Frame {
             maximized: has_all(
-                &self.property(self.window, self.net_wm_state, XA_ATOM),
-                &maximize,
+                &own(self.net_wm_state, XA_ATOM).unwrap_or_default(),
+                &actions.maximized,
             ),
             support: frame_support(
-                &self.property(self.root, self.net_supported, XA_ATOM),
-                self.net_wm_action_minimize,
-                &maximize,
-                &self.property(self.window, self.net_frame_extents, XA_CARDINAL),
+                actions,
+                &self
+                    .property(self.root, self.net_supported, XA_ATOM)
+                    .unwrap_or_default(),
+                own(actions.allowed, XA_ATOM).as_deref(),
+                &own(self.net_frame_extents, XA_CARDINAL).unwrap_or_default(),
             ),
         }
     }
@@ -787,12 +794,13 @@ impl X11Window {
     }
 
     fn toggle_maximize(&self) {
+        let [horizontal, vertical] = self.net_wm_actions.maximized;
         self.ask_window_manager(
             self.net_wm_state,
             [
                 NET_WM_STATE_TOGGLE,
-                self.net_wm_state_max_horz as c_long,
-                self.net_wm_state_max_vert as c_long,
+                horizontal as c_long,
+                vertical as c_long,
                 FROM_APPLICATION,
                 0,
             ],
@@ -1130,14 +1138,22 @@ struct FrameHints {
     window: Window,
     supported: Atom,
     state: Atom,
+    allowed: Atom,
     extents: Atom,
 }
 
 impl FrameHints {
     fn changed(&self, window: Window, atom: Atom) -> bool {
         (window == self.root && atom == self.supported)
-            || (window == self.window && (atom == self.state || atom == self.extents))
+            || (window == self.window && [self.state, self.allowed, self.extents].contains(&atom))
     }
+}
+
+struct FrameActions {
+    allowed: Atom,
+    minimize: Atom,
+    maximize: [Atom; 2],
+    maximized: [Atom; 2],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1203,14 +1219,16 @@ fn has_all(values: &[Atom], wanted: &[Atom]) -> bool {
 }
 
 fn frame_support(
+    actions: &FrameActions,
     supported: &[Atom],
-    minimize: Atom,
-    maximize: &[Atom],
+    allowed: Option<&[Atom]>,
     extents: &[c_ulong],
 ) -> Support {
+    let allowed = allowed.filter(|_| supported.contains(&actions.allowed));
+    let allows = |wanted: &[Atom]| allowed.is_none_or(|allowed| has_all(allowed, wanted));
     Support {
-        minimize: supported.contains(&minimize),
-        maximize: has_all(supported, maximize),
+        minimize: supported.contains(&actions.minimize) && allows(&[actions.minimize]),
+        maximize: has_all(supported, &actions.maximized) && allows(&actions.maximize),
         title_bar: matches!(extents, [_, _, top, bottom] if top > bottom),
     }
 }
@@ -2044,14 +2062,17 @@ mod tests {
             supported: 10,
             state: 11,
             extents: 12,
+            allowed: 14,
         };
         for (window, atom, noticed) in [
             (ROOT, 10, true),
             (APP, 11, true),
             (APP, 12, true),
+            (APP, 14, true),
             (APP, 10, false),
             (ROOT, 11, false),
             (ROOT, 12, false),
+            (ROOT, 14, false),
             (APP, 13, false),
             (3, 11, false),
         ] {
@@ -2099,8 +2120,6 @@ mod tests {
 
     #[test]
     fn x11_support_comes_from_the_window_manager_hints() {
-        const MINIMIZE: Atom = 7;
-        const MAXIMIZE: [Atom; 2] = [8, 9];
         let support = |minimize, maximize, title_bar| Support {
             minimize,
             maximize,
@@ -2121,12 +2140,43 @@ mod tests {
             (&[], &[0, 0, 0, 30], support(false, false, false)),
         ] {
             assert_eq!(
-                frame_support(supported, MINIMIZE, &MAXIMIZE, extents),
+                frame_support(&ACTIONS, supported, None, extents),
                 expected,
                 "{supported:?} {extents:?}"
             );
         }
-        assert!(!has_all(&[8], &MAXIMIZE));
-        assert!(has_all(&[9, 3, 8], &MAXIMIZE));
+        assert!(!has_all(&[8], &ACTIONS.maximized));
+        assert!(has_all(&[9, 3, 8], &ACTIONS.maximized));
+    }
+
+    const ACTIONS: FrameActions = FrameActions {
+        allowed: 6,
+        minimize: 7,
+        maximized: [8, 9],
+        maximize: [18, 19],
+    };
+
+    #[test]
+    fn a_window_shows_only_the_buttons_its_window_manager_allows_it() {
+        const ALL: &[Atom] = &[6, 7, 8, 9];
+        for (supported, allowed, minimize, maximize) in [
+            (ALL, None, true, true),
+            (ALL, Some(&[7, 18, 19, 30][..]), true, true),
+            (ALL, Some(&[7, 30]), true, false),
+            (ALL, Some(&[18, 19]), false, true),
+            (ALL, Some(&[7, 18]), true, false),
+            (ALL, Some(&[7, 8, 9]), true, false),
+            (ALL, Some(&[]), false, false),
+            (&[6, 8, 9], Some(&[7, 18, 19]), false, true),
+            (&[6, 7], Some(&[7, 18, 19]), true, false),
+            (&[7, 8, 9], Some(&[]), true, true),
+        ] {
+            let support = frame_support(&ACTIONS, supported, allowed, &[]);
+            assert_eq!(
+                (support.minimize, support.maximize),
+                (minimize, maximize),
+                "{supported:?} {allowed:?}"
+            );
+        }
     }
 }

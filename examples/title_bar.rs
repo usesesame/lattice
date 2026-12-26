@@ -30,7 +30,10 @@ impl TitleBar {
                 WindowCommand::ToggleMaximize => "Maximize",
                 _ => "Close",
             };
-            el("button").on_click(Msg::Window(command)).text(label)
+            el("button")
+                .key(format!("{command:?}"))
+                .on_click(Msg::Window(command))
+                .text(label)
         }))
     }
 }
@@ -162,5 +165,65 @@ fn main() {
     if let Err(e) = platform::run(options, &mut window) {
         eprintln!("title bar: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use WindowCommand::{Close, Minimize, ToggleMaximize};
+    use latticeui::{
+        layout::FixedAdvance,
+        platform::{Button, WindowButtons},
+        style::value::Rgba,
+    };
+
+    #[test]
+    fn a_held_button_that_goes_away_does_not_press_the_one_that_takes_its_place() {
+        let mut stylist = Stylist::new(MediaEnv {
+            width: 640.0,
+            height: 400.0,
+            ..MediaEnv::default()
+        });
+        stylist.add_stylesheet(Stylesheet::parse(include_str!("shared/title_bar.css")));
+        let mut bar = Runtime::new(TitleBar::default(), stylist, FixedAdvance);
+        let mut canvas = Canvas::new(640, 400, 1.0, Rgba::WHITE);
+        let mut show = |bar: &mut Runtime<_, _>, left: &[WindowCommand]| {
+            let state = TitleBarState {
+                buttons: WindowButtons::new(left.iter().copied(), []),
+                ..TitleBarState::default()
+            };
+            assert!(bar.sender().send(Msg::State(state)).is_ok());
+            bar.tick(std::time::Instant::now());
+            bar.draw(&mut canvas);
+        };
+        let hold = |bar: &mut Runtime<TitleBar, _>, x: f32| {
+            bar.event(&Event::PointerMoved { x, y: 18.0 });
+            bar.event(&Event::PointerButton {
+                button: Button::Left,
+                pressed: true,
+            });
+        };
+        let release = |bar: &mut Runtime<TitleBar, _>| {
+            bar.event(&Event::PointerButton {
+                button: Button::Left,
+                pressed: false,
+            });
+            bar.program.command.take()
+        };
+
+        show(&mut bar, &[Close, Minimize, ToggleMaximize]);
+        let minimize = (0..640)
+            .map(|x| x as f32)
+            .find(|&x| {
+                hold(&mut bar, x);
+                release(&mut bar) == Some(Minimize)
+            })
+            .unwrap();
+        hold(&mut bar, minimize);
+        show(&mut bar, &[Close, ToggleMaximize]);
+        assert_eq!(release(&mut bar), None);
+        hold(&mut bar, minimize);
+        assert_eq!(release(&mut bar), Some(ToggleMaximize));
     }
 }

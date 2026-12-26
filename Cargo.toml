@@ -83,3 +83,7 @@ test = true
 [[example]]
 name = "audit"
 test = true
+
+[[example]]
+name = "title_bar"
+test = true

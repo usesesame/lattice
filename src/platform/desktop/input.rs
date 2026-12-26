@@ -3,8 +3,34 @@ use crate::platform::{
     ime::{self, ImeEvent, Preedit},
 };
 use crate::secret::Secret;
-use winit::event::{Ime, MouseButton, MouseScrollDelta};
+use winit::event::{Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::keyboard::{Key as NativeKey, NamedKey};
+
+#[derive(Default)]
+pub(super) struct Moves(Option<(f32, f32)>);
+
+impl Moves {
+    pub(super) fn before(&mut self, event: &WindowEvent, scale: f64) -> Option<Event> {
+        let WindowEvent::CursorMoved { position, .. } = event else {
+            return self.rest();
+        };
+        let next = position.to_logical::<f32>(scale);
+        if !next.x.is_finite() || !next.y.is_finite() {
+            return None;
+        }
+        let (x, y) = self.0.replace((next.x, next.y))?;
+        Some(Event::PointerPassed { x, y })
+    }
+
+    pub(super) fn rest(&mut self) -> Option<Event> {
+        let (x, y) = self.0.take()?;
+        Some(Event::PointerMoved { x, y })
+    }
+
+    pub(super) fn forget(&mut self) {
+        self.0 = None;
+    }
+}
 
 pub(super) fn button(button: MouseButton) -> Button {
     match button {
@@ -213,6 +239,56 @@ impl Composition {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{DeviceId, ElementState, TouchPhase};
+
+    fn cursor(x: f64) -> WindowEvent {
+        WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(x, 10.),
+        }
+    }
+
+    #[test]
+    fn a_waiting_move_goes_before_anything_else_and_is_never_lost() {
+        let moved = |x: f32| Some(Event::PointerMoved { x, y: 5. });
+        let passed = |x: f32| Some(Event::PointerPassed { x, y: 5. });
+        let device_id = DeviceId::dummy();
+        let button = |state| WindowEvent::MouseInput {
+            device_id,
+            state,
+            button: MouseButton::Left,
+        };
+        for next in [
+            button(ElementState::Pressed),
+            button(ElementState::Released),
+            WindowEvent::MouseWheel {
+                device_id,
+                delta: MouseScrollDelta::LineDelta(0., 1.),
+                phase: TouchPhase::Moved,
+            },
+            WindowEvent::ModifiersChanged(Default::default()),
+            WindowEvent::CursorLeft { device_id },
+            WindowEvent::Focused(false),
+            WindowEvent::CloseRequested,
+            WindowEvent::RedrawRequested,
+        ] {
+            let mut moves = Moves::default();
+            assert_eq!(moves.before(&next, 2.), None);
+            assert_eq!(moves.before(&cursor(20.), 2.), None);
+            assert_eq!(moves.before(&cursor(40.), 2.), passed(10.));
+            assert_eq!(moves.before(&cursor(f64::NAN), 2.), None);
+            assert_eq!(moves.before(&next, 2.), moved(20.), "{next:?}");
+            assert_eq!(moves.before(&next, 2.), None);
+            assert_eq!(moves.rest(), None);
+        }
+        let mut moves = Moves::default();
+        moves.before(&cursor(60.), 2.);
+        assert_eq!(moves.rest(), moved(30.));
+        moves.before(&cursor(60.), 2.);
+        moves.forget();
+        assert_eq!(moves.rest(), None);
+    }
 
     #[test]
     fn native_editing_keeps_selection_and_shortcuts_separate_from_text() {

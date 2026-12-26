@@ -1,6 +1,6 @@
 use super::title_bar::{Bar, Delivery, Grab, Support, window_buttons};
 use super::{
-    App, Button, ClipboardRequest, Event, FrameBackend, KeyEvent, Modifiers, PlatformError,
+    App, Button, ClipboardRequest, Cursor, Event, FrameBackend, KeyEvent, Modifiers, PlatformError,
     RendererChoice, TitleBarState, Waker, WindowButtons, WindowCommand, WindowOptions, access,
     requires_presented_target, settings, xkb,
 };
@@ -22,6 +22,7 @@ type Window = c_ulong;
 type Atom = c_ulong;
 type Time = c_ulong;
 type KeySym = c_ulong;
+type CursorId = c_ulong;
 type Bool = c_int;
 type XErrorHandler = Option<unsafe extern "C" fn(*mut Display, *mut c_void) -> c_int>;
 
@@ -65,6 +66,13 @@ const MOD4_MASK: c_uint = 1 << 6;
 
 const PROP_MODE_REPLACE: c_int = 0;
 const Z_PIXMAP: c_int = 2;
+const XC_X_CURSOR: c_uint = 0;
+const XC_FLEUR: c_uint = 52;
+const XC_HAND2: c_uint = 60;
+const XC_LEFT_PTR: c_uint = 68;
+const XC_SB_H_DOUBLE_ARROW: c_uint = 108;
+const XC_SB_V_DOUBLE_ARROW: c_uint = 116;
+const XC_XTERM: c_uint = 152;
 const CURRENT_TIME: Time = 0;
 const ANY_PROPERTY_TYPE: Atom = 0;
 const XA_ATOM: Atom = 4;
@@ -305,6 +313,9 @@ struct X11Lib {
     pending: unsafe extern "C" fn(*mut Display) -> c_int,
     next_event: unsafe extern "C" fn(*mut Display, *mut XEvent) -> c_int,
     ungrab_pointer: unsafe extern "C" fn(*mut Display, Time) -> c_int,
+    create_font_cursor: unsafe extern "C" fn(*mut Display, c_uint) -> CursorId,
+    define_cursor: unsafe extern "C" fn(*mut Display, Window, CursorId) -> c_int,
+    free_cursor: unsafe extern "C" fn(*mut Display, CursorId) -> c_int,
     send_event: unsafe extern "C" fn(*mut Display, Window, Bool, c_long, *mut XEvent) -> c_int,
     lookup_keysym: unsafe extern "C" fn(*mut XKeyEvent, c_int) -> KeySym,
     create_image: unsafe extern "C" fn(
@@ -420,6 +431,9 @@ impl X11Lib {
                 pending: load_sym(handle, c"XPending")?,
                 next_event: load_sym(handle, c"XNextEvent")?,
                 ungrab_pointer: load_sym(handle, c"XUngrabPointer")?,
+                create_font_cursor: load_sym(handle, c"XCreateFontCursor")?,
+                define_cursor: load_sym(handle, c"XDefineCursor")?,
+                free_cursor: load_sym(handle, c"XFreeCursor")?,
                 send_event: load_sym(handle, c"XSendEvent")?,
                 lookup_keysym: load_sym(handle, c"XLookupKeysym")?,
                 create_image: load_sym(handle, c"XCreateImage")?,
@@ -818,6 +832,19 @@ impl X11Window {
         unsafe {
             (self.lib.delete_property)(self.display, self.window, self.paste_prop);
             (self.lib.flush)(self.display);
+        }
+    }
+}
+
+impl X11Window {
+    fn set_cursor(&self, cursor: Cursor) {
+        unsafe {
+            let shape = (self.lib.create_font_cursor)(self.display, font_cursor(cursor));
+            if shape != 0 {
+                (self.lib.define_cursor)(self.display, self.window, shape);
+                (self.lib.free_cursor)(self.display, shape);
+                (self.lib.flush)(self.display);
+            }
         }
     }
 }
@@ -1225,6 +1252,18 @@ pub(crate) fn keysym_to_utf32(sym: u32) -> u32 {
     0
 }
 
+fn font_cursor(cursor: Cursor) -> c_uint {
+    match cursor {
+        Cursor::Default => XC_LEFT_PTR,
+        Cursor::Pointer => XC_HAND2,
+        Cursor::Text => XC_XTERM,
+        Cursor::NotAllowed => XC_X_CURSOR,
+        Cursor::Grab | Cursor::Move => XC_FLEUR,
+        Cursor::ColResize => XC_SB_H_DOUBLE_ARROW,
+        Cursor::RowResize => XC_SB_V_DOUBLE_ARROW,
+    }
+}
+
 pub(crate) fn decode_x11_key(sym: u32, modifiers: Modifiers, pressed: bool) -> KeyEvent {
     let utf32 = keysym_to_utf32(sym);
     let key = xkb::key_of(sym, utf32);
@@ -1350,6 +1389,8 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
     let mut focused = false;
     let mut running = true;
     let mut pending_events = Vec::new();
+    let mut cursor = Cursor::Default;
+    win.set_cursor(cursor);
 
     let resize_reply = app.event(&Event::Resized {
         width: width as f32,
@@ -1575,6 +1616,7 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
             break;
         }
 
+        super::merge_moves(&mut pending_events);
         let mut presses = presses.into_iter();
         for ev in pending_events.drain(..) {
             state.bar.track(&ev);
@@ -1640,6 +1682,10 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
                 Delivery::Released(Grab::ToggleMaximize) | Delivery::Withheld => continue,
             };
             state.needs_redraw |= reply.redraw;
+            if let Some(wanted) = reply.cursor.filter(|&wanted| wanted != cursor) {
+                cursor = wanted;
+                win.set_cursor(cursor);
+            }
             if reply.session_reset {
                 reset_session_host(
                     &win,

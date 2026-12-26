@@ -90,6 +90,7 @@ fn presentation(doc: &Document, node: NodeId) -> Vec<Declaration> {
 pub struct Styled {
     pub style: Rc<ComputedStyle>,
     pub custom: Rc<CustomProps>,
+    pub(crate) reads_container: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +204,31 @@ impl StyleResult {
 
     pub(crate) fn container_sizes(&self) -> &HashMap<NodeId, ContainerSize> {
         &self.container_sizes
+    }
+
+    fn container_readers(&self, doc: &Document, resized: &HashSet<NodeId>) -> Vec<NodeId> {
+        let reads = |id: usize| {
+            self.styles
+                .get(id)
+                .and_then(|s| s.as_ref())
+                .is_some_and(|s| s.reads_container)
+        };
+        let inside = |start: Option<NodeId>| {
+            std::iter::successors(start, |&n| doc.parent(n))
+                .find(|n| self.container_sizes.contains_key(n))
+                .is_some_and(|n| resized.contains(&n))
+        };
+        let nodes = (0..self.first_pseudo.min(self.styles.len())).filter(|&n| reads(n));
+        let owners = self
+            .pseudos
+            .iter()
+            .enumerate()
+            .filter(|&(offset, _)| reads(self.first_pseudo + offset))
+            .map(|(_, pseudo)| pseudo.owner);
+        nodes
+            .chain(owners)
+            .filter(|&n| doc.is_live(n) && (inside(Some(n)) || inside(doc.parent(n))))
+            .collect()
     }
 
     pub fn restyled(&self) -> usize {
@@ -380,6 +406,7 @@ struct StateReach {
     relational: Vec<Compound>,
     has_subsequent_sibling: bool,
     max_next_sibling_chain: usize,
+    descriptions: HashSet<u64>,
 }
 
 impl StateReach {
@@ -396,6 +423,7 @@ impl StateReach {
             relational: &'a mut Vec<Compound>,
             subsequent_sibling: bool,
             next_sibling_count: usize,
+            descriptions: &'a mut HashSet<u64>,
         }
         fn walk(sel: &Selector, outer: Option<&Compound>, nested: bool, w: &mut Walk<'_>) {
             for (i, (compound, combinator)) in sel.parts.iter().enumerate() {
@@ -410,6 +438,12 @@ impl StateReach {
                     }
                     _ => {}
                 }
+                w.descriptions.extend(
+                    compound
+                        .attrs
+                        .iter()
+                        .filter_map(|a| crate::dom::description(&a.name.to_ascii_lowercase())),
+                );
                 let reach = match (i, outer) {
                     (0, None) => None,
                     (0, Some(o)) => Some(o),
@@ -480,6 +514,7 @@ impl StateReach {
             relational: &mut self.relational,
             subsequent_sibling: false,
             next_sibling_count: 0,
+            descriptions: &mut self.descriptions,
         };
         walk(sel, None, false, &mut w);
         let (
@@ -815,6 +850,7 @@ impl Stylist {
             viewport_height: self.env.height,
             parent_font_weight: base.style.font_weight,
             inline_size: None,
+            container_read: None,
         };
         let mut out = Vec::new();
         for frame in &rule.frames {
@@ -1011,8 +1047,15 @@ impl Stylist {
         let mut dirty_trees: HashSet<NodeId> = HashSet::new();
         let mut pseudo_owners: Vec<NodeId> = Vec::new();
         let mut dirty_nodes = HashSet::new();
+        let mut resized: HashSet<NodeId> = HashSet::new();
         for &c in &changed_containers {
             if !doc.is_live(c) {
+                continue;
+            }
+            if let (Some(&old), Some(&new)) = (prev.container_sizes.get(&c), next_sizes.get(&c))
+                && self.same_answers(doc, prev, c, old, new)
+            {
+                resized.insert(c);
                 continue;
             }
             if !self.index.scrollbar.is_empty()
@@ -1027,7 +1070,23 @@ impl Stylist {
                 dirty_trees.insert(child);
             }
         }
-        if dirty_trees.contains(&doc.root()) || dirty_trees.len() > (doc.len() / 4).max(64) {
+        if !resized.is_empty() {
+            dirty_nodes.extend(prev.container_readers(doc, &resized));
+        }
+        if dirty_nodes.is_empty() && dirty_trees.is_empty() && pseudo_owners.is_empty() {
+            let mut out = prev.clone();
+            out.container_sizes = Rc::new(next_sizes);
+            out.serial = next_style_serial();
+            out.parent_serial = Some(prev.serial);
+            out.changed_nodes = Rc::new(Vec::new());
+            out.removed_nodes = Rc::new(Vec::new());
+            out.restyled = 0;
+            out.full_cascade = false;
+            return Some(out);
+        }
+        if dirty_trees.contains(&doc.root())
+            || dirty_nodes.len() + dirty_trees.len() > (doc.len() / 4).max(64)
+        {
             return Some(self.cascade(
                 doc,
                 Some(prev.focused_ancestors.clone()),
@@ -1046,6 +1105,29 @@ impl Stylist {
             Some(next_sizes),
             &pseudo_owners,
         ))
+    }
+
+    fn same_answers(
+        &self,
+        doc: &Document,
+        prev: &StyleResult,
+        container: NodeId,
+        old: ContainerSize,
+        new: ContainerSize,
+    ) -> bool {
+        let (Some(style), Some(root)) = (prev.style(container), prev.style(doc.root())) else {
+            return false;
+        };
+        self.sheets
+            .iter()
+            .flat_map(|sheet| &sheet.rules)
+            .flat_map(|rule| &rule.container_conditions)
+            .flat_map(|query| &query.arms)
+            .filter(|arm| arm.matches_container_meta(style))
+            .all(|arm| {
+                let answer = |size| arm.evaluate(size, style.font_size, root.font_size, &self.env);
+                answer(old) == answer(new)
+            })
     }
 
     pub fn restyle(&self, doc: &Document, prev: &StyleResult) -> StyleResult {
@@ -1111,6 +1193,12 @@ impl Stylist {
                 }
                 ChangeKind::Props(node) | ChangeKind::Classes(node) => {
                     if doc.is_live(node) {
+                        dirty_trees.insert(node);
+                        mark_following(&mut dirty_trees, node);
+                    }
+                }
+                ChangeKind::Described(node, name) => {
+                    if doc.is_live(node) && self.reach.descriptions.contains(&name) {
                         dirty_trees.insert(node);
                         mark_following(&mut dirty_trees, node);
                     }
@@ -1757,6 +1845,7 @@ impl Stylist {
             return Styled {
                 style,
                 custom: parent_custom,
+                reads_container: false,
             };
         }
         let matched = self.matched_rules(
@@ -1848,12 +1937,14 @@ impl Stylist {
                         warnings: &mut result.warnings,
                     },
                 );
+                styled.reads_container |= placeholder.reads_container;
                 let color = placeholder.style.color;
                 Rc::make_mut(&mut styled.style).placeholder_color =
                     Some(color.with_alpha(color.a * placeholder.style.opacity));
             }
         }
         if scrollbar {
+            let mut reads_container = false;
             let mut part = |which| {
                 let rules = self.matched_rules(
                     doc,
@@ -1868,27 +1959,26 @@ impl Stylist {
                 if rules.is_empty() {
                     return None;
                 }
-                Some(
-                    self.compute_element(
-                        doc,
-                        node,
-                        &rules,
-                        layers,
-                        Parent {
-                            style: &styled.style,
-                            custom: &styled.custom,
-                            root_font,
-                            generated: true,
-                            inline_size: container_width(doc, Some(node), containers),
-                        },
-                        Scratch {
-                            initial: caches.initial,
-                            backup: caches.backup,
-                            warnings: &mut result.warnings,
-                        },
-                    )
-                    .style,
-                )
+                let part = self.compute_element(
+                    doc,
+                    node,
+                    &rules,
+                    layers,
+                    Parent {
+                        style: &styled.style,
+                        custom: &styled.custom,
+                        root_font,
+                        generated: true,
+                        inline_size: container_width(doc, Some(node), containers),
+                    },
+                    Scratch {
+                        initial: caches.initial,
+                        backup: caches.backup,
+                        warnings: &mut result.warnings,
+                    },
+                );
+                reads_container |= part.reads_container;
+                Some(part.style)
             };
             let parts = crate::scroll::ScrollbarParts {
                 bar: part(PseudoElement::Scrollbar),
@@ -1896,6 +1986,7 @@ impl Stylist {
                 thumb: part(PseudoElement::ScrollbarThumb),
                 hover: part(PseudoElement::ScrollbarThumbHover),
             };
+            styled.reads_container |= reads_container;
             if parts != crate::scroll::ScrollbarParts::default() {
                 Rc::make_mut(&mut styled.style).scrollbar_parts = Some(Rc::new(parts));
             }
@@ -2365,6 +2456,7 @@ impl Stylist {
             layer_ids.push(c.layer_id);
         }
 
+        let reads_container = std::cell::Cell::new(false);
         let parent_ctx = LenCtx {
             font_size: parent.font_size,
             root_font_size: root_font,
@@ -2372,6 +2464,7 @@ impl Stylist {
             viewport_height: self.env.height,
             parent_font_weight: parent.font_weight,
             inline_size,
+            container_read: Some(&reads_container),
         };
         let is_root = node == doc.root() && !generated;
         let mut font_plans: Vec<Option<FontPlan>> = vec![None; resolved.len()];
@@ -2678,6 +2771,7 @@ impl Stylist {
         Styled {
             style: Rc::new(style),
             custom,
+            reads_container: reads_container.get(),
         }
     }
 }

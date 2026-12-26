@@ -1700,3 +1700,109 @@ fn descendant_alternatives_are_bounded_and_reject_invalid_branches() {
             .is_empty()
     );
 }
+
+const SIZED_SCROLLBAR: &str = ".pane::-webkit-scrollbar { width: 2cqi }";
+const SIZED: &str = "
+    .pane { container: pane / inline-size; width: 100%; overflow: auto }
+    .inner { container-type: inline-size; width: 50% }
+    .row { height: 10px; color: rgb(1, 2, 3); --half: 50cqi }
+    .wide { width: 40cqi }
+    .through { width: var(--half) }
+    .grown { font-size: 5cqi }
+    .grown span { width: 2em; display: block; height: 4px }
+    .marked::before { content: \"a\"; width: 10cqi; display: block; height: 4px }
+    input::placeholder { color: blue }
+    @container pane (max-width: 300px) { .row { color: rgb(9, 9, 9) } }
+    @container (min-width: 170px) { .deep { color: rgb(7, 7, 7) } }
+    @container elsewhere (max-width: 380px) { .row { height: 40px } }
+    @container (max-width: 250px) { input::placeholder { color: red } }
+";
+
+fn sized_page(width: &str, extra: &str) -> (Document, Stylist, usize, Vec<usize>) {
+    let mut doc = Document::new();
+    let room = doc.append(
+        doc.root(),
+        Element::new("div").style(&format!("width:{width}")),
+    );
+    let pane = doc.append(room, Element::new("div").class("pane"));
+    let mut rows = Vec::new();
+    for _ in 0..60 {
+        let row = doc.append(pane, Element::new("div").class("row"));
+        doc.append_text(row, "Entry");
+        rows.push(row);
+    }
+    let inner = doc.append(pane, Element::new("div").class("inner"));
+    for class in ["row deep", "wide", "through", "grown", "marked"] {
+        for parent in [pane, inner] {
+            let mut element = Element::new("div");
+            for name in class.split(' ') {
+                element = element.class(name);
+            }
+            let node = doc.append(parent, element);
+            doc.append(node, Element::new("span"));
+            rows.push(node);
+        }
+    }
+    doc.append(pane, Element::new("input").attr("placeholder", "Type"));
+    let mut stylist = Stylist::new(MediaEnv {
+        width: 800.,
+        height: 300.,
+        ..Default::default()
+    });
+    let sheet = Stylesheet::parse(&format!("{SIZED}{extra}"));
+    assert!(sheet.warnings.is_empty(), "{:?}", sheet.warnings);
+    stylist.add_stylesheet(sheet);
+    (doc, stylist, room, rows)
+}
+
+#[test]
+fn a_new_container_size_gives_the_same_page_as_a_fresh_one() {
+    let (doc, stylist, room, _) = sized_page("400px", SIZED_SCROLLBAR);
+    let mut view = View::new(doc, stylist, FixedAdvance);
+    view.update().unwrap();
+    for width in [
+        401, 380, 345, 339, 301, 300, 299, 251, 250, 120, 121, 340, 700, 20,
+    ] {
+        view.doc
+            .set_inline_style(room, Some(&format!("width:{width}px")));
+        view.update().unwrap();
+        let (doc, stylist, _, _) = sized_page(&format!("{width}px"), SIZED_SCROLLBAR);
+        let mut fresh = View::new(doc, stylist, FixedAdvance);
+        fresh.update().unwrap();
+        let (now, want) = (view.frame().unwrap(), fresh.frame().unwrap());
+        same_styles(&now.styles, &want.styles);
+        for node in 0..view.doc.len() {
+            assert_eq!(
+                now.layout.get(node).map(|b| b.border_box),
+                want.layout.get(node).map(|b| b.border_box),
+                "node {node} at {width}px"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_new_container_size_leaves_the_elements_it_cannot_change_alone() {
+    let (doc, stylist, room, rows) = sized_page("400px", "");
+    let mut view = View::new(doc, stylist, FixedAdvance);
+    view.update().unwrap();
+    let style = |view: &View<FixedAdvance>| {
+        view.frame().unwrap().styles.styles[rows[0]]
+            .as_ref()
+            .unwrap()
+            .style
+            .clone()
+    };
+    let before = style(&view);
+    for width in 370..380 {
+        view.doc
+            .set_inline_style(room, Some(&format!("width:{width}px")));
+        view.update().unwrap();
+        assert!(Rc::ptr_eq(&before, &style(&view)), "restyled at {width}px");
+        let restyled = view.frame().unwrap().styles.restyled();
+        assert!(restyled < 20, "{restyled} elements restyled at {width}px");
+    }
+    view.doc.set_inline_style(room, Some("width:300px"));
+    view.update().unwrap();
+    assert_eq!(style(&view).color, Rgba::from_u8(9, 9, 9, 255));
+}

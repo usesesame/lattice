@@ -353,6 +353,29 @@ impl<M: TextMeasure> View<M> {
         self.end_touch_pan();
     }
 
+    pub(super) fn press_pending(&self) -> bool {
+        self.gestures.range.is_none()
+            && (self.pressed.is_some() || self.gestures.secondary.is_some())
+    }
+
+    pub(super) fn pass_over(&mut self, x: f32, y: f32) -> bool {
+        if let Some((_, sx, sy)) = self.gestures.secondary
+            && (x - sx).hypot(y - sy) > TOUCH_SLOP
+        {
+            self.gestures.secondary = None;
+        }
+        let before = self.pressed;
+        if let Some(p) = before.and_then(|h| self.doc.resolve(h)) {
+            let path = self.chain(self.hit_test(x, y));
+            self.pressed = self
+                .chain(Some(p))
+                .into_iter()
+                .find(|n| path.contains(n))
+                .and_then(|n| self.doc.handle(n));
+        }
+        self.pressed != before
+    }
+
     pub(super) fn gesture(&mut self, event: &Event, actions: &mut Vec<Action>) -> bool {
         match *event {
             Event::TouchDown { id, x, y } => self.touch_down(id, x, y, actions),
@@ -373,19 +396,7 @@ impl<M: TextMeasure> View<M> {
                     }
                     return true;
                 }
-                if let Some((_, sx, sy)) = self.gestures.secondary
-                    && (x - sx).hypot(y - sy) > TOUCH_SLOP
-                {
-                    self.gestures.secondary = None;
-                }
-                if let Some(p) = self.pressed.and_then(|h| self.doc.resolve(h)) {
-                    let path = self.chain(self.hit_test(x, y));
-                    self.pressed = self
-                        .chain(Some(p))
-                        .into_iter()
-                        .find(|n| path.contains(n))
-                        .and_then(|n| self.doc.handle(n));
-                }
+                self.pass_over(x, y);
                 return false;
             }
             Event::PointerButton { button, pressed } => {

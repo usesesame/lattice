@@ -898,6 +898,7 @@ pub fn apply(
             out.styles[node] = Some(Styled {
                 style: Rc::new(style),
                 custom: own.custom,
+                reads_container: own.reads_container,
             });
         }
     }
@@ -915,6 +916,7 @@ pub fn apply(
         out.styles[node] = Some(Styled {
             style: Rc::new(style),
             custom: own.custom,
+            reads_container: own.reads_container,
         });
     }
     out

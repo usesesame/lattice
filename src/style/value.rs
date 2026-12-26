@@ -42,22 +42,24 @@ impl Rgba {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LenCtx {
+pub struct LenCtx<'a> {
     pub font_size: f32,
     pub root_font_size: f32,
     pub viewport_width: f32,
     pub inline_size: Option<f32>,
+    pub container_read: Option<&'a std::cell::Cell<bool>>,
     pub viewport_height: f32,
     pub parent_font_weight: f32,
 }
 
-impl Default for LenCtx {
+impl Default for LenCtx<'_> {
     fn default() -> Self {
         LenCtx {
             font_size: 16.0,
             root_font_size: 16.0,
             viewport_width: 1280.0,
             inline_size: None,
+            container_read: None,
             viewport_height: 800.0,
             parent_font_weight: 400.0,
         }
@@ -159,7 +161,12 @@ pub fn unit_to_px(value: f32, unit: &str, ctx: &LenCtx) -> Option<f32> {
         "em" => value * ctx.font_size,
         "ex" => value * ctx.font_size * 0.5,
         "ch" => value * ctx.font_size * 0.5,
-        "cqi" => value * ctx.inline_size.unwrap_or(ctx.viewport_width) / 100.0,
+        "cqi" => {
+            if let Some(read) = ctx.container_read {
+                read.set(true);
+            }
+            value * ctx.inline_size.unwrap_or(ctx.viewport_width) / 100.0
+        }
         "vw" | "svw" | "lvw" | "dvw" => value * ctx.viewport_width / 100.0,
         "vh" | "svh" | "lvh" | "dvh" => value * ctx.viewport_height / 100.0,
         "vmin" => value * ctx.viewport_width.min(ctx.viewport_height) / 100.0,

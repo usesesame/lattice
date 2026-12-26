@@ -180,6 +180,7 @@ pub(crate) enum ChangeKind {
     State(NodeId),
     InlineStyle(NodeId),
     Props(NodeId),
+    Described(NodeId, u64),
     Classes(NodeId),
     Text(NodeId),
     Children(NodeId),
@@ -193,6 +194,28 @@ pub(crate) enum ChangeKind {
 struct Change {
     revision: u64,
     kind: ChangeKind,
+}
+
+pub(crate) fn description(name: &str) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    (name.starts_with("aria-") || name == "title").then(|| {
+        let mut hasher = std::hash::DefaultHasher::new();
+        name.hash(&mut hasher);
+        hasher.finish()
+    })
+}
+
+fn changed_descriptions(old: &[(String, String)], new: &[(String, String)]) -> Option<Vec<u64>> {
+    let absent = |list: &[(String, String)], attr: &(String, String)| !list.contains(attr);
+    let mut names: Vec<u64> = old
+        .iter()
+        .filter(|attr| absent(new, attr))
+        .chain(new.iter().filter(|attr| absent(old, attr)))
+        .map(|(name, _)| description(name))
+        .collect::<Option<_>>()?;
+    names.sort_unstable();
+    names.dedup();
+    (!names.is_empty()).then_some(names)
 }
 
 fn next_content_version() -> u64 {
@@ -701,6 +724,7 @@ impl Document {
         };
         let name = name.to_ascii_lowercase();
         let at = el.attrs.iter().position(|(n, _)| *n == name);
+        let described = description(&name);
         match (at, value) {
             (Some(i), Some(v)) if el.attrs[i].1 == v => return,
             (Some(i), Some(v)) => el.attrs[i].1 = v.to_string(),
@@ -711,7 +735,10 @@ impl Document {
             (None, None) => return,
         }
         self.sync_text_field(id);
-        self.record_change(ChangeKind::Props(id));
+        self.record_change(match described {
+            Some(name) => ChangeKind::Described(id, name),
+            None => ChangeKind::Props(id),
+        });
     }
 
     pub fn set_attrs(&mut self, id: NodeId, attrs: &[(String, String)]) {
@@ -719,9 +746,17 @@ impl Document {
             return;
         };
         if el.attrs != attrs {
+            let described = changed_descriptions(&el.attrs, attrs);
             el.attrs = attrs.to_vec();
             self.sync_text_field(id);
-            self.record_change(ChangeKind::Props(id));
+            match described {
+                Some(names) => {
+                    for name in names {
+                        self.record_change(ChangeKind::Described(id, name));
+                    }
+                }
+                None => self.record_change(ChangeKind::Props(id)),
+            }
         }
     }
 

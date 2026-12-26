@@ -759,3 +759,55 @@ fn mixed_selector_syntax_preserves_other_diagnostics() {
     assert_eq!(sheet.warnings.len(), 1, "{:?}", sheet.warnings);
     assert!(sheet.warnings[0].contains("unknown"));
 }
+
+#[test]
+fn a_description_restyles_only_when_a_selector_reads_it() {
+    let quiet = stylist(".list ~ .list { margin-top: 1px }");
+    let read = stylist(
+        "[aria-label=\"Open\"] .label { color: rgb(3, 3, 3) } .row:not([title]) + .row { margin-top: 2px }",
+    );
+    let changes: [(&str, Option<&str>); 6] = [
+        ("aria-valuenow", Some("12")),
+        ("aria-label", Some("Open")),
+        ("title", Some("Drag")),
+        ("aria-label", Some("Shut")),
+        ("title", None),
+        ("aria-label", None),
+    ];
+    for (stylist, reads) in [(&quiet, false), (&read, true)] {
+        for at_once in [false, true] {
+            let mut p = page();
+            let mut prev = stylist.compute(&p.doc);
+            for (name, value) in changes {
+                if at_once {
+                    let attrs: Vec<_> = value
+                        .map(|v| (name.to_string(), v.to_string()))
+                        .into_iter()
+                        .collect();
+                    p.doc.set_attrs(p.rows[1], &attrs);
+                } else {
+                    p.doc.set_attr(p.rows[1], name, value);
+                }
+                let next = stylist.restyle(&p.doc, &prev);
+                same(&next, &stylist.compute(&p.doc));
+                let touched = reads && (at_once || name != "aria-valuenow");
+                if !at_once {
+                    assert_eq!(next.restyled() > 0, touched, "{name}");
+                } else if !reads {
+                    assert_eq!(next.restyled(), 0, "{name}");
+                }
+                prev = next;
+            }
+            p.doc.set_attrs(
+                p.rows[1],
+                &[
+                    ("aria-label".into(), "Open".into()),
+                    ("hidden".into(), String::new()),
+                ],
+            );
+            let next = stylist.restyle(&p.doc, &prev);
+            same(&next, &stylist.compute(&p.doc));
+            assert!(next.restyled() > 0);
+        }
+    }
+}

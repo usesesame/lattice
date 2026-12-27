@@ -142,6 +142,8 @@ impl Host<'_> {
                     Cursor::Move => CursorIcon::Move,
                     Cursor::ColResize => CursorIcon::ColResize,
                     Cursor::RowResize => CursorIcon::RowResize,
+                    Cursor::NwseResize => CursorIcon::NwseResize,
+                    Cursor::NeswResize => CursorIcon::NeswResize,
                 });
             }
             let input = (self.focused && self.frames.visible() && !self.frames.awaiting_session)

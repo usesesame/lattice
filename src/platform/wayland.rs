@@ -917,6 +917,8 @@ impl State {
                     Cursor::Move => Shape::Move,
                     Cursor::ColResize => Shape::ColResize,
                     Cursor::RowResize => Shape::RowResize,
+                    Cursor::NwseResize => Shape::NwseResize,
+                    Cursor::NeswResize => Shape::NeswResize,
                 },
             );
         }

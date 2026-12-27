@@ -67,6 +67,8 @@ const MOD4_MASK: c_uint = 1 << 6;
 const PROP_MODE_REPLACE: c_int = 0;
 const Z_PIXMAP: c_int = 2;
 const XC_X_CURSOR: c_uint = 0;
+const XC_BOTTOM_LEFT_CORNER: c_uint = 12;
+const XC_BOTTOM_RIGHT_CORNER: c_uint = 14;
 const XC_FLEUR: c_uint = 52;
 const XC_HAND2: c_uint = 60;
 const XC_LEFT_PTR: c_uint = 68;
@@ -1311,6 +1313,8 @@ fn font_cursor(cursor: Cursor) -> c_uint {
         Cursor::Grab | Cursor::Move => XC_FLEUR,
         Cursor::ColResize => XC_SB_H_DOUBLE_ARROW,
         Cursor::RowResize => XC_SB_V_DOUBLE_ARROW,
+        Cursor::NwseResize => XC_BOTTOM_RIGHT_CORNER,
+        Cursor::NeswResize => XC_BOTTOM_LEFT_CORNER,
     }
 }
 

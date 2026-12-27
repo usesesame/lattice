@@ -4,7 +4,7 @@ use super::{
     RendererChoice, TitleBarState, Waker, WindowButtons, WindowCommand, WindowOptions, access,
     requires_presented_target, settings, xkb,
 };
-use crate::raster::Canvas;
+use crate::raster::{Canvas, PixelRect};
 use crate::secret::Secret;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -620,28 +620,63 @@ impl X11Window {
         unsafe { BorrowedFd::borrow_raw(self.conn_fd) }
     }
 
-    fn present_cpu(&self, canvas: &Canvas, scratch: &mut Vec<u8>) -> Result<(), PlatformError> {
-        let width = u32::try_from(canvas.width)
-            .map_err(|_| PlatformError("X11: canvas width overflow".into()))?;
-        let height = u32::try_from(canvas.height)
-            .map_err(|_| PlatformError("X11: canvas height overflow".into()))?;
-        if width == 0 || height == 0 {
-            return Ok(());
-        }
+    fn present_cpu(
+        &self,
+        canvas: &Canvas,
+        upload: Upload<'_>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), PlatformError> {
+        let full = [canvas.full()];
+        let areas = match upload {
+            Upload::Nothing => return Ok(()),
+            Upload::Areas(areas) => areas,
+            Upload::Everything => &full,
+        };
         let depth = unsafe { (self.lib.default_depth)(self.display, self.screen) };
         if depth != 24 && depth != 32 {
             return Err(PlatformError(format!(
                 "X11: unsupported visual depth {depth}"
             )));
         }
-        canvas.write_argb8888(scratch);
-        let expected_stride = (width as usize)
+        for area in areas {
+            self.put_area(canvas, *area, depth as c_uint, scratch)?;
+        }
+        unsafe {
+            (self.lib.flush)(self.display);
+        }
+        Ok(())
+    }
+
+    fn put_area(
+        &self,
+        canvas: &Canvas,
+        area: PixelRect,
+        depth: c_uint,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), PlatformError> {
+        let columns = area.width.min(canvas.width.saturating_sub(area.x));
+        let rows = area.height.min(canvas.height.saturating_sub(area.y));
+        if columns == 0 || rows == 0 {
+            return Ok(());
+        }
+        let overflow = |_| PlatformError("X11: image size overflow".into());
+        let (x, y) = (
+            c_int::try_from(area.x).map_err(overflow)?,
+            c_int::try_from(area.y).map_err(overflow)?,
+        );
+        let (width, height) = (
+            c_uint::try_from(columns).map_err(overflow)?,
+            c_uint::try_from(rows).map_err(overflow)?,
+        );
+        if area == canvas.full() {
+            canvas.write_argb8888(scratch);
+        } else {
+            canvas.write_area_argb8888(area, scratch);
+        }
+        let expected_stride = columns
             .checked_mul(4)
             .ok_or_else(|| PlatformError("X11: stride overflow".into()))?;
-        let expected_len = expected_stride
-            .checked_mul(height as usize)
-            .ok_or_else(|| PlatformError("X11: image size overflow".into()))?;
-        if scratch.len() != expected_len {
+        if expected_stride.checked_mul(rows) != Some(scratch.len()) {
             return Err(PlatformError("X11: canvas byte length mismatch".into()));
         }
         let visual = unsafe { (self.lib.default_visual)(self.display, self.screen) };
@@ -650,7 +685,7 @@ impl X11Window {
             (self.lib.create_image)(
                 self.display,
                 visual,
-                depth as c_uint,
+                depth,
                 Z_PIXMAP,
                 0,
                 scratch.as_mut_ptr().cast(),
@@ -665,36 +700,33 @@ impl X11Window {
         }
         let layout_ok = unsafe {
             (*img).bits_per_pixel == 32
-                && (*img).bytes_per_line >= 0
-                && (*img).bytes_per_line as usize == expected_stride
-                && ((*img).bytes_per_line as usize).checked_mul(height as usize)
-                    == Some(scratch.len())
+                && usize::try_from((*img).bytes_per_line) == Ok(expected_stride)
         };
-        if !layout_ok {
+        if layout_ok {
             unsafe {
-                (*img).data = null_mut();
-                (self.lib.destroy_image)(img);
+                (self.lib.put_image)(
+                    self.display,
+                    self.window,
+                    gc,
+                    img,
+                    0,
+                    0,
+                    x,
+                    y,
+                    width,
+                    height,
+                );
             }
-            return Err(PlatformError("X11: unsupported XImage pixel layout".into()));
         }
         unsafe {
-            (self.lib.put_image)(
-                self.display,
-                self.window,
-                gc,
-                img,
-                0,
-                0,
-                0,
-                0,
-                width,
-                height,
-            );
             (*img).data = null_mut();
             (self.lib.destroy_image)(img);
-            (self.lib.flush)(self.display);
         }
-        Ok(())
+        if layout_ok {
+            Ok(())
+        } else {
+            Err(PlatformError("X11: unsupported XImage pixel layout".into()))
+        }
     }
 
     fn property(&self, window: Window, property: Atom, kind: Atom) -> Option<Vec<c_ulong>> {
@@ -1315,8 +1347,26 @@ fn drain_fd(fd: BorrowedFd<'_>) {
     while matches!(rustix::io::read(fd, &mut buf), Ok(n) if n > 0) {}
 }
 
+#[derive(Debug, PartialEq)]
+enum Upload<'a> {
+    Nothing,
+    Areas(&'a [PixelRect]),
+    Everything,
+}
+
+fn choose_upload(shown: Option<u64>, drawn_over: u64, areas: &[PixelRect]) -> Upload<'_> {
+    if shown != Some(drawn_over) {
+        Upload::Everything
+    } else if areas.is_empty() {
+        Upload::Nothing
+    } else {
+        Upload::Areas(areas)
+    }
+}
+
 #[derive(Default)]
 struct SessionState {
+    shown: Option<u64>,
     bar: Bar,
     modifiers: Modifiers,
     presented_once: bool,
@@ -1327,7 +1377,13 @@ struct SessionState {
 }
 
 impl SessionState {
+    fn expose(&mut self) {
+        self.shown = None;
+        self.needs_redraw = true;
+    }
+
     fn reset(&mut self) {
+        self.shown = None;
         self.bar.reset();
         self.modifiers = Modifiers::default();
         self.presented_once = false;
@@ -1499,9 +1555,7 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
                         pending_events.push(Event::CloseRequested);
                     }
                 }
-                EXPOSE => {
-                    state.needs_redraw = true;
-                }
+                EXPOSE => state.expose(),
                 PROPERTY_NOTIFY => {
                     frame_changed |= win.describes_frame(unsafe { raw.property });
                 }
@@ -1867,11 +1921,14 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
                     1.0,
                     crate::style::value::Rgba::WHITE,
                 );
-                let _ = app.draw(&mut canvas);
+                let drawn_over = canvas.stamp();
+                let areas = app.draw(&mut canvas);
                 if app.session_monitor().is_some_and(|m| m.pending()) {
                     state.needs_redraw = true;
                 } else {
-                    win.present_cpu(&canvas, &mut cpu_scratch)?;
+                    let upload = choose_upload(state.shown, drawn_over, &areas);
+                    win.present_cpu(&canvas, upload, &mut cpu_scratch)?;
+                    state.shown = Some(canvas.stamp());
                     state.presented_once = true;
                     state.awaiting_session = false;
                     state.redraw_retry = None;
@@ -1990,6 +2047,67 @@ mod tests {
         assert!(state.awaiting_session && state.needs_redraw && !state.presented_once);
         assert!(state.last_frame_start.is_none());
         assert!(state.bar.notice.stale(TitleBarState::default()));
+    }
+
+    fn canvas() -> Canvas {
+        Canvas::new(8, 8, 1.0, crate::style::value::Rgba::WHITE)
+    }
+
+    const CHANGED: [PixelRect; 1] = [PixelRect {
+        x: 2,
+        y: 3,
+        width: 4,
+        height: 1,
+    }];
+
+    #[test]
+    fn a_small_change_sends_only_its_own_pixels() {
+        let canvas = canvas();
+        let shown = Some(canvas.stamp());
+        assert_eq!(
+            choose_upload(shown, canvas.stamp(), &CHANGED),
+            Upload::Areas(&CHANGED)
+        );
+        assert_eq!(choose_upload(shown, canvas.stamp(), &[]), Upload::Nothing);
+    }
+
+    #[test]
+    fn a_window_that_lost_its_picture_gets_all_of_it() {
+        let canvas = canvas();
+        let mut state = SessionState::default();
+        for areas in [&CHANGED[..], &[]] {
+            assert_eq!(
+                choose_upload(state.shown, canvas.stamp(), areas),
+                Upload::Everything
+            );
+        }
+        for lose in [SessionState::expose, SessionState::reset] {
+            state.shown = Some(canvas.stamp());
+            state.needs_redraw = false;
+            lose(&mut state);
+            assert!(state.needs_redraw);
+            for areas in [&CHANGED[..], &[]] {
+                assert_eq!(
+                    choose_upload(state.shown, canvas.stamp(), areas),
+                    Upload::Everything
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_the_window_never_showed_makes_the_next_one_complete() {
+        let mut canvas = canvas();
+        let shown = Some(canvas.stamp());
+        let mut held_back = |change: &dyn Fn(&mut Canvas)| {
+            change(&mut canvas);
+            choose_upload(shown, canvas.stamp(), &CHANGED) == Upload::Everything
+        };
+        assert!(held_back(&|c| c.redraw(&Default::default(), &CHANGED)));
+        assert!(held_back(&|c| {
+            c.ensure(9, 8, 1.0, crate::style::value::Rgba::WHITE);
+            c.ensure(8, 8, 1.0, crate::style::value::Rgba::WHITE);
+        }));
     }
 
     fn left_press_at(x: c_int, y: c_int) -> XButtonEvent {

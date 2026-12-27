@@ -1651,8 +1651,10 @@ impl Stylist {
                 ChangeKind::Children(n)
                 | ChangeKind::Classes(n)
                 | ChangeKind::Props(n)
-                | ChangeKind::Described(n, _)
                 | ChangeKind::ElementMut(n) => Some(n),
+                ChangeKind::Described(n, name) if self.reach.descriptions.contains(&name) => {
+                    Some(n)
+                }
                 _ => None,
             })
             .filter(|&n| doc.is_live(n))

@@ -129,6 +129,10 @@ impl<M: TextMeasure> View<M> {
         self.glide = (!done && (still || moved)).then_some(glide);
     }
 
+    pub(crate) fn end_glide(&mut self, node: NodeRef) {
+        self.glide.take_if(|glide| glide.node == node);
+    }
+
     pub(super) fn gliding(&self) -> bool {
         self.glide.is_some()
     }

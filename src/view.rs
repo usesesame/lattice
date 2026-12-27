@@ -847,7 +847,7 @@ impl<M: TextMeasure> View<M> {
         let Some(handle) = self.doc.handle(node) else {
             return false;
         };
-        self.glide = self.glide.filter(|glide| glide.node != handle);
+        self.end_glide(handle);
         if (self.frame.is_none() || self.frame_revision != self.doc.revision())
             && self.update().is_err()
         {
@@ -1257,7 +1257,7 @@ impl<M: TextMeasure> View<M> {
         let Some(h) = self.doc.handle(node) else {
             return false;
         };
-        self.glide = self.glide.filter(|glide| glide.node != h);
+        self.end_glide(h);
         let now = self.scroll.get(&h).copied().unwrap_or(sc.offset);
         let clamp = |v: f32, current: f32, max: f32, on: bool| {
             if !on {

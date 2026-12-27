@@ -9,6 +9,9 @@ use core::sync::atomic::{AtomicU16, Ordering};
 /// The number of cache entries for each node in the tree
 const CACHE_SIZE: usize = 9;
 
+/// The bit of [`Cache::carried_entries`] that stands for the final layout entry
+const CARRIED_FINAL_LAYOUT: u16 = 1 << CACHE_SIZE;
+
 /// `f32::INFINITY` as a u32
 const INFINITY_BITS: u32 = f32::INFINITY.to_bits();
 /// `f32::NEG_INFINITY` as a u32
@@ -211,10 +214,12 @@ pub struct Cache {
     /// Atomic so that [`Cache::get`] can take `&self`. Each flag is only ever written with a
     /// plain (non read-modify-write) `Relaxed` store, so a racing write can at worst lose a hint.
     recently_used_entries: AtomicU16,
-    /// Tracks which measure entries were brought over from an earlier layout pass with
+    /// Tracks which entries were brought over from an earlier layout pass with
     /// [`Cache::carry_over`] and have not been used in this pass yet. Within one pass the height of
     /// the parent is left out of the comparison in [`Cache::get`]. An earlier pass may have had
-    /// another parent height, so these entries also have to match on it.
+    /// another parent height, so these measure entries also have to match on it. Measuring a node
+    /// can lay out its children for the measured size, so a final layout from an earlier pass no
+    /// longer describes them and is dropped by [`Cache::store`].
     carried_entries: AtomicU16,
     /// The next measure entry to consider replacing
     next_measure_entry: u8,
@@ -278,7 +283,7 @@ impl Cache {
     /// same nodes may have other ids. `renumber` gives the new id of a node of the earlier tree.
     /// A final layout that refers to a node without a new id is dropped.
     pub fn carry_over(&mut self, renumber: impl Fn(NodeId) -> Option<NodeId>) {
-        let mut carried = 0;
+        let mut carried = CARRIED_FINAL_LAYOUT;
         for (index, entry) in self.measure_entries.iter().enumerate() {
             carried |= (entry.is_some() as u16) << index;
         }
@@ -305,7 +310,10 @@ impl Cache {
         let key = CacheKey::from(input);
         match input.run_mode {
             RunMode::PerformLayout => {
-                self.final_layout_entry.as_ref().filter(|entry| entry.key == key).map(|e| e.content.clone())
+                let entry = self.final_layout_entry.as_ref().filter(|entry| entry.key == key)?;
+                let carried = self.carried_entries.load(Ordering::Relaxed);
+                self.carried_entries.store(carried & !CARRIED_FINAL_LAYOUT, Ordering::Relaxed);
+                Some(entry.content.clone())
             }
             RunMode::ComputeSize => {
                 for (index, entry) in self.measure_entries.iter().enumerate() {
@@ -352,9 +360,14 @@ impl Cache {
         match input.run_mode {
             RunMode::PerformLayout => {
                 self.is_empty = false;
+                *self.carried_entries.get_mut() &= !CARRIED_FINAL_LAYOUT;
                 self.final_layout_entry = Some(CacheEntry { key, content: layout_output })
             }
             RunMode::ComputeSize => {
+                if *self.carried_entries.get_mut() & CARRIED_FINAL_LAYOUT != 0 {
+                    *self.carried_entries.get_mut() &= !CARRIED_FINAL_LAYOUT;
+                    self.final_layout_entry = None;
+                }
                 // Measure entries only store the size, and cache hits are reconstructed with
                 // `LayoutOutput::from_outer_size`, which resets the margin-collapse metadata
                 // (`top_margin`, `bottom_margin`, `margins_can_collapse_through`). Results that

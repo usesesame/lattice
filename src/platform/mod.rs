@@ -264,6 +264,8 @@ pub enum Cursor {
     Move,
     ColResize,
     RowResize,
+    NwseResize,
+    NeswResize,
 }
 
 impl Cursor {
@@ -276,6 +278,8 @@ impl Cursor {
             "move" => Cursor::Move,
             "col-resize" => Cursor::ColResize,
             "row-resize" => Cursor::RowResize,
+            "nwse-resize" => Cursor::NwseResize,
+            "nesw-resize" => Cursor::NeswResize,
             _ => Cursor::Default,
         }
     }
@@ -761,6 +765,8 @@ mod tests {
     fn resize_cursors_come_from_their_css_names() {
         assert_eq!(Cursor::from_css("col-resize"), Cursor::ColResize);
         assert_eq!(Cursor::from_css("row-resize"), Cursor::RowResize);
+        assert_eq!(Cursor::from_css("nwse-resize"), Cursor::NwseResize);
+        assert_eq!(Cursor::from_css("nesw-resize"), Cursor::NeswResize);
         assert_eq!(Cursor::from_css("unknown-resize"), Cursor::Default);
     }
 

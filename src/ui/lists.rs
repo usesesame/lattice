@@ -1,5 +1,6 @@
 use super::*;
 use crate::dom::VirtualWindow;
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use taffy::util::ResolveOrZero;
 
@@ -23,6 +24,47 @@ fn bounded(value: f32) -> f32 {
     }
 }
 
+#[derive(Clone, Default)]
+struct Heights {
+    rows: BTreeMap<usize, f32>,
+    totals: OnceCell<Vec<(usize, f64)>>,
+}
+
+impl Heights {
+    fn insert(&mut self, row: usize, height: f32) {
+        if self.rows.insert(row, height) != Some(height) {
+            self.totals.take();
+        }
+    }
+
+    fn trim(&mut self, start: usize) {
+        while self.rows.len() > MAX_MEASURED {
+            self.totals.take();
+            if self.rows.first_key_value().is_some_and(|(&i, _)| i < start) {
+                self.rows.pop_first();
+            } else {
+                self.rows.pop_last();
+            }
+        }
+    }
+
+    fn before(&self, row: usize) -> (usize, f64) {
+        let totals = self.totals.get_or_init(|| {
+            let mut sum = 0.0;
+            self.rows
+                .iter()
+                .map(|(&i, &h)| {
+                    sum += f64::from(h);
+                    (i, sum)
+                })
+                .collect()
+        });
+        let count = totals.partition_point(|&(i, _)| i < row);
+        let sum = count.checked_sub(1).map_or(0.0, |last| totals[last].1);
+        (count, sum)
+    }
+}
+
 struct Items {
     count: usize,
     columns: usize,
@@ -37,7 +79,7 @@ pub(super) struct Position {
     revision: u64,
     height: RowHeight,
     uniform: Option<f32>,
-    measured: BTreeMap<usize, f32>,
+    measured: Heights,
     gap: f32,
     port: f32,
     top: f32,
@@ -194,7 +236,7 @@ impl<Msg: 'static> Spec<Msg> {
 pub(super) struct List<Msg> {
     spec: Spec<Msg>,
     uniform: Option<f32>,
-    measured: BTreeMap<usize, f32>,
+    measured: Heights,
     gap: f32,
     port: f32,
     top: f32,
@@ -212,7 +254,7 @@ impl<Msg: 'static> List<Msg> {
         Self {
             spec,
             uniform: None,
-            measured: BTreeMap::new(),
+            measured: Heights::default(),
             gap: 0.0,
             port: 1.0,
             top: 0.0,
@@ -303,12 +345,8 @@ impl<Msg: 'static> List<Msg> {
         let estimate = self
             .uniform
             .unwrap_or_else(|| self.spec.geometry.estimate()) as f64;
-        let delta: f64 = self
-            .measured
-            .range(..end)
-            .map(|(_, &h)| h as f64 - estimate)
-            .sum();
-        (estimate + self.gap as f64) * end as f64 + delta
+        let (known, sum) = self.measured.before(end);
+        (estimate + self.gap as f64) * end as f64 + (sum - known as f64 * estimate)
     }
 
     fn at(&self, y: f64) -> usize {
@@ -361,17 +399,22 @@ impl<Msg: 'static> List<Msg> {
         if spec.geometry.height == self.spec.geometry.height
             && spec.geometry.version() == self.spec.geometry.version()
         {
-            self.measured = self
+            let rows = self
                 .measured
+                .rows
                 .iter()
                 .filter_map(|(&i, &h)| {
                     let key = (self.spec.geometry.key)(i);
                     Some((spec.geometry.index(key)?, h))
                 })
                 .collect();
+            self.measured = Heights {
+                rows,
+                totals: OnceCell::new(),
+            };
         } else {
             self.uniform = None;
-            self.measured.clear();
+            self.measured = Heights::default();
         }
         self.spec = spec;
         if let Some((index, delta)) = anchor {
@@ -420,26 +463,12 @@ impl<Msg: 'static> List<Msg> {
                     self.measured.insert(i, bounded(row.border_box.height));
                 }
             }
-            self.trim(window.range.start);
+            self.measured.trim(window.range.start);
         }
         if self.aim.is_some() {
             self.align();
         } else if let Some((i, delta)) = anchor {
             self.hold(i, delta);
-        }
-    }
-
-    fn trim(&mut self, start: usize) {
-        while self.measured.len() > MAX_MEASURED {
-            if self
-                .measured
-                .first_key_value()
-                .is_some_and(|(&i, _)| i < start)
-            {
-                self.measured.pop_first();
-            } else {
-                self.measured.pop_last();
-            }
         }
     }
 
@@ -453,7 +482,7 @@ impl<Msg: 'static> List<Msg> {
         let last = self.at(y + f64::from(self.port) - 0.001);
         let mut end = last + 1;
         if matches!(g.height, RowHeight::Estimated(_))
-            && !self.measured.contains_key(&last)
+            && !self.measured.rows.contains_key(&last)
             && last > first
         {
             let span = (self.prefix(last) - self.prefix(first)) as f32;
@@ -555,7 +584,7 @@ impl<Msg: 'static, M: TextMeasure> ListDriver<M> for Tree<Msg> {
         }
         let anchor = state.anchor();
         state.measured.insert(index, bounded(height));
-        state.trim(index);
+        state.measured.trim(index);
         if let Some((i, delta)) = anchor {
             state.hold(i, delta);
         }
@@ -632,7 +661,7 @@ impl<Msg: 'static, M: TextMeasure> ListDriver<M> for Tree<Msg> {
             let env = view.list_environment();
             if list.environment.replace(env).is_some_and(|old| old != env) {
                 let anchor = list.anchor();
-                list.measured.clear();
+                list.measured = Heights::default();
                 list.uniform = None;
                 if let Some((index, delta)) = anchor {
                     list.hold(index, delta);
@@ -734,21 +763,21 @@ mod tests {
         list.port = 120.;
         for i in 0..10000 {
             list.measured.insert(i, 24.);
-            list.trim(i);
+            list.measured.trim(i);
         }
         list.offset = list.prefix(9995);
         let saved = list.position(19991, 0., None).unwrap();
-        assert_eq!(saved.measured.len(), MAX_MEASURED);
+        assert_eq!(saved.measured.rows.len(), MAX_MEASURED);
         let mut next = shelf();
         assert_eq!(next.aim(19991, Some(saved), Some(env)), Some((9995, true)));
-        assert_eq!(next.measured.len(), MAX_MEASURED);
+        assert_eq!(next.measured.rows.len(), MAX_MEASURED);
         let saved = next.position(19991, 0., None).unwrap();
         let mut newer = shelf();
         assert_eq!(
             newer.aim(19991, Some(saved), Some(Environment { fonts: 2, ..env })),
             Some((9995, false))
         );
-        assert!(newer.measured.is_empty());
+        assert_eq!(newer.measured.rows.len(), 0);
         assert_eq!(newer.aim, Some((9995, None)));
     }
 
@@ -760,5 +789,121 @@ mod tests {
             assert_eq!(list.aim(key, None, None), None);
             assert!(list.aim.is_none());
         }
+    }
+
+    fn keyed(keys: Vec<usize>) -> Spec<()> {
+        let places: HashMap<usize, usize> = keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+        let list = virtual_list(keys.len(), RowHeight::Estimated(20.), |_| el("div"))
+            .list_keys(move |i| keys[i], move |key| places.get(&key).copied());
+        *list.list.unwrap()
+    }
+
+    fn check(list: &List<()>, step: usize) {
+        let mut y = 0.0;
+        let count = list.spec.geometry.count;
+        for row in 0..count {
+            assert_eq!(list.prefix(row), y, "step {step} row {row}");
+            assert_eq!(list.at(y), row, "step {step} row {row}");
+            let height = list.measured.rows.get(&row).copied().unwrap_or(20.);
+            y += f64::from(height + list.gap);
+        }
+        assert_eq!(list.prefix(count), y, "step {step}");
+    }
+
+    #[test]
+    fn positions_match_the_sum_of_every_row_through_random_changes() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut roll = |sides: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % sides as u64) as usize
+        };
+        let mut keys: Vec<usize> = (0..300).collect();
+        let mut list = List::new(keyed(keys.clone()));
+        list.gap = 4.;
+        list.port = 200.;
+        for step in 0..400 {
+            let held = list.anchor();
+            let key = held.map(|(row, _)| keys[row]);
+            match roll(7) {
+                0..=2 => {
+                    let start = list.at(list.offset);
+                    for row in start.saturating_sub(4)..(start + 12).min(keys.len()) {
+                        list.measured.insert(row, [20., 24., 31.5, 57.25][roll(4)]);
+                    }
+                    if let Some((row, delta)) = held {
+                        list.hold(row, delta);
+                    }
+                }
+                3 => {
+                    list.offset = list.max_offset() * roll(1000) as f64 / 999.;
+                    check(&list, step);
+                    continue;
+                }
+                4 if keys.len() > 40 => {
+                    keys.remove(roll(keys.len()));
+                    list.replace(keyed(keys.clone()));
+                }
+                5 => {
+                    let moved = keys.remove(roll(keys.len()));
+                    keys.insert(roll(keys.len() + 1), moved);
+                    list.replace(keyed(keys.clone()));
+                }
+                6 if roll(4) == 0 => {
+                    list.measured = Heights::default();
+                    if let Some((row, delta)) = held {
+                        list.hold(row, delta);
+                    }
+                }
+                _ => {}
+            }
+            check(&list, step);
+            if let (Some((_, delta)), Some(key)) = (held, key)
+                && let Some(row) = keys.iter().position(|&k| k == key)
+            {
+                assert_eq!(list.offset, (list.prefix(row) + delta).max(0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn dropped_measurements_leave_the_running_totals() {
+        let mut heights = Heights::default();
+        for row in 0..MAX_MEASURED + 10 {
+            heights.insert(row, 2.);
+        }
+        assert_eq!(heights.before(usize::MAX).0, MAX_MEASURED + 10);
+        heights.trim(6);
+        assert_eq!(heights.before(6), (0, 0.0));
+        assert_eq!(heights.before(7), (1, 2.0));
+        let all = (MAX_MEASURED, 2.0 * MAX_MEASURED as f64);
+        assert_eq!(heights.before(usize::MAX), all);
+    }
+
+    #[test]
+    fn running_totals_are_kept_until_a_measurement_changes() {
+        let mut list = shelf();
+        let totals = |list: &List<()>| {
+            list.prefix(10000);
+            list.measured.totals.get().unwrap().as_ptr()
+        };
+        for row in 0..6000 {
+            list.measured.insert(row, 24.);
+            list.measured.trim(row);
+        }
+        let kept = totals(&list);
+        assert_eq!(list.measured.totals.get().unwrap().len(), MAX_MEASURED);
+        assert_eq!(list.prefix(10000), 20. * 10000. + 4. * MAX_MEASURED as f64);
+        for row in 5000..5020 {
+            list.measured.insert(row, 24.);
+            list.measured.trim(row);
+        }
+        assert_eq!(totals(&list), kept);
+        list.measured.insert(5000, 25.);
+        assert_eq!(
+            list.prefix(10000),
+            20. * 10000. + 4. * MAX_MEASURED as f64 + 1.
+        );
     }
 }

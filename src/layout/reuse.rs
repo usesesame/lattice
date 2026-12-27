@@ -511,6 +511,61 @@ mod tests {
     }
 
     #[test]
+    fn words_stay_on_one_line_when_their_box_is_measured_after_its_layout() {
+        let mut stylist = Stylist::new(MediaEnv::default());
+        stylist.add_stylesheet(Stylesheet::parse(
+            ".outer { display: inline-flex; padding: 0 5% }
+             .column { display: inline-flex; flex-direction: column }
+             .part { display: inline-flex; height: 42% }",
+        ));
+        let mut doc = Document::new();
+        let outer = doc.append(doc.root(), Element::new("div").class("outer"));
+        let column = doc.append(outer, Element::new("div").class("column"));
+        let block = doc.append(column, Element::new("div"));
+        let part = doc.append(block, Element::new("div").class("part"));
+        let words = doc.append(part, Element::new("div"));
+        doc.append_text(words, "two words");
+        let styles = stylist.compute(&doc);
+        let layout = layout(&doc, &styles, (400.0, 300.0), &mut FixedAdvance).unwrap();
+        let of = |node| layout.get(node).unwrap().border_box;
+        assert_eq!(of(words).width, of(part).width);
+        assert_eq!(of(words).height, of(part).height);
+    }
+
+    #[test]
+    fn a_width_that_comes_from_a_percentage_height_follows_the_window() {
+        let mut stylist = Stylist::new(MediaEnv::default());
+        stylist.add_stylesheet(Stylesheet::parse(
+            ".page { height: 100% }
+             .card { width: max-content; height: 50% }
+             .square { height: 100%; aspect-ratio: 1 }",
+        ));
+        let mut doc = Document::new();
+        let page = doc.append(doc.root(), Element::new("div").class("page"));
+        let card = doc.append(page, Element::new("div").class("card"));
+        doc.append(card, Element::new("div").class("square"));
+        let styles = stylist.compute(&doc);
+        let mut last = layout(&doc, &styles, (500.0, 400.0), &mut FixedAdvance).unwrap();
+        for height in [600.0, 300.0] {
+            let viewport = (500.0, height);
+            let texts = HashMap::new();
+            let again = layout_again(
+                &doc,
+                &styles,
+                viewport,
+                &mut FixedAdvance,
+                &texts,
+                Some(last),
+            )
+            .unwrap();
+            let fresh = layout(&doc, &styles, viewport, &mut FixedAdvance).unwrap();
+            assert_eq!(fresh.get(card).unwrap().border_box.width, height / 2.0);
+            assert_eq!(again.differences(&fresh), Vec::<String>::new());
+            last = again;
+        }
+    }
+
+    #[test]
     fn a_box_measured_anew_lays_out_its_content_again() {
         let mut stylist = Stylist::new(MediaEnv::default());
         stylist.add_stylesheet(Stylesheet::parse(

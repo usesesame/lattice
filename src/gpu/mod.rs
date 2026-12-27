@@ -20,6 +20,7 @@ use crate::transform::Matrix;
 use atlas::{AtlasEntry, AtlasKey, MaskAtlas};
 use layers::{LayerPool, LayerTexture};
 use std::future::Future;
+use std::ops::Range;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
@@ -50,7 +51,15 @@ const FLAG_BORDER_UNIFORM: u32 = 4;
 const PRIMITIVE_STRIDE: usize = 224;
 const STOP_STRIDE: usize = 32;
 const CLIP_STRIDE: usize = 64;
+const VIEWPORT_BYTES: usize = 16;
 const BLIT_BYTES: usize = 336 + 400 + MAX_CLIP_DEPTH * CLIP_STRIDE;
+
+type BufferKind = (&'static str, wgpu::BufferUsages);
+const VIEWPORTS: BufferKind = ("lattice-viewport-uniform", wgpu::BufferUsages::UNIFORM);
+const BLITS: BufferKind = ("lattice-blit-uniform", wgpu::BufferUsages::UNIFORM);
+const PRIMITIVES: BufferKind = ("lattice-primitives", wgpu::BufferUsages::STORAGE);
+const STOPS: BufferKind = ("lattice-gradient-stops", wgpu::BufferUsages::STORAGE);
+const CLIPS: BufferKind = ("lattice-clip-shapes", wgpu::BufferUsages::STORAGE);
 
 enum Blit<'a> {
     Copy,
@@ -296,11 +305,32 @@ struct ActiveLayer {
     clip_depth: usize,
 }
 
+enum Draw {
+    Nothing,
+    Shapes {
+        instances: Range<u32>,
+        viewport: u32,
+    },
+    Blit {
+        source: wgpu::TextureView,
+        params: u32,
+        blend: bool,
+    },
+}
+
+struct Step {
+    target: wgpu::TextureView,
+    clear: Option<[f64; 4]>,
+    scissor: [u32; 4],
+    draw: Draw,
+}
+
 #[derive(Default)]
 struct PassBuffer {
     primitives: Vec<PrimitiveGpu>,
     stops: Vec<GradientStopGpu>,
     clips: Vec<ClipShapeGpu>,
+    recorded: usize,
 }
 
 impl PassBuffer {
@@ -308,6 +338,16 @@ impl PassBuffer {
         self.primitives.clear();
         self.stops.clear();
         self.clips.clear();
+        self.recorded = 0;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.primitives.len() == self.recorded
+    }
+
+    fn take(&mut self) -> Range<u32> {
+        let start = std::mem::replace(&mut self.recorded, self.primitives.len());
+        start as u32..self.recorded as u32
     }
 
     fn push_ring(
@@ -449,8 +489,13 @@ pub struct GpuRenderer {
     blit_pipeline: wgpu::RenderPipeline,
     replace_pipeline: wgpu::RenderPipeline,
     blit_bind_group_layout: wgpu::BindGroupLayout,
+    uniform_step: usize,
     viewport_buffer: wgpu::Buffer,
+    viewport_cap: u64,
+    viewport_written: u64,
     blit_uniform_buffer: wgpu::Buffer,
+    blit_uniform_cap: u64,
+    blit_uniform_written: u64,
     primitive_buffer: wgpu::Buffer,
     primitive_cap: u64,
     primitive_written: u64,
@@ -463,7 +508,10 @@ pub struct GpuRenderer {
     prim_scratch: Vec<u8>,
     stop_scratch: Vec<u8>,
     clip_scratch: Vec<u8>,
+    viewport_scratch: Vec<u8>,
     blit_scratch: Vec<u8>,
+    steps: Vec<Step>,
+    submissions: u64,
     atlas: MaskAtlas,
     glyphs: GlyphCache,
     layer_pool: LayerPool,
@@ -477,7 +525,9 @@ impl Drop for GpuRenderer {
         self.prim_scratch.zeroize();
         self.stop_scratch.zeroize();
         self.clip_scratch.zeroize();
+        self.viewport_scratch.zeroize();
         self.blit_scratch.zeroize();
+        self.steps.clear();
         self.sdf_bind_group = None;
         self.target = None;
         self.layer_pool.clear();
@@ -632,8 +682,8 @@ impl GpuRenderer {
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(16),
+                        has_dynamic_offset: true,
+                        min_binding_size: std::num::NonZeroU64::new(VIEWPORT_BYTES as u64),
                     },
                     count: None,
                 },
@@ -742,7 +792,7 @@ impl GpuRenderer {
                         visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
+                            has_dynamic_offset: true,
                             min_binding_size: std::num::NonZeroU64::new(BLIT_BYTES as u64),
                         },
                         count: None,
@@ -804,25 +854,18 @@ impl GpuRenderer {
 
         let blit_pipeline = make_blit(Some(blend));
         let replace_pipeline = make_blit(None);
-        let viewport_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lattice-viewport-uniform"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let blit_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lattice-blit-uniform"),
-            size: BLIT_BYTES as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let uniform_step = device.limits().min_uniform_buffer_offset_alignment.max(1) as usize;
+        let viewport_cap = VIEWPORT_BYTES.next_multiple_of(uniform_step) as u64 * 16;
+        let viewport_buffer = create_buffer(&device, VIEWPORTS, viewport_cap);
+        let blit_uniform_cap = BLIT_BYTES.next_multiple_of(uniform_step) as u64 * 4;
+        let blit_uniform_buffer = create_buffer(&device, BLITS, blit_uniform_cap);
 
         let primitive_cap = (PRIMITIVE_STRIDE * 64) as u64;
-        let primitive_buffer = create_storage_buffer(&device, "lattice-primitives", primitive_cap);
+        let primitive_buffer = create_buffer(&device, PRIMITIVES, primitive_cap);
         let stop_cap = (STOP_STRIDE * 64) as u64;
-        let stop_buffer = create_storage_buffer(&device, "lattice-gradient-stops", stop_cap);
+        let stop_buffer = create_buffer(&device, STOPS, stop_cap);
         let clip_cap = (CLIP_STRIDE * 64) as u64;
-        let clip_buffer = create_storage_buffer(&device, "lattice-clip-shapes", clip_cap);
+        let clip_buffer = create_buffer(&device, CLIPS, clip_cap);
         let atlas = MaskAtlas::new(&device, atlas_size);
 
         pop_error_scopes(internal_guard, oom_guard, validation_guard)?;
@@ -846,8 +889,13 @@ impl GpuRenderer {
             blit_pipeline,
             replace_pipeline,
             blit_bind_group_layout,
+            uniform_step,
             viewport_buffer,
+            viewport_cap,
+            viewport_written: 0,
             blit_uniform_buffer,
+            blit_uniform_cap,
+            blit_uniform_written: 0,
             primitive_buffer,
             primitive_cap,
             primitive_written: 0,
@@ -860,7 +908,10 @@ impl GpuRenderer {
             prim_scratch: Vec::new(),
             stop_scratch: Vec::new(),
             clip_scratch: Vec::new(),
+            viewport_scratch: Vec::new(),
             blit_scratch: Vec::new(),
+            steps: Vec::new(),
+            submissions: 0,
             atlas,
             glyphs: GlyphCache::default(),
             layer_pool: LayerPool::new(layer_vram_cap),
@@ -888,15 +939,24 @@ impl GpuRenderer {
         self.stop_scratch.clear();
         self.clip_scratch.zeroize();
         self.clip_scratch.clear();
+        self.viewport_scratch.zeroize();
         self.blit_scratch.zeroize();
-        self.blit_scratch.clear();
+        self.forget_steps();
 
         let validation_guard = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let oom_guard = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let internal_guard = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
 
-        zero_gpu_buffer(&self.queue, &self.viewport_buffer, 16);
-        zero_gpu_buffer(&self.queue, &self.blit_uniform_buffer, BLIT_BYTES as u64);
+        zero_gpu_buffer(
+            &self.queue,
+            &self.viewport_buffer,
+            self.viewport_written.min(self.viewport_cap),
+        );
+        zero_gpu_buffer(
+            &self.queue,
+            &self.blit_uniform_buffer,
+            self.blit_uniform_written.min(self.blit_uniform_cap),
+        );
         zero_gpu_buffer(
             &self.queue,
             &self.primitive_buffer,
@@ -912,6 +972,8 @@ impl GpuRenderer {
             &self.clip_buffer,
             self.clip_written.min(self.clip_cap),
         );
+        self.viewport_written = 0;
+        self.blit_uniform_written = 0;
         self.primitive_written = 0;
         self.stop_written = 0;
         self.clip_written = 0;
@@ -928,6 +990,10 @@ impl GpuRenderer {
 
     pub fn sdf_bind_group_rebuilds(&self) -> u64 {
         self.sdf_bind_group_rebuilds
+    }
+
+    pub fn submissions(&self) -> u64 {
+        self.submissions
     }
 
     pub fn offscreen_staging_bytes(&self) -> u64 {
@@ -1241,15 +1307,16 @@ impl GpuRenderer {
             return Err(GpuError::ReadbackFailed("missing readback staging buffer"));
         };
 
-        let submit_res = self.submit_pass(
-            &scene.pass,
+        self.record_shapes(
+            0..scene.pass.primitives.len() as u32,
             &target.view,
             (scene.width, scene.height),
             (0, 0),
             (scene.width, scene.height),
             Some(scene.clear_color),
         );
-        if let Err(err) = submit_res {
+        if let Err(err) = self.submit_steps(&scene.pass) {
+            self.forget_steps();
             drop(target);
             let _ = pop_error_scopes(internal_guard, oom_guard, validation_guard);
             let _ = self.take_uncaptured_error();
@@ -1354,41 +1421,55 @@ impl GpuRenderer {
         surface: SurfaceInfo,
         view: &wgpu::TextureView,
     ) -> Result<(), GpuError> {
+        let result = self.render_frame(list, surface, view);
+        self.forget_steps();
+        result
+    }
+
+    fn render_frame(
+        &mut self,
+        list: &DisplayList,
+        surface: SurfaceInfo,
+        view: &wgpu::TextureView,
+    ) -> Result<(), GpuError> {
         if !list
             .items
             .iter()
             .any(|i| matches!(i, Item::Backdrop { .. }))
         {
-            return self.render_passes(list, surface, view);
+            let pass = self.record_passes(list, surface, view)?;
+            return self.submit_steps(&pass);
         }
         let (w, h, _) = self.validate_surface(surface)?;
         let texture = self
             .layer_pool
             .acquire(&self.device, self.format.texture_format(), w, h, true)
             .ok_or_else(|| GpuError::OutOfMemory("backdrop target exceeds layer pool".into()))?;
-        let result = self.render_passes(list, surface, &texture.view);
-        if result.is_ok() {
-            self.blit_layer(
-                &texture.view,
-                (0, 0),
-                (w, h),
-                Blit::Copy,
-                view,
-                (w, h),
-                (0, 0),
-                (w, h),
-            );
-        }
+        let result = self
+            .record_passes(list, surface, &texture.view)
+            .and_then(|pass| {
+                self.record_blit(
+                    &texture.view,
+                    (0, 0),
+                    (w, h),
+                    Blit::Copy,
+                    view,
+                    (w, h),
+                    (0, 0),
+                    (w, h),
+                );
+                self.submit_steps(&pass)
+            });
         self.layer_pool.release(texture);
         result
     }
 
-    fn render_passes(
+    fn record_passes(
         &mut self,
         list: &DisplayList,
         surface: SurfaceInfo,
         main_view: &wgpu::TextureView,
-    ) -> Result<(), GpuError> {
+    ) -> Result<PassBuffer, GpuError> {
         let (width, height, scale) = self.validate_surface(surface)?;
         if self.glyphs.forget_moved(list.forgotten) {
             self.atlas.forget_moved();
@@ -1430,14 +1511,13 @@ impl GpuRenderer {
                     } => {
                         self.flush_current_target(
                             &mut pass,
-                            &mut clip_stack,
                             &mut active_layers,
                             main_view,
                             (width, height),
                             main_clear,
                             &mut main_cleared,
                             true,
-                        )?;
+                        );
                         let mut layers = active_layers
                             .iter()
                             .rev()
@@ -1472,6 +1552,9 @@ impl GpuRenderer {
                                     "backdrop exceeds pixel limit".into(),
                                 ));
                             }
+                            if self.layer_pool.evicts_for(size.0, size.1) {
+                                self.submit_recorded(&mut pass, &mut clip_stack)?;
+                            }
                             let tmp = self
                                 .layer_pool
                                 .acquire(
@@ -1485,7 +1568,7 @@ impl GpuRenderer {
                                     GpuError::OutOfMemory("blur exceeds layer pool".into())
                                 })?;
                             let weights = crate::paint::blur_weights(sigma * scale);
-                            self.blit_layer(
+                            self.record_blit(
                                 src.0,
                                 (x, y),
                                 size,
@@ -1495,7 +1578,7 @@ impl GpuRenderer {
                                 (x, y),
                                 size,
                             );
-                            self.blit_layer(
+                            self.record_blit(
                                 &tmp.view,
                                 (x, y),
                                 size,
@@ -1576,6 +1659,17 @@ impl GpuRenderer {
                         let lw = lx1 - lx0;
                         let lh = ly1 - ly0;
                         let acquired = if real_depth < MAX_LAYER_DEPTH {
+                            if self.layer_pool.evicts_for(lw, lh) {
+                                self.submit_so_far(
+                                    &mut pass,
+                                    &mut clip_stack,
+                                    &mut active_layers,
+                                    main_view,
+                                    (width, height),
+                                    main_clear,
+                                    &mut main_cleared,
+                                )?;
+                            }
                             self.layer_pool.acquire(
                                 &self.device,
                                 self.format.texture_format(),
@@ -1589,7 +1683,6 @@ impl GpuRenderer {
                         if let Some(tex) = acquired {
                             self.flush_current_target(
                                 &mut pass,
-                                &mut clip_stack,
                                 &mut active_layers,
                                 main_view,
                                 (width, height),
@@ -1609,7 +1702,7 @@ impl GpuRenderer {
                                             }
                                         )
                                     }),
-                            )?;
+                            );
                             active_layers.push(ActiveLayer {
                                 effect,
                                 texture: Some(tex),
@@ -1644,7 +1737,7 @@ impl GpuRenderer {
                             (width, height),
                             main_clear,
                             &mut main_cleared,
-                        )?;
+                        );
                     }
                     Item::Fill { rect, radii, color } => {
                         if needs_pass_flush(
@@ -1655,7 +1748,7 @@ impl GpuRenderer {
                             max_clips,
                             0,
                         ) {
-                            self.flush_current_target(
+                            self.submit_so_far(
                                 &mut pass,
                                 &mut clip_stack,
                                 &mut active_layers,
@@ -1663,7 +1756,6 @@ impl GpuRenderer {
                                 (width, height),
                                 main_clear,
                                 &mut main_cleared,
-                                false,
                             )?;
                         }
                         encode_fill(
@@ -1699,7 +1791,7 @@ impl GpuRenderer {
                             max_clips,
                             stops.len().min(MAX_GRADIENT_STOPS_PER_ITEM),
                         ) {
-                            self.flush_current_target(
+                            self.submit_so_far(
                                 &mut pass,
                                 &mut clip_stack,
                                 &mut active_layers,
@@ -1707,7 +1799,6 @@ impl GpuRenderer {
                                 (width, height),
                                 main_clear,
                                 &mut main_cleared,
-                                false,
                             )?;
                         }
                         encode_gradient(
@@ -1740,7 +1831,7 @@ impl GpuRenderer {
                             max_clips,
                             0,
                         ) {
-                            self.flush_current_target(
+                            self.submit_so_far(
                                 &mut pass,
                                 &mut clip_stack,
                                 &mut active_layers,
@@ -1748,7 +1839,6 @@ impl GpuRenderer {
                                 (width, height),
                                 main_clear,
                                 &mut main_cleared,
-                                false,
                             )?;
                         }
                         encode_border(
@@ -1782,7 +1872,7 @@ impl GpuRenderer {
                             max_clips,
                             0,
                         ) {
-                            self.flush_current_target(
+                            self.submit_so_far(
                                 &mut pass,
                                 &mut clip_stack,
                                 &mut active_layers,
@@ -1790,7 +1880,6 @@ impl GpuRenderer {
                                 (width, height),
                                 main_clear,
                                 &mut main_cleared,
-                                false,
                             )?;
                         }
                         encode_shadow(
@@ -1825,7 +1914,7 @@ impl GpuRenderer {
                                 max_clips,
                                 0,
                             ) {
-                                self.flush_current_target(
+                                self.submit_so_far(
                                     &mut pass,
                                     &mut clip_stack,
                                     &mut active_layers,
@@ -1833,7 +1922,6 @@ impl GpuRenderer {
                                     (width, height),
                                     main_clear,
                                     &mut main_cleared,
-                                    false,
                                 )?;
                             }
                             encode_fill(
@@ -1978,7 +2066,7 @@ impl GpuRenderer {
                                     max_clips,
                                     0,
                                 ) {
-                                    self.flush_current_target(
+                                    self.submit_so_far(
                                         &mut pass,
                                         &mut clip_stack,
                                         &mut active_layers,
@@ -1986,7 +2074,6 @@ impl GpuRenderer {
                                         (width, height),
                                         main_clear,
                                         &mut main_cleared,
-                                        false,
                                     )?;
                                 }
                                 encode_atlas_quad(
@@ -2062,7 +2149,7 @@ impl GpuRenderer {
                                     max_clips,
                                     0,
                                 ) {
-                                    self.flush_current_target(
+                                    self.submit_so_far(
                                         &mut pass,
                                         &mut clip_stack,
                                         &mut active_layers,
@@ -2070,7 +2157,6 @@ impl GpuRenderer {
                                         (width, height),
                                         main_clear,
                                         &mut main_cleared,
-                                        false,
                                     )?;
                                 }
                                 encode_atlas_quad(
@@ -2206,7 +2292,7 @@ impl GpuRenderer {
                                 max_clips,
                                 0,
                             ) {
-                                self.flush_current_target(
+                                self.submit_so_far(
                                     &mut pass,
                                     &mut clip_stack,
                                     &mut active_layers,
@@ -2214,7 +2300,6 @@ impl GpuRenderer {
                                     (width, height),
                                     main_clear,
                                     &mut main_cleared,
-                                    false,
                                 )?;
                             }
                             encode_atlas_quad(
@@ -2245,19 +2330,18 @@ impl GpuRenderer {
                     (width, height),
                     main_clear,
                     &mut main_cleared,
-                )?;
+                );
             }
 
             self.flush_current_target(
                 &mut pass,
-                &mut clip_stack,
                 &mut active_layers,
                 main_view,
                 (width, height),
                 main_clear,
                 &mut main_cleared,
                 true,
-            )?;
+            );
             Ok(())
         })();
 
@@ -2266,7 +2350,7 @@ impl GpuRenderer {
                 self.layer_pool.release(tex);
             }
         }
-        result
+        result.map(|()| pass)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2292,7 +2376,7 @@ impl GpuRenderer {
         if let Some(entry) = self.atlas.insert(key.clone(), w, h, left, top, coverage) {
             return Ok(Some(entry));
         }
-        self.flush_current_target(
+        self.submit_so_far(
             pass,
             clip_stack,
             active_layers,
@@ -2300,7 +2384,6 @@ impl GpuRenderer {
             main_size,
             main_clear,
             main_cleared,
-            false,
         )?;
         self.atlas.clear();
         Ok(self.atlas.insert(key, w, h, left, top, coverage))
@@ -2316,31 +2399,25 @@ impl GpuRenderer {
         main_size: (u32, u32),
         main_clear: [f64; 4],
         main_cleared: &mut bool,
-    ) -> Result<(), GpuError> {
+    ) {
         let Some(mut layer) = active_layers.pop() else {
-            return Ok(());
+            return;
         };
         clip_stack.truncate(layer.clip_depth);
         let Some(tex) = layer.texture.take() else {
-            return Ok(());
+            return;
         };
-        if !pass.primitives.is_empty() {
+        if !pass.is_empty() {
             let clear = (!layer.cleared).then_some([0.0, 0.0, 0.0, 0.0]);
-            self.submit_pass(
-                pass,
+            self.record_shapes(
+                pass.take(),
                 &tex.view,
                 (tex.width, tex.height),
                 layer.origin,
                 layer.size,
                 clear,
-            )?;
+            );
             layer.cleared = true;
-            pass.clear();
-            for entry in clip_stack.iter_mut() {
-                if !entry.shapes.is_empty() {
-                    entry.encoded = None;
-                }
-            }
         }
         if layer.cleared {
             let parent_idx = active_layers.iter().rposition(|l| l.texture.is_some());
@@ -2351,25 +2428,24 @@ impl GpuRenderer {
                         let pt = p.texture.as_ref().expect("real layer");
                         (pt.width, pt.height, p.origin, p.size)
                     };
-                    let empty = PassBuffer::default();
                     let pview = &active_layers[idx]
                         .texture
                         .as_ref()
                         .expect("real layer")
                         .view;
-                    self.submit_pass(
-                        &empty,
+                    self.record_shapes(
+                        0..0,
                         pview,
                         (pw, ph),
                         porigin,
                         psize,
                         Some([0.0, 0.0, 0.0, 0.0]),
-                    )?;
+                    );
                     active_layers[idx].cleared = true;
                 }
                 let p = &active_layers[idx];
                 let pt = p.texture.as_ref().expect("real layer");
-                self.blit_layer(
+                self.record_blit(
                     &tex.view,
                     layer.origin,
                     layer.size,
@@ -2381,18 +2457,17 @@ impl GpuRenderer {
                 );
             } else {
                 if !*main_cleared {
-                    let empty = PassBuffer::default();
-                    self.submit_pass(
-                        &empty,
+                    self.record_shapes(
+                        0..0,
                         main_view,
                         main_size,
                         (0, 0),
                         main_size,
                         Some(main_clear),
-                    )?;
+                    );
                     *main_cleared = true;
                 }
-                self.blit_layer(
+                self.record_blit(
                     &tex.view,
                     layer.origin,
                     layer.size,
@@ -2405,32 +2480,30 @@ impl GpuRenderer {
             }
         }
         self.layer_pool.release(tex);
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn flush_current_target(
         &mut self,
         pass: &mut PassBuffer,
-        clip_stack: &mut [ClipEntry],
         active_layers: &mut [ActiveLayer],
         main_view: &wgpu::TextureView,
         main_size: (u32, u32),
         main_clear: [f64; 4],
         main_cleared: &mut bool,
         force_clear: bool,
-    ) -> Result<(), GpuError> {
+    ) {
         let top_real = active_layers.iter().rposition(|l| l.texture.is_some());
-        if pass.primitives.is_empty() {
+        if pass.is_empty() {
             if !force_clear {
-                return Ok(());
+                return;
             }
             if let Some(idx) = top_real {
                 if active_layers[idx].cleared {
-                    return Ok(());
+                    return;
                 }
             } else if *main_cleared {
-                return Ok(());
+                return;
             }
         }
         if let Some(idx) = top_real {
@@ -2445,13 +2518,44 @@ impl GpuRenderer {
                 .as_ref()
                 .expect("real layer")
                 .view;
-            self.submit_pass(pass, view, (tw, th), origin, size, clear)?;
+            self.record_shapes(pass.take(), view, (tw, th), origin, size, clear);
             active_layers[idx].cleared = true;
         } else {
             let clear = (!*main_cleared).then_some(main_clear);
-            self.submit_pass(pass, main_view, main_size, (0, 0), main_size, clear)?;
+            self.record_shapes(pass.take(), main_view, main_size, (0, 0), main_size, clear);
             *main_cleared = true;
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_so_far(
+        &mut self,
+        pass: &mut PassBuffer,
+        clip_stack: &mut [ClipEntry],
+        active_layers: &mut [ActiveLayer],
+        main_view: &wgpu::TextureView,
+        main_size: (u32, u32),
+        main_clear: [f64; 4],
+        main_cleared: &mut bool,
+    ) -> Result<(), GpuError> {
+        self.flush_current_target(
+            pass,
+            active_layers,
+            main_view,
+            main_size,
+            main_clear,
+            main_cleared,
+            false,
+        );
+        self.submit_recorded(pass, clip_stack)
+    }
+
+    fn submit_recorded(
+        &mut self,
+        pass: &mut PassBuffer,
+        clip_stack: &mut [ClipEntry],
+    ) -> Result<(), GpuError> {
+        self.submit_steps(pass)?;
         pass.clear();
         for entry in clip_stack.iter_mut() {
             if !entry.shapes.is_empty() {
@@ -2461,72 +2565,140 @@ impl GpuRenderer {
         Ok(())
     }
 
+    fn forget_steps(&mut self) {
+        self.steps.clear();
+        self.viewport_scratch.clear();
+        self.blit_scratch.clear();
+    }
+
     fn ensure_pass_buffers(
         &mut self,
         prim_bytes: u64,
         stop_bytes: u64,
         clip_bytes: u64,
     ) -> Result<(), GpuError> {
-        if ensure_storage_buffer(
+        if ensure_buffer(
             &self.device,
             &mut self.primitive_buffer,
             &mut self.primitive_cap,
             prim_bytes,
-            "lattice-primitives",
+            PRIMITIVES,
         )? {
             self.sdf_bind_group = None;
         }
-        if ensure_storage_buffer(
+        if ensure_buffer(
             &self.device,
             &mut self.stop_buffer,
             &mut self.stop_cap,
             stop_bytes,
-            "lattice-gradient-stops",
+            STOPS,
         )? {
             self.sdf_bind_group = None;
         }
-        if ensure_storage_buffer(
+        if ensure_buffer(
             &self.device,
             &mut self.clip_buffer,
             &mut self.clip_cap,
             clip_bytes,
-            "lattice-clip-shapes",
+            CLIPS,
         )? {
             self.sdf_bind_group = None;
         }
         Ok(())
     }
 
-    fn submit_pass(
+    fn ensure_uniform_buffers(
         &mut self,
-        pass: &PassBuffer,
+        viewport_bytes: u64,
+        blit_bytes: u64,
+    ) -> Result<(), GpuError> {
+        if ensure_buffer(
+            &self.device,
+            &mut self.viewport_buffer,
+            &mut self.viewport_cap,
+            viewport_bytes,
+            VIEWPORTS,
+        )? {
+            self.sdf_bind_group = None;
+        }
+        ensure_buffer(
+            &self.device,
+            &mut self.blit_uniform_buffer,
+            &mut self.blit_uniform_cap,
+            blit_bytes,
+            BLITS,
+        )?;
+        Ok(())
+    }
+
+    fn record_shapes(
+        &mut self,
+        instances: Range<u32>,
         target_view: &wgpu::TextureView,
         target_tex_size: (u32, u32),
         target_origin: (u32, u32),
         target_logical_size: (u32, u32),
-        clear_color: Option<[f64; 4]>,
-    ) -> Result<(), GpuError> {
+        clear: Option<[f64; 4]>,
+    ) {
+        let draw = if instances.is_empty() {
+            Draw::Nothing
+        } else {
+            let viewport = self.viewport_scratch.len();
+            write_f32s(
+                &mut self.viewport_scratch,
+                &[
+                    target_tex_size.0 as f32,
+                    target_tex_size.1 as f32,
+                    target_origin.0 as f32,
+                    target_origin.1 as f32,
+                ],
+            );
+            self.viewport_scratch.resize(
+                (viewport + VIEWPORT_BYTES).next_multiple_of(self.uniform_step),
+                0,
+            );
+            Draw::Shapes {
+                instances,
+                viewport: viewport as u32,
+            }
+        };
+        self.steps.push(Step {
+            target: target_view.clone(),
+            clear,
+            scissor: [0, 0, target_logical_size.0, target_logical_size.1],
+            draw,
+        });
+    }
+
+    fn submit_steps(&mut self, pass: &PassBuffer) -> Result<(), GpuError> {
+        if self.steps.is_empty() {
+            return Ok(());
+        }
         self.atlas.flush_uploads(&self.queue);
         pass.encode_into(
             &mut self.prim_scratch,
             &mut self.stop_scratch,
             &mut self.clip_scratch,
         );
-
         self.ensure_pass_buffers(
             self.prim_scratch.len() as u64,
             self.stop_scratch.len() as u64,
             self.clip_scratch.len() as u64,
         )?;
+        self.ensure_uniform_buffers(
+            self.viewport_scratch.len() as u64,
+            (self.blit_scratch.len() + BLIT_BYTES) as u64,
+        )?;
 
-        if self.sdf_bind_group.is_none() {
-            self.sdf_bind_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let sdf_bind_group = self.sdf_bind_group.get_or_insert_with(|| {
+            self.sdf_bind_group_rebuilds = self.sdf_bind_group_rebuilds.saturating_add(1);
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("lattice-sdf-bind-group"),
                 layout: &self.bind_group_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: self.viewport_buffer.as_entire_binding(),
+                        resource: uniform_binding(&self.viewport_buffer, VIEWPORT_BYTES),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -2545,61 +2717,60 @@ impl GpuRenderer {
                         resource: wgpu::BindingResource::TextureView(self.atlas.view()),
                     },
                 ],
-            }));
-            self.sdf_bind_group_rebuilds = self.sdf_bind_group_rebuilds.saturating_add(1);
+            })
+        });
+
+        for (buffer, bytes, written) in [
+            (
+                &self.viewport_buffer,
+                &self.viewport_scratch,
+                &mut self.viewport_written,
+            ),
+            (
+                &self.blit_uniform_buffer,
+                &self.blit_scratch,
+                &mut self.blit_uniform_written,
+            ),
+            (
+                &self.primitive_buffer,
+                &self.prim_scratch,
+                &mut self.primitive_written,
+            ),
+            (
+                &self.stop_buffer,
+                &self.stop_scratch,
+                &mut self.stop_written,
+            ),
+            (
+                &self.clip_buffer,
+                &self.clip_scratch,
+                &mut self.clip_written,
+            ),
+        ] {
+            if !bytes.is_empty() {
+                self.queue.write_buffer(buffer, 0, bytes);
+                *written = (*written).max(bytes.len() as u64);
+            }
         }
-
-        let mut viewport_bytes = [0u8; 16];
-        let viewport_vals = [
-            target_tex_size.0 as f32,
-            target_tex_size.1 as f32,
-            target_origin.0 as f32,
-            target_origin.1 as f32,
-        ];
-        for (idx, val) in viewport_vals.iter().enumerate() {
-            viewport_bytes[idx * 4..idx * 4 + 4].copy_from_slice(&val.to_le_bytes());
-        }
-        self.queue
-            .write_buffer(&self.viewport_buffer, 0, &viewport_bytes);
-        self.queue
-            .write_buffer(&self.primitive_buffer, 0, &self.prim_scratch);
-        self.queue
-            .write_buffer(&self.stop_buffer, 0, &self.stop_scratch);
-        self.queue
-            .write_buffer(&self.clip_buffer, 0, &self.clip_scratch);
-        self.primitive_written = self.primitive_written.max(self.prim_scratch.len() as u64);
-        self.stop_written = self.stop_written.max(self.stop_scratch.len() as u64);
-        self.clip_written = self.clip_written.max(self.clip_scratch.len() as u64);
-
-        let bind_group = self
-            .sdf_bind_group
-            .as_ref()
-            .expect("sdf bind group initialized");
-
-        let load = match clear_color {
-            Some(c) => wgpu::LoadOp::Clear(wgpu::Color {
-                r: c[0],
-                g: c[1],
-                b: c[2],
-                a: c[3],
-            }),
-            None => wgpu::LoadOp::Load,
-        };
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("lattice-sdf-encoder"),
+                label: Some("lattice-frame-encoder"),
             });
-        {
+        let mut steps = self.steps.iter().peekable();
+        while let Some(first) = steps.next() {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("lattice-sdf-pass"),
+                label: Some("lattice-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
+                    view: &first.target,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load,
+                        load: match first.clear {
+                            Some([r, g, b, a]) => wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
+                            None => wgpu::LoadOp::Load,
+                        },
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -2608,19 +2779,64 @@ impl GpuRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if !pass.primitives.is_empty() {
-                rpass.set_pipeline(&self.pipeline);
-                rpass.set_bind_group(0, bind_group, &[]);
-                rpass.set_scissor_rect(0, 0, target_logical_size.0, target_logical_size.1);
-                rpass.draw(0..6, 0..pass.primitives.len() as u32);
+            let mut current = Some(first);
+            while let Some(step) = current {
+                let [x, y, width, height] = step.scissor;
+                match &step.draw {
+                    Draw::Nothing => {}
+                    Draw::Shapes {
+                        instances,
+                        viewport,
+                    } => {
+                        rpass.set_pipeline(&self.pipeline);
+                        rpass.set_bind_group(0, &*sdf_bind_group, &[*viewport]);
+                        rpass.set_scissor_rect(x, y, width, height);
+                        rpass.draw(0..6, instances.clone());
+                    }
+                    Draw::Blit {
+                        source,
+                        params,
+                        blend,
+                    } => {
+                        let bind_group =
+                            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("lattice-blit-bind-group"),
+                                layout: &self.blit_bind_group_layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: uniform_binding(
+                                            &self.blit_uniform_buffer,
+                                            BLIT_BYTES,
+                                        ),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: wgpu::BindingResource::TextureView(source),
+                                    },
+                                ],
+                            });
+                        rpass.set_pipeline(if *blend {
+                            &self.blit_pipeline
+                        } else {
+                            &self.replace_pipeline
+                        });
+                        rpass.set_bind_group(0, &bind_group, &[*params]);
+                        rpass.set_scissor_rect(x, y, width, height);
+                        rpass.draw(0..6, 0..1);
+                    }
+                }
+                current = steps.next_if(|next| next.clear.is_none() && next.target == first.target);
             }
         }
         self.last_submission = self.queue.submit(std::iter::once(encoder.finish()));
+        self.submissions = self.submissions.saturating_add(1);
+        self.forget_steps();
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn blit_layer(
+    fn record_blit(
         &mut self,
         src_view: &wgpu::TextureView,
         src_origin: (u32, u32),
@@ -2631,7 +2847,28 @@ impl GpuRenderer {
         dst_origin: (u32, u32),
         dst_logical_size: (u32, u32),
     ) {
-        self.blit_scratch.clear();
+        let sx0 = src_origin
+            .0
+            .saturating_sub(dst_origin.0)
+            .min(dst_logical_size.0);
+        let sy0 = src_origin
+            .1
+            .saturating_sub(dst_origin.1)
+            .min(dst_logical_size.1);
+        let sx1 = src_origin
+            .0
+            .saturating_add(src_size.0)
+            .saturating_sub(dst_origin.0)
+            .min(dst_logical_size.0);
+        let sy1 = src_origin
+            .1
+            .saturating_add(src_size.1)
+            .saturating_sub(dst_origin.1)
+            .min(dst_logical_size.1);
+        if sx1 <= sx0 || sy1 <= sy0 {
+            return;
+        }
+        let start = self.blit_scratch.len();
         let (opacity, effect, kind) = match mode {
             Blit::Layer(op, e) => (op, e, 0.),
             Blit::Copy => (1., None, 0.),
@@ -2682,83 +2919,27 @@ impl GpuRenderer {
                     clips.len() as f32,
                 ],
             );
-            self.blit_scratch.resize(336, 0);
+            self.blit_scratch.resize(start + 336, 0);
             write_f32s(&mut self.blit_scratch, weights);
-            self.blit_scratch.resize(736, 0);
+            self.blit_scratch.resize(start + 736, 0);
             for shape in clips {
                 shape.write_bytes(&mut self.blit_scratch);
             }
         }
-        self.blit_scratch.truncate(BLIT_BYTES);
-        self.queue
-            .write_buffer(&self.blit_uniform_buffer, 0, &self.blit_scratch);
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lattice-blit-bind-group"),
-            layout: &self.blit_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.blit_uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(src_view),
-                },
-            ],
+        self.blit_scratch.resize(
+            self.blit_scratch.len().next_multiple_of(self.uniform_step),
+            0,
+        );
+        self.steps.push(Step {
+            target: dst_view.clone(),
+            clear: None,
+            scissor: [sx0, sy0, sx1 - sx0, sy1 - sy0],
+            draw: Draw::Blit {
+                source: src_view.clone(),
+                params: start as u32,
+                blend: matches!(mode, Blit::Layer(..)),
+            },
         });
-        let sx0 = src_origin
-            .0
-            .saturating_sub(dst_origin.0)
-            .min(dst_logical_size.0);
-        let sy0 = src_origin
-            .1
-            .saturating_sub(dst_origin.1)
-            .min(dst_logical_size.1);
-        let sx1 = src_origin
-            .0
-            .saturating_add(src_size.0)
-            .saturating_sub(dst_origin.0)
-            .min(dst_logical_size.0);
-        let sy1 = src_origin
-            .1
-            .saturating_add(src_size.1)
-            .saturating_sub(dst_origin.1)
-            .min(dst_logical_size.1);
-        if sx1 <= sx0 || sy1 <= sy0 {
-            return;
-        }
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("lattice-blit-encoder"),
-            });
-        {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("lattice-blit-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: dst_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            rpass.set_pipeline(if matches!(mode, Blit::Layer(..)) {
-                &self.blit_pipeline
-            } else {
-                &self.replace_pipeline
-            });
-            rpass.set_bind_group(0, &bind_group, &[]);
-            rpass.set_scissor_rect(sx0, sy0, sx1 - sx0, sy1 - sy0);
-            rpass.draw(0..6, 0..1);
-        }
-        self.last_submission = self.queue.submit(std::iter::once(encoder.finish()));
     }
 
     fn layer_pixel_bounds(
@@ -3869,12 +4050,20 @@ fn align_bytes_per_row(width: u32) -> Result<u32, GpuError> {
     }
 }
 
-fn create_storage_buffer(device: &wgpu::Device, label: &'static str, size: u64) -> wgpu::Buffer {
+fn create_buffer(device: &wgpu::Device, (label, usage): BufferKind, size: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        usage: usage | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
+    })
+}
+
+fn uniform_binding(buffer: &wgpu::Buffer, size: usize) -> wgpu::BindingResource<'_> {
+    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+        buffer,
+        offset: 0,
+        size: std::num::NonZeroU64::new(size as u64),
     })
 }
 
@@ -3916,12 +4105,12 @@ fn record_device_lost(
     }
 }
 
-fn ensure_storage_buffer(
+fn ensure_buffer(
     device: &wgpu::Device,
     buffer: &mut wgpu::Buffer,
     capacity: &mut u64,
     needed: u64,
-    label: &'static str,
+    kind: BufferKind,
 ) -> Result<bool, GpuError> {
     if needed <= *capacity {
         return Ok(false);
@@ -3939,7 +4128,7 @@ fn ensure_storage_buffer(
     let validation_guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let oom_guard = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let internal_guard = device.push_error_scope(wgpu::ErrorFilter::Internal);
-    let replacement = create_storage_buffer(device, label, next);
+    let replacement = create_buffer(device, kind, next);
     if let Err(err) = pop_error_scopes(internal_guard, oom_guard, validation_guard) {
         replacement.destroy();
         return Err(err);
@@ -4221,12 +4410,12 @@ mod tests {
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
         let original_cap = renderer.primitive_cap;
-        let err = ensure_storage_buffer(
+        let err = ensure_buffer(
             &renderer.device,
             &mut renderer.primitive_buffer,
             &mut renderer.primitive_cap,
             max_size.saturating_add(1),
-            "lattice-primitives",
+            PRIMITIVES,
         );
         assert!(matches!(err, Err(GpuError::OutOfMemory(_))));
         assert_eq!(renderer.primitive_cap, original_cap);
@@ -4319,7 +4508,13 @@ mod tests {
             )
             .expect("destination layer");
 
-        renderer.blit_layer(
+        let params = |renderer: &GpuRenderer| {
+            let Some(Draw::Blit { params, .. }) = renderer.steps.last().map(|s| &s.draw) else {
+                panic!("a blit is recorded");
+            };
+            renderer.blit_scratch[*params as usize..].to_vec()
+        };
+        renderer.record_blit(
             &src.view,
             (0, 0),
             (16, 16),
@@ -4329,8 +4524,10 @@ mod tests {
             (0, 0),
             (16, 16),
         );
-        assert!(renderer.blit_scratch.len() <= BLIT_BYTES);
-        let stop_count = f32::from_le_bytes(renderer.blit_scratch[40..44].try_into().unwrap());
+        let first = params(&renderer);
+        let most = BLIT_BYTES.next_multiple_of(renderer.uniform_step);
+        assert!(first.len() <= most);
+        let stop_count = f32::from_le_bytes(first[40..44].try_into().unwrap());
         assert_eq!(stop_count, MAX_EFFECT_STOPS as f32);
 
         let oversized_weights = vec![0.01f32; MAX_BLUR_WEIGHTS + 20];
@@ -4341,7 +4538,7 @@ mod tests {
             inv1: [0.0, 1.0, 0.0, 0.0],
         };
         let oversized_clips = vec![clip_shape; MAX_CLIP_DEPTH + 10];
-        renderer.blit_layer(
+        renderer.record_blit(
             &src.view,
             (0, 0),
             (16, 16),
@@ -4351,11 +4548,15 @@ mod tests {
             (0, 0),
             (16, 16),
         );
-        assert!(renderer.blit_scratch.len() <= BLIT_BYTES);
-        let weight_count = f32::from_le_bytes(renderer.blit_scratch[56..60].try_into().unwrap());
-        let clip_count = f32::from_le_bytes(renderer.blit_scratch[60..64].try_into().unwrap());
+        let second = params(&renderer);
+        assert!(second.len() <= most);
+        let weight_count = f32::from_le_bytes(second[56..60].try_into().unwrap());
+        let clip_count = f32::from_le_bytes(second[60..64].try_into().unwrap());
         assert_eq!(weight_count, MAX_BLUR_WEIGHTS as f32);
         assert_eq!(clip_count, MAX_CLIP_DEPTH as f32);
+        renderer
+            .submit_steps(&PassBuffer::default())
+            .expect("both blits are drawn");
 
         renderer.layer_pool.release(dst);
         renderer.layer_pool.release(src);

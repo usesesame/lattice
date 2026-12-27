@@ -1790,6 +1790,150 @@ fn translated_backdrop_samples_and_covers_the_same_pixels() {
     }
 }
 
+fn tile(x: f32, y: f32, width: f32, height: f32, blue: f32) -> Item {
+    Item::Fill {
+        rect: rect(x, y, width, height),
+        radii: Radii([5.0; 4]),
+        color: Rgba::new(0.8, 0.25, blue, 1.0),
+    }
+}
+
+#[test]
+fn a_frame_with_layers_and_blur_reaches_the_card_in_one_batch() {
+    let layers = vec![
+        tile(4.0, 4.0, 60.0, 40.0, 0.1),
+        Item::PushLayer { opacity: 0.5 },
+        tile(10.0, 10.0, 50.0, 40.0, 0.4),
+        Item::PushLayer { opacity: 0.6 },
+        tile(20.0, 16.0, 60.0, 30.0, 0.7),
+        Item::PopLayer,
+        tile(30.0, 30.0, 40.0, 20.0, 0.9),
+        Item::PopLayer,
+        tile(70.0, 8.0, 20.0, 40.0, 0.3),
+        Item::PushLayer { opacity: 0.8 },
+        tile(60.0, 40.0, 30.0, 16.0, 0.6),
+        Item::PopLayer,
+    ];
+    let mut blurred = layers.clone();
+    blurred.push(Item::Backdrop {
+        rect: rect(24.0, 12.0, 48.0, 36.0),
+        radii: Radii([6.0; 4]),
+        sigma: 3.0,
+        own_layer: false,
+    });
+    blurred.push(tile(40.0, 20.0, 12.0, 12.0, 1.0));
+    let surface = SurfaceInfo::new(96, 64, 1.0, Rgba::WHITE);
+    let mut renderer = GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).unwrap();
+    for (items, label) in [(layers, "layers"), (blurred, "layers and blur")] {
+        let before = renderer.submissions();
+        assert_parity(&mut renderer, &list(items), surface, 2, label);
+        assert_eq!(renderer.submissions() - before, 1, "{label}");
+    }
+}
+
+#[test]
+fn layers_that_push_each_other_out_of_memory_keep_their_pictures() {
+    let cap = 8 * 1024;
+    let mut items = Vec::new();
+    for row in 0..3 {
+        let y = row as f32 * 44.0;
+        for (x, width, height) in [(2.0, 40.0, 40.0), (46.0, 60.0, 20.0)] {
+            items.push(tile(x + 6.0, y + 6.0, 20.0, 12.0, 0.9));
+            items.push(Item::PushLayer { opacity: 0.5 });
+            items.push(tile(x, y + 2.0, width, height, row as f32 * 0.4));
+            items.push(Item::PopLayer);
+        }
+    }
+    items.push(Item::Backdrop {
+        rect: rect(20.0, 90.0, 70.0, 20.0),
+        radii: Radii::default(),
+        sigma: 2.0,
+        own_layer: false,
+    });
+    let surface = SurfaceInfo::new(112, 136, 1.0, Rgba::WHITE);
+    let without_blur = list(items[..items.len() - 1].to_vec());
+    let mut renderer = GpuRenderer::with_limits(GpuFormat::Bgra8Unorm, 256, cap).unwrap();
+    assert_parity(&mut renderer, &without_blur, surface, 2, "crowded layers");
+    assert!(renderer.submissions() > 1);
+    assert!(renderer.layer_pool_vram_bytes() <= cap);
+
+    let whole = 112 * 136 * 4;
+    let mut renderer = GpuRenderer::with_limits(GpuFormat::Bgra8Unorm, 256, whole + cap).unwrap();
+    assert_parity(&mut renderer, &list(items), surface, 2, "crowded blur");
+    assert!(renderer.submissions() > 1);
+    assert!(renderer.layer_pool_vram_bytes() <= whole + cap);
+}
+
+#[test]
+fn a_full_atlas_keeps_the_pictures_inside_layers() {
+    use latticeui::gpu::MAX_LAYER_VRAM_BYTES;
+    use latticeui::svg::Drawing;
+    use std::sync::Arc;
+
+    let mut items = Vec::new();
+    for i in 0..24 {
+        if i % 3 == 0 {
+            items.push(Item::PushLayer { opacity: 0.6 });
+        }
+        items.push(Item::Graphic(Box::new(Drawing {
+            graphic: Arc::new(logo(48, i * 10)),
+            map: Matrix([
+                0.5,
+                0.0,
+                0.0,
+                0.5,
+                f64::from(i % 6) * 26.0,
+                f64::from(i / 6) * 26.0,
+            ]),
+            paints: Vec::new(),
+        })));
+        if i % 3 == 1 {
+            items.push(Item::PopLayer);
+        }
+    }
+    let surface = SurfaceInfo::new(160, 108, 1.0, Rgba::WHITE);
+    let mut renderer =
+        GpuRenderer::with_limits(GpuFormat::Rgba8Unorm, 128, MAX_LAYER_VRAM_BYTES).unwrap();
+    assert_parity(
+        &mut renderer,
+        &list(items),
+        surface,
+        2,
+        "layers, full atlas",
+    );
+    assert!(renderer.atlas_evictions() >= 1);
+}
+
+#[test]
+fn a_frame_with_too_many_parts_for_one_batch_keeps_them_all() {
+    use latticeui::gpu::MAX_PRIMITIVES_PER_FRAME;
+
+    let (width, height) = (320, 240);
+    let mut items = vec![Item::PushClip {
+        rect: rect(3.5, 3.5, 313.0, 233.0),
+        radii: Radii([40.0; 4]),
+    }];
+    for i in 0..width * height {
+        if i == 9_000 {
+            items.push(Item::PushLayer { opacity: 0.5 });
+        }
+        if i == 71_000 {
+            items.push(Item::PopLayer);
+        }
+        items.push(Item::Fill {
+            rect: rect((i % width) as f32, (i / width) as f32, 1.0, 1.0),
+            radii: Radii::default(),
+            color: Rgba::new((i % 7) as f32 / 7.0, (i % 11) as f32 / 11.0, 0.5, 1.0),
+        });
+    }
+    items.push(Item::PopClip);
+    assert!(items.len() > MAX_PRIMITIVES_PER_FRAME);
+    let surface = SurfaceInfo::new(width, height, 1.0, Rgba::WHITE);
+    let mut renderer = GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).unwrap();
+    assert_parity(&mut renderer, &list(items), surface, 2, "crowded frame");
+    assert_eq!(renderer.submissions(), 2);
+}
+
 #[test]
 fn cached_sdf_bind_group_reuses_steady_buffers_and_rebuilds_on_growth() {
     let mut renderer =

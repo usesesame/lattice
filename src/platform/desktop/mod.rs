@@ -19,7 +19,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use winit::event::{TouchPhase, WindowEvent};
@@ -282,7 +282,7 @@ impl Host<'_> {
             #[cfg(feature = "gpu")]
             Frame::Deferred => {
                 self.access.suspend();
-                self.frames.retry = Some(Instant::now() + Duration::from_millis(32));
+                self.frames.retry = Some(Instant::now() + std::time::Duration::from_millis(32));
                 if std::mem::take(&mut self.frames.presented) {
                     self.dispatch(el, Event::TouchCancel);
                 }

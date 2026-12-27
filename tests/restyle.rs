@@ -117,7 +117,9 @@ fn a_hover_change_reuses_every_style_outside_the_hovered_rows() {
         let (Some(a), Some(b)) = (&prev.styles[n], &next.styles[n]) else {
             continue;
         };
-        assert_eq!(Rc::ptr_eq(&a.style, &b.style), !inside(n), "node {n}");
+        let kept = Rc::ptr_eq(&a.style, &b.style);
+        assert_eq!(kept, a.style == b.style, "node {n}");
+        assert!(kept || inside(n), "node {n}");
     }
 }
 
@@ -1023,4 +1025,250 @@ fn the_first_child_ends_an_empty_box_and_the_next_one_changes_nothing() {
     }
     let next = s.restyle(&doc, &prev);
     assert_eq!(next.style(after).cloned(), alone);
+}
+
+const SEARCH_CSS: &str = "
+.list { --edge: 3px; font-size: 15px }
+.row { padding: var(--edge); border-top-width: calc(var(--edge) / 3) }
+.row:nth-child(odd) { background-color: rgb(3, 3, 3) }
+.row:first-child { border-left-width: 4px }
+.row:last-child .title { margin-bottom: 2px }
+.row.open { --edge: 6px }
+.row.open + .row { margin-top: 5px }
+.row.open ~ .row .note { opacity: 0.5 }
+.row:has(.mark) .icon { width: 2em }
+.row:focus .title, .row:focus-within .note { color: rgb(9, 9, 9) }
+.search:focus-within + .list .icon { height: 1em }
+.row:hover .title::after { content: \"x\"; width: var(--edge) }
+.title::before { content: \"a\"; margin-left: 1em }
+.title .mark { font-weight: 700; font-size: 1.2em; zoom: 2 }
+.note { font-size: 0.8em; text-decoration: underline }
+.note:empty { display: none }
+@media (max-width: 700px) { .row { margin-left: 1vw } .note { width: 50vw } }
+";
+
+struct Search {
+    doc: Document,
+    box_: NodeId,
+    list: NodeId,
+    rows: Vec<(usize, NodeId)>,
+}
+
+impl Search {
+    fn new() -> Self {
+        let mut doc = Document::new();
+        let bar = doc.append(doc.root(), Element::new("div").class("search"));
+        let box_ = doc.append(bar, Element::new("input"));
+        let list = doc.append(doc.root(), Element::new("div").class("list"));
+        let side = doc.append(doc.root(), Element::new("div").class("side"));
+        for _ in 0..30 {
+            let line = doc.append(side, Element::new("p").class("title"));
+            doc.append_text(line, "Beside the list");
+        }
+        Self {
+            doc,
+            box_,
+            list,
+            rows: Vec::new(),
+        }
+    }
+
+    fn fill(&mut self, row: NodeId, entry: usize, letters: usize) {
+        for child in self.doc.children(row).to_vec() {
+            self.doc.remove(child).unwrap();
+        }
+        self.doc.append(row, Element::new("i").class("icon"));
+        let title = self.doc.append(row, Element::new("span").class("title"));
+        if letters > 0 {
+            let mark = self.doc.append(title, Element::new("b").class("mark"));
+            self.doc.append_text(mark, &"entry"[..letters.min(5)]);
+        }
+        self.doc.append_text(title, &format!("Entry {entry}"));
+        let note = self.doc.append(row, Element::new("span").class("note"));
+        if !entry.is_multiple_of(3) {
+            self.doc.append_text(note, "note");
+        }
+    }
+
+    fn show(&mut self, entries: &[usize], letters: usize) {
+        let (kept, gone): (Vec<_>, Vec<_>) =
+            self.rows.iter().partition(|(e, _)| entries.contains(e));
+        for (_, row) in gone {
+            self.doc.remove(row).unwrap();
+        }
+        self.rows = entries
+            .iter()
+            .map(|&entry| {
+                let row = match kept.iter().find(|(e, _)| *e == entry) {
+                    Some(&(_, row)) => {
+                        self.doc.move_before(row, self.list, None).unwrap();
+                        row
+                    }
+                    None => {
+                        let row = Element::new("div").class("row").attr("tabindex", "0");
+                        self.doc.append(self.list, row)
+                    }
+                };
+                self.fill(row, entry, letters);
+                (entry, row)
+            })
+            .collect();
+    }
+}
+
+#[test]
+fn searching_a_list_restyles_like_a_full_cascade() {
+    let mut whole_runs = 0;
+    let mut part_runs = 0;
+    for seed in 1..=10u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut s = stylist(SEARCH_CSS);
+        let mut page = Search::new();
+        page.show(&(0..12).collect::<Vec<_>>(), 0);
+        let mut prev = s.compute(&page.doc);
+        for step in 0..60 {
+            for _ in 0..=dice.roll(2) {
+                let row = (!page.rows.is_empty()).then(|| {
+                    let at = dice.roll(page.rows.len());
+                    page.rows[at].1
+                });
+                match (dice.roll(8), row) {
+                    (0..=2, _) => {
+                        let every = 1 + dice.roll(4);
+                        let from = dice.roll(6);
+                        let count = dice.roll(14);
+                        let entries: Vec<_> = (from..).step_by(every).take(count).collect();
+                        page.show(&entries, dice.roll(6));
+                    }
+                    (3, Some(row)) => {
+                        let on = page.doc.element(row).unwrap().classes.len() == 1;
+                        let names = ["row".to_string(), "open".to_string()];
+                        page.doc.set_classes(row, &names[..1 + usize::from(on)]);
+                    }
+                    (4, Some(row)) => {
+                        let on = page.doc.state(row).contains(State::HOVER);
+                        page.doc.set_state(row, State::HOVER, !on);
+                    }
+                    (5, Some(row)) => {
+                        for (_, other) in &page.rows {
+                            page.doc.set_state(*other, State::FOCUS, false);
+                        }
+                        page.doc.set_state(row, State::FOCUS, true);
+                    }
+                    (6, _) => {
+                        let on = page.doc.state(page.box_).contains(State::FOCUS);
+                        page.doc.set_state(page.box_, State::FOCUS, !on);
+                    }
+                    (7, Some(row)) if page.rows.len() > 1 => {
+                        page.doc.move_before(row, page.list, None).unwrap();
+                        let at = page.rows.iter().position(|r| r.1 == row).unwrap();
+                        let moved = page.rows.remove(at);
+                        page.rows.push(moved);
+                    }
+                    _ => {}
+                }
+            }
+            if dice.roll(12) == 0 {
+                s.env.width = [600.0, 800.0][dice.roll(2)];
+            }
+            let next = s.restyle(&page.doc, &prev);
+            let whole = s.compute(&page.doc);
+            for n in page.doc.descendants(page.doc.root()) {
+                assert_eq!(
+                    next.style(n),
+                    whole.style(n),
+                    "seed {seed} step {step} node {n}"
+                );
+                assert_eq!(
+                    next.pseudo_of(n).map(|n| n.and_then(|n| next.style(n))),
+                    whole.pseudo_of(n).map(|n| n.and_then(|n| whole.style(n))),
+                    "seed {seed} step {step} generated by node {n}"
+                );
+                assert_eq!(next.custom(n, "--edge"), whole.custom(n, "--edge"));
+            }
+            assert!(next.warnings.is_superset(&whole.warnings), "step {step}");
+            if next.was_full_cascade() {
+                assert_eq!(next.warnings, whole.warnings, "step {step}");
+                whole_runs += 1;
+            } else {
+                part_runs += 1;
+            }
+            prev = next;
+        }
+    }
+    assert!(
+        whole_runs > 20 && part_runs > 200,
+        "{whole_runs} {part_runs}"
+    );
+}
+
+#[test]
+fn new_search_results_take_the_styles_of_the_rows_they_replace() {
+    let s = stylist(SEARCH_CSS);
+    let mut page = Search::new();
+    page.show(&(0..20).collect::<Vec<_>>(), 2);
+    let start = s.compute(&page.doc);
+    page.show(&(20..40).collect::<Vec<_>>(), 2);
+    let first = s.restyle(&page.doc, &start);
+    page.show(&(40..60).collect::<Vec<_>>(), 2);
+    let second = s.restyle(&page.doc, &first);
+    let inside = page.doc.descendants(page.list);
+    assert!(!first.was_full_cascade() && !second.was_full_cascade());
+    assert_eq!(second.restyled(), inside.len() - 1);
+    let known: std::collections::HashSet<_> = first
+        .styles
+        .iter()
+        .flatten()
+        .map(|s| Rc::as_ptr(&s.style))
+        .collect();
+    for (n, style) in second.styles.iter().enumerate() {
+        let Some(style) = style else { continue };
+        assert!(known.contains(&Rc::as_ptr(&style.style)), "node {n}");
+    }
+}
+
+#[test]
+fn a_page_with_too_many_changes_keeps_the_styles_that_stay_the_same() {
+    let s = stylist(SEARCH_CSS);
+    let mut page = Search::new();
+    page.show(&(0..20).collect::<Vec<_>>(), 2);
+    let prev = s.compute(&page.doc);
+    for _ in 0..3000 {
+        for on in [true, false] {
+            page.doc.set_state(page.box_, State::HOVER, on);
+        }
+    }
+    let next = s.restyle(&page.doc, &prev);
+    assert!(next.was_full_cascade());
+    same(&next, &s.compute(&page.doc));
+    assert_eq!(next.warnings, prev.warnings);
+    assert!(next.warnings.iter().any(|w| w.contains("zoom")));
+    for (n, (a, b)) in prev.styles.iter().zip(&next.styles).enumerate() {
+        let (Some(a), Some(b)) = (a, b) else { continue };
+        assert!(
+            Rc::ptr_eq(&a.style, &b.style) || n >= next.first_pseudo,
+            "node {n}"
+        );
+    }
+}
+
+#[test]
+fn text_areas_that_differ_only_in_their_placeholder_do_not_share_a_style() {
+    let s = stylist(
+        "textarea { width: 90px }
+        .plain::placeholder { color: rgb(1, 1, 1) }
+        .bright::placeholder { color: rgb(200, 1, 1) }",
+    );
+    let mut doc = Document::new();
+    for name in ["plain", "bright"] {
+        doc.append(doc.root(), Element::new("textarea").class(name));
+    }
+    let whole = s.compute(&doc);
+    let shown: Vec<_> = doc
+        .children(doc.root())
+        .iter()
+        .map(|&n| whole.style(n).unwrap().placeholder_color)
+        .collect();
+    assert!(shown[0].is_some() && shown[1].is_some());
+    assert_ne!(shown[0], shown[1]);
 }

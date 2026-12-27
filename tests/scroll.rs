@@ -1692,3 +1692,189 @@ fn bad_or_blocked_notches_do_nothing() {
     frames.next(&mut v);
     assert_eq!(v.scroll_offset(boxed), (0.0, 0.0));
 }
+
+fn settle(v: &mut View<FixedAdvance>, frames: &mut Frames) {
+    for _ in 0..80 {
+        frames.next(v);
+    }
+}
+
+#[test]
+fn a_press_stops_the_glide_so_the_click_lands_on_what_was_pressed() {
+    for event in [
+        Event::PointerButton {
+            button: Button::Left,
+            pressed: true,
+        },
+        Event::PointerButton {
+            button: Button::Right,
+            pressed: true,
+        },
+        Event::TouchDown {
+            id: 1,
+            x: 50.0,
+            y: 10.0,
+        },
+    ] {
+        let (mut v, boxed, _, mut frames) = gliding_view(CSS);
+        notch(&mut v, 480.0);
+        for _ in 0..4 {
+            frames.next(&mut v);
+        }
+        let reached = v.scroll_offset(boxed).1;
+        assert!(reached > 0.0 && reached < 480.0);
+        v.handle(&event, &mut Vec::new());
+        settle(&mut v, &mut frames);
+        assert_eq!(v.scroll_offset(boxed).1, reached, "{event:?}");
+    }
+    let (mut v, _, items, mut frames) = gliding_view(CSS);
+    notch(&mut v, 480.0);
+    for _ in 0..4 {
+        frames.next(&mut v);
+    }
+    let under = v.hit_test(50.0, 10.0).unwrap();
+    assert!(items.contains(&under));
+    press(&mut v, 50.0, 10.0, true);
+    for _ in 0..12 {
+        frames.next(&mut v);
+    }
+    let actions = press(&mut v, 50.0, 10.0, false);
+    assert!(actions.contains(&Action::Click(under)), "{actions:?}");
+}
+
+#[test]
+fn a_release_leaves_a_glide_alone() {
+    let (mut v, boxed, _, mut frames) = gliding_view(CSS);
+    press(&mut v, 50.0, 10.0, true);
+    notch(&mut v, 48.0);
+    press(&mut v, 50.0, 10.0, false);
+    settle(&mut v, &mut frames);
+    assert_eq!(v.scroll_offset(boxed).1, 48.0);
+}
+
+mod gliding_app {
+    use super::*;
+    use latticeui::platform::App;
+    use latticeui::ui::{Context, El, Program, Runtime, el};
+    use std::time::Duration;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Msg {
+        Ask,
+        Lock,
+    }
+
+    #[derive(Default)]
+    struct Pages {
+        asking: bool,
+        locked: bool,
+    }
+
+    impl Program for Pages {
+        type Msg = Msg;
+
+        fn view(&self) -> El<Msg> {
+            let rows = |n: usize| (0..n).map(|_| el("div").class("item"));
+            let root = el("main")
+                .on_key(|e| match e.key {
+                    Key::Char('a') => Some(Msg::Ask),
+                    Key::Char('l') => Some(Msg::Lock),
+                    _ => None,
+                })
+                .child(el("div").id("list").class("box").children(rows(40)));
+            if self.asking && !self.locked {
+                root.child(
+                    el("section")
+                        .key("ask")
+                        .modal("title", "yes", "yes", Msg::Ask)
+                        .child(el("h2").id("title").text("Fictional question"))
+                        .child(el("button").id("yes").text("Yes")),
+                )
+            } else {
+                root
+            }
+        }
+
+        fn update(&mut self, msg: Msg, cx: &mut Context<Msg>) {
+            match msg {
+                Msg::Ask => self.asking = true,
+                Msg::Lock => {
+                    self.locked = true;
+                    cx.reset_session();
+                }
+            }
+        }
+    }
+
+    struct Window {
+        runtime: Runtime<Pages, FixedAdvance>,
+        at: Duration,
+    }
+
+    impl Window {
+        fn next(&mut self) {
+            self.at += Frames::EACH;
+            let now = self.runtime.view().origin() + self.at;
+            self.runtime.tick(now);
+            self.runtime
+                .view_mut()
+                .prepare(latticeui::raster::SurfaceInfo::new(
+                    400,
+                    300,
+                    1.0,
+                    Rgba::WHITE,
+                ));
+        }
+
+        fn scrolled(&self) -> f32 {
+            let doc = &self.runtime.view().doc;
+            let list = doc
+                .descendants(doc.root())
+                .into_iter()
+                .find(|&n| {
+                    doc.element(n)
+                        .is_some_and(|e| e.id.as_deref() == Some("list"))
+                })
+                .unwrap();
+            self.runtime.view().scroll_offset(list).1
+        }
+    }
+
+    fn after(letter: char) -> (f32, f32) {
+        let mut stylist = Stylist::new(MediaEnv {
+            width: 400.0,
+            height: 300.0,
+            ..MediaEnv::default()
+        });
+        stylist.add_stylesheet(Stylesheet::parse(CSS));
+        let mut window = Window {
+            runtime: Runtime::new(Pages::default(), stylist, FixedAdvance),
+            at: Duration::ZERO,
+        };
+        window.next();
+        window
+            .runtime
+            .event(&Event::PointerMoved { x: 50.0, y: 10.0 });
+        window.runtime.event(&Event::Wheel { dx: 0.0, dy: 480.0 });
+        for _ in 0..4 {
+            window.next();
+        }
+        let reached = window.scrolled();
+        assert!(reached > 0.0 && reached < 480.0, "{reached}");
+        window.runtime.event(&Event::Key(key(Key::Char(letter))));
+        for _ in 0..80 {
+            window.next();
+        }
+        (reached, window.scrolled())
+    }
+
+    #[test]
+    fn a_glide_stops_under_a_question_and_at_a_lock() {
+        let (_, plain) = after('x');
+        assert_eq!(plain, 480.0);
+        let (reached, asked) = after('a');
+        assert_eq!(asked, reached);
+        let (_, locked) = after('l');
+        assert_eq!(locked, 0.0);
+    }
+}

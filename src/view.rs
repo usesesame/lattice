@@ -2356,6 +2356,12 @@ impl<M: TextMeasure> View<M> {
         if event.interrupts_paste() {
             self.pending_paste = None;
         }
+        if matches!(
+            event,
+            Event::PointerButton { pressed: true, .. } | Event::TouchDown { .. }
+        ) {
+            self.glide = None;
+        }
         if (self.frame.is_none()
             || self.frame_revision != self.doc.revision()
             || self

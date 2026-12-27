@@ -111,7 +111,11 @@ impl<M: TextMeasure> View<M> {
         {
             self.set_hover(self.hit_test(x, y));
         }
-        let Some(node) = self.doc.resolve(glide.node) else {
+        let Some(node) = self
+            .doc
+            .resolve(glide.node)
+            .filter(|&node| self.doc.in_modal(node))
+        else {
             return;
         };
         let time = glide.at.map_or(FIRST_STEP, |at| (self.now - at).max(0.0));

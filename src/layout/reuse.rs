@@ -511,6 +511,39 @@ mod tests {
     }
 
     #[test]
+    fn a_box_measured_anew_lays_out_its_content_again() {
+        let mut stylist = Stylist::new(MediaEnv::default());
+        stylist.add_stylesheet(Stylesheet::parse(
+            ".menu { position: absolute; display: inline-block }
+             .part { display: inline-block; width: calc(70% - 7px) }",
+        ));
+        let mut doc = Document::new();
+        let menu = doc.append(doc.root(), Element::new("div").class("menu"));
+        let button = doc.append(menu, Element::new("button").class("menu"));
+        doc.append_text(button, "word");
+        let part = doc.append(button, Element::new("div").class("part"));
+        let inner = doc.append(part, Element::new("div"));
+        let viewport = (500.0, 400.0);
+        let styles = stylist.compute(&doc);
+        let before = layout(&doc, &styles, viewport, &mut FixedAdvance).unwrap();
+        doc.append_text(menu, "word");
+        let styles = stylist.restyle(&doc, &styles);
+        let texts = HashMap::new();
+        let again = layout_again(
+            &doc,
+            &styles,
+            viewport,
+            &mut FixedAdvance,
+            &texts,
+            Some(before),
+        )
+        .unwrap();
+        let fresh = layout(&doc, &styles, viewport, &mut FixedAdvance).unwrap();
+        assert!(fresh.get(inner).unwrap().border_box.width > 0.0);
+        assert_eq!(again.differences(&fresh), Vec::<String>::new());
+    }
+
+    #[test]
     fn a_kept_layout_does_not_print_its_texts() {
         let mut scene = Scene::new(1);
         scene.check("first");

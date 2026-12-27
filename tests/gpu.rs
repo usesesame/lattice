@@ -18,8 +18,7 @@ use latticeui::view::{PreparedFrame, View};
 fn list(items: Vec<Item>) -> DisplayList {
     DisplayList {
         items,
-        hits: Vec::new(),
-        warnings: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -1791,6 +1790,150 @@ fn translated_backdrop_samples_and_covers_the_same_pixels() {
     }
 }
 
+fn tile(x: f32, y: f32, width: f32, height: f32, blue: f32) -> Item {
+    Item::Fill {
+        rect: rect(x, y, width, height),
+        radii: Radii([5.0; 4]),
+        color: Rgba::new(0.8, 0.25, blue, 1.0),
+    }
+}
+
+#[test]
+fn a_frame_with_layers_and_blur_reaches_the_card_in_one_batch() {
+    let layers = vec![
+        tile(4.0, 4.0, 60.0, 40.0, 0.1),
+        Item::PushLayer { opacity: 0.5 },
+        tile(10.0, 10.0, 50.0, 40.0, 0.4),
+        Item::PushLayer { opacity: 0.6 },
+        tile(20.0, 16.0, 60.0, 30.0, 0.7),
+        Item::PopLayer,
+        tile(30.0, 30.0, 40.0, 20.0, 0.9),
+        Item::PopLayer,
+        tile(70.0, 8.0, 20.0, 40.0, 0.3),
+        Item::PushLayer { opacity: 0.8 },
+        tile(60.0, 40.0, 30.0, 16.0, 0.6),
+        Item::PopLayer,
+    ];
+    let mut blurred = layers.clone();
+    blurred.push(Item::Backdrop {
+        rect: rect(24.0, 12.0, 48.0, 36.0),
+        radii: Radii([6.0; 4]),
+        sigma: 3.0,
+        own_layer: false,
+    });
+    blurred.push(tile(40.0, 20.0, 12.0, 12.0, 1.0));
+    let surface = SurfaceInfo::new(96, 64, 1.0, Rgba::WHITE);
+    let mut renderer = GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).unwrap();
+    for (items, label) in [(layers, "layers"), (blurred, "layers and blur")] {
+        let before = renderer.submissions();
+        assert_parity(&mut renderer, &list(items), surface, 2, label);
+        assert_eq!(renderer.submissions() - before, 1, "{label}");
+    }
+}
+
+#[test]
+fn layers_that_push_each_other_out_of_memory_keep_their_pictures() {
+    let cap = 8 * 1024;
+    let mut items = Vec::new();
+    for row in 0..3 {
+        let y = row as f32 * 44.0;
+        for (x, width, height) in [(2.0, 40.0, 40.0), (46.0, 60.0, 20.0)] {
+            items.push(tile(x + 6.0, y + 6.0, 20.0, 12.0, 0.9));
+            items.push(Item::PushLayer { opacity: 0.5 });
+            items.push(tile(x, y + 2.0, width, height, row as f32 * 0.4));
+            items.push(Item::PopLayer);
+        }
+    }
+    items.push(Item::Backdrop {
+        rect: rect(20.0, 90.0, 70.0, 20.0),
+        radii: Radii::default(),
+        sigma: 2.0,
+        own_layer: false,
+    });
+    let surface = SurfaceInfo::new(112, 136, 1.0, Rgba::WHITE);
+    let without_blur = list(items[..items.len() - 1].to_vec());
+    let mut renderer = GpuRenderer::with_limits(GpuFormat::Bgra8Unorm, 256, cap).unwrap();
+    assert_parity(&mut renderer, &without_blur, surface, 2, "crowded layers");
+    assert!(renderer.submissions() > 1);
+    assert!(renderer.layer_pool_vram_bytes() <= cap);
+
+    let whole = 112 * 136 * 4;
+    let mut renderer = GpuRenderer::with_limits(GpuFormat::Bgra8Unorm, 256, whole + cap).unwrap();
+    assert_parity(&mut renderer, &list(items), surface, 2, "crowded blur");
+    assert!(renderer.submissions() > 1);
+    assert!(renderer.layer_pool_vram_bytes() <= whole + cap);
+}
+
+#[test]
+fn a_full_atlas_keeps_the_pictures_inside_layers() {
+    use latticeui::gpu::MAX_LAYER_VRAM_BYTES;
+    use latticeui::svg::Drawing;
+    use std::sync::Arc;
+
+    let mut items = Vec::new();
+    for i in 0..24 {
+        if i % 3 == 0 {
+            items.push(Item::PushLayer { opacity: 0.6 });
+        }
+        items.push(Item::Graphic(Box::new(Drawing {
+            graphic: Arc::new(logo(48, i * 10)),
+            map: Matrix([
+                0.5,
+                0.0,
+                0.0,
+                0.5,
+                f64::from(i % 6) * 26.0,
+                f64::from(i / 6) * 26.0,
+            ]),
+            paints: Vec::new(),
+        })));
+        if i % 3 == 1 {
+            items.push(Item::PopLayer);
+        }
+    }
+    let surface = SurfaceInfo::new(160, 108, 1.0, Rgba::WHITE);
+    let mut renderer =
+        GpuRenderer::with_limits(GpuFormat::Rgba8Unorm, 128, MAX_LAYER_VRAM_BYTES).unwrap();
+    assert_parity(
+        &mut renderer,
+        &list(items),
+        surface,
+        2,
+        "layers, full atlas",
+    );
+    assert!(renderer.atlas_evictions() >= 1);
+}
+
+#[test]
+fn a_frame_with_too_many_parts_for_one_batch_keeps_them_all() {
+    use latticeui::gpu::MAX_PRIMITIVES_PER_FRAME;
+
+    let (width, height) = (320, 240);
+    let mut items = vec![Item::PushClip {
+        rect: rect(3.5, 3.5, 313.0, 233.0),
+        radii: Radii([40.0; 4]),
+    }];
+    for i in 0..width * height {
+        if i == 9_000 {
+            items.push(Item::PushLayer { opacity: 0.5 });
+        }
+        if i == 71_000 {
+            items.push(Item::PopLayer);
+        }
+        items.push(Item::Fill {
+            rect: rect((i % width) as f32, (i / width) as f32, 1.0, 1.0),
+            radii: Radii::default(),
+            color: Rgba::new((i % 7) as f32 / 7.0, (i % 11) as f32 / 11.0, 0.5, 1.0),
+        });
+    }
+    items.push(Item::PopClip);
+    assert!(items.len() > MAX_PRIMITIVES_PER_FRAME);
+    let surface = SurfaceInfo::new(width, height, 1.0, Rgba::WHITE);
+    let mut renderer = GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).unwrap();
+    assert_parity(&mut renderer, &list(items), surface, 2, "crowded frame");
+    assert_eq!(renderer.submissions(), 2);
+}
+
 #[test]
 fn cached_sdf_bind_group_reuses_steady_buffers_and_rebuilds_on_growth() {
     let mut renderer =
@@ -2245,4 +2388,212 @@ fn session_scrub_clears_gpu_caches_layers_and_allows_clean_lock_screen() {
     }]);
     assert_parity(&mut renderer, &lock_screen, surface, 2, "after scrub");
     assert!(renderer.sdf_bind_group_rebuilds() > rebuilds_before);
+}
+
+#[test]
+fn skipping_hidden_parts_draws_the_same_picture() {
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut roll = |sides: u32| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % u64::from(sides)) as f32
+    };
+    for scene in 0..120 {
+        let scale = [1.0, 1.25, 2.0][scene % 3];
+        let mut items = Vec::new();
+        let (mut clips, mut layers) = (0, Vec::new());
+        for _ in 0..14 {
+            let whole = roll(4) == 0.0;
+            let area = if whole {
+                rect(0.0, 0.0, 200.0, 160.0)
+            } else {
+                rect(
+                    roll(120) - 10.0 + roll(4) / 4.0,
+                    roll(100) - 10.0 + roll(4) / 4.0,
+                    20.0 + roll(150),
+                    20.0 + roll(130),
+                )
+            };
+            let radii =
+                Radii([[0.0f32, 0.0, 9.0, 24.0][roll(4) as usize].min(area.height / 2.0); 4]);
+            let alpha = [1.0, 1.0, 1.0, 0.4][roll(4) as usize];
+            let color = Rgba::new(
+                roll(256) / 255.0,
+                roll(256) / 255.0,
+                roll(256) / 255.0,
+                alpha,
+            );
+            match roll(9) as u32 {
+                0..=3 => items.push(Item::Fill {
+                    rect: area,
+                    radii,
+                    color,
+                }),
+                4 => items.push(Item::Border {
+                    rect: area,
+                    radii,
+                    widths: [1.0 + roll(3), 1.0, 2.0, 1.0 + roll(5)],
+                    colors: [color; 4],
+                }),
+                5 => items.push(Item::Shadow {
+                    rect: area,
+                    radii,
+                    blur: roll(2) * 6.0,
+                    color,
+                    inset: roll(4) == 0.0,
+                    clip: rect(area.x + 1.0, area.y - 2.0, area.width - 2.0, area.height),
+                    clip_radii: radii,
+                }),
+                6 => {
+                    items.push(Item::PushClip { rect: area, radii });
+                    clips += 1;
+                }
+                7 if clips > layers.last().copied().unwrap_or(0) => {
+                    items.push(Item::PopClip);
+                    clips -= 1;
+                }
+                7 => {
+                    items.push(Item::PushLayer { opacity: 0.6 });
+                    layers.push(clips);
+                }
+                _ => items.push(Item::SetTransform(match roll(4) as u32 {
+                    0 => Matrix([1.1, 0.0, 0.0, 0.9, 3.0, 5.0]),
+                    1 => Matrix([1.0, 0.0, 0.0, 1.0, f64::from(roll(40)), 4.0]),
+                    _ => Matrix::ID,
+                })),
+            }
+        }
+        while let Some(floor) = layers.pop() {
+            items.extend((floor..clips).map(|_| Item::PopClip));
+            items.push(Item::PopLayer);
+            clips = floor;
+        }
+        items.extend((0..clips).map(|_| Item::PopClip));
+        let surface = SurfaceInfo::new(
+            (200.0 * scale) as usize,
+            (160.0 * scale) as usize,
+            scale,
+            Rgba::new(0.9, 0.95, 1.0, 1.0),
+        );
+        let mut everything = vec![Item::PushLayer { opacity: 1.0 }];
+        everything.extend(items.iter().cloned());
+        everything.push(Item::PopLayer);
+        let mut draw = |items| {
+            renderer
+                .render_offscreen(&list(items), surface)
+                .expect("stacked boxes")
+                .premul_bgra()
+        };
+        let (whole, skipped) = (draw(everything), draw(items));
+        let worst = whole
+            .iter()
+            .zip(&skipped)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max();
+        assert!(worst <= Some(1), "stack {scene} differs by {worst:?}");
+    }
+}
+
+#[test]
+fn text_moving_by_tiny_steps_is_drawn_once_for_each_quarter_pixel() {
+    use latticeui::text::SystemText;
+
+    let mut doc = Document::new();
+    let div = doc.append(doc.root(), Element::new("div"));
+    doc.append_text(div, "moving");
+    let mut stylist = Stylist::new(MediaEnv::default());
+    stylist.add_stylesheet(Stylesheet::parse("div { font-family: sans-serif }"));
+    let rendered =
+        latticeui::render(&doc, &stylist, (240.0, 80.0), &mut SystemText::new()).expect("render");
+    let glyphs = rendered
+        .display_list
+        .items
+        .into_iter()
+        .find(|item| matches!(item, Item::Glyphs { .. }))
+        .expect("shaped text");
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let surface = SurfaceInfo::new(240, 80, 1.0, Rgba::WHITE);
+    for step in 0..400 {
+        let at = f64::from(step) * 0.0371;
+        let dl = list(vec![
+            Item::PushLayer { opacity: 0.8 },
+            Item::SetTransform(Matrix([1.0, 0.0, 0.0, 1.0, 5.0 + at, 9.0 + at * 0.7])),
+            glyphs.clone(),
+            Item::PopLayer,
+        ]);
+        if step % 40 == 0 {
+            assert_parity(&mut renderer, &dl, surface, 2, "moving text");
+        } else {
+            renderer
+                .render_offscreen(&dl, surface)
+                .expect("moving text");
+        }
+    }
+    let kept = renderer.atlas_entry_count();
+    assert!(
+        kept <= "moving".len() * 16,
+        "{kept} pictures of six letters"
+    );
+    renderer.scrub_session();
+    assert_eq!(renderer.atlas_entry_count(), 0);
+}
+
+#[test]
+fn forgotten_moved_text_leaves_the_atlas_at_the_next_frame() {
+    use latticeui::text::SystemText;
+    use latticeui::ui::{Context, El, Program, Runtime, el};
+    use latticeui::view::Action;
+
+    struct Page(bool);
+    impl Program for Page {
+        type Msg = ();
+        fn view(&self) -> El<()> {
+            el("div")
+                .class("moved")
+                .child(el("button").on_click(()).text("ab"))
+                .child(el("p").text(if self.0 { "bQz7" } else { "ab" }))
+        }
+        fn update(&mut self, (): (), cx: &mut Context<()>) {
+            self.0 = false;
+            cx.forget_text();
+        }
+    }
+
+    let surface = SurfaceInfo::new(200, 200, 1.0, Rgba::WHITE);
+    let page = |shown: bool| {
+        let mut stylist = Stylist::new(MediaEnv {
+            width: 200.0,
+            height: 200.0,
+            ..MediaEnv::default()
+        });
+        stylist.add_stylesheet(Stylesheet::parse(
+            ".moved { transform: translate(3.3px, 1.7px) } button, p { font: 14px sans-serif }",
+        ));
+        Runtime::new(Page(shown), stylist, SystemText::new())
+    };
+    let draw = |renderer: &mut GpuRenderer, runtime: &mut Runtime<Page, SystemText>| {
+        let PreparedFrame::Ready { display_list, .. } = runtime.view_mut().prepare(surface) else {
+            panic!("a new frame");
+        };
+        assert_parity(renderer, display_list, surface, 2, "moved text");
+        renderer.atlas_entry_count()
+    };
+    let mut fresh = GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let hidden = draw(&mut fresh, &mut page(false));
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let mut runtime = page(true);
+    assert!(draw(&mut renderer, &mut runtime) > hidden);
+    let doc = &runtime.view().doc;
+    let button = doc
+        .descendants(doc.root())
+        .into_iter()
+        .find(|&n| doc.element(n).is_some_and(|e| e.tag == "button"))
+        .unwrap();
+    runtime.apply(vec![Action::Click(button)]);
+    assert_eq!(draw(&mut renderer, &mut runtime), hidden);
 }

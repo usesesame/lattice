@@ -1,4 +1,4 @@
-use crate::glyph::{GlyphCache, SUBPIXEL_STEPS};
+use crate::glyph::{GlyphCache, Moved, SUBPIXEL_STEPS};
 use crate::layout::Rect;
 use crate::paint::{DisplayList, GradientStop, Item, Radii};
 use crate::style::value::Rgba;
@@ -129,10 +129,15 @@ impl<'a> InkMetrics<'a> {
 
     pub(crate) fn graphic_device(scale: f32, matrix: Matrix, d: &crate::svg::Drawing) -> Matrix {
         let s = scale as f64;
-        matrix
+        let device = matrix
             .device(scale)
             .compose(Matrix([s, 0., 0., s, 0., 0.]))
-            .compose(d.map)
+            .compose(d.map);
+        if matrix == Matrix::ID {
+            device
+        } else {
+            device.on_quarter_pixels()
+        }
     }
 
     pub fn graphic_ink(&self, scale: f32, matrix: Matrix, d: &crate::svg::Drawing) -> Option<Rect> {
@@ -154,18 +159,15 @@ impl<'a> InkMetrics<'a> {
             return None;
         }
         if matrix != Matrix::ID {
-            let mut m = matrix.device(scale);
-            m.inverse()?;
-            let (x, y) = m.point(gx, gy);
-            if !x.is_finite() || !y.is_finite() {
-                return None;
-            }
-            m.0[4] = (x - x.floor()) as f64;
-            m.0[5] = (y - y.floor()) as f64;
-            let mask = crate::glyph::transformed(run, g.id, run.size * scale, m)?;
+            let device = matrix.device(scale);
+            device.inverse()?;
+            let moved = Moved::new(device, gx, gy)?;
+            let mask = self
+                .glyphs
+                .moved_mask(run, g.id, run.size * scale, &moved)?;
             return Some((
-                x.floor() + mask.left as f32,
-                y.floor() + mask.top as f32,
+                moved.base.0 + mask.left as f32,
+                moved.base.1 + mask.top as f32,
                 mask,
             ));
         }
@@ -245,6 +247,22 @@ impl<'a> InkMetrics<'a> {
             }
         }
         gaps
+    }
+}
+
+type Span = (usize, usize, usize, usize);
+
+fn is_empty((x0, y0, x1, y1): Span) -> bool {
+    x0 >= x1 || y0 >= y1
+}
+
+fn join(a: Span, b: Span) -> Span {
+    if is_empty(a) {
+        b
+    } else if is_empty(b) {
+        a
+    } else {
+        (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
     }
 }
 
@@ -561,6 +579,7 @@ impl Canvas {
 
     pub fn redraw(&mut self, list: &DisplayList, areas: &[PixelRect]) {
         let bg = premul(self.background, 1.0);
+        let reach = (areas.len() > 1).then(|| self.reach_of_each(&list.items));
         for a in areas {
             let x1 = (a.x + a.width).min(self.width);
             let y1 = (a.y + a.height).min(self.height);
@@ -572,7 +591,7 @@ impl Canvas {
             }
             self.clips.push(Clip::rect(a.x, a.y, x1, y1));
             self.clip_floor = self.clips.len();
-            self.draw_list(&list.items);
+            self.draw_list(&list.items, reach.as_deref());
             self.close_open();
         }
         self.stamp = next_stamp();
@@ -707,14 +726,20 @@ impl Canvas {
     }
 
     pub fn draw(&mut self, list: &DisplayList) {
-        self.draw_list(&list.items);
+        self.draw_list(&list.items, None);
         self.close_open();
         self.stamp = next_stamp();
     }
 
-    fn draw_list(&mut self, items: &[Item]) {
+    fn draw_list(&mut self, items: &[Item], reach: Option<&[Option<Span>]>) {
         let mut i = 0;
         while i < items.len() {
+            if let Some(span) = reach.and_then(|reach| reach[i])
+                && is_empty(self.clipped(span))
+            {
+                i += 1;
+                continue;
+            }
             if let Item::PushLayer { opacity } | Item::PushEffect { opacity, .. } = items[i]
                 && let Some(end) = find_matching_pop_layer(items, i + 1)
             {
@@ -727,8 +752,11 @@ impl Canvas {
                     i = end + 1;
                     continue;
                 }
-                let (lx0, ly0, lx1, ly1, end_matrix) = self.layer_pixel_bounds(&items[i + 1..end]);
-                if lx0 >= lx1 || ly0 >= ly1 {
+                let inside = i + 1..end;
+                let (span, end_matrix) =
+                    self.layer_pixel_bounds(&items[inside.clone()], reach.map(|r| &r[inside]));
+                let (lx0, ly0, lx1, ly1) = span;
+                if is_empty(span) {
                     self.matrix = end_matrix;
                     i = end + 1;
                     continue;
@@ -781,109 +809,109 @@ impl Canvas {
         });
     }
 
-    fn layer_pixel_bounds(&mut self, items: &[Item]) -> (usize, usize, usize, usize, Matrix) {
-        let saved_matrix = self.matrix;
-        let mut local_matrix = self.matrix;
+    fn clipped(&self, (x0, y0, x1, y1): Span) -> Span {
+        self.clips.last().map_or((x0, y0, x1, y1), |c| {
+            (x0.max(c.x0), y0.max(c.y0), x1.min(c.x1), y1.min(c.y1))
+        })
+    }
+
+    fn reach(&mut self, item: &Item, matrix: Matrix) -> Option<Span> {
         let s = self.scale;
-        let mut x0 = usize::MAX;
-        let mut y0 = usize::MAX;
-        let mut x1 = 0usize;
-        let mut y1 = 0usize;
-        let mut add = |a: usize, b: usize, c: usize, d: usize| {
-            if a < c && b < d {
-                x0 = x0.min(a);
-                y0 = y0.min(b);
-                x1 = x1.max(c);
-                y1 = y1.max(d);
-            }
-        };
-        for item in items {
-            match item {
-                Item::SetTransform(m) => local_matrix = *m,
-                Item::Backdrop { rect, radii, .. }
-                | Item::Fill { rect, radii, .. }
-                | Item::LinearGradient { rect, radii, .. }
-                | Item::ConicGradient { rect, radii, .. }
-                | Item::Border { rect, radii, .. } => {
-                    let shape = Shape::new(*rect, *radii, s);
-                    let (a, b, c, d) =
-                        self.transformed_pixel_range(local_matrix, shape.bounds(1.0));
-                    add(a, b, c, d);
-                }
-                Item::Shadow {
-                    rect,
-                    radii,
-                    blur,
-                    inset,
-                    clip,
-                    clip_radii,
-                    ..
-                } => {
-                    let shape = Shape::new(*rect, *radii, s);
-                    let clip = Shape::new(*clip, *clip_radii, s);
+        let bounds = match item {
+            Item::Backdrop { rect, radii, .. }
+            | Item::Fill { rect, radii, .. }
+            | Item::LinearGradient { rect, radii, .. }
+            | Item::ConicGradient { rect, radii, .. }
+            | Item::Border { rect, radii, .. } => Shape::new(*rect, *radii, s).bounds(1.0),
+            Item::Decoration { rect, .. } => Shape::new(*rect, Radii::default(), s).bounds(1.0),
+            Item::Shadow {
+                rect,
+                radii,
+                blur,
+                inset,
+                clip,
+                clip_radii,
+                ..
+            } => {
+                if *inset {
+                    Shape::new(*clip, *clip_radii, s).bounds(1.0)
+                } else {
                     let sigma = (blur * s / 2.0).max(0.0);
-                    let bounds = if *inset {
-                        clip.bounds(1.0)
-                    } else {
-                        shape.bounds(3.0 * sigma + 1.0)
-                    };
-                    let (a, b, c, d) = self.transformed_pixel_range(local_matrix, bounds);
-                    add(a, b, c, d);
+                    Shape::new(*rect, *radii, s).bounds(3.0 * sigma + 1.0)
                 }
-                Item::Decoration { rect, .. } => {
-                    let shape = Shape::new(*rect, Radii::default(), s);
-                    let (a, b, c, d) =
-                        self.transformed_pixel_range(local_matrix, shape.bounds(1.0));
-                    add(a, b, c, d);
-                }
-                Item::Glyphs { x, y, runs, .. } => {
-                    self.matrix = local_matrix;
-                    for run in runs {
-                        for g in &run.glyphs {
-                            if let Some((gx0, gy0, mask)) = self.place_glyph(*x, *y, run, g) {
-                                let (a, b, c, d) = self.pixel_range((
-                                    gx0,
-                                    gy0,
-                                    gx0 + mask.width as f32,
-                                    gy0 + mask.height as f32,
-                                ));
-                                add(a, b, c, d);
-                            }
-                        }
-                    }
-                    self.matrix = saved_matrix;
-                }
-                Item::Graphic(d) => {
-                    self.matrix = local_matrix;
-                    let device = self.graphic_device(d);
-                    self.matrix = saved_matrix;
-                    if let Some((_, placed)) = d.placed_picture(device) {
-                        let (a, b, c, d) = self.pixel_range(placed.bounds());
-                        add(a, b, c, d);
-                    }
-                    for (shape, kind, _) in crate::svg::inks(d) {
-                        if let Some(bounds) =
-                            crate::svg::prepare(shape, kind, device).and_then(|p| p.bounds())
-                        {
-                            let (a, b, c, d) = self.pixel_range(bounds);
-                            add(a, b, c, d);
-                        }
-                    }
-                }
-                Item::PushClip { .. }
-                | Item::PopClip
-                | Item::PushLayer { .. }
-                | Item::PushEffect { .. }
-                | Item::PopLayer
-                | Item::Text { .. } => {}
             }
+            Item::Glyphs { x, y, runs, .. } => {
+                let previous = std::mem::replace(&mut self.matrix, matrix);
+                let mut span = Span::default();
+                for run in runs {
+                    for g in &run.glyphs {
+                        if let Some((gx0, gy0, mask)) = self.place_glyph(*x, *y, run, g) {
+                            let (gx1, gy1) = (gx0 + mask.width as f32, gy0 + mask.height as f32);
+                            span = join(span, self.pixel_range((gx0, gy0, gx1, gy1)));
+                        }
+                    }
+                }
+                self.matrix = previous;
+                return Some(span);
+            }
+            Item::Graphic(d) => {
+                let device = InkMetrics::graphic_device(s, matrix, d);
+                let mut span = d
+                    .placed_picture(device)
+                    .map_or(Span::default(), |(_, placed)| {
+                        self.pixel_range(placed.bounds())
+                    });
+                for (shape, kind, _) in crate::svg::inks(d) {
+                    if let Some(bounds) =
+                        crate::svg::prepare(shape, kind, device).and_then(|p| p.bounds())
+                    {
+                        span = join(span, self.pixel_range(bounds));
+                    }
+                }
+                return Some(span);
+            }
+            Item::SetTransform(_)
+            | Item::PushClip { .. }
+            | Item::PopClip
+            | Item::PushLayer { .. }
+            | Item::PushEffect { .. }
+            | Item::PopLayer
+            | Item::Text { .. } => return None,
+        };
+        Some(self.transformed_pixel_range(matrix, bounds))
+    }
+
+    fn reach_of_each(&mut self, items: &[Item]) -> Vec<Option<Span>> {
+        let mut matrix = self.matrix;
+        items
+            .iter()
+            .map(|item| {
+                if let Item::SetTransform(m) = item {
+                    matrix = *m;
+                }
+                self.reach(item, matrix)
+            })
+            .collect()
+    }
+
+    fn layer_pixel_bounds(
+        &mut self,
+        items: &[Item],
+        reach: Option<&[Option<Span>]>,
+    ) -> (Span, Matrix) {
+        let mut matrix = self.matrix;
+        let mut span = Span::default();
+        for (i, item) in items.iter().enumerate() {
+            if let Item::SetTransform(m) = item {
+                matrix = *m;
+            }
+            let reached = match reach {
+                Some(reach) => reach[i].map(|known| self.clipped(known)),
+                None => self.reach(item, matrix),
+            };
+            span = join(span, reached.unwrap_or_default());
         }
-        self.matrix = saved_matrix;
-        if x0 >= x1 || y0 >= y1 {
-            (0, 0, 0, 0, local_matrix)
-        } else {
-            (x0, y0, x1, y1, local_matrix)
-        }
+        (span, matrix)
     }
 
     fn close_open(&mut self) {
@@ -1846,8 +1874,7 @@ mod tests {
         let mut c = Canvas::new(w, h, 1.0, Rgba::TRANSPARENT);
         c.draw(&DisplayList {
             items: items.clone(),
-            hits: Vec::new(),
-            warnings: Vec::new(),
+            ..Default::default()
         });
         let want = reference(&items, w, h);
         for (i, (got, want)) in c.data.iter().zip(&want).enumerate() {
@@ -1886,8 +1913,7 @@ mod tests {
             let mut fast = Canvas::new(w, h, 1.0, Rgba::WHITE);
             fast.draw(&DisplayList {
                 items: vec![item],
-                hits: Vec::new(),
-                warnings: Vec::new(),
+                ..Default::default()
             });
             let mut ref_c = Canvas::new(w, h, 1.0, Rgba::WHITE);
             let shape = Shape::new(rect, radii, 1.0);
@@ -1967,8 +1993,7 @@ mod tests {
         let mut fast = Canvas::new(w, h, 1.0, Rgba::WHITE);
         fast.draw(&DisplayList {
             items: items.clone(),
-            hits: Vec::new(),
-            warnings: Vec::new(),
+            ..Default::default()
         });
         let mut full = Canvas::new(w, h, 1.0, Rgba::WHITE);
         for item in &items {

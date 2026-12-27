@@ -108,8 +108,7 @@ fn main() {
                 .to_string();
             let one = latticeui::paint::DisplayList {
                 items: vec![item.clone()],
-                hits: Vec::new(),
-                warnings: Vec::new(),
+                ..Default::default()
             };
             let t = Instant::now();
             canvas.draw(&one);

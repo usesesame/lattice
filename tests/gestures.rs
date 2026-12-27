@@ -84,6 +84,24 @@ fn away_and_back_cancels() {
     assert_eq!(rt.program.clicks, 0);
 }
 #[test]
+fn a_press_counts_the_places_the_pointer_passed_over() {
+    for (x, counted) in [(210., 0), (16., 1)] {
+        let mut rt = setup();
+        for side in [Button::Left, Button::Right] {
+            for e in [
+                button(side, true),
+                Event::PointerPassed { x, y: 18. },
+                Event::PointerMoved { x: 12., y: 18. },
+                button(side, false),
+            ] {
+                rt.dispatch(&e);
+            }
+        }
+        assert_eq!(rt.program.clicks, counted, "over {x}");
+        assert_eq!(rt.program.requests.len(), counted, "over {x}");
+    }
+}
+#[test]
 fn chord_cancels() {
     let mut rt = setup();
     for e in [

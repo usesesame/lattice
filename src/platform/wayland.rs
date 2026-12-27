@@ -915,6 +915,10 @@ impl State {
                     Cursor::NotAllowed => Shape::NotAllowed,
                     Cursor::Grab => Shape::Grab,
                     Cursor::Move => Shape::Move,
+                    Cursor::ColResize => Shape::ColResize,
+                    Cursor::RowResize => Shape::RowResize,
+                    Cursor::NwseResize => Shape::NwseResize,
+                    Cursor::NeswResize => Shape::NeswResize,
                 },
             );
         }
@@ -1353,6 +1357,7 @@ fn event_loop(
         }
         let mut reply = app.tick(Instant::now());
         let mut presses = std::mem::take(&mut state.presses).into_iter();
+        super::merge_moves(&mut state.events);
         for event in std::mem::take(&mut state.events) {
             state.session.bar.track(&event);
             let press = match event {
@@ -2030,7 +2035,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 let horizontal = axis == wl_pointer::Axis::HorizontalScroll;
                 let i = horizontal as usize;
                 let steps = std::mem::take(&mut state.wheel_steps[i]);
-                let v = if state.wheel && steps != 0 {
+                let notched = state.wheel && steps != 0;
+                let v = if notched {
                     steps.clamp(-MAX_WHEEL_STEPS, MAX_WHEEL_STEPS) as f32 * WHEEL_STEP_PX
                 } else {
                     value as f32
@@ -2038,10 +2044,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 if !v.is_finite() {
                     return;
                 }
-                state.events.push(if horizontal {
-                    Event::Scroll { dx: v, dy: 0.0 }
+                let (dx, dy) = if horizontal { (v, 0.0) } else { (0.0, v) };
+                state.events.push(if notched {
+                    Event::Wheel { dx, dy }
                 } else {
-                    Event::Scroll { dx: 0.0, dy: v }
+                    Event::Scroll { dx, dy }
                 });
             }
             _ => {}

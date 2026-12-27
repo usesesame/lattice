@@ -1051,6 +1051,7 @@ pub struct Context<Msg = ()> {
     session_reset: bool,
     forget_text: bool,
     close: bool,
+    used_at: Option<Instant>,
     clipboard: Vec<ClipboardRequest>,
 }
 
@@ -1071,6 +1072,7 @@ impl<Msg> Context<Msg> {
             session_reset: false,
             forget_text: false,
             close: false,
+            used_at: None,
             clipboard: Vec::new(),
         }
     }
@@ -1094,6 +1096,10 @@ impl<Msg> Context<Msg> {
         self.focus = None;
         self.clipboard.clear();
         self.from_input = false;
+    }
+
+    pub fn used_elsewhere(&mut self, at: Instant) {
+        self.used_at = self.used_at.max(Some(at));
     }
 
     pub fn forget_text(&mut self) {
@@ -1136,7 +1142,9 @@ fn user_activity(event: &platform::Event, redraw: bool, actions: &[Action]) -> b
         Event::Key(key) => key.pressed && !key.repeat,
         Event::PointerButton { pressed, .. } => *pressed,
         Event::TouchDown { x, y, .. } => x.is_finite() && y.is_finite(),
-        Event::Scroll { dx, dy } => dx.is_finite() && dy.is_finite() && (*dx != 0. || *dy != 0.),
+        Event::Scroll { dx, dy } | Event::Wheel { dx, dy } => {
+            dx.is_finite() && dy.is_finite() && (*dx != 0. || *dy != 0.)
+        }
         Event::Access(_) => redraw,
         Event::Ime(platform::ime::ImeEvent::Done { .. }) => {
             actions.iter().any(|a| matches!(a, Action::Input { .. }))
@@ -1272,10 +1280,16 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
 
     fn refresh_idle(&mut self, retired: bool) {
         let policy = self.program.idle_reset();
+        let now = self.context.schedule.now;
+        let used = self.context.used_at.take().map(|at| at.min(now));
         if retired {
             self.active_at = None;
         } else if self.idle.is_none() && policy.is_some() {
-            self.active_at = Some(self.context.schedule.now);
+            self.active_at = Some(now);
+        } else {
+            self.active_at = self
+                .active_at
+                .map(|at| used.map_or(at, |used| at.max(used)));
         }
         self.idle = policy;
     }
@@ -1647,8 +1661,7 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
             reply.redraw |= revision != self.view.doc.revision();
         }
         if std::mem::take(&mut self.context.forget_text) {
-            self.view.measure.forget();
-            let _ = self.view.update();
+            self.view.forget_text();
         }
         let restore = previous
             .filter(|_| self.view.doc.overlay().is_none() && self.context.focus.is_none())

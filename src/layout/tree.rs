@@ -59,13 +59,37 @@ pub struct Nodes {
     calcs: HashMap<u64, Rc<CalcExpr>>,
 }
 
-type Calcs = Rc<HashMap<u64, Rc<CalcExpr>>>;
+pub(super) type Calcs = Rc<HashMap<u64, Rc<CalcExpr>>>;
 
 pub struct Tree<M> {
     pub nodes: Vec<Node>,
     calcs: Calcs,
     measure: M,
     pub done: HashMap<usize, InlineOutput>,
+}
+
+impl Node {
+    pub(super) fn same_inputs(&self, other: &Node) -> bool {
+        self.transformed == other.transformed
+            && self.container_type == other.container_type
+            && self.contain_intrinsic == other.contain_intrinsic
+            && self.style == other.style
+    }
+
+    pub(super) fn take_results(
+        &mut self,
+        from: &mut Node,
+        renumber: impl Fn(NodeId) -> Option<NodeId>,
+    ) {
+        let Some(hoisted) = from.hoisted.iter().map(|&n| renumber(n)).collect() else {
+            return;
+        };
+        self.hoisted = hoisted;
+        self.unrounded = from.unrounded;
+        self.detail = std::mem::replace(&mut from.detail, DetailedLayoutInfo::None);
+        self.cache = std::mem::take(&mut from.cache);
+        self.cache.carry_over(renumber);
+    }
 }
 
 fn eval(calcs: &Calcs, handle: CalcHandle, basis: f32) -> f32 {
@@ -195,6 +219,10 @@ impl<M: Measure> Tree<M> {
 
     fn node_mut(&mut self, id: NodeId) -> &mut Node {
         &mut self.nodes[usize::from(id)]
+    }
+
+    pub(super) fn into_parts(self) -> (Vec<Node>, Calcs, HashMap<usize, InlineOutput>) {
+        (self.nodes, self.calcs, self.done)
     }
 
     pub fn compute(&mut self, root: NodeId, available: Size<AvailableSpace>) {

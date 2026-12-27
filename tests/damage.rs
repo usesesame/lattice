@@ -311,8 +311,7 @@ fn bad_bounds_cover_the_canvas_and_unbalanced_clips_stay_in_their_area() {
     ] {
         let list = DisplayList {
             items,
-            hits: Vec::new(),
-            warnings: Vec::new(),
+            ..Default::default()
         };
         let mut c = Canvas::new(100, 80, 1.0, Rgba::WHITE);
         c.redraw(&list, &areas);
@@ -475,8 +474,7 @@ fn unshaped_text_that_changes_only_its_string_is_damaged() {
             font_weight: 400.0,
             font_family: Vec::new(),
         }],
-        hits: Vec::new(),
-        warnings: Vec::new(),
+        ..Default::default()
     };
     let view = (320.0, 220.0);
     let mut canvas = Canvas::new(320, 220, 1.0, Rgba::WHITE);
@@ -511,8 +509,7 @@ fn a_canvas_larger_than_the_viewport_is_kept_in_step_outside_it() {
 fn list(items: Vec<Item>) -> DisplayList {
     DisplayList {
         items,
-        hits: Vec::new(),
-        warnings: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -1140,4 +1137,111 @@ fn shared_fractional_clip_edge_has_ink_on_both_sides() {
             );
         }
     }
+}
+
+fn gallery(cards: usize, width: f32, height: f32) -> DisplayList {
+    let css = "
+    html, body { margin: 0 }
+    body { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px; background: #f4f1ea }
+    .card { width: 90px; padding: 6px; border-radius: 9px; overflow: hidden; background: #fff;
+      border: 1px solid #ccc; box-shadow: 0 3px 9px rgba(0, 0, 0, .3) }
+    .title { font-size: 12px; color: #111; text-decoration: underline }
+    .turned { transform: rotate(8deg) scale(.9) }
+    .icon { display: block; width: 16px; height: 16px; fill: #246; stroke: #a32; stroke-width: 1 }
+    .badge { opacity: .7; padding: 2px; background-image: linear-gradient(90deg, #369, #9c6) }
+    .badge .title { opacity: .5; box-shadow: inset 0 1px 3px rgba(0, 0, 0, .5) }
+    ";
+    let graphic = std::sync::Arc::new(
+        latticeui::svg::Graphic::new(
+            latticeui::svg::ViewBox::new(0.0, 0.0, 16.0, 16.0).expect("view box"),
+        )
+        .path("M2 2 L14 8 L2 14 Z")
+        .expect("svg path"),
+    );
+    let mut doc = Document::new();
+    for i in 0..cards {
+        let mut card = Element::new("div").class("card");
+        if i % 3 == 0 {
+            card = card.class("turned");
+        }
+        let card = doc.append(doc.root(), card);
+        let title = doc.append(card, Element::new("div").class("title"));
+        doc.append_text(title, &format!("Example {i}"));
+        let mut icon = Element::new("svg").class("icon");
+        icon.graphic = Some(graphic.clone());
+        doc.append(card, icon);
+        let badge = doc.append(card, Element::new("div").class("badge"));
+        let label = doc.append(badge, Element::new("div").class("title"));
+        doc.append_text(label, "Badge");
+    }
+    let mut stylist = Stylist::new(MediaEnv {
+        width,
+        height,
+        ..MediaEnv::default()
+    });
+    stylist.add_stylesheet(Stylesheet::parse(css));
+    let mut view = View::new(doc, stylist, SystemText::new());
+    view.update().expect("layout");
+    list(view.frame().expect("frame").display_list.items.clone())
+}
+
+#[test]
+fn a_picture_redrawn_in_many_pieces_is_the_whole_picture() {
+    let list_of_cards = gallery(12, 320.0, 220.0);
+    let layers = |i: &&Item| matches!(i, Item::PushLayer { .. });
+    let turned = |i: &&Item| matches!(i, Item::SetTransform(_));
+    let icons = |i: &&Item| matches!(i, Item::Graphic(_));
+    let count = |of: fn(&&Item) -> bool| list_of_cards.items.iter().filter(of).count();
+    let found = (count(layers), count(turned), count(icons));
+    assert!(found.0 >= 12 && found.1 >= 4 && found.2 >= 6, "{found:?}");
+    for scale in [1.0, 1.25, 1.5] {
+        let (w, h) = ((320.0 * scale) as usize, (220.0 * scale) as usize);
+        let mut want = Canvas::new(w, h, scale, Rgba::WHITE);
+        want.draw(&list_of_cards);
+        let mut canvas = Canvas::new(w, h, scale, Rgba::WHITE);
+        canvas.draw(&list(vec![fill(
+            rect(0.0, 0.0, 320.0, 220.0),
+            Rgba::new(1.0, 0.0, 0.0, 1.0),
+        )]));
+        let pieces: Vec<PixelRect> = (0..h)
+            .step_by(37)
+            .flat_map(|y| (0..w).step_by(53).map(move |x| (x, y)))
+            .map(|(x, y)| PixelRect {
+                x,
+                y,
+                width: 53.min(w - x),
+                height: 37.min(h - y),
+            })
+            .collect();
+        canvas.redraw(&list_of_cards, &pieces);
+        assert!(pixels(&canvas) == pixels(&want), "scale {scale}");
+    }
+}
+
+#[test]
+fn many_small_areas_do_not_each_pay_for_the_whole_picture() {
+    let picture = gallery(240, 1200.0, 900.0);
+    let areas: Vec<PixelRect> = (0..16)
+        .map(|i| PixelRect {
+            x: 70 * i + 20,
+            y: 50 * i + 20,
+            width: 4,
+            height: 4,
+        })
+        .collect();
+    let mut canvas = Canvas::new(1200, 900, 1.0, Rgba::WHITE);
+    canvas.draw(&picture);
+    let mut quickest = |areas: &[PixelRect]| {
+        (0..7)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                canvas.redraw(&picture, areas);
+                start.elapsed()
+            })
+            .min()
+            .expect("measured")
+    };
+    let one = quickest(&areas[..1]);
+    let all = quickest(&areas);
+    assert!(all < one * 6, "one area took {one:?}, sixteen took {all:?}");
 }

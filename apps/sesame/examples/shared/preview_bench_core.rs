@@ -272,6 +272,8 @@ pub struct SampleRecord {
     pub dispatch: latticeui::metrics::DispatchMetrics,
     #[cfg(feature = "bench-metrics")]
     pub draw: latticeui::metrics::DrawMetrics,
+    #[cfg(feature = "bench-metrics")]
+    pub list_changes: latticeui::metrics::PatchMetrics,
 }
 
 #[derive(Clone, Debug)]
@@ -325,6 +327,8 @@ pub struct ActionReport {
     pub draw_render: SummaryStats,
     #[cfg(feature = "bench-metrics")]
     pub last_patch_counts: latticeui::metrics::PatchMetrics,
+    #[cfg(feature = "bench-metrics")]
+    pub last_list_changes: latticeui::metrics::PatchMetrics,
     #[cfg(feature = "bench-metrics")]
     pub last_render_counts: RenderCountSummary,
     #[cfg(feature = "bench-metrics")]
@@ -631,6 +635,8 @@ impl BenchSession {
             let _ = self.runtime.draw(&mut self.canvas);
         }
         self.advance_clock(1_000);
+        #[cfg(feature = "bench-metrics")]
+        let _ = self.runtime.view_mut().take_work();
         let started = Instant::now();
         #[cfg(feature = "bench-metrics")]
         let mut dispatch_metrics = latticeui::metrics::DispatchMetrics::default();
@@ -704,6 +710,8 @@ impl BenchSession {
             dispatch: dispatch_metrics,
             #[cfg(feature = "bench-metrics")]
             draw: draw_metrics,
+            #[cfg(feature = "bench-metrics")]
+            list_changes: self.runtime.view_mut().take_work().lists,
         })
     }
 
@@ -737,6 +745,8 @@ impl BenchSession {
         let before_query = self.runtime.program.query().to_string();
         let before_shown = self.runtime.program.shown_count();
         self.advance_clock(1_000);
+        #[cfg(feature = "bench-metrics")]
+        let _ = self.runtime.view_mut().take_work();
         let started = Instant::now();
         #[cfg(feature = "bench-metrics")]
         let mut dispatch_metrics = latticeui::metrics::DispatchMetrics::default();
@@ -817,6 +827,8 @@ impl BenchSession {
             dispatch: dispatch_metrics,
             #[cfg(feature = "bench-metrics")]
             draw: draw_metrics,
+            #[cfg(feature = "bench-metrics")]
+            list_changes: self.runtime.view_mut().take_work().lists,
         })
     }
 
@@ -827,6 +839,8 @@ impl BenchSession {
         let before_shown = self.runtime.program.shown_count();
         let full_count = self.runtime.program.entry_count();
         self.advance_clock(1_000);
+        #[cfg(feature = "bench-metrics")]
+        let _ = self.runtime.view_mut().take_work();
         let started = Instant::now();
         #[cfg(feature = "bench-metrics")]
         let mut dispatch_metrics = latticeui::metrics::DispatchMetrics::default();
@@ -892,6 +906,8 @@ impl BenchSession {
             dispatch: dispatch_metrics,
             #[cfg(feature = "bench-metrics")]
             draw: draw_metrics,
+            #[cfg(feature = "bench-metrics")]
+            list_changes: self.runtime.view_mut().take_work().lists,
         })
     }
 
@@ -937,6 +953,8 @@ impl BenchSession {
         let _ = self.runtime.draw(&mut self.canvas);
         let before_y = self.runtime.view().scroll_offset(list_node).1;
         self.advance_clock(1_000);
+        #[cfg(feature = "bench-metrics")]
+        let _ = self.runtime.view_mut().take_work();
         let started = Instant::now();
         let _ = self.runtime.dispatch(&Event::Scroll { dx: 0.0, dy });
         #[cfg(feature = "bench-metrics")]
@@ -973,6 +991,8 @@ impl BenchSession {
             dispatch: dispatch_metrics,
             #[cfg(feature = "bench-metrics")]
             draw: draw_metrics,
+            #[cfg(feature = "bench-metrics")]
+            list_changes: self.runtime.view_mut().take_work().lists,
         })
     }
 }
@@ -1089,6 +1109,8 @@ pub fn summarize_action(
         draw_render: collect(|s| dur_ms(s.draw.damage + s.draw.raster))?,
         #[cfg(feature = "bench-metrics")]
         last_patch_counts: last.dispatch.patch_counts.clone(),
+        #[cfg(feature = "bench-metrics")]
+        last_list_changes: last.list_changes.clone(),
         #[cfg(feature = "bench-metrics")]
         last_render_counts,
         #[cfg(feature = "bench-metrics")]
@@ -1254,6 +1276,28 @@ pub fn format_header(config: &BenchConfig, assets: &AssetMetadata) -> String {
     out
 }
 
+#[cfg(feature = "bench-metrics")]
+fn format_list_changes(
+    updates: &latticeui::metrics::PatchMetrics,
+    lists: &latticeui::metrics::PatchMetrics,
+) -> String {
+    let mut all = updates.clone();
+    all.accumulate(lists);
+    let mut out = String::new();
+    for (name, counts) in [("list sync", lists), ("both together", &all)] {
+        let _ = writeln!(
+            out,
+            "  rows by {name}: constructed={}, reused={}, created={}, removed={}, mutated={}",
+            counts.tracked_elements_built,
+            counts.tracked_elements_reused,
+            counts.tracked_elements_created,
+            counts.tracked_elements_removed,
+            counts.tracked_elements_mutated,
+        );
+    }
+    out
+}
+
 pub fn format_size_report(size: &SizeReport) -> String {
     let mut out = String::new();
     let _ = writeln!(out);
@@ -1333,6 +1377,7 @@ pub fn format_size_report(size: &SizeReport) -> String {
                 pc.dom_nodes_removed,
                 pc.dom_nodes_mutated,
             );
+            out.push_str(&format_list_changes(pc, &action.last_list_changes));
             let _ = writeln!(
                 out,
                 "  render counts: passes={}, full_cascades={}, incremental_restyles={}, style_cache_hits={}, nodes_restyled={}, layout_passes={}, layout_reused={}, display_items={}",
@@ -1389,6 +1434,8 @@ pub struct GpuSampleRecord {
     pub dispatch: latticeui::metrics::DispatchMetrics,
     #[cfg(feature = "bench-metrics")]
     pub prep_render: latticeui::metrics::RenderMetrics,
+    #[cfg(feature = "bench-metrics")]
+    pub list_changes: latticeui::metrics::PatchMetrics,
 }
 
 #[cfg(feature = "gpu")]
@@ -1418,6 +1465,8 @@ pub struct GpuActionReport {
     pub total_paint: SummaryStats,
     #[cfg(feature = "bench-metrics")]
     pub last_patch_counts: latticeui::metrics::PatchMetrics,
+    #[cfg(feature = "bench-metrics")]
+    pub last_list_changes: latticeui::metrics::PatchMetrics,
     #[cfg(feature = "bench-metrics")]
     pub last_render_counts: RenderCountSummary,
     #[cfg(feature = "bench-metrics")]
@@ -1690,6 +1739,8 @@ impl GpuBenchSession {
             let _ = self.render_step(false)?;
         }
         self.advance_clock(1_000);
+        #[cfg(feature = "bench-metrics")]
+        let _ = self.runtime.view_mut().take_work();
         let dispatch_started = Instant::now();
         #[cfg(feature = "bench-metrics")]
         let mut dispatch_metrics = latticeui::metrics::DispatchMetrics::default();
@@ -1769,6 +1820,8 @@ impl GpuBenchSession {
             dispatch: dispatch_metrics,
             #[cfg(feature = "bench-metrics")]
             prep_render: step.prep_render,
+            #[cfg(feature = "bench-metrics")]
+            list_changes: self.runtime.view_mut().take_work().lists,
         })
     }
 
@@ -1802,6 +1855,8 @@ impl GpuBenchSession {
         let before_query = self.runtime.program.query().to_string();
         let before_shown = self.runtime.program.shown_count();
         self.advance_clock(1_000);
+        #[cfg(feature = "bench-metrics")]
+        let _ = self.runtime.view_mut().take_work();
         #[cfg(feature = "bench-metrics")]
         let mut dispatch_metrics = latticeui::metrics::DispatchMetrics::default();
         #[cfg(feature = "bench-metrics")]
@@ -1897,6 +1952,8 @@ impl GpuBenchSession {
             dispatch: dispatch_metrics,
             #[cfg(feature = "bench-metrics")]
             prep_render,
+            #[cfg(feature = "bench-metrics")]
+            list_changes: self.runtime.view_mut().take_work().lists,
         })
     }
 
@@ -1907,6 +1964,8 @@ impl GpuBenchSession {
         let before_shown = self.runtime.program.shown_count();
         let full_count = self.runtime.program.entry_count();
         self.advance_clock(1_000);
+        #[cfg(feature = "bench-metrics")]
+        let _ = self.runtime.view_mut().take_work();
         let dispatch_started = Instant::now();
         #[cfg(feature = "bench-metrics")]
         let mut dispatch_metrics = latticeui::metrics::DispatchMetrics::default();
@@ -1978,6 +2037,8 @@ impl GpuBenchSession {
             dispatch: dispatch_metrics,
             #[cfg(feature = "bench-metrics")]
             prep_render: step.prep_render,
+            #[cfg(feature = "bench-metrics")]
+            list_changes: self.runtime.view_mut().take_work().lists,
         })
     }
 
@@ -2027,6 +2088,8 @@ impl GpuBenchSession {
         let _ = self.render_step(false)?;
         let before_y = self.runtime.view().scroll_offset(list_node).1;
         self.advance_clock(1_000);
+        #[cfg(feature = "bench-metrics")]
+        let _ = self.runtime.view_mut().take_work();
         let dispatch_started = Instant::now();
         let _ = self.runtime.dispatch(&Event::Scroll { dx: 0.0, dy });
         #[cfg(feature = "bench-metrics")]
@@ -2069,6 +2132,8 @@ impl GpuBenchSession {
             dispatch: dispatch_metrics,
             #[cfg(feature = "bench-metrics")]
             prep_render: step.prep_render,
+            #[cfg(feature = "bench-metrics")]
+            list_changes: self.runtime.view_mut().take_work().lists,
         })
     }
 }
@@ -2154,6 +2219,8 @@ pub fn summarize_gpu_action(
         })?,
         #[cfg(feature = "bench-metrics")]
         last_patch_counts: last.dispatch.patch_counts.clone(),
+        #[cfg(feature = "bench-metrics")]
+        last_list_changes: last.list_changes.clone(),
         #[cfg(feature = "bench-metrics")]
         last_render_counts,
         #[cfg(feature = "bench-metrics")]
@@ -2352,6 +2419,19 @@ pub fn format_gpu_size_report(size: &GpuSizeReport) -> String {
                 action.total_layout.median_ms,
                 action.total_paint.median_ms,
             );
+            let _ = writeln!(
+                out,
+                "  rows by application updates: constructed={}, reused={}, created={}, removed={}, mutated={}",
+                action.last_patch_counts.tracked_elements_built,
+                action.last_patch_counts.tracked_elements_reused,
+                action.last_patch_counts.tracked_elements_created,
+                action.last_patch_counts.tracked_elements_removed,
+                action.last_patch_counts.tracked_elements_mutated,
+            );
+            out.push_str(&format_list_changes(
+                &action.last_patch_counts,
+                &action.last_list_changes,
+            ));
         }
     }
     out

@@ -179,6 +179,9 @@ impl<P: Program, M: TextMeasure> Runtime<P, M> {
             navigation.saved = None;
             (target, resolved, navigation.container.take())
         };
+        if let Some(Resolved { list, .. }) = resolved {
+            self.view.end_glide(list);
+        }
         let resolve = |doc: &Document| {
             let Resolved { list, row, .. } = resolved?;
             let n = doc.resolve(list)?;

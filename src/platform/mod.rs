@@ -1,5 +1,8 @@
 #[cfg(target_os = "linux")]
 mod access;
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+mod frames;
 pub mod ime;
 #[cfg(any(target_os = "macos", test))]
 mod macos_settings;
@@ -92,6 +95,7 @@ pub enum Button {
 pub enum Event {
     Resized { width: f32, height: f32, scale: f32 },
     PointerMoved { x: f32, y: f32 },
+    PointerPassed { x: f32, y: f32 },
     PointerLeft,
     TouchDown { id: i32, x: f32, y: f32 },
     TouchMoved { id: i32, x: f32, y: f32 },
@@ -99,6 +103,7 @@ pub enum Event {
     TouchCancel,
     PointerButton { button: Button, pressed: bool },
     Scroll { dx: f32, dy: f32 },
+    Wheel { dx: f32, dy: f32 },
     Key(KeyEvent),
     Modifiers(Modifiers),
     Focus(bool),
@@ -260,6 +265,10 @@ pub enum Cursor {
     NotAllowed,
     Grab,
     Move,
+    ColResize,
+    RowResize,
+    NwseResize,
+    NeswResize,
 }
 
 impl Cursor {
@@ -270,7 +279,22 @@ impl Cursor {
             "not-allowed" => Cursor::NotAllowed,
             "grab" => Cursor::Grab,
             "move" => Cursor::Move,
+            "col-resize" => Cursor::ColResize,
+            "row-resize" => Cursor::RowResize,
+            "nwse-resize" => Cursor::NwseResize,
+            "nesw-resize" => Cursor::NeswResize,
             _ => Cursor::Default,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn merge_moves(events: &mut [Event]) {
+    for next in 1..events.len() {
+        if let (Event::PointerMoved { x, y }, Event::PointerMoved { .. }) =
+            (&events[next - 1], &events[next])
+        {
+            events[next - 1] = Event::PointerPassed { x: *x, y: *y };
         }
     }
 }
@@ -697,6 +721,57 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_last_waiting_move_counts_and_nothing_changes_its_place() {
+        let at = |x: f32| Event::PointerMoved { x, y: 5. };
+        let over = |x: f32| Event::PointerPassed { x, y: 5. };
+        let touch = |x: f32| Event::TouchMoved { id: 1, x, y: 5. };
+        let press = |pressed| Event::PointerButton {
+            button: Button::Left,
+            pressed,
+        };
+        let mut events = [
+            at(1.),
+            at(2.),
+            press(true),
+            at(3.),
+            at(4.),
+            at(5.),
+            press(false),
+            Event::PointerLeft,
+            at(6.),
+            touch(1.),
+            touch(2.),
+        ];
+        merge_moves(&mut events);
+        assert_eq!(
+            events,
+            [
+                over(1.),
+                at(2.),
+                press(true),
+                over(3.),
+                over(4.),
+                at(5.),
+                press(false),
+                Event::PointerLeft,
+                at(6.),
+                touch(1.),
+                touch(2.),
+            ]
+        );
+    }
+
+    #[test]
+    fn resize_cursors_come_from_their_css_names() {
+        assert_eq!(Cursor::from_css("col-resize"), Cursor::ColResize);
+        assert_eq!(Cursor::from_css("row-resize"), Cursor::RowResize);
+        assert_eq!(Cursor::from_css("nwse-resize"), Cursor::NwseResize);
+        assert_eq!(Cursor::from_css("nesw-resize"), Cursor::NeswResize);
+        assert_eq!(Cursor::from_css("unknown-resize"), Cursor::Default);
+    }
 
     #[test]
     fn renderer_choice_parses_env_values_deterministically() {

@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 mod access;
 mod controls;
 mod gesture;
+mod glide;
 pub use gesture::{ContextRequest, ContextSource, HOLD_DELAY, TOUCH_SLOP};
 
 pub use access::is_secret;
@@ -226,6 +227,8 @@ pub struct View<M: TextMeasure> {
     queued: Vec<Action>,
     scroll: HashMap<NodeRef, (f32, f32)>,
     bars: HashMap<NodeRef, BarFade>,
+    glide: Option<glide::Glide>,
+    forgotten: u64,
     drag: Option<Drag>,
     touch_pan: Option<(u64, NodeRef, [bool; 2])>,
     resizing: Option<ResizeDrag>,
@@ -261,6 +264,8 @@ pub struct View<M: TextMeasure> {
     render_metrics: crate::metrics::RenderMetrics,
     #[cfg(feature = "bench-metrics")]
     last_draw: crate::metrics::DrawMetrics,
+    #[cfg(feature = "bench-metrics")]
+    work: crate::metrics::RenderMetrics,
 }
 
 impl<M: TextMeasure> View<M> {
@@ -286,6 +291,8 @@ impl<M: TextMeasure> View<M> {
             queued: Vec::new(),
             scroll: HashMap::new(),
             bars: HashMap::new(),
+            glide: None,
+            forgotten: 0,
             drag: None,
             touch_pan: None,
             resizing: None,
@@ -321,12 +328,27 @@ impl<M: TextMeasure> View<M> {
             render_metrics: crate::metrics::RenderMetrics::default(),
             #[cfg(feature = "bench-metrics")]
             last_draw: crate::metrics::DrawMetrics::default(),
+            #[cfg(feature = "bench-metrics")]
+            work: crate::metrics::RenderMetrics::default(),
         }
     }
 
     #[cfg(feature = "bench-metrics")]
     pub fn take_render_metrics(&mut self) -> crate::metrics::RenderMetrics {
-        std::mem::take(&mut self.render_metrics)
+        let metrics = std::mem::take(&mut self.render_metrics);
+        self.work.accumulate(&metrics);
+        metrics
+    }
+
+    #[cfg(feature = "bench-metrics")]
+    pub fn take_work(&mut self) -> crate::metrics::RenderMetrics {
+        self.take_render_metrics();
+        std::mem::take(&mut self.work)
+    }
+
+    #[cfg(feature = "bench-metrics")]
+    pub(crate) fn count_list_changes(&mut self, changes: &crate::metrics::PatchMetrics) {
+        self.render_metrics.lists.accumulate(changes);
     }
 
     #[cfg(feature = "bench-metrics")]
@@ -657,6 +679,9 @@ impl<M: TextMeasure> View<M> {
                 soon(t);
             }
         }
+        if self.gliding() {
+            soon(self.now);
+        }
         if self.list_measurement_pending || self.frame.as_ref().is_some_and(|f| f.relevance_pending)
         {
             soon(self.now);
@@ -674,6 +699,7 @@ impl<M: TextMeasure> View<M> {
         self.fields.clear();
         self.scroll.clear();
         self.bars.clear();
+        self.glide = None;
         self.clipboard.clear();
         self.ime_target = None;
         self.ime_expect = None;
@@ -692,7 +718,17 @@ impl<M: TextMeasure> View<M> {
         self.last_frame_key = None;
         self.base = None;
         self.frame = None;
+        self.stylist.forget_styles();
         self.measure.forget();
+    }
+
+    pub(crate) fn forget_text(&mut self) {
+        self.measure.forget();
+        self.forgotten += 1;
+        if let Some(frame) = &mut self.frame {
+            frame.layout.kept = None;
+        }
+        let _ = self.update();
     }
 
     pub(crate) fn sync_document(&mut self) {
@@ -811,6 +847,7 @@ impl<M: TextMeasure> View<M> {
         let Some(handle) = self.doc.handle(node) else {
             return false;
         };
+        self.end_glide(handle);
         if (self.frame.is_none() || self.frame_revision != self.doc.revision())
             && self.update().is_err()
         {
@@ -1026,11 +1063,17 @@ impl<M: TextMeasure> View<M> {
         if lost_focus {
             self.queued.push(Action::FocusChanged(None));
         }
-        let hover_moved = self
-            .pointer
-            .is_some_and(|(x, y)| self.set_hover(self.hit_test(x, y)));
-        if revealed || scope_changed || lost_focus || hover_moved || self.thumb_hover_changed() {
+        let hover_moved = !self.gliding()
+            && self
+                .pointer
+                .is_some_and(|(x, y)| self.set_hover(self.hit_test(x, y)));
+        let settled = !(revealed || scope_changed || lost_focus);
+        if !settled || hover_moved || self.thumb_hover_changed() {
+            let revision = self.doc.revision();
             self.render_frame()?;
+            if settled {
+                self.frame_revision = revision;
+            }
         }
         Ok(())
     }
@@ -1214,6 +1257,7 @@ impl<M: TextMeasure> View<M> {
         let Some(h) = self.doc.handle(node) else {
             return false;
         };
+        self.end_glide(h);
         let now = self.scroll.get(&h).copied().unwrap_or(sc.offset);
         let clamp = |v: f32, current: f32, max: f32, on: bool| {
             if !on {
@@ -1408,6 +1452,18 @@ impl<M: TextMeasure> View<M> {
     }
 
     fn scroll_chain(&mut self, start: Option<NodeId>, dx: f32, dy: f32) -> bool {
+        self.along_chain(start, dx, dy, |view, node, dx, dy| {
+            view.scroll_by(node, dx, dy)
+        })
+    }
+
+    fn along_chain(
+        &mut self,
+        start: Option<NodeId>,
+        dx: f32,
+        dy: f32,
+        mut take: impl FnMut(&mut Self, NodeId, f32, f32) -> bool,
+    ) -> bool {
         let mut chain = self.containers(start);
         if let Some(o) = self.doc.overlay() {
             if let Some(i) = chain.iter().position(|&n| n == o.root.id()) {
@@ -1428,7 +1484,7 @@ impl<M: TextMeasure> View<M> {
             if self.scroller(n).is_none() {
                 continue;
             }
-            if self.scroll_by(n, dx, dy) {
+            if take(self, n, dx, dy) {
                 return true;
             }
             if let Some(s) = self.frame.as_ref().and_then(|f| f.styles.style(n)) {
@@ -1741,8 +1797,9 @@ impl<M: TextMeasure> View<M> {
     pub fn prepare(&mut self, surface: SurfaceInfo) -> PreparedFrame<'_> {
         #[cfg(feature = "bench-metrics")]
         {
-            self.render_metrics = crate::metrics::RenderMetrics::default();
+            self.take_render_metrics();
         }
+        self.advance_glide();
         self.drawing = true;
         let updated = self.update();
         self.drawing = false;
@@ -1752,9 +1809,10 @@ impl<M: TextMeasure> View<M> {
             self.reset_inputs();
             eprintln!("lattice: layout failed: {}", e.0);
         }
-        if self.frame.is_none() {
+        let Some(frame) = &mut self.frame else {
             return PreparedFrame::Empty;
-        }
+        };
+        frame.display_list.forgotten = self.forgotten;
         let key = SurfaceKey::of(surface);
         let frame = self.frame.as_ref().expect("frame present");
         if self.prepared == Some((self.frame_serial, key)) {
@@ -1775,12 +1833,13 @@ impl<M: TextMeasure> View<M> {
     pub fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {
         #[cfg(feature = "bench-metrics")]
         let draw_started = Instant::now();
+        canvas.glyphs.forget_moved(self.forgotten);
         let surface = canvas.surface_info();
         let frame_serial = match self.prepare(surface) {
             PreparedFrame::Empty => {
                 #[cfg(feature = "bench-metrics")]
                 {
-                    let render_metrics = std::mem::take(&mut self.render_metrics);
+                    let render_metrics = self.take_render_metrics();
                     self.last_draw = crate::metrics::DrawMetrics {
                         total: draw_started.elapsed(),
                         render: render_metrics,
@@ -1793,7 +1852,7 @@ impl<M: TextMeasure> View<M> {
             | PreparedFrame::Ready { frame_serial, .. } => frame_serial,
         };
         #[cfg(feature = "bench-metrics")]
-        let render_metrics = std::mem::take(&mut self.render_metrics);
+        let render_metrics = self.take_render_metrics();
         if self.drawn_serial == Some((frame_serial, canvas.stamp())) {
             #[cfg(feature = "bench-metrics")]
             {
@@ -2319,8 +2378,21 @@ impl<M: TextMeasure> View<M> {
 
     pub fn handle(&mut self, event: &Event, actions: &mut Vec<Action>) -> Reply {
         self.prune();
+        let passed = match *event {
+            Event::PointerPassed { x, y } => Some((x, y)),
+            _ => None,
+        };
+        if passed.is_some() && !self.press_pending() {
+            return Reply::default();
+        }
         if event.interrupts_paste() {
             self.pending_paste = None;
+        }
+        if matches!(
+            event,
+            Event::PointerButton { pressed: true, .. } | Event::TouchDown { .. }
+        ) {
+            self.glide = None;
         }
         if (self.frame.is_none()
             || self.frame_revision != self.doc.revision()
@@ -2338,6 +2410,10 @@ impl<M: TextMeasure> View<M> {
         }
         actions.append(&mut self.queued);
         let mut reply = Reply::default();
+        if let Some((x, y)) = passed {
+            reply.redraw = self.pass_over(x, y);
+            return reply;
+        }
         if self.overlay_event(event, actions) || self.gesture(event, actions) {
             reply.redraw = true;
             return reply;
@@ -2427,7 +2503,7 @@ impl<M: TextMeasure> View<M> {
                 self.drag = None;
                 reply.redraw = true;
             }
-            Event::Scroll { dx, dy } => {
+            Event::Scroll { dx, dy } | Event::Wheel { dx, dy } => {
                 let start = self.pointer.and_then(|(x, y)| self.hit_test(x, y));
                 let scrolled = start
                     .filter(|&n| !self.inert(Some(n)))
@@ -2435,7 +2511,12 @@ impl<M: TextMeasure> View<M> {
                     .and_then(|h| self.fields.get_mut(&h))
                     .and_then(|f| f.area.as_mut())
                     .is_some_and(|a| a.scroll(*dy));
-                reply.redraw = scrolled || self.scroll_chain(start, *dx, *dy);
+                reply.redraw = scrolled
+                    || if matches!(event, Event::Wheel { .. }) {
+                        self.wheel(start, *dx, *dy)
+                    } else {
+                        self.scroll_chain(start, *dx, *dy)
+                    };
                 if reply.redraw {
                     self.cancel_press();
                 }
@@ -3207,11 +3288,13 @@ fn needs_fresh_frame(event: &Event) -> bool {
     matches!(
         event,
         Event::PointerMoved { .. }
+            | Event::PointerPassed { .. }
             | Event::PointerButton { .. }
             | Event::TouchDown { .. }
             | Event::TouchMoved { .. }
             | Event::TouchUp { .. }
             | Event::Scroll { .. }
+            | Event::Wheel { .. }
             | Event::Access(_)
     ) || matches!(event, Event::Key(key) if key.pressed)
 }

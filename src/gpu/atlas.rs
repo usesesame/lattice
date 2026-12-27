@@ -27,7 +27,7 @@ pub(crate) enum AtlasKey {
         skew: u32,
         embolden: bool,
         linear: [u32; 4],
-        frac: [u8; 2],
+        step: [u8; 2],
     },
     Svg {
         fingerprint: u64,
@@ -185,6 +185,11 @@ impl MaskAtlas {
         self.next_y = 0;
         self.pending.clear();
         self.evictions = self.evictions.saturating_add(1);
+    }
+
+    pub(crate) fn forget_moved(&mut self) {
+        self.entries
+            .retain(|key, _| !matches!(key, AtlasKey::TransformedGlyph { .. }));
     }
 
     pub(crate) fn reset_and_scrub(&mut self, device: &wgpu::Device) {

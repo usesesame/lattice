@@ -1,9 +1,10 @@
 use latticeui::{
-    css::sheet::MediaEnv, layout::FixedAdvance, platform::*, secret::Secret,
+    css::sheet::MediaEnv, dom::Element, layout::FixedAdvance, platform::*, secret::Secret,
     style::cascade::Stylist, ui::*, view::Action,
 };
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 #[derive(Clone)]
 enum Msg {
     Arm,
@@ -13,6 +14,8 @@ enum Msg {
     Payload(Arc<()>),
     Request(Arc<ResetSender<Msg>>),
     Copy,
+    Used(Instant),
+    UsedThenReset(Instant),
 }
 #[derive(Default)]
 struct Model {
@@ -72,6 +75,11 @@ impl Program for Model {
             }
             Msg::Request(tx) => {
                 tx.send(Msg::Reset).unwrap();
+            }
+            Msg::Used(at) => cx.used_elsewhere(at),
+            Msg::UsedThenReset(at) => {
+                cx.used_elsewhere(at);
+                cx.reset_session();
             }
         }
     }
@@ -191,6 +199,26 @@ fn host_reset_preempts_stale_input_and_shutdown_drops_pending_notice() {
 }
 
 #[test]
+fn a_reset_forgets_the_styles_it_remembered() {
+    let mut rt = start();
+    let view = rt.view_mut();
+    let root = view.doc.root();
+    let card = Element::new("div").style("color: #123456");
+    let card = view.doc.append(root, card);
+    let title = view.doc.append(card, Element::new("p"));
+    view.update().unwrap();
+    let styled = view.frame().unwrap().styles.styles[title].as_ref().unwrap();
+    let style = Rc::downgrade(&styled.style);
+    view.doc.remove(card).unwrap();
+    view.update().unwrap();
+    view.update().unwrap();
+    assert!(style.upgrade().is_some());
+    rt.reset_sender().send(Msg::Reset).unwrap();
+    assert!(rt.advance(Duration::ZERO).session_reset);
+    assert!(style.upgrade().is_none());
+}
+
+#[test]
 fn reset_preserves_window_events_and_invalidates_reused_controls() {
     let mut rt = start();
     for cycle in 1..=100 {
@@ -290,6 +318,7 @@ fn only_deliberate_activity_extends_the_deadline() {
             y: 4.,
         },
         Event::Scroll { dx: 0., dy: 2. },
+        Event::Wheel { dx: 0., dy: 2. },
     ] {
         let first = rt.task_deadline().unwrap();
         rt.advance(Duration::from_secs(2));
@@ -306,6 +335,7 @@ fn only_deliberate_activity_extends_the_deadline() {
         Event::Focus(false),
         Event::Focus(true),
         Event::Scroll { dx: 0., dy: 0. },
+        Event::Wheel { dx: 0., dy: 0. },
         Event::Access(AccessRequest {
             target: u64::MAX,
             action: AccessAction::Click,
@@ -315,6 +345,52 @@ fn only_deliberate_activity_extends_the_deadline() {
         rt.dispatch(&event);
     }
     assert!(rt.advance(Duration::from_secs(1)).session_reset);
+}
+
+#[test]
+fn use_outside_the_window_extends_the_deadline_from_when_it_happened() {
+    let mut rt = timed();
+    let origin = rt.view().origin();
+    let seconds = |n| origin + Duration::from_secs(n);
+    rt.advance(Duration::from_secs(4));
+    rt.sender().send(Msg::Used(seconds(3))).unwrap();
+    rt.advance(Duration::ZERO);
+    assert_eq!(rt.task_deadline(), Some(seconds(8)));
+    rt.sender().send(Msg::Used(seconds(2))).unwrap();
+    rt.advance(Duration::ZERO);
+    assert_eq!(rt.task_deadline(), Some(seconds(8)));
+    rt.sender().send(Msg::Used(seconds(900))).unwrap();
+    rt.advance(Duration::from_secs(1));
+    assert_eq!(rt.task_deadline(), Some(seconds(10)));
+    assert!(!rt.advance(Duration::from_secs(4)).session_reset);
+    assert!(rt.advance(Duration::from_secs(1)).session_reset);
+}
+
+#[test]
+fn use_outside_the_window_never_saves_a_session_that_is_due_or_over() {
+    let mut rt = timed();
+    let origin = rt.view().origin();
+    let seconds = |n| origin + Duration::from_secs(n);
+    rt.sender().send(Msg::Used(seconds(4))).unwrap();
+    assert!(rt.advance(Duration::from_secs(5)).session_reset);
+    assert_eq!(rt.program.resets, 1);
+    let mut rt = timed();
+    rt.advance(Duration::from_secs(4));
+    rt.sender().send(Msg::UsedThenReset(seconds(4))).unwrap();
+    assert!(rt.advance(Duration::ZERO).session_reset);
+    assert!(rt.task_deadline().is_none());
+    let mut rt = start();
+    rt.advance(Duration::from_secs(4));
+    rt.sender().send(Msg::Used(seconds(900))).unwrap();
+    rt.advance(Duration::ZERO);
+    assert!(rt.task_deadline().is_none());
+    rt.advance(Duration::from_secs(4));
+    rt.sender().send(Msg::Arm).unwrap();
+    rt.advance(Duration::ZERO);
+    assert_eq!(
+        rt.task_deadline(),
+        Some(rt.view().origin() + Duration::from_secs(13))
+    );
 }
 
 #[test]

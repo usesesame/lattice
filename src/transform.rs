@@ -2,6 +2,16 @@ use crate::css::token::{Tok, comma_slices, words};
 use crate::layout::Rect;
 use crate::style::calc::CalcExpr;
 
+pub(crate) const PIXEL_STEPS: f64 = 4.0;
+
+pub(crate) fn quarter_pixel(v: f64) -> Option<(f32, u8)> {
+    let quarters = (v * PIXEL_STEPS).round();
+    let whole = (quarters / PIXEL_STEPS).floor();
+    quarters
+        .is_finite()
+        .then_some((whole as f32, (quarters - whole * PIXEL_STEPS) as u8))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Matrix(pub [f64; 6]);
 
@@ -43,6 +53,15 @@ impl Matrix {
         }
         let m = Self([d, -b, -c, a, c * f - d * e, b * e - a * f].map(|v| v / det));
         m.0.iter().all(|v| v.is_finite()).then_some(m)
+    }
+    pub(crate) fn on_quarter_pixels(mut self) -> Self {
+        for shift in &mut self.0[4..] {
+            let quarters = (*shift * PIXEL_STEPS).round();
+            if quarters.is_finite() {
+                *shift = quarters / PIXEL_STEPS;
+            }
+        }
+        self
     }
     pub fn point(self, x: f32, y: f32) -> (f32, f32) {
         let [a, b, c, d, e, f] = self.0;

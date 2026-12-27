@@ -3,7 +3,7 @@
 use crate::RequestedAxis;
 use crate::geometry::Size;
 use crate::style::AvailableSpace;
-use crate::tree::{CollapsibleMarginSet, LayoutInput, LayoutOutput, RunMode, SizingMode};
+use crate::tree::{CollapsibleMarginSet, LayoutInput, LayoutOutput, NodeId, RunMode, SizingMode};
 use core::sync::atomic::{AtomicU16, Ordering};
 
 /// The number of cache entries for each node in the tree
@@ -91,7 +91,6 @@ struct CacheKey {
 
 impl CacheKey {
     #[inline(always)]
-    #[allow(dead_code)]
     /// Return the parent size with the extra bits that encode the requested axis masked out
     fn parent_size(&self) -> u64 {
         self.parent_size & NON_SIGN_BITS_MASK
@@ -204,7 +203,9 @@ pub(crate) struct CacheEntry<T> {
 /// A cache for caching the results of a sizing a Grid Item or Flexbox Item
 #[derive(Debug)]
 pub struct Cache {
-    /// The cache entry for the node's final layout
+    /// The cache entry for the node's final layout. Measuring a node can lay out its children for
+    /// the measured size, which leaves this entry describing positions that they no longer have, so
+    /// [`Cache::store`] drops it when it stores a measurement.
     final_layout_entry: Option<CacheEntry<LayoutOutput>>,
     /// The cache entries for the node's preliminary size measurements
     measure_entries: [Option<CacheEntry<Size<f32>>>; CACHE_SIZE],
@@ -212,6 +213,11 @@ pub struct Cache {
     /// Atomic so that [`Cache::get`] can take `&self`. Each flag is only ever written with a
     /// plain (non read-modify-write) `Relaxed` store, so a racing write can at worst lose a hint.
     recently_used_entries: AtomicU16,
+    /// Tracks which measure entries were brought over from an earlier layout pass with
+    /// [`Cache::carry_over`] and have not been used in this pass yet. Within one pass the height of
+    /// the parent is left out of the comparison in [`Cache::get`]. An earlier pass may have had
+    /// another parent height, so these entries also have to match on it.
+    carried_entries: AtomicU16,
     /// The next measure entry to consider replacing
     next_measure_entry: u8,
     /// Tracks if all cache entries are empty
@@ -228,6 +234,7 @@ impl Clone for Cache {
             final_layout_entry: self.final_layout_entry.clone(),
             measure_entries: self.measure_entries.clone(),
             recently_used_entries: AtomicU16::new(self.recently_used_entries.load(Ordering::Relaxed)),
+            carried_entries: AtomicU16::new(self.carried_entries.load(Ordering::Relaxed)),
             next_measure_entry: self.next_measure_entry,
             is_empty: self.is_empty,
             mode: self.mode,
@@ -240,6 +247,7 @@ impl PartialEq for Cache {
         self.final_layout_entry == other.final_layout_entry
             && self.measure_entries == other.measure_entries
             && self.recently_used_entries.load(Ordering::Relaxed) == other.recently_used_entries.load(Ordering::Relaxed)
+            && self.carried_entries.load(Ordering::Relaxed) == other.carried_entries.load(Ordering::Relaxed)
             && self.next_measure_entry == other.next_measure_entry
             && self.is_empty == other.is_empty
             && self.mode == other.mode
@@ -261,9 +269,32 @@ impl Cache {
             final_layout_entry: None,
             measure_entries: [NONE_MEASURE_ENTRY; CACHE_SIZE],
             recently_used_entries: AtomicU16::new(0),
+            carried_entries: AtomicU16::new(0),
             next_measure_entry: 0,
             is_empty: true,
             mode: CacheMode::INITIAL,
+        }
+    }
+
+    /// Prepare the results of an earlier layout pass for use in a new one, in a tree where the
+    /// same nodes may have other ids. `renumber` gives the new id of a node of the earlier tree.
+    /// A final layout that refers to a node without a new id is dropped.
+    pub fn carry_over(&mut self, renumber: impl Fn(NodeId) -> Option<NodeId>) {
+        let mut carried = 0;
+        for (index, entry) in self.measure_entries.iter().enumerate() {
+            carried |= (entry.is_some() as u16) << index;
+        }
+        *self.carried_entries.get_mut() = carried;
+        let renumbered = self.final_layout_entry.as_mut().is_none_or(|entry| {
+            entry.content.oof_candidates.as_mut_slice().iter_mut().all(|candidate| {
+                renumber(candidate.node).is_some_and(|node| {
+                    candidate.node = node;
+                    true
+                })
+            })
+        });
+        if !renumbered {
+            self.final_layout_entry = None;
         }
     }
 
@@ -276,7 +307,7 @@ impl Cache {
         let key = CacheKey::from(input);
         match input.run_mode {
             RunMode::PerformLayout => {
-                self.final_layout_entry.as_ref().filter(|entry| entry.key == key).map(|e| e.content.clone())
+                self.final_layout_entry.as_ref().filter(|entry| entry.key == key).map(|entry| entry.content.clone())
             }
             RunMode::ComputeSize => {
                 for (index, entry) in self.measure_entries.iter().enumerate() {
@@ -286,6 +317,13 @@ impl Cache {
                         && (entry.key.x_axis_parent_size() == key.x_axis_parent_size())
                         && entry.key.size_is_valid_for(&key)
                     {
+                        let carried = self.carried_entries.load(Ordering::Relaxed);
+                        if carried & 1 << index != 0 {
+                            if entry.key.parent_size() != key.parent_size() {
+                                continue;
+                            }
+                            self.carried_entries.store(carried & !(1 << index), Ordering::Relaxed);
+                        }
                         let used = self.recently_used_entries.load(Ordering::Relaxed);
                         self.recently_used_entries.store(used | 1 << index, Ordering::Relaxed);
                         return Some(LayoutOutput::from_outer_size(entry.content));
@@ -319,6 +357,7 @@ impl Cache {
                 self.final_layout_entry = Some(CacheEntry { key, content: layout_output })
             }
             RunMode::ComputeSize => {
+                self.final_layout_entry = None;
                 // Measure entries only store the size, and cache hits are reconstructed with
                 // `LayoutOutput::from_outer_size`, which resets the margin-collapse metadata
                 // (`top_margin`, `bottom_margin`, `margins_can_collapse_through`). Results that
@@ -335,6 +374,7 @@ impl Cache {
                 {
                     self.measure_entries[index].as_mut().unwrap().content = layout_output.size;
                     *self.recently_used_entries.get_mut() |= 1 << index;
+                    *self.carried_entries.get_mut() &= !(1 << index);
                     return;
                 }
                 while *self.recently_used_entries.get_mut() & (1 << self.next_measure_entry) != 0 {
@@ -347,6 +387,7 @@ impl Cache {
                 let entry_index = self.next_measure_entry as usize;
                 self.measure_entries[entry_index] = Some(CacheEntry { key, content: layout_output.size });
                 *self.recently_used_entries.get_mut() |= 1 << entry_index;
+                *self.carried_entries.get_mut() &= !(1 << entry_index);
                 self.next_measure_entry += 1;
                 if self.next_measure_entry == CACHE_SIZE as u8 {
                     self.next_measure_entry = 0;
@@ -367,6 +408,7 @@ impl Cache {
         const NONE_MEASURE_ENTRY: Option<CacheEntry<Size<f32>>> = None;
         self.measure_entries = [NONE_MEASURE_ENTRY; CACHE_SIZE];
         *self.recently_used_entries.get_mut() = 0;
+        *self.carried_entries.get_mut() = 0;
         self.next_measure_entry = 0;
         ClearState::Cleared
     }
@@ -499,8 +541,8 @@ mod tests {
     #[test]
     fn retrieving_with_a_different_mode_misses_and_keeps_the_entries() {
         let mut cache = Cache::new();
-        cache.store(&perform_layout_input(100.0, 50.0), output(1.0));
         cache.store(&input(1.0), output(2.0));
+        cache.store(&perform_layout_input(100.0, 50.0), output(1.0));
 
         for other in other_modes(perform_layout_input(100.0, 50.0)) {
             assert_eq!(cache.get(&other), None);
@@ -517,8 +559,8 @@ mod tests {
     fn storing_with_a_different_mode_drops_the_existing_entries() {
         for other in other_modes(input(3.0)) {
             let mut cache = Cache::new();
-            cache.store(&perform_layout_input(100.0, 50.0), output(1.0));
             cache.store(&input(1.0), output(2.0));
+            cache.store(&perform_layout_input(100.0, 50.0), output(1.0));
 
             cache.store(&other, output(3.0));
             assert_eq!(cache.get(&other), Some(output(3.0)));
@@ -535,14 +577,26 @@ mod tests {
 
         for other in other_modes(perform_layout_input(100.0, 50.0)) {
             let mut cache = Cache::new();
-            cache.store(&perform_layout_input(100.0, 50.0), output(1.0));
             cache.store(&input(1.0), output(2.0));
+            cache.store(&perform_layout_input(100.0, 50.0), output(1.0));
 
             cache.store(&other, output(3.0));
             assert_eq!(cache.get(&other), Some(output(3.0)));
             assert!(cache.measure_entries.iter().all(|entry| entry.is_none()));
             assert_eq!(cache.get(&perform_layout_input(100.0, 50.0)), None);
         }
+    }
+
+    #[test]
+    fn measuring_a_node_drops_its_final_layout() {
+        let mut cache = Cache::new();
+        cache.store(&perform_layout_input(100.0, 50.0), output(1.0));
+        cache.store(&input(1.0), output(2.0));
+        assert_eq!(cache.get(&perform_layout_input(100.0, 50.0)), None);
+
+        cache.store(&perform_layout_input(100.0, 50.0), output(1.0));
+        assert_eq!(cache.get(&input(1.0)), Some(output(2.0)));
+        assert_eq!(cache.get(&perform_layout_input(100.0, 50.0)), Some(output(1.0)));
     }
 
     #[test]

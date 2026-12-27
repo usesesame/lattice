@@ -1,11 +1,10 @@
 use super::{MAX_DEVICE_COORD, SvgError};
 use crate::layout::Rect;
-use crate::transform::Matrix;
+use crate::transform::{Matrix, PIXEL_STEPS, quarter_pixel};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 pub const MAX_PICTURE_SIDE: u32 = 256;
 const MAX_DRAWN_SIDE: f32 = 1000.0;
-const STEPS: f64 = 4.0;
 const REACH: f32 = 2.0;
 
 pub(crate) struct Picture {
@@ -81,21 +80,18 @@ impl Picture {
     pub(crate) fn place(&self, device: Matrix) -> Option<Placed> {
         device.inverse()?;
         let [a, b, c, d, e, f] = device.0;
-        let split = |v: f64| {
-            let quarters = (v * STEPS).round();
-            let whole = (quarters / STEPS).floor();
-            (quarters.abs() <= f64::from(MAX_DEVICE_COORD) * STEPS)
-                .then_some((whole as f32, (quarters - whole * STEPS) as u8))
-        };
-        let (base_x, step_x) = split(e)?;
-        let (base_y, step_y) = split(f)?;
+        if e.abs().max(f.abs()) > f64::from(MAX_DEVICE_COORD) {
+            return None;
+        }
+        let (base_x, step_x) = quarter_pixel(e)?;
+        let (base_y, step_y) = quarter_pixel(f)?;
         let local = Matrix([
             a,
             b,
             c,
             d,
-            f64::from(step_x) / STEPS,
-            f64::from(step_y) / STEPS,
+            f64::from(step_x) / PIXEL_STEPS,
+            f64::from(step_y) / PIXEL_STEPS,
         ]);
         let area = local.bounds(self.area());
         let tidy = |v: f32| (v * 64.0).round() / 64.0;

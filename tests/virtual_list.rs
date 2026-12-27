@@ -1,7 +1,7 @@
 use latticeui::css::sheet::{MediaEnv, Stylesheet};
 use latticeui::layout::FixedAdvance;
 use latticeui::platform::{AccessAction, AccessRequest, App, Event, Key, KeyEvent, Modifiers};
-use latticeui::raster::Canvas;
+use latticeui::raster::{Canvas, SurfaceInfo};
 use latticeui::secret::Secret;
 use latticeui::style::cascade::Stylist;
 use latticeui::style::value::Rgba;
@@ -108,6 +108,108 @@ fn key(rt: &mut Test, key: Key, shift: bool) {
         },
         text: None,
     }));
+}
+
+#[test]
+fn going_to_a_row_ends_the_glide_of_the_wheel() {
+    let (mut rt, list) = setup(Rows::new(1_000));
+    let surface = SurfaceInfo::new(240, 200, 1., Rgba::WHITE);
+    let frame = |rt: &mut Test| {
+        rt.advance(Duration::from_millis(16));
+        rt.view_mut().prepare(surface);
+    };
+    for index in [0, 400] {
+        rt.dispatch(&Event::PointerMoved { x: 30., y: 10. });
+        rt.dispatch(&Event::Wheel { dx: 0., dy: 400. });
+        for _ in 0..3 {
+            frame(&mut rt);
+        }
+        assert!(rt.view().scroll_offset(list).1 > 0.);
+        assert!(rt.view_mut().scroll_to_index(list, index));
+        let there = rt.view().scroll_offset(list);
+        for _ in 0..40 {
+            frame(&mut rt);
+        }
+        assert_eq!(rt.view().scroll_offset(list), there);
+    }
+}
+
+struct Pair;
+
+#[derive(Clone, Copy)]
+enum Visit {
+    Leave,
+    Return,
+}
+
+impl Program for Pair {
+    type Msg = Visit;
+    fn view(&self) -> El<Visit> {
+        el("main").children(["near", "far"].map(|name| {
+            virtual_list(1_000, RowHeight::Fixed(20.), move |i| {
+                el("button").id(&format!("{name}-{i}")).text(format!("{i}"))
+            })
+            .list_keys(|i| i, Some)
+            .class("list")
+            .id(name)
+        }))
+    }
+    fn update(&mut self, visit: Visit, cx: &mut Context<Visit>) {
+        match visit {
+            Visit::Leave => cx.remember_item("near", 3),
+            Visit::Return => cx.focus_item("near", 3, "near-3", "near"),
+        }
+    }
+}
+
+#[test]
+fn returning_to_a_row_ends_the_glide_of_its_own_list_only() {
+    let surface = SurfaceInfo::new(240, 240, 1., Rgba::WHITE);
+    for (turned, y, stays) in [("near", 10., true), ("far", 130., false)] {
+        let mut css = Stylist::new(MediaEnv {
+            width: 240.,
+            height: 240.,
+            ..Default::default()
+        });
+        css.add_stylesheet(Stylesheet::parse(
+            "html,body{margin:0} .list{display:grid;align-content:start;overflow-y:auto;height:100px;width:180px} button{border:0;padding:0}",
+        ));
+        let mut rt = Runtime::new(Pair, css, FixedAdvance);
+        rt.view_mut().prepare(surface);
+        let list = |rt: &Runtime<Pair, FixedAdvance>, name: &str| {
+            let doc = &rt.view().doc;
+            doc.descendants(doc.root())
+                .into_iter()
+                .find(|&n| {
+                    doc.element(n)
+                        .is_some_and(|e| e.id.as_deref() == Some(name))
+                })
+                .unwrap()
+        };
+        let send = |rt: &mut Runtime<Pair, FixedAdvance>, visit| {
+            rt.sender().send(visit).unwrap();
+            rt.advance(Duration::ZERO);
+        };
+        let frames = |rt: &mut Runtime<Pair, FixedAdvance>, count| {
+            for _ in 0..count {
+                rt.advance(Duration::from_millis(16));
+                rt.view_mut().prepare(surface);
+            }
+        };
+        send(&mut rt, Visit::Leave);
+        rt.dispatch(&Event::PointerMoved { x: 30., y });
+        rt.dispatch(&Event::Wheel { dx: 0., dy: 400. });
+        frames(&mut rt, 3);
+        let turned = list(&rt, turned);
+        assert!(rt.view().scroll_offset(turned).1 > 0.);
+        send(&mut rt, Visit::Return);
+        let there = rt.view().scroll_offset(turned);
+        frames(&mut rt, 40);
+        assert_eq!(rt.view().scroll_offset(turned) == there, stays);
+        let near = list(&rt, "near-3");
+        assert_eq!(rt.view().focused(), Some(near));
+        assert!(rt.view().visible_bounds(near).is_some());
+    }
 }
 
 #[test]

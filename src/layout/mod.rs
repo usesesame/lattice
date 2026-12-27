@@ -1,9 +1,13 @@
 use crate::dom::{Document, NodeId};
 use crate::style::cascade::StyleResult;
 use crate::style::computed::{BoxDisplay, ComputedStyle, WhiteSpace};
+mod ids;
 pub mod inline;
+mod reuse;
 pub(crate) mod tree;
 
+use ids::{NodeMap, NodeSet};
+use reuse::{Inputs, Kept};
 use std::collections::{HashMap, HashSet};
 use taffy::{AvailableSpace, Dimension, Size};
 use tree::Nodes;
@@ -175,6 +179,7 @@ pub struct LayoutResult {
     pub(crate) fragments: HashMap<NodeId, Vec<Rect>>,
     pub(crate) exact_widths: Vec<f32>,
     pub(crate) exact_dy: Vec<f32>,
+    pub(crate) kept: Option<Box<Kept>>,
 }
 
 #[derive(Clone)]
@@ -393,18 +398,11 @@ struct Builder<'a> {
     doc: &'a Document,
     styles: &'a StyleResult,
     skipped: &'a HashMap<NodeId, Size<f32>>,
-    intrinsic: HashMap<NodeId, Size<f32>>,
     nodes: Nodes,
-    map: HashMap<NodeId, taffy::NodeId>,
-    texts: HashMap<NodeId, String>,
-    fields: HashSet<NodeId>,
-    contained: HashSet<NodeId>,
-    icons: HashMap<NodeId, IconLeaf>,
-    children: HashMap<NodeId, Vec<NodeId>>,
-    dom_of: Vec<NodeId>,
-    anon: Vec<bool>,
-    levels: HashMap<NodeId, Level>,
-    flows: Vec<FlowSpec>,
+    inputs: Inputs,
+    contained: NodeSet,
+    children: NodeMap<Vec<NodeId>>,
+    levels: NodeMap<Level>,
     too_deep: usize,
     root_width_override: Option<f32>,
     root_skipped: Option<Size<f32>>,
@@ -434,7 +432,7 @@ impl Builder<'_> {
                     .text(child)
                     .and_then(|t| collapse_whitespace(t, style.white_space))
                 {
-                    self.texts.insert(child, text);
+                    self.inputs.texts.insert(child, text);
                     items.push((0, child));
                 }
                 continue;
@@ -587,12 +585,12 @@ impl Builder<'_> {
             .enumerate()
             .filter_map(|(i, item)| matches!(item, Flow::Atom(_)).then_some(i))
             .collect();
-        self.flows.push(FlowSpec {
+        self.inputs.flows.push(FlowSpec {
             container,
             items,
             atom_items,
         });
-        pieces.push(Piece::Run(self.flows.len() - 1, atoms));
+        pieces.push(Piece::Run(self.inputs.flows.len() - 1, atoms));
     }
 
     fn collect_items(
@@ -609,9 +607,9 @@ impl Builder<'_> {
             if let Some(raw) = self.doc.text(n) {
                 let text = collapse_in_flow(raw, style.white_space, space);
                 if text.is_empty() {
-                    self.texts.remove(&n);
+                    self.inputs.texts.remove(&n);
                 } else {
-                    self.texts.insert(n, text);
+                    self.inputs.texts.insert(n, text);
                     items.push(Flow::Text(n));
                 }
                 continue;
@@ -636,9 +634,9 @@ impl Builder<'_> {
                         let raw = style.content.clone().unwrap_or_default();
                         let text = collapse_in_flow(&raw, style.white_space, space);
                         if text.is_empty() {
-                            self.texts.remove(&n);
+                            self.inputs.texts.remove(&n);
                         } else {
-                            self.texts.insert(n, text);
+                            self.inputs.texts.insert(n, text);
                             items.push(Flow::Text(n));
                         }
                     } else {
@@ -669,7 +667,7 @@ impl Builder<'_> {
                     if !mode.is_some_and(collapsible) {
                         return;
                     }
-                    let Some(text) = self.texts.get_mut(&n) else {
+                    let Some(text) = self.inputs.texts.get_mut(&n) else {
                         continue;
                     };
                     while text.ends_with(' ') {
@@ -678,7 +676,7 @@ impl Builder<'_> {
                     if !text.is_empty() {
                         return;
                     }
-                    self.texts.remove(&n);
+                    self.inputs.texts.remove(&n);
                     items.remove(i);
                 }
                 Flow::Atom(_) => return,
@@ -730,9 +728,9 @@ impl Builder<'_> {
             }
             self.contained.insert(node);
         }
-        self.dom_of.push(node);
-        self.anon.push(false);
-        self.map.insert(node, id);
+        self.inputs.dom_of.push(node);
+        self.inputs.anon.push(false);
+        self.inputs.map.insert(node, id);
         id
     }
 
@@ -782,16 +780,16 @@ impl Builder<'_> {
                         self.nodes.add_calcs(&s.calcs);
                     }
                     if self.styles.pseudo(node).is_some()
-                        && !self.texts.contains_key(&node)
+                        && !self.inputs.texts.contains_key(&node)
                         && let Some(t) = style.and_then(|s| {
                             s.content
                                 .as_deref()
                                 .and_then(|c| collapse_whitespace(c, s.white_space))
                         })
                     {
-                        self.texts.insert(node, t);
+                        self.inputs.texts.insert(node, t);
                     }
-                    if self.texts.contains_key(&node) {
+                    if self.inputs.texts.contains_key(&node) {
                         let leaf = if self.styles.pseudo(node).is_some() {
                             self.own_layout(node)
                         } else {
@@ -811,7 +809,7 @@ impl Builder<'_> {
                         {
                             own.size.width = Dimension::length(w);
                         }
-                        self.intrinsic.insert(node, size);
+                        self.inputs.intrinsic.insert(node, size);
                         self.add(own, Vec::new(), node, true);
                         continue;
                     }
@@ -821,7 +819,7 @@ impl Builder<'_> {
                         .is_some_and(crate::field::is_text_field)
                     {
                         let own = self.own_layout(node);
-                        self.fields.insert(node);
+                        self.inputs.fields.insert(node);
                         self.add(own, Vec::new(), node, true);
                         continue;
                     }
@@ -830,7 +828,7 @@ impl Builder<'_> {
                         && self.doc.element(node).is_some()
                     {
                         let own = self.own_layout(node);
-                        self.intrinsic.insert(node, size);
+                        self.inputs.intrinsic.insert(node, size);
                         self.add(own, Vec::new(), node, true);
                         continue;
                     }
@@ -841,7 +839,7 @@ impl Builder<'_> {
                             x: taffy::Overflow::Visible,
                             y: taffy::Overflow::Visible,
                         };
-                        self.icons.insert(
+                        self.inputs.icons.insert(
                             node,
                             IconLeaf {
                                 graphic: e.graphic.clone(),
@@ -886,7 +884,7 @@ impl Builder<'_> {
                         };
                         let ids: Vec<taffy::NodeId> = atoms
                             .iter()
-                            .filter_map(|a| self.map.get(a).copied())
+                            .filter_map(|a| self.inputs.map.get(a).copied())
                             .collect();
                         let id = self.add(layout, ids.clone(), node, false);
                         self.nodes.set_flow(id, flow, ids);
@@ -895,17 +893,17 @@ impl Builder<'_> {
                     let mut ids = Vec::new();
                     for piece in pieces {
                         match piece {
-                            Piece::Child(c) => ids.extend(self.map.get(&c).copied()),
+                            Piece::Child(c) => ids.extend(self.inputs.map.get(&c).copied()),
                             Piece::Run(flow, atoms) => {
                                 let inner: Vec<taffy::NodeId> = atoms
                                     .iter()
-                                    .filter_map(|a| self.map.get(a).copied())
+                                    .filter_map(|a| self.inputs.map.get(a).copied())
                                     .collect();
                                 let mut anon = taffy::Style::DEFAULT;
                                 anon.display = taffy::Display::Block;
                                 let id = self.nodes.push(anon, inner.clone(), None);
-                                self.dom_of.push(node);
-                                self.anon.push(true);
+                                self.inputs.dom_of.push(node);
+                                self.inputs.anon.push(true);
                                 self.nodes.set_flow(id, flow, inner);
                                 ids.push(id);
                             }
@@ -917,11 +915,11 @@ impl Builder<'_> {
                     let layout = self.container_layout(node, root, viewport);
                     let kids: Vec<NodeId> = kids
                         .into_iter()
-                        .filter(|k| self.map.contains_key(k))
+                        .filter(|k| self.inputs.map.contains_key(k))
                         .collect();
                     if layout.display == taffy::Display::Grid {
                         for k in &kids {
-                            if let Some(&id) = self.map.get(k) {
+                            if let Some(&id) = self.inputs.map.get(k) {
                                 let child = self.nodes.style_mut(id);
                                 if child.position.is_out_of_flow()
                                     && child.justify_self.is_none()
@@ -934,14 +932,15 @@ impl Builder<'_> {
                     }
                     let ids = kids
                         .iter()
-                        .filter_map(|k| self.map.get(k).copied())
+                        .filter_map(|k| self.inputs.map.get(k).copied())
                         .collect();
                     self.add(layout, ids, node, false);
                     self.children.insert(node, kids);
                 }
             }
         }
-        self.map
+        self.inputs
+            .map
             .get(&root)
             .copied()
             .unwrap_or(taffy::NodeId::from(0usize))
@@ -951,11 +950,7 @@ impl Builder<'_> {
 struct Host<'a> {
     styles: &'a StyleResult,
     measure: &'a mut dyn TextMeasure,
-    intrinsic: HashMap<NodeId, Size<f32>>,
-    icons: HashMap<NodeId, IconLeaf>,
-    fields: HashSet<NodeId>,
-    texts: &'a HashMap<NodeId, String>,
-    flows: &'a [FlowSpec],
+    inputs: &'a Inputs,
 }
 
 impl tree::Measure for Host<'_> {
@@ -965,13 +960,13 @@ impl tree::Measure for Host<'_> {
         known: Size<Option<f32>>,
         available: Size<AvailableSpace>,
     ) -> Size<f32> {
-        if let Some(&size) = self.intrinsic.get(&node) {
+        if let Some(&size) = self.inputs.intrinsic.get(&node) {
             return Size {
                 width: known.width.unwrap_or(size.width),
                 height: known.height.unwrap_or(size.height),
             };
         }
-        if let Some(icon) = self.icons.get(&node) {
+        if let Some(icon) = self.inputs.icons.get(&node) {
             let own = self.styles.style(node).map(|s| s.layout.size);
             return icon.size(Size {
                 width: known
@@ -982,7 +977,7 @@ impl tree::Measure for Host<'_> {
                     .or_else(|| own.and_then(|s| s.height.into_option())),
             });
         }
-        if self.fields.contains(&node) {
+        if self.inputs.fields.contains(&node) {
             let Some(style) = self.styles.style(node) else {
                 return Size::ZERO;
             };
@@ -992,7 +987,7 @@ impl tree::Measure for Host<'_> {
             };
         }
         let (Some(text), Some(style)) = (
-            self.texts.get(&node).map(String::as_str),
+            self.inputs.texts.get(&node).map(String::as_str),
             self.styles.style(node),
         ) else {
             return Size::ZERO;
@@ -1020,7 +1015,7 @@ impl tree::Measure for Host<'_> {
     }
 
     fn baseline(&mut self, node: usize) -> Option<f32> {
-        let text = self.texts.get(&node).map(String::as_str)?;
+        let text = self.inputs.texts.get(&node).map(String::as_str)?;
         let style = self.styles.style(node)?;
         let input = inline::InlineInput {
             root: style,
@@ -1035,7 +1030,7 @@ impl tree::Measure for Host<'_> {
         atoms: &[tree::AtomSize],
         available: AvailableSpace,
     ) -> inline::InlineOutput {
-        let Some(spec) = self.flows.get(flow) else {
+        let Some(spec) = self.inputs.flows.get(flow) else {
             return inline::InlineOutput::default();
         };
         let fallback = ComputedStyle::default();
@@ -1052,7 +1047,12 @@ impl tree::Measure for Host<'_> {
                 Flow::Close(_) => inline::InlineItem::Close,
                 Flow::Text(node) => inline::InlineItem::Text {
                     node,
-                    text: self.texts.get(&node).map(String::as_str).unwrap_or(""),
+                    text: self
+                        .inputs
+                        .texts
+                        .get(&node)
+                        .map(String::as_str)
+                        .unwrap_or(""),
                     style: self.styles.style(node).unwrap_or(root),
                 },
                 Flow::Atom(node) => {
@@ -1183,8 +1183,8 @@ impl PlaceSink for SubtreeResult {
 
 struct Placing<'a> {
     styles: &'a StyleResult,
-    texts: &'a HashMap<NodeId, String>,
-    children: &'a HashMap<NodeId, Vec<NodeId>>,
+    texts: &'a NodeMap<String>,
+    children: &'a NodeMap<Vec<NodeId>>,
 }
 
 impl Placing<'_> {
@@ -1330,23 +1330,28 @@ pub fn layout_skipping(
     measure: &mut dyn TextMeasure,
     skipped: &HashMap<NodeId, Size<f32>>,
 ) -> Result<LayoutResult, LayoutError> {
+    layout_again(doc, styles, viewport, measure, skipped, None)
+}
+
+pub(crate) fn layout_again(
+    doc: &Document,
+    styles: &StyleResult,
+    viewport: (f32, f32),
+    measure: &mut dyn TextMeasure,
+    skipped: &HashMap<NodeId, Size<f32>>,
+    previous: Option<LayoutResult>,
+) -> Result<LayoutResult, LayoutError> {
+    let generation = measure.generation();
     let total = styles.styles.len().max(doc.len());
     let mut b = Builder {
         doc,
         styles,
         skipped,
-        intrinsic: HashMap::new(),
         nodes: Nodes::default(),
-        map: HashMap::new(),
-        texts: HashMap::new(),
-        fields: HashSet::new(),
-        contained: HashSet::new(),
-        icons: HashMap::new(),
-        children: HashMap::new(),
-        dom_of: Vec::new(),
-        anon: Vec::new(),
-        levels: HashMap::new(),
-        flows: Vec::new(),
+        inputs: Inputs::default(),
+        contained: NodeSet::default(),
+        children: NodeMap::default(),
+        levels: NodeMap::default(),
         too_deep: 0,
         root_width_override: None,
         root_skipped: None,
@@ -1359,33 +1364,24 @@ pub fn layout_skipping(
     let root = b.build(doc.root(), size);
     let Builder {
         nodes,
-        intrinsic,
-        texts,
-        fields,
+        inputs,
         contained,
-        icons,
         children,
-        dom_of,
-        anon,
-        flows,
         too_deep,
         ..
     } = b;
-    let graphics: HashMap<NodeId, std::sync::Arc<crate::svg::Graphic>> = icons
+    let graphics: HashMap<NodeId, std::sync::Arc<crate::svg::Graphic>> = inputs
+        .icons
         .iter()
         .filter_map(|(&n, i)| Some((n, i.graphic.clone()?)))
         .collect();
     let mut tree = nodes.into_tree(Host {
         styles,
         measure,
-        intrinsic,
-        icons,
-        fields: fields.clone(),
-        texts: &texts,
-        flows: &flows,
+        inputs: &inputs,
     });
     let mut transformed = vec![false; total];
-    let mut item: HashSet<NodeId> = HashSet::new();
+    let mut item = NodeSet::default();
     for (&n, kids) in &children {
         if styles.style(n).is_some_and(|s| {
             matches!(
@@ -1398,20 +1394,23 @@ pub fn layout_skipping(
             }
         }
     }
-    for (i, &n) in dom_of.iter().enumerate() {
-        if anon[i] {
+    for (i, &n) in inputs.dom_of.iter().enumerate() {
+        if inputs.anon[i] {
             continue;
         }
         if let Some(s) = styles.style(n) {
             transformed[n] = s.transform.active()
                 && (n == doc.root()
                     || item.contains(&n)
-                    || fields.contains(&n)
+                    || inputs.fields.contains(&n)
                     || graphics.contains_key(&n)
                     || s.layout.position.is_out_of_flow()
                     || s.display != crate::style::computed::BoxDisplay::Inline);
             tree.nodes[i].transformed = transformed[n];
         }
+    }
+    if let Some(kept) = previous.and_then(|l| l.kept) {
+        kept.hand_over(&mut tree, &inputs, styles, generation);
     }
     tree.compute(
         root,
@@ -1439,6 +1438,7 @@ pub fn layout_skipping(
         fragments: HashMap::new(),
         exact_widths: vec![0.0; total],
         exact_dy: vec![0.0; total],
+        kept: None,
     };
     if too_deep > 0 {
         result.warnings.push(format!(
@@ -1447,20 +1447,20 @@ pub fn layout_skipping(
     }
     let placing = Placing {
         styles,
-        texts: &texts,
+        texts: &inputs.texts,
         children: &children,
     };
     let mut stack = vec![(root, 0.0f32, 0.0f32, None, 0.0f32)];
     while let Some((tid, ox, oy, cb, exact_oy)) = stack.pop() {
         let i = usize::from(tid);
         let n = tree.node(tid);
-        let node = dom_of[i];
+        let node = inputs.dom_of[i];
         let l = n.final_layout;
         let x = ox + l.location.x;
         let y = oy + l.location.y;
         let u = n.unrounded;
         let exact_y = exact_oy + u.location.y;
-        if !anon[i] {
+        if !inputs.anon[i] {
             result.exact_dy[node] = exact_y - y;
             let exact_w =
                 (u.size.width - u.border.left - u.border.right - u.padding.left - u.padding.right)
@@ -1493,11 +1493,11 @@ pub fn layout_skipping(
                     l.padding.left,
                 ],
                 children: children.get(&node).cloned().unwrap_or_default(),
-                text: texts.get(&node).cloned(),
+                text: inputs.texts.get(&node).cloned(),
             });
         }
         if let (Some((flow, _)), Some(out)) = (&n.flow, tree.done.get(&i))
-            && let Some(spec) = flows.get(*flow)
+            && let Some(spec) = inputs.flows.get(*flow)
         {
             let origin = (
                 x + l.border.left + l.padding.left,
@@ -1506,7 +1506,7 @@ pub fn layout_skipping(
             let dy = exact_y + u.border.top + u.padding.top - origin.1;
             placing.place(&mut result, spec, out, origin, dy);
         }
-        let parent = if anon[i] { cb } else { Some(node) };
+        let parent = if inputs.anon[i] { cb } else { Some(node) };
         for &c in n.children.iter().rev() {
             if !tree.node(c).style.position.is_out_of_flow() {
                 stack.push((c, x, y, parent, exact_y));
@@ -1517,6 +1517,13 @@ pub fn layout_skipping(
         }
     }
     result.update_matrices(styles);
+    let (nodes, calcs, done) = tree.into_parts();
+    result.kept = Some(Box::new(Kept::new(
+        (nodes, calcs, done),
+        inputs,
+        styles,
+        generation,
+    )));
     Ok(result)
 }
 
@@ -1661,18 +1668,11 @@ fn layout_subtree(
         doc,
         styles,
         skipped,
-        intrinsic: HashMap::new(),
         nodes: Nodes::default(),
-        map: HashMap::new(),
-        texts: HashMap::new(),
-        fields: HashSet::new(),
-        contained: HashSet::new(),
-        icons: HashMap::new(),
-        children: HashMap::new(),
-        dom_of: Vec::new(),
-        anon: Vec::new(),
-        levels: HashMap::new(),
-        flows: Vec::new(),
+        inputs: Inputs::default(),
+        contained: NodeSet::default(),
+        children: NodeMap::default(),
+        levels: NodeMap::default(),
         too_deep: 0,
         root_width_override,
         root_skipped,
@@ -1687,33 +1687,24 @@ fn layout_subtree(
     );
     let Builder {
         nodes,
-        intrinsic,
-        texts,
-        fields,
+        inputs,
         contained,
-        icons,
         children,
-        dom_of,
-        anon,
-        flows,
         too_deep,
         ..
     } = b;
-    let graphics: HashMap<NodeId, std::sync::Arc<crate::svg::Graphic>> = icons
+    let graphics: HashMap<NodeId, std::sync::Arc<crate::svg::Graphic>> = inputs
+        .icons
         .iter()
         .filter_map(|(&n, i)| Some((n, i.graphic.clone()?)))
         .collect();
     let mut tree = nodes.into_tree(Host {
         styles,
         measure,
-        intrinsic,
-        icons,
-        fields: fields.clone(),
-        texts: &texts,
-        flows: &flows,
+        inputs: &inputs,
     });
     let mut transformed: HashMap<NodeId, bool> = HashMap::new();
-    let mut item: HashSet<NodeId> = HashSet::new();
+    let mut item = NodeSet::default();
     for (&n, kids) in &children {
         if styles.style(n).is_some_and(|s| {
             matches!(
@@ -1726,15 +1717,15 @@ fn layout_subtree(
             }
         }
     }
-    for (i, &n) in dom_of.iter().enumerate() {
-        if anon[i] {
+    for (i, &n) in inputs.dom_of.iter().enumerate() {
+        if inputs.anon[i] {
             continue;
         }
         if let Some(s) = styles.style(n) {
             let t = s.transform.active()
                 && (n == doc.root()
                     || item.contains(&n)
-                    || fields.contains(&n)
+                    || inputs.fields.contains(&n)
                     || graphics.contains_key(&n)
                     || s.layout.position.is_out_of_flow()
                     || s.display != crate::style::computed::BoxDisplay::Inline);
@@ -1759,20 +1750,20 @@ fn layout_subtree(
     };
     let placing = Placing {
         styles,
-        texts: &texts,
+        texts: &inputs.texts,
         children: &children,
     };
     let mut stack = vec![(root, 0.0f32, 0.0f32, None, 0.0f32)];
     while let Some((tid, ox, oy, cb, exact_oy)) = stack.pop() {
         let i = usize::from(tid);
         let n = tree.node(tid);
-        let node = dom_of[i];
+        let node = inputs.dom_of[i];
         let l = n.final_layout;
         let x = ox + l.location.x;
         let y = oy + l.location.y;
         let u = n.unrounded;
         let exact_y = exact_oy + u.location.y;
-        if !anon[i] {
+        if !inputs.anon[i] {
             result.exact_dy.insert(node, exact_y - y);
             let exact_w =
                 (u.size.width - u.border.left - u.border.right - u.padding.left - u.padding.right)
@@ -1807,12 +1798,12 @@ fn layout_subtree(
                         l.padding.left,
                     ],
                     children: children.get(&node).cloned().unwrap_or_default(),
-                    text: texts.get(&node).cloned(),
+                    text: inputs.texts.get(&node).cloned(),
                 },
             );
         }
         if let (Some((flow, _)), Some(out)) = (&n.flow, tree.done.get(&i))
-            && let Some(spec) = flows.get(*flow)
+            && let Some(spec) = inputs.flows.get(*flow)
         {
             let origin = (
                 x + l.border.left + l.padding.left,
@@ -1821,7 +1812,7 @@ fn layout_subtree(
             let dy = exact_y + u.border.top + u.padding.top - origin.1;
             placing.place(&mut result, spec, out, origin, dy);
         }
-        let parent = if anon[i] { cb } else { Some(node) };
+        let parent = if inputs.anon[i] { cb } else { Some(node) };
         for &c in n.children.iter().rev() {
             if !tree.node(c).style.position.is_out_of_flow() {
                 stack.push((c, x, y, parent, exact_y));

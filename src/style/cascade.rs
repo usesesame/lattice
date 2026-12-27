@@ -14,8 +14,9 @@ use crate::css::sheet::{
     parse_declarations,
 };
 use crate::css::token::{Tok, words};
-use crate::dom::{ChangeKind, Document, NodeId, State};
+use crate::dom::{ChangeKind, Document, NodeId, NodeRef, State};
 use crate::motion::value::Prop;
+use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -86,10 +87,11 @@ fn presentation(doc: &Document, node: NodeId) -> Vec<Declaration> {
         .collect()
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Styled {
     pub style: Rc<ComputedStyle>,
     pub custom: Rc<CustomProps>,
+    pub(crate) reads_container: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +122,7 @@ pub struct StyleResult {
     generations: Rc<Vec<Option<u64>>>,
     focused_ancestors: Vec<NodeId>,
     states: Rc<Vec<State>>,
+    relations: Rc<HashMap<NodeRef, Vec<bool>>>,
     restyled: usize,
     full_cascade: bool,
 }
@@ -164,6 +167,7 @@ impl StyleResult {
             generations: self.generations.clone(),
             focused_ancestors: self.focused_ancestors.clone(),
             states: self.states.clone(),
+            relations: self.relations.clone(),
             restyled: self.restyled,
             full_cascade: self.full_cascade,
         }
@@ -203,6 +207,31 @@ impl StyleResult {
 
     pub(crate) fn container_sizes(&self) -> &HashMap<NodeId, ContainerSize> {
         &self.container_sizes
+    }
+
+    fn container_readers(&self, doc: &Document, resized: &HashSet<NodeId>) -> Vec<NodeId> {
+        let reads = |id: usize| {
+            self.styles
+                .get(id)
+                .and_then(|s| s.as_ref())
+                .is_some_and(|s| s.reads_container)
+        };
+        let inside = |start: Option<NodeId>| {
+            std::iter::successors(start, |&n| doc.parent(n))
+                .find(|n| self.container_sizes.contains_key(n))
+                .is_some_and(|n| resized.contains(&n))
+        };
+        let nodes = (0..self.first_pseudo.min(self.styles.len())).filter(|&n| reads(n));
+        let owners = self
+            .pseudos
+            .iter()
+            .enumerate()
+            .filter(|&(offset, _)| reads(self.first_pseudo + offset))
+            .map(|(_, pseudo)| pseudo.owner);
+        nodes
+            .chain(owners)
+            .filter(|&n| doc.is_live(n) && (inside(Some(n)) || inside(doc.parent(n))))
+            .collect()
     }
 
     pub fn restyled(&self) -> usize {
@@ -314,13 +343,84 @@ struct Scratch<'a> {
     warnings: &'a mut BTreeSet<String>,
 }
 
-type ShareKey = (usize, usize, Option<u32>, Vec<(u32, u32, Specificity)>);
+const MAX_REMEMBERED: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    Element,
+    Generated,
+    Text,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct ShareKey {
+    kind: Kind,
+    style: usize,
+    custom: usize,
+    root_font: u32,
+    inline_size: Option<u32>,
+    rules: Vec<(u32, u32, Specificity)>,
+}
+
+impl ShareKey {
+    fn new(kind: Kind, parent: &Styled, root_font: f32, inline_size: Option<f32>) -> ShareKey {
+        ShareKey {
+            kind,
+            style: Rc::as_ptr(&parent.style) as usize,
+            custom: Rc::as_ptr(&parent.custom) as usize,
+            root_font: root_font.to_bits(),
+            inline_size: inline_size.map(f32::to_bits),
+            rules: Vec::new(),
+        }
+    }
+}
+
+struct Remembered {
+    styled: Styled,
+    warnings: BTreeSet<String>,
+    _parent: Styled,
+}
+
+#[derive(Default)]
+struct Memory {
+    env: MediaEnv,
+    recent: HashMap<ShareKey, Remembered>,
+    older: HashMap<ShareKey, Remembered>,
+}
+
+impl Memory {
+    fn find(&mut self, key: &ShareKey, warnings: &mut BTreeSet<String>) -> Option<Styled> {
+        if !self.recent.contains_key(key) {
+            let (key, known) = self.older.remove_entry(key)?;
+            self.keep(key, known);
+        }
+        let known = self.recent.get(key)?;
+        warnings.extend(known.warnings.iter().cloned());
+        Some(known.styled.clone())
+    }
+
+    fn keep(&mut self, key: ShareKey, known: Remembered) {
+        if self.recent.len() >= MAX_REMEMBERED {
+            self.older = std::mem::take(&mut self.recent);
+        }
+        self.recent.insert(key, known);
+    }
+}
+
+fn unchanged(before: Option<&Styled>, styled: Styled) -> Styled {
+    match before {
+        Some(before) if same_styled(before, &styled) => Styled {
+            reads_container: styled.reads_container,
+            ..before.clone()
+        },
+        _ => styled,
+    }
+}
 
 struct Caches<'a> {
-    shared: &'a mut HashMap<ShareKey, Styled>,
-    text_styles: &'a mut HashMap<usize, Rc<ComputedStyle>>,
+    memory: &'a mut Memory,
     matcher: &'a mut MatchCache,
-    root: (&'a Rc<ComputedStyle>, &'a Rc<CustomProps>),
+    root: &'a Styled,
     initial: &'a ComputedStyle,
     backup: &'a mut ComputedStyle,
 }
@@ -368,6 +468,74 @@ fn symmetric_diff(a: &[NodeId], b: &[NodeId]) -> Vec<NodeId> {
     out
 }
 
+#[derive(Clone, Debug)]
+struct Relation {
+    subject: Compound,
+    classes: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+enum Holder {
+    Any,
+    Parent(Compound),
+    Ancestor(Compound),
+}
+
+impl Holder {
+    fn of(sel: &Selector, part: usize, host: Option<&Holder>) -> Holder {
+        for (at, (_, combinator)) in sel.parts.iter().enumerate().skip(part) {
+            let left = sel.parts.get(at + 1).map(|(compound, _)| compound.clone());
+            match (combinator, left) {
+                (Some(Combinator::NextSibling | Combinator::SubsequentSibling), _) => {}
+                (Some(Combinator::Child), Some(left)) => return Holder::Parent(left),
+                (Some(Combinator::Descendant), Some(left)) => return Holder::Ancestor(left),
+                _ => break,
+            }
+        }
+        let beside_host = sel.parts.iter().take(part).all(|(_, combinator)| {
+            matches!(
+                combinator,
+                Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+            )
+        });
+        match host {
+            Some(host) if beside_host => host.clone(),
+            _ => Holder::Any,
+        }
+    }
+
+    fn may_hold(&self, doc: &Document, parent: NodeId) -> bool {
+        match self {
+            Holder::Any => true,
+            Holder::Parent(compound) => compound.may_match(doc, parent),
+            Holder::Ancestor(compound) => std::iter::once(parent)
+                .chain(doc.ancestors(parent))
+                .any(|node| compound.may_match(doc, node)),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Placed {
+    subject: Compound,
+    holder: Holder,
+    follows: bool,
+}
+
+fn depends_on_siblings(pseudo: &Pseudo) -> bool {
+    matches!(
+        pseudo,
+        Pseudo::FirstChild
+            | Pseudo::LastChild
+            | Pseudo::OnlyChild
+            | Pseudo::FirstOfType
+            | Pseudo::LastOfType
+            | Pseudo::NthChild(..)
+            | Pseudo::NthLastChild(..)
+            | Pseudo::NthOfType(..)
+    )
+}
+
 #[derive(Clone, Debug, Default)]
 struct StateReach {
     siblings: State,
@@ -376,10 +544,12 @@ struct StateReach {
     focus_within: bool,
     within_ancestors: Vec<Compound>,
     within_anywhere: bool,
-    has_empty: bool,
-    relational: Vec<Compound>,
+    empties: Vec<Compound>,
+    positional: Vec<Placed>,
+    relational: Vec<Relation>,
     has_subsequent_sibling: bool,
     max_next_sibling_chain: usize,
+    descriptions: HashSet<u64>,
 }
 
 impl StateReach {
@@ -392,12 +562,20 @@ impl StateReach {
             within: bool,
             within_ancestors: &'a mut Vec<Compound>,
             within_anywhere: bool,
-            empty: bool,
-            relational: &'a mut Vec<Compound>,
+            empties: &'a mut Vec<Compound>,
+            positional: &'a mut Vec<Placed>,
+            relational: &'a mut Vec<Relation>,
             subsequent_sibling: bool,
             next_sibling_count: usize,
+            descriptions: &'a mut HashSet<u64>,
         }
-        fn walk(sel: &Selector, outer: Option<&Compound>, nested: bool, w: &mut Walk<'_>) {
+        fn walk(
+            sel: &Selector,
+            outer: Option<&Compound>,
+            host: Option<(&Compound, &Holder)>,
+            w: &mut Walk<'_>,
+        ) {
+            let nested = host.is_some();
             for (i, (compound, combinator)) in sel.parts.iter().enumerate() {
                 match combinator {
                     Some(Combinator::NextSibling) => {
@@ -410,21 +588,32 @@ impl StateReach {
                     }
                     _ => {}
                 }
+                w.descriptions.extend(
+                    compound
+                        .attrs
+                        .iter()
+                        .filter_map(|a| crate::dom::description(&a.name.to_ascii_lowercase())),
+                );
                 let reach = match (i, outer) {
                     (0, None) => None,
                     (0, Some(o)) => Some(o),
                     _ => Some(compound),
                 };
-                if compound
-                    .pseudos
-                    .iter()
-                    .any(|p| matches!(p, Pseudo::HasClass(_)))
-                {
-                    w.relational.push(Compound {
-                        tag: compound.tag.clone(),
-                        id: compound.id.clone(),
-                        classes: compound.classes.clone(),
-                        ..Default::default()
+                let subject = if i == 0 {
+                    host.map_or(compound, |(compound, _)| compound)
+                } else {
+                    compound
+                };
+                let holder = Holder::of(sel, i, host.map(|(_, holder)| holder));
+                let follows = matches!(
+                    combinator,
+                    Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+                );
+                if follows || compound.pseudos.iter().any(depends_on_siblings) {
+                    w.positional.push(Placed {
+                        subject: subject.clone(),
+                        holder: holder.clone(),
+                        follows,
                     });
                 }
                 for p in &compound.pseudos {
@@ -446,12 +635,19 @@ impl StateReach {
                         Pseudo::Indeterminate => State::INDETERMINATE,
                         Pseudo::Checked => State::CHECKED,
                         Pseudo::Empty => {
-                            w.empty = true;
+                            w.empties.push(subject.clone());
+                            continue;
+                        }
+                        Pseudo::HasClass(classes) => {
+                            w.relational.push(Relation {
+                                subject: subject.clone(),
+                                classes: classes.clone(),
+                            });
                             continue;
                         }
                         Pseudo::Not(list) | Pseudo::Is(list) | Pseudo::Where(list) => {
                             for inner in list {
-                                walk(inner, reach, true, w);
+                                walk(inner, reach, Some((subject, &holder)), w);
                             }
                             continue;
                         }
@@ -476,19 +672,20 @@ impl StateReach {
             within: false,
             within_ancestors: &mut self.within_ancestors,
             within_anywhere: false,
-            empty: false,
+            empties: &mut self.empties,
+            positional: &mut self.positional,
             relational: &mut self.relational,
             subsequent_sibling: false,
             next_sibling_count: 0,
+            descriptions: &mut self.descriptions,
         };
-        walk(sel, None, false, &mut w);
+        walk(sel, None, None, &mut w);
         let (
             states,
             siblings,
             anywhere,
             within,
             within_anywhere,
-            empty,
             subsequent_sibling,
             next_sibling_count,
         ) = (
@@ -497,7 +694,6 @@ impl StateReach {
             w.anywhere,
             w.within,
             w.within_anywhere,
-            w.empty,
             w.subsequent_sibling,
             w.next_sibling_count,
         );
@@ -507,8 +703,6 @@ impl StateReach {
         self.anywhere = self.anywhere.union(anywhere);
         self.focus_within |= within;
         self.within_anywhere |= within_anywhere;
-        self.has_empty |= empty;
-
         self.has_subsequent_sibling |= subsequent_sibling;
         self.max_next_sibling_chain = self.max_next_sibling_chain.max(next_sibling_count);
     }
@@ -520,6 +714,7 @@ pub struct Stylist {
     reach: StateReach,
     has_container_queries: bool,
     generation: u64,
+    memory: RefCell<Memory>,
     pub env: MediaEnv,
 }
 
@@ -725,6 +920,7 @@ impl Stylist {
             reach: StateReach::default(),
             has_container_queries: false,
             generation: 0,
+            memory: RefCell::default(),
             env,
         };
         stylist.add_stylesheet(Stylesheet::parse(UA_STYLESHEET));
@@ -760,6 +956,7 @@ impl Stylist {
         }
         self.sheets.push(sheet);
         self.generation += 1;
+        self.forget_styles();
     }
 
     pub fn generation(&self) -> u64 {
@@ -815,6 +1012,7 @@ impl Stylist {
             viewport_height: self.env.height,
             parent_font_weight: base.style.font_weight,
             inline_size: None,
+            container_read: None,
         };
         let mut out = Vec::new();
         for frame in &rule.frames {
@@ -972,7 +1170,8 @@ impl Stylist {
     }
 
     pub fn compute(&self, doc: &Document) -> StyleResult {
-        self.cascade(doc, None, Rc::new(HashMap::new()))
+        let containers = Rc::new(HashMap::new());
+        self.cascade(doc, None, None, containers, &mut Memory::default())
     }
 
     pub(crate) fn compute_with_container(
@@ -981,7 +1180,23 @@ impl Stylist {
         node: NodeId,
         size: ContainerSize,
     ) -> StyleResult {
-        self.cascade(doc, None, Rc::new(HashMap::from([(node, size)])))
+        let containers = Rc::new(HashMap::from([(node, size)]));
+        self.cascade(doc, None, None, containers, &mut Memory::default())
+    }
+
+    pub(crate) fn forget_styles(&mut self) {
+        *self.memory.get_mut() = Memory::default();
+    }
+
+    fn remembered(&self) -> RefMut<'_, Memory> {
+        let mut memory = self.memory.borrow_mut();
+        if memory.env != self.env {
+            *memory = Memory {
+                env: self.env,
+                ..Memory::default()
+            };
+        }
+        memory
     }
 
     pub(crate) fn restyle_containers(
@@ -1011,8 +1226,15 @@ impl Stylist {
         let mut dirty_trees: HashSet<NodeId> = HashSet::new();
         let mut pseudo_owners: Vec<NodeId> = Vec::new();
         let mut dirty_nodes = HashSet::new();
+        let mut resized: HashSet<NodeId> = HashSet::new();
         for &c in &changed_containers {
             if !doc.is_live(c) {
+                continue;
+            }
+            if let (Some(&old), Some(&new)) = (prev.container_sizes.get(&c), next_sizes.get(&c))
+                && self.same_answers(doc, prev, c, old, new)
+            {
+                resized.insert(c);
                 continue;
             }
             if !self.index.scrollbar.is_empty()
@@ -1027,11 +1249,29 @@ impl Stylist {
                 dirty_trees.insert(child);
             }
         }
-        if dirty_trees.contains(&doc.root()) || dirty_trees.len() > (doc.len() / 4).max(64) {
+        if !resized.is_empty() {
+            dirty_nodes.extend(prev.container_readers(doc, &resized));
+        }
+        if dirty_nodes.is_empty() && dirty_trees.is_empty() && pseudo_owners.is_empty() {
+            let mut out = prev.clone();
+            out.container_sizes = Rc::new(next_sizes);
+            out.serial = next_style_serial();
+            out.parent_serial = Some(prev.serial);
+            out.changed_nodes = Rc::new(Vec::new());
+            out.removed_nodes = Rc::new(Vec::new());
+            out.restyled = 0;
+            out.full_cascade = false;
+            return Some(out);
+        }
+        if dirty_trees.contains(&doc.root())
+            || dirty_nodes.len() + dirty_trees.len() > (doc.len() / 4).max(64)
+        {
             return Some(self.cascade(
                 doc,
+                Some(prev),
                 Some(prev.focused_ancestors.clone()),
                 Rc::new(next_sizes),
+                &mut self.remembered(),
             ));
         }
         Some(self.restyle_incremental(
@@ -1048,13 +1288,36 @@ impl Stylist {
         ))
     }
 
+    fn same_answers(
+        &self,
+        doc: &Document,
+        prev: &StyleResult,
+        container: NodeId,
+        old: ContainerSize,
+        new: ContainerSize,
+    ) -> bool {
+        let (Some(style), Some(root)) = (prev.style(container), prev.style(doc.root())) else {
+            return false;
+        };
+        self.sheets
+            .iter()
+            .flat_map(|sheet| &sheet.rules)
+            .flat_map(|rule| &rule.container_conditions)
+            .flat_map(|query| &query.arms)
+            .filter(|arm| arm.matches_container_meta(style))
+            .all(|arm| {
+                let answer = |size| arm.evaluate(size, style.font_size, root.font_size, &self.env);
+                answer(old) == answer(new)
+            })
+    }
+
     pub fn restyle(&self, doc: &Document, prev: &StyleResult) -> StyleResult {
-        if prev.doc_id != doc.doc_id()
-            || prev.env != self.env
-            || prev.doc_revision > doc.revision()
-            || prev.doc_revision < doc.log_base_rev()
+        if prev.doc_id != doc.doc_id() || prev.env != self.env || prev.doc_revision > doc.revision()
         {
             return self.compute(doc);
+        }
+        if prev.doc_revision < doc.log_base_rev() {
+            return self.cascade_after(doc, prev, focused_ancestors(doc));
         }
         if prev.doc_revision == doc.revision() {
             let mut out = prev.clone();
@@ -1085,11 +1348,23 @@ impl Stylist {
             } else {
                 self.reach.max_next_sibling_chain
             };
+            let followers: Vec<&Compound> = self
+                .reach
+                .positional
+                .iter()
+                .filter(|placed| placed.follows && placed.holder.may_hold(doc, parent))
+                .map(|placed| &placed.subject)
+                .collect();
+            if followers.is_empty() {
+                return;
+            }
             for &sib in &children[pos + 1..] {
                 if doc.element(sib).is_none() {
                     continue;
                 }
-                dirty_trees.insert(sib);
+                if followers.iter().any(|subject| subject.may_match(doc, sib)) {
+                    dirty_trees.insert(sib);
+                }
                 rem -= 1;
                 if rem == 0 {
                     break;
@@ -1097,6 +1372,19 @@ impl Stylist {
             }
         };
         let mut structural_change = false;
+        let inserted: HashSet<NodeId> = doc
+            .changes_since(prev.doc_revision)
+            .filter_map(|kind| match kind {
+                ChangeKind::Inserted(node) => Some(node),
+                _ => None,
+            })
+            .collect();
+        let may_have_been_empty = |parent: NodeId| {
+            self.may_be_empty(doc, parent)
+                && doc
+                    .element_children(parent)
+                    .all(|child| inserted.contains(&child))
+        };
         for kind in doc.changes_since(prev.doc_revision) {
             match kind {
                 ChangeKind::State(node) => {
@@ -1115,15 +1403,43 @@ impl Stylist {
                         mark_following(&mut dirty_trees, node);
                     }
                 }
+                ChangeKind::Described(node, name) => {
+                    if doc.is_live(node) && self.reach.descriptions.contains(&name) {
+                        dirty_trees.insert(node);
+                        mark_following(&mut dirty_trees, node);
+                    }
+                }
                 ChangeKind::Text(parent) => {
-                    if self.reach.has_empty && doc.is_live(parent) {
+                    if doc.is_live(parent) && may_have_been_empty(parent) {
                         dirty_trees.insert(parent);
+                        mark_following(&mut dirty_trees, parent);
                     }
                 }
                 ChangeKind::Children(parent) => {
                     structural_change = true;
-                    if doc.is_live(parent) {
+                    if !doc.is_live(parent) {
+                        continue;
+                    }
+                    if may_have_been_empty(parent) {
                         dirty_trees.insert(parent);
+                        mark_following(&mut dirty_trees, parent);
+                    } else if doc.element(parent).is_some_and(|e| e.tag == "fieldset") {
+                        dirty_trees.insert(parent);
+                    } else {
+                        let placed: Vec<&Compound> = self
+                            .reach
+                            .positional
+                            .iter()
+                            .filter(|placed| placed.holder.may_hold(doc, parent))
+                            .map(|placed| &placed.subject)
+                            .collect();
+                        if !placed.is_empty() {
+                            dirty_trees.extend(
+                                doc.element_children(parent).filter(|&child| {
+                                    placed.iter().any(|c| c.may_match(doc, child))
+                                }),
+                            );
+                        }
                     }
                 }
                 ChangeKind::Inserted(node) => {
@@ -1144,29 +1460,25 @@ impl Stylist {
                 ChangeKind::NoStyle => {}
             }
         }
-        if !self.reach.relational.is_empty() {
-            let mut seen = HashSet::new();
-            for node in doc
-                .changes_since(prev.doc_revision)
-                .filter_map(|kind| match kind {
-                    ChangeKind::Children(n) => Some(n),
-                    ChangeKind::Classes(n) | ChangeKind::ElementMut(n) if doc.is_live(n) => {
-                        doc.parent(n)
-                    }
-                    _ => None,
-                })
-                .filter(|&n| doc.is_live(n))
-            {
-                if std::iter::once(node)
-                    .chain(doc.ancestors(node))
-                    .take_while(|&n| seen.insert(n))
-                    .any(|n| self.reach.relational.iter().any(|c| c.may_match(doc, n)))
-                {
-                    dirty_trees.insert(doc.root());
-                    break;
+        let relations = self.moved_relations(doc, prev);
+        for &(node, _) in &relations {
+            dirty_trees.insert(node.id());
+            mark_following(&mut dirty_trees, node.id());
+        }
+        let relations = if relations.is_empty() {
+            prev.relations.clone()
+        } else {
+            let mut kept = (*prev.relations).clone();
+            kept.retain(|&node, _| doc.resolve(node).is_some());
+            for (node, answers) in relations {
+                if answers.is_empty() {
+                    kept.remove(&node);
+                } else {
+                    kept.insert(node, answers);
                 }
             }
-        }
+            Rc::new(kept)
+        };
         removed_raw.sort_unstable();
         removed_raw.dedup();
         let removed_nodes: Vec<NodeId> = removed_raw
@@ -1235,7 +1547,11 @@ impl Stylist {
                 }
             }
         }
-        if dirty_nodes.is_empty() && dirty_trees.is_empty() && removed_nodes.is_empty() {
+        if dirty_nodes.is_empty()
+            && dirty_trees.is_empty()
+            && removed_nodes.is_empty()
+            && !structural_change
+        {
             let mut out = prev.clone();
             if !state_nodes.is_empty() {
                 let mut states = (*prev.states).clone();
@@ -1259,17 +1575,15 @@ impl Stylist {
             out.full_cascade = false;
             return out;
         }
+        let apart = |&node: &NodeId| doc.parent(node).is_none_or(|p| !inserted.contains(&p));
+        dirty_nodes.retain(apart);
+        dirty_trees.retain(apart);
         if dirty_trees.contains(&doc.root())
             || dirty_nodes.len() + dirty_trees.len() > (doc.len() / 4).max(64)
         {
-            let mut kept_sizes = (*prev.container_sizes).clone();
-            kept_sizes.retain(|&n, _| {
-                doc.is_live(n)
-                    && prev.generations.get(n).copied().flatten() == doc.live_generation(n)
-            });
-            return self.cascade(doc, Some(current_focus), Rc::new(kept_sizes));
+            return self.cascade_after(doc, prev, current_focus);
         }
-        self.restyle_incremental(
+        let mut next = self.restyle_incremental(
             doc,
             prev,
             dirty_nodes,
@@ -1280,7 +1594,86 @@ impl Stylist {
             structural_change,
             None,
             &[],
+        );
+        if !next.full_cascade {
+            next.relations = relations;
+        }
+        next
+    }
+
+    fn cascade_after(
+        &self,
+        doc: &Document,
+        prev: &StyleResult,
+        focus_chain: Vec<NodeId>,
+    ) -> StyleResult {
+        let mut sizes = (*prev.container_sizes).clone();
+        sizes.retain(|&n, _| {
+            doc.is_live(n) && prev.generations.get(n).copied().flatten() == doc.live_generation(n)
+        });
+        self.cascade(
+            doc,
+            Some(prev),
+            Some(focus_chain),
+            Rc::new(sizes),
+            &mut self.remembered(),
         )
+    }
+
+    fn may_be_empty(&self, doc: &Document, node: NodeId) -> bool {
+        self.reach.empties.iter().any(|c| c.may_match(doc, node))
+    }
+
+    fn relations(&self, doc: &Document, node: NodeId, matcher: &mut MatchCache) -> Vec<bool> {
+        let mut answers = Vec::new();
+        for (i, relation) in self.reach.relational.iter().enumerate() {
+            if relation.subject.may_match(doc, node) {
+                answers.resize(self.reach.relational.len(), false);
+                answers[i] = relation
+                    .classes
+                    .iter()
+                    .any(|class| matcher.has_descendant_class(doc, node, class));
+            }
+        }
+        answers
+    }
+
+    fn moved_relations(&self, doc: &Document, prev: &StyleResult) -> Vec<(NodeRef, Vec<bool>)> {
+        if self.reach.relational.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = HashSet::new();
+        let mut moved = Vec::new();
+        let mut matcher = MatchCache::default();
+        for start in doc
+            .changes_since(prev.doc_revision)
+            .filter_map(|kind| match kind {
+                ChangeKind::Children(n)
+                | ChangeKind::Classes(n)
+                | ChangeKind::Props(n)
+                | ChangeKind::ElementMut(n) => Some(n),
+                ChangeKind::Described(n, name) if self.reach.descriptions.contains(&name) => {
+                    Some(n)
+                }
+                _ => None,
+            })
+            .filter(|&n| doc.is_live(n))
+        {
+            for node in std::iter::once(start)
+                .chain(doc.ancestors(start))
+                .take_while(|&n| seen.insert(n))
+            {
+                let Some(handle) = doc.handle(node) else {
+                    continue;
+                };
+                let now = self.relations(doc, node, &mut matcher);
+                let before = prev.relations.get(&handle).map_or(&[][..], Vec::as_slice);
+                if now != before {
+                    moved.push((handle, now));
+                }
+            }
+        }
+        moved
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1349,13 +1742,11 @@ impl Stylist {
             })
             .collect();
         let layers = LayerRanks::build(&self.sheets, &self.env);
-        let root_style = Rc::new(ComputedStyle::default());
-        let root_custom = Rc::new(CustomProps::new());
+        let above_root = Styled::default();
+        let mut memory = self.remembered();
         let mut root_font = result.style(doc.root()).map_or(16.0, |s| s.font_size);
-        let mut shared: HashMap<ShareKey, Styled> = HashMap::new();
         let initial = ComputedStyle::default();
         let mut backup = ComputedStyle::default();
-        let mut text_styles: HashMap<usize, Rc<ComputedStyle>> = HashMap::new();
         let mut matcher = MatchCache::default();
 
         let mut seeds: Vec<(usize, NodeId, bool)> = Vec::new();
@@ -1401,6 +1792,11 @@ impl Stylist {
                 }
                 changed_nodes.push(node);
                 result.restyled += 1;
+                let before = if same_gen {
+                    prev.styles.get(node).and_then(|s| s.as_ref())
+                } else {
+                    None
+                };
                 let styled = self.style_node(
                     doc,
                     node,
@@ -1409,25 +1805,26 @@ impl Stylist {
                     &next_containers,
                     &mut result,
                     Caches {
-                        shared: &mut shared,
-                        text_styles: &mut text_styles,
+                        memory: &mut memory,
                         matcher: &mut matcher,
-                        root: (&root_style, &root_custom),
+                        root: &above_root,
                         initial: &initial,
                         backup: &mut backup,
                     },
                     root_font,
+                    before,
                 );
                 if node == doc.root() {
                     root_font = styled.style.font_size;
                 }
-                let before = if same_gen {
-                    prev.styles.get(node).and_then(|s| s.as_ref())
-                } else {
-                    None
-                };
                 if node == doc.root() && before.is_none_or(|b| b.style.font_size != root_font) {
-                    return self.cascade(doc, Some(current_focus), Rc::new(next_containers));
+                    return self.cascade(
+                        doc,
+                        Some(prev),
+                        Some(current_focus),
+                        Rc::new(next_containers),
+                        &mut memory,
+                    );
                 }
                 let was_cv = node != doc.root()
                     && before.is_some_and(|b| {
@@ -1488,7 +1885,7 @@ impl Stylist {
             &next_containers,
             &mut result,
             root_font,
-            &mut matcher,
+            (&mut memory, &mut matcher),
         );
 
         let mut states = (*prev.states).clone();
@@ -1582,14 +1979,17 @@ impl Stylist {
         result.states = Rc::new(states);
         result.generations = Rc::new(generations);
         result.focused_ancestors = current_focus;
+        result.relations = prev.relations.clone();
         result
     }
 
     fn cascade(
         &self,
         doc: &Document,
+        prev: Option<&StyleResult>,
         focus_chain: Option<Vec<NodeId>>,
         containers: Rc<HashMap<NodeId, ContainerSize>>,
+        memory: &mut Memory,
     ) -> StyleResult {
         let mut result = StyleResult {
             styles: vec![None; doc.len()],
@@ -1660,19 +2060,21 @@ impl Stylist {
             })
             .collect();
         let layers = LayerRanks::build(&self.sheets, &self.env);
-        let root_style = Rc::new(ComputedStyle::default());
-        let root_custom = Rc::new(CustomProps::new());
+        let above_root = Styled::default();
         let mut root_font = 16.0;
-        let mut shared: HashMap<ShareKey, Styled> = HashMap::new();
         let initial = ComputedStyle::default();
         let mut backup = ComputedStyle::default();
-        let mut text_styles: HashMap<usize, Rc<ComputedStyle>> = HashMap::new();
         let mut matcher = MatchCache::default();
         let mut cv_nodes: Vec<NodeId> = Vec::new();
         let mut container_nodes: Vec<NodeId> = Vec::new();
         let order = doc.descendants(doc.root());
         for &node in &order {
             result.restyled += 1;
+            let before = prev
+                .filter(|prev| {
+                    prev.generations.get(node).copied().flatten() == doc.live_generation(node)
+                })
+                .and_then(|prev| prev.styles.get(node)?.as_ref());
             let styled = self.style_node(
                 doc,
                 node,
@@ -1681,14 +2083,14 @@ impl Stylist {
                 &containers,
                 &mut result,
                 Caches {
-                    shared: &mut shared,
-                    text_styles: &mut text_styles,
+                    memory,
                     matcher: &mut matcher,
-                    root: (&root_style, &root_custom),
+                    root: &above_root,
                     initial: &initial,
                     backup: &mut backup,
                 },
                 root_font,
+                before,
             );
             if node == doc.root() {
                 root_font = styled.style.font_size;
@@ -1711,7 +2113,7 @@ impl Stylist {
             &containers,
             &mut result,
             root_font,
-            &mut matcher,
+            (memory, &mut matcher),
         );
         result.changed_nodes = Rc::new(Vec::new());
         result.removed_nodes = Rc::new(Vec::new());
@@ -1721,6 +2123,17 @@ impl Stylist {
         result.states = Rc::new((0..doc.len()).map(|n| doc.state(n)).collect());
         result.generations = Rc::new((0..doc.len()).map(|n| doc.live_generation(n)).collect());
         result.focused_ancestors = focus_chain.unwrap_or_else(|| focused_ancestors(doc));
+        if !self.reach.relational.is_empty() {
+            result.relations = Rc::new(
+                order
+                    .iter()
+                    .filter_map(|&n| {
+                        let answers = self.relations(doc, n, &mut matcher);
+                        (!answers.is_empty()).then_some((doc.handle(n)?, answers))
+                    })
+                    .collect(),
+            );
+        }
         result
     }
 
@@ -1735,29 +2148,37 @@ impl Stylist {
         result: &mut StyleResult,
         caches: Caches<'_>,
         root_font: f32,
+        before: Option<&Styled>,
     ) -> Styled {
-        let parent = doc.parent(node).and_then(|p| result.styles[p].clone());
-        let (parent_style, parent_custom) = match &parent {
-            Some(p) => (p.style.clone(), p.custom.clone()),
-            None => (caches.root.0.clone(), caches.root.1.clone()),
-        };
+        let parent = doc
+            .parent(node)
+            .and_then(|p| result.styles[p].clone())
+            .unwrap_or_else(|| caches.root.clone());
         if doc.text(node).is_some() {
-            let style = caches
-                .text_styles
-                .entry(Rc::as_ptr(&parent_style) as usize)
-                .or_insert_with(|| {
-                    let mut text_style = inherit_from(&parent_style);
-                    text_style.display = super::computed::BoxDisplay::Inline;
-                    text_style.unicode_bidi = parent_style.unicode_bidi;
-                    text_style.decorations = parent_style.decorations.clone();
-                    text_style.finish();
-                    Rc::new(text_style)
-                })
-                .clone();
-            return Styled {
-                style,
-                custom: parent_custom,
+            let key = ShareKey::new(Kind::Text, &parent, root_font, None);
+            if let Some(known) = caches.memory.find(&key, &mut result.warnings) {
+                return known;
+            }
+            let mut style = inherit_from(&parent.style);
+            style.display = super::computed::BoxDisplay::Inline;
+            style.unicode_bidi = parent.style.unicode_bidi;
+            style.decorations = parent.style.decorations.clone();
+            style.finish();
+            let styled = unchanged(
+                before,
+                Styled {
+                    style: Rc::new(style),
+                    custom: parent.custom.clone(),
+                    reads_container: false,
+                },
+            );
+            let known = Remembered {
+                styled: styled.clone(),
+                warnings: BTreeSet::new(),
+                _parent: parent,
             };
+            caches.memory.keep(key, known);
+            return styled;
         }
         let matched = self.matched_rules(
             doc,
@@ -1775,26 +2196,28 @@ impl Stylist {
                 || e.tag == "input"
                 || doc.node(node).resized_height.is_some()
         });
+        let placeholder = !self.index.placeholders.is_empty()
+            && doc.element(node).is_some_and(crate::field::is_text_field);
         let inline_size = container_width(doc, doc.parent(node), containers);
-        let key = (!has_inline && node != doc.root()).then(|| {
-            (
-                Rc::as_ptr(&parent_style) as usize,
-                Rc::as_ptr(&parent_custom) as usize,
-                inline_size.map(f32::to_bits),
-                matched.clone(),
-            )
+        let key = (!has_inline && !placeholder && node != doc.root()).then(|| ShareKey {
+            rules: matched.clone(),
+            ..ShareKey::new(Kind::Element, &parent, root_font, inline_size)
         });
-        if let Some(hit) = key.as_ref().and_then(|k| caches.shared.get(k)) {
-            return hit.clone();
+        if let Some(known) = key
+            .as_ref()
+            .and_then(|key| caches.memory.find(key, &mut result.warnings))
+        {
+            return known;
         }
+        let mut warnings = BTreeSet::new();
         let mut styled = self.compute_element(
             doc,
             node,
             &matched,
             layers,
             Parent {
-                style: &parent_style,
-                custom: &parent_custom,
+                style: &parent.style,
+                custom: &parent.custom,
                 root_font,
                 generated: false,
                 inline_size,
@@ -1802,11 +2225,9 @@ impl Stylist {
             Scratch {
                 initial: caches.initial,
                 backup: caches.backup,
-                warnings: &mut result.warnings,
+                warnings: &mut warnings,
             },
         );
-        let placeholder = !self.index.placeholders.is_empty()
-            && doc.element(node).is_some_and(crate::field::is_text_field);
         let overflow = styled.style.layout.overflow;
         let scrollable = node == doc.root()
             || overflow.x == taffy::Overflow::Scroll
@@ -1845,15 +2266,17 @@ impl Stylist {
                     Scratch {
                         initial: caches.initial,
                         backup: caches.backup,
-                        warnings: &mut result.warnings,
+                        warnings: &mut warnings,
                     },
                 );
+                styled.reads_container |= placeholder.reads_container;
                 let color = placeholder.style.color;
                 Rc::make_mut(&mut styled.style).placeholder_color =
                     Some(color.with_alpha(color.a * placeholder.style.opacity));
             }
         }
         if scrollbar {
+            let mut reads_container = false;
             let mut part = |which| {
                 let rules = self.matched_rules(
                     doc,
@@ -1868,27 +2291,26 @@ impl Stylist {
                 if rules.is_empty() {
                     return None;
                 }
-                Some(
-                    self.compute_element(
-                        doc,
-                        node,
-                        &rules,
-                        layers,
-                        Parent {
-                            style: &styled.style,
-                            custom: &styled.custom,
-                            root_font,
-                            generated: true,
-                            inline_size: container_width(doc, Some(node), containers),
-                        },
-                        Scratch {
-                            initial: caches.initial,
-                            backup: caches.backup,
-                            warnings: &mut result.warnings,
-                        },
-                    )
-                    .style,
-                )
+                let part = self.compute_element(
+                    doc,
+                    node,
+                    &rules,
+                    layers,
+                    Parent {
+                        style: &styled.style,
+                        custom: &styled.custom,
+                        root_font,
+                        generated: true,
+                        inline_size: container_width(doc, Some(node), containers),
+                    },
+                    Scratch {
+                        initial: caches.initial,
+                        backup: caches.backup,
+                        warnings: &mut warnings,
+                    },
+                );
+                reads_container |= part.reads_container;
+                Some(part.style)
             };
             let parts = crate::scroll::ScrollbarParts {
                 bar: part(PseudoElement::Scrollbar),
@@ -1896,11 +2318,10 @@ impl Stylist {
                 thumb: part(PseudoElement::ScrollbarThumb),
                 hover: part(PseudoElement::ScrollbarThumbHover),
             };
+            styled.reads_container |= reads_container;
             if parts != crate::scroll::ScrollbarParts::default() {
                 Rc::make_mut(&mut styled.style).scrollbar_parts = Some(Rc::new(parts));
             }
-        } else if let Some(k) = key {
-            caches.shared.insert(k, styled.clone());
         }
         let font = match node == doc.root() {
             true => styled.style.font_size,
@@ -1908,10 +2329,18 @@ impl Stylist {
         };
         for name in styled.style.motion.animation_name.iter().flatten() {
             self.resolve_frames(name, &styled, font, |property| {
-                result
-                    .warnings
-                    .insert(format!("unsupported keyframe declaration for {property}"));
+                warnings.insert(format!("unsupported keyframe declaration for {property}"));
             });
+        }
+        result.warnings.extend(warnings.iter().cloned());
+        let styled = unchanged(before, styled);
+        if let Some(key) = key.filter(|_| !scrollbar) {
+            let known = Remembered {
+                styled: styled.clone(),
+                warnings,
+                _parent: parent,
+            };
+            caches.memory.keep(key, known);
         }
         styled
     }
@@ -1926,7 +2355,7 @@ impl Stylist {
         containers: &HashMap<NodeId, ContainerSize>,
         result: &mut StyleResult,
         root_font: f32,
-        matcher: &mut MatchCache,
+        (memory, matcher): (&mut Memory, &mut MatchCache),
         initial: &ComputedStyle,
         backup: &mut ComputedStyle,
         made: &mut Vec<(PseudoBox, Styled)>,
@@ -1962,24 +2391,40 @@ impl Stylist {
             if matched.is_empty() {
                 continue;
             }
-            let styled = self.compute_element(
-                doc,
-                node,
-                &matched,
-                layers,
-                Parent {
-                    style: &owner.style,
-                    custom: &owner.custom,
-                    root_font,
-                    generated: true,
-                    inline_size: container_width(doc, Some(node), containers),
-                },
-                Scratch {
-                    initial,
-                    backup,
-                    warnings: &mut result.warnings,
-                },
-            );
+            let inline_size = container_width(doc, Some(node), containers);
+            let key = ShareKey {
+                rules: matched,
+                ..ShareKey::new(Kind::Generated, &owner, root_font, inline_size)
+            };
+            let styled = memory.find(&key, &mut result.warnings).unwrap_or_else(|| {
+                let mut warnings = BTreeSet::new();
+                let styled = self.compute_element(
+                    doc,
+                    node,
+                    &key.rules,
+                    layers,
+                    Parent {
+                        style: &owner.style,
+                        custom: &owner.custom,
+                        root_font,
+                        generated: true,
+                        inline_size,
+                    },
+                    Scratch {
+                        initial,
+                        backup,
+                        warnings: &mut warnings,
+                    },
+                );
+                result.warnings.extend(warnings.iter().cloned());
+                let known = Remembered {
+                    styled: styled.clone(),
+                    warnings,
+                    _parent: owner.clone(),
+                };
+                memory.keep(key, known);
+                styled
+            });
             if styled.style.content.is_none()
                 || styled.style.display == super::computed::BoxDisplay::None
             {
@@ -2010,7 +2455,7 @@ impl Stylist {
         containers: &HashMap<NodeId, ContainerSize>,
         result: &mut StyleResult,
         root_font: f32,
-        matcher: &mut MatchCache,
+        (memory, matcher): (&mut Memory, &mut MatchCache),
     ) {
         result.first_pseudo = result.styles.len();
         if self.index.generated.is_empty() {
@@ -2028,7 +2473,7 @@ impl Stylist {
                 containers,
                 result,
                 root_font,
-                matcher,
+                (memory, matcher),
                 &initial,
                 &mut backup,
                 &mut made,
@@ -2051,7 +2496,7 @@ impl Stylist {
         containers: &HashMap<NodeId, ContainerSize>,
         result: &mut StyleResult,
         root_font: f32,
-        matcher: &mut MatchCache,
+        (memory, matcher): (&mut Memory, &mut MatchCache),
     ) {
         result.first_pseudo = result.styles.len();
         if self.index.generated.is_empty() {
@@ -2069,7 +2514,7 @@ impl Stylist {
                 containers,
                 result,
                 root_font,
-                matcher,
+                (memory, matcher),
                 &initial,
                 &mut backup,
                 &mut fresh,
@@ -2365,6 +2810,7 @@ impl Stylist {
             layer_ids.push(c.layer_id);
         }
 
+        let reads_container = std::cell::Cell::new(false);
         let parent_ctx = LenCtx {
             font_size: parent.font_size,
             root_font_size: root_font,
@@ -2372,6 +2818,7 @@ impl Stylist {
             viewport_height: self.env.height,
             parent_font_weight: parent.font_weight,
             inline_size,
+            container_read: Some(&reads_container),
         };
         let is_root = node == doc.root() && !generated;
         let mut font_plans: Vec<Option<FontPlan>> = vec![None; resolved.len()];
@@ -2678,6 +3125,7 @@ impl Stylist {
         Styled {
             style: Rc::new(style),
             custom,
+            reads_container: reads_container.get(),
         }
     }
 }
@@ -3461,5 +3909,39 @@ mod tests {
         for c in [s(7).color, s(7).background_color] {
             assert!([c.r, c.g, c.b, c.a].iter().all(|v| v.is_finite()), "{c:?}");
         }
+    }
+
+    #[test]
+    fn the_memory_of_styles_stays_small_and_belongs_to_one_environment() {
+        let mut stylist = Stylist::new(MediaEnv::default());
+        let css: String = (0..90)
+            .map(|i| format!(".a{i} {{ width: {i}px }} .b{i} {{ height: {i}px }}"))
+            .collect();
+        stylist.add_stylesheet(Stylesheet::parse(&css));
+        let mut doc = Document::new();
+        let node = doc.append(doc.root(), Element::new("div"));
+        let mut prev = stylist.compute(&doc);
+        for i in 0..90 {
+            for j in 0..90 {
+                doc.set_classes(node, &[format!("a{i}"), format!("b{j}")]);
+                prev = stylist.restyle(&doc, &prev);
+            }
+        }
+        let remembered = |stylist: &Stylist| {
+            let memory = stylist.remembered();
+            (memory.recent.len(), memory.older.len())
+        };
+        let (recent, older) = remembered(&stylist);
+        assert!((1..=MAX_REMEMBERED).contains(&recent), "{recent}");
+        assert_eq!(older, MAX_REMEMBERED);
+        stylist.env.dark = true;
+        assert_eq!(remembered(&stylist), (0, 0));
+        doc.set_classes(node, &["a1".into()]);
+        prev = stylist.compute(&doc);
+        doc.set_classes(node, &["a2".into()]);
+        stylist.restyle(&doc, &prev);
+        assert_eq!(remembered(&stylist), (1, 0));
+        stylist.add_stylesheet(Stylesheet::parse(".a2 { width: 1px }"));
+        assert_eq!(remembered(&stylist), (0, 0));
     }
 }

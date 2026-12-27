@@ -142,7 +142,7 @@ fn main() {
     let mut gpu =
         latticeui::gpu::GpuRenderer::new_headless(latticeui::gpu::GpuFormat::Bgra8Unorm).unwrap();
     println!(
-        "size round action cpu_ms update_ms patch_ms raster_ms built live handlers rows access rss_kib damage atlas layer_bytes encode_ms wait_ms"
+        "size round action cpu_ms update_ms patch_ms raster_ms built live handlers rows access rss_kib damage atlas layer_bytes encode_ms wait_ms list_built all_built"
     );
     let mut warm = None;
     for round in 0..rounds {
@@ -157,7 +157,7 @@ fn main() {
         assert!(selection.apply(&order, 0, SelectionChange::All));
         let elapsed = start.elapsed().as_secs_f64() * 1000.;
         assert_eq!(selection.keys().len(), count);
-        println!("{count} {round} enumerate {elapsed:.6} 0 0 0 0 0 0 0 0 0 0 0 0 0 0");
+        println!("{count} {round} enumerate {elapsed:.6} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0");
         for name in [
             "wheel",
             "small",
@@ -200,6 +200,7 @@ fn main() {
                 c.write_argb8888(&mut old);
             }
             let mut metrics = latticeui::metrics::DispatchMetrics::default();
+            let _ = rt.view_mut().take_work();
             let start = Instant::now();
             for e in events {
                 sesame::dispatch(&mut rt, &e);
@@ -210,6 +211,7 @@ fn main() {
             let cpu = start.elapsed();
             let draw = rt.last_draw_metrics().clone();
             let built = metrics.patch_counts.tracked_elements_built;
+            let list_built = rt.view_mut().take_work().lists.tracked_elements_built;
             let selected = rt.program.selection().map(|s| s.keys().len());
             match name {
                 "toggle" => {
@@ -268,14 +270,15 @@ fn main() {
             let memory = rss();
             let ms = |t: Duration| t.as_secs_f64() * 1000.;
             println!(
-                "{count} {round} {name} {:.6} {:.6} {:.6} {:.6} {built} {live} {handlers} {rows} {access} {memory} {} {atlas} {bytes} {:.6} {:.6}",
+                "{count} {round} {name} {:.6} {:.6} {:.6} {:.6} {built} {live} {handlers} {rows} {access} {memory} {} {atlas} {bytes} {:.6} {:.6} {list_built} {}",
                 ms(cpu),
                 ms(metrics.update_messages),
                 ms(metrics.patch),
                 ms(draw.raster),
                 damage.len(),
                 ms(encode),
-                ms(wait)
+                ms(wait),
+                built + list_built
             );
             settle(&mut rt, &mut c);
             if name == "all" {

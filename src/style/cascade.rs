@@ -956,7 +956,7 @@ impl Stylist {
         }
         self.sheets.push(sheet);
         self.generation += 1;
-        *self.memory.get_mut() = Memory::default();
+        self.forget_styles();
     }
 
     pub fn generation(&self) -> u64 {
@@ -1182,6 +1182,10 @@ impl Stylist {
     ) -> StyleResult {
         let containers = Rc::new(HashMap::from([(node, size)]));
         self.cascade(doc, None, None, containers, &mut Memory::default())
+    }
+
+    pub(crate) fn forget_styles(&mut self) {
+        *self.memory.get_mut() = Memory::default();
     }
 
     fn remembered(&self) -> RefMut<'_, Memory> {

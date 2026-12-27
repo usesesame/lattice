@@ -1,7 +1,8 @@
 use latticeui::{
-    css::sheet::MediaEnv, layout::FixedAdvance, platform::*, secret::Secret,
+    css::sheet::MediaEnv, dom::Element, layout::FixedAdvance, platform::*, secret::Secret,
     style::cascade::Stylist, ui::*, view::Action,
 };
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 #[derive(Clone)]
@@ -195,6 +196,26 @@ fn host_reset_preempts_stale_input_and_shutdown_drops_pending_notice() {
     assert_eq!(Arc::strong_count(&marker), 1);
     assert_eq!(tx.send(Msg::Record), Err(ScheduleError::Closed));
     assert!(!rt.advance(Duration::ZERO).session_reset);
+}
+
+#[test]
+fn a_reset_forgets_the_styles_it_remembered() {
+    let mut rt = start();
+    let view = rt.view_mut();
+    let root = view.doc.root();
+    let card = Element::new("div").style("color: #123456");
+    let card = view.doc.append(root, card);
+    let title = view.doc.append(card, Element::new("p"));
+    view.update().unwrap();
+    let styled = view.frame().unwrap().styles.styles[title].as_ref().unwrap();
+    let style = Rc::downgrade(&styled.style);
+    view.doc.remove(card).unwrap();
+    view.update().unwrap();
+    view.update().unwrap();
+    assert!(style.upgrade().is_some());
+    rt.reset_sender().send(Msg::Reset).unwrap();
+    assert!(rt.advance(Duration::ZERO).session_reset);
+    assert!(style.upgrade().is_none());
 }
 
 #[test]

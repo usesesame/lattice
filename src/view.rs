@@ -718,6 +718,7 @@ impl<M: TextMeasure> View<M> {
         self.last_frame_key = None;
         self.base = None;
         self.frame = None;
+        self.stylist.forget_styles();
         self.measure.forget();
     }
 

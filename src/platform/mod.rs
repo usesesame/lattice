@@ -10,6 +10,8 @@ pub mod session;
 mod settings;
 pub mod shell;
 #[cfg(target_os = "linux")]
+mod title_bar;
+#[cfg(target_os = "linux")]
 pub mod transfer;
 #[cfg(target_os = "linux")]
 mod wayland;
@@ -391,10 +393,67 @@ pub enum WindowCommand {
     Close,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowButtons {
+    order: [WindowCommand; 3],
+    left: usize,
+    shown: usize,
+}
+
+impl WindowButtons {
+    pub fn new(
+        left: impl IntoIterator<Item = WindowCommand>,
+        right: impl IntoIterator<Item = WindowCommand>,
+    ) -> Self {
+        let mut buttons = Self {
+            order: [WindowCommand::Close; 3],
+            left: 0,
+            shown: 0,
+        };
+        left.into_iter().for_each(|button| buttons.push(button));
+        buttons.left = buttons.shown;
+        right.into_iter().for_each(|button| buttons.push(button));
+        buttons
+    }
+
+    pub fn left(&self) -> &[WindowCommand] {
+        &self.order[..self.left]
+    }
+
+    pub fn right(&self) -> &[WindowCommand] {
+        &self.order[self.left..self.shown]
+    }
+
+    fn push(&mut self, button: WindowCommand) {
+        let drawn = matches!(
+            button,
+            WindowCommand::Minimize | WindowCommand::ToggleMaximize | WindowCommand::Close
+        );
+        if drawn && !self.order[..self.shown].contains(&button) {
+            self.order[self.shown] = button;
+            self.shown += 1;
+        }
+    }
+}
+
+impl Default for WindowButtons {
+    fn default() -> Self {
+        Self::new(
+            [],
+            [
+                WindowCommand::Minimize,
+                WindowCommand::ToggleMaximize,
+                WindowCommand::Close,
+            ],
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TitleBarState {
     pub maximized: bool,
     pub hovered: Option<WindowCommand>,
+    pub buttons: WindowButtons,
 }
 
 pub trait App {
@@ -409,6 +468,9 @@ pub trait App {
         false
     }
     fn title_bar_changed(&mut self, _state: TitleBarState) {}
+    fn drags_window(&self, _x: f32, _y: f32) -> bool {
+        false
+    }
     fn take_window_command(&mut self) -> Option<WindowCommand> {
         None
     }
@@ -799,6 +861,26 @@ mod tests {
         assert!(!opts.start_minimized);
         assert_eq!(opts.width, 960);
         assert_eq!(opts.height, 640);
+    }
+
+    #[test]
+    fn window_buttons_keep_their_order_and_hold_each_button_once() {
+        use WindowCommand::{Close, Hide, Minimize, ShowAndFocus, ToggleMaximize};
+        let usual = TitleBarState::default().buttons;
+        assert!(usual.left().is_empty());
+        assert_eq!(usual.right(), [Minimize, ToggleMaximize, Close]);
+
+        let split = WindowButtons::new([Close, Hide, Close], [ToggleMaximize, Close, Minimize]);
+        assert_eq!(split.left(), [Close]);
+        assert_eq!(split.right(), [ToggleMaximize, Minimize]);
+
+        let none = WindowButtons::new([Hide, ShowAndFocus], []);
+        assert!(none.left().is_empty() && none.right().is_empty());
+        assert_eq!(none, WindowButtons::new([], []));
+        assert_ne!(
+            WindowButtons::new([Close], []),
+            WindowButtons::new([], [Close])
+        );
     }
 
     #[test]

@@ -59,6 +59,7 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Shell",
@@ -81,4 +82,8 @@ test = true
 
 [[example]]
 name = "audit"
+test = true
+
+[[example]]
+name = "title_bar"
 test = true

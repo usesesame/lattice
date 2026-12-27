@@ -311,8 +311,7 @@ fn bad_bounds_cover_the_canvas_and_unbalanced_clips_stay_in_their_area() {
     ] {
         let list = DisplayList {
             items,
-            hits: Vec::new(),
-            warnings: Vec::new(),
+            ..Default::default()
         };
         let mut c = Canvas::new(100, 80, 1.0, Rgba::WHITE);
         c.redraw(&list, &areas);
@@ -475,8 +474,7 @@ fn unshaped_text_that_changes_only_its_string_is_damaged() {
             font_weight: 400.0,
             font_family: Vec::new(),
         }],
-        hits: Vec::new(),
-        warnings: Vec::new(),
+        ..Default::default()
     };
     let view = (320.0, 220.0);
     let mut canvas = Canvas::new(320, 220, 1.0, Rgba::WHITE);
@@ -511,8 +509,7 @@ fn a_canvas_larger_than_the_viewport_is_kept_in_step_outside_it() {
 fn list(items: Vec<Item>) -> DisplayList {
     DisplayList {
         items,
-        hits: Vec::new(),
-        warnings: Vec::new(),
+        ..Default::default()
     }
 }
 

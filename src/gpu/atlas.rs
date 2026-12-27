@@ -187,6 +187,11 @@ impl MaskAtlas {
         self.evictions = self.evictions.saturating_add(1);
     }
 
+    pub(crate) fn forget_moved(&mut self) {
+        self.entries
+            .retain(|key, _| !matches!(key, AtlasKey::TransformedGlyph { .. }));
+    }
+
     pub(crate) fn reset_and_scrub(&mut self, device: &wgpu::Device) {
         self.entries.clear();
         self.shelves.clear();

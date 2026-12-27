@@ -109,6 +109,7 @@ impl Moved {
 pub struct GlyphCache {
     masks: HashMap<GlyphKey, Option<Rc<GlyphMask>>>,
     moved: HashMap<MovedKey, Option<Rc<GlyphMask>>>,
+    forgotten: u64,
 }
 
 struct ZenoPen {
@@ -153,6 +154,15 @@ impl GlyphCache {
     pub fn clear(&mut self) {
         self.masks.clear();
         self.moved.clear();
+    }
+
+    pub(crate) fn forget_moved(&mut self, forgotten: u64) -> bool {
+        let stale = self.forgotten != forgotten;
+        if stale {
+            self.forgotten = forgotten;
+            self.moved.clear();
+        }
+        stale
     }
 
     pub(crate) fn moved_mask(
@@ -302,4 +312,89 @@ pub(crate) fn line_metrics(run: &GlyphRun) -> Option<LineMetrics> {
         ascent: m.ascent,
         underline: m.underline.map(|d| d.thickness),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::css::sheet::{MediaEnv, Stylesheet};
+    use crate::raster::Canvas;
+    use crate::style::cascade::Stylist;
+    use crate::style::value::Rgba;
+    use crate::text::SystemText;
+    use crate::ui::{Context, El, Program, Runtime, el};
+    use crate::view::Action;
+    use std::collections::HashSet;
+
+    #[derive(Clone, Copy)]
+    enum Msg {
+        Hide,
+        Lock,
+    }
+
+    struct Page {
+        shown: bool,
+    }
+
+    impl Program for Page {
+        type Msg = Msg;
+
+        fn view(&self) -> El<Msg> {
+            el("div")
+                .class("moved")
+                .child(el("button").on_click(Msg::Hide).text("ab"))
+                .child(el("button").on_click(Msg::Lock).text("ab"))
+                .child(el("p").text(if self.shown { "bQz7" } else { "ab" }))
+        }
+
+        fn update(&mut self, msg: Msg, cx: &mut Context<Msg>) {
+            self.shown = false;
+            match msg {
+                Msg::Hide => cx.forget_text(),
+                Msg::Lock => cx.reset_session(),
+            }
+        }
+    }
+
+    fn page(shown: bool) -> (Runtime<Page, SystemText>, Canvas) {
+        let mut stylist = Stylist::new(MediaEnv {
+            width: 200.,
+            height: 200.,
+            ..Default::default()
+        });
+        stylist.add_stylesheet(Stylesheet::parse(
+            ".moved { transform: translate(3.3px, 1.7px) } button, p { font: 14px sans-serif }",
+        ));
+        let mut runtime = Runtime::new(Page { shown }, stylist, SystemText::new());
+        let mut canvas = Canvas::new(200, 200, 1.0, Rgba::WHITE);
+        runtime.view_mut().draw(&mut canvas);
+        (runtime, canvas)
+    }
+
+    fn letters(canvas: &Canvas) -> HashSet<u32> {
+        canvas.glyphs.moved.keys().map(|k| k.glyph.glyph).collect()
+    }
+
+    #[test]
+    fn the_pictures_of_forgotten_moved_text_are_dropped_at_the_next_draw() {
+        let hidden = letters(&page(false).1);
+        assert_eq!(hidden.len(), 2);
+        for button in 0..2 {
+            let (mut runtime, mut canvas) = page(true);
+            assert_eq!(letters(&canvas).len(), 5);
+            let doc = &runtime.view().doc;
+            let node = doc
+                .descendants(doc.root())
+                .into_iter()
+                .filter(|&n| doc.element(n).is_some_and(|e| e.tag == "button"))
+                .nth(button)
+                .unwrap();
+            runtime.apply(vec![Action::Click(node)]);
+            if button == 1 {
+                canvas.glyphs.clear();
+                assert!(letters(&canvas).is_empty());
+            }
+            runtime.view_mut().draw(&mut canvas);
+            assert_eq!(letters(&canvas), hidden, "button {button}");
+        }
+    }
 }

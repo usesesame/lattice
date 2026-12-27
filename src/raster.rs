@@ -1848,8 +1848,7 @@ mod tests {
         let mut c = Canvas::new(w, h, 1.0, Rgba::TRANSPARENT);
         c.draw(&DisplayList {
             items: items.clone(),
-            hits: Vec::new(),
-            warnings: Vec::new(),
+            ..Default::default()
         });
         let want = reference(&items, w, h);
         for (i, (got, want)) in c.data.iter().zip(&want).enumerate() {
@@ -1888,8 +1887,7 @@ mod tests {
             let mut fast = Canvas::new(w, h, 1.0, Rgba::WHITE);
             fast.draw(&DisplayList {
                 items: vec![item],
-                hits: Vec::new(),
-                warnings: Vec::new(),
+                ..Default::default()
             });
             let mut ref_c = Canvas::new(w, h, 1.0, Rgba::WHITE);
             let shape = Shape::new(rect, radii, 1.0);
@@ -1969,8 +1967,7 @@ mod tests {
         let mut fast = Canvas::new(w, h, 1.0, Rgba::WHITE);
         fast.draw(&DisplayList {
             items: items.clone(),
-            hits: Vec::new(),
-            warnings: Vec::new(),
+            ..Default::default()
         });
         let mut full = Canvas::new(w, h, 1.0, Rgba::WHITE);
         for item in &items {

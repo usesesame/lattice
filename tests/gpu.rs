@@ -18,8 +18,7 @@ use latticeui::view::{PreparedFrame, View};
 fn list(items: Vec<Item>) -> DisplayList {
     DisplayList {
         items,
-        hits: Vec::new(),
-        warnings: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -2397,4 +2396,60 @@ fn text_moving_by_tiny_steps_is_drawn_once_for_each_quarter_pixel() {
     );
     renderer.scrub_session();
     assert_eq!(renderer.atlas_entry_count(), 0);
+}
+
+#[test]
+fn forgotten_moved_text_leaves_the_atlas_at_the_next_frame() {
+    use latticeui::text::SystemText;
+    use latticeui::ui::{Context, El, Program, Runtime, el};
+    use latticeui::view::Action;
+
+    struct Page(bool);
+    impl Program for Page {
+        type Msg = ();
+        fn view(&self) -> El<()> {
+            el("div")
+                .class("moved")
+                .child(el("button").on_click(()).text("ab"))
+                .child(el("p").text(if self.0 { "bQz7" } else { "ab" }))
+        }
+        fn update(&mut self, (): (), cx: &mut Context<()>) {
+            self.0 = false;
+            cx.forget_text();
+        }
+    }
+
+    let surface = SurfaceInfo::new(200, 200, 1.0, Rgba::WHITE);
+    let page = |shown: bool| {
+        let mut stylist = Stylist::new(MediaEnv {
+            width: 200.0,
+            height: 200.0,
+            ..MediaEnv::default()
+        });
+        stylist.add_stylesheet(Stylesheet::parse(
+            ".moved { transform: translate(3.3px, 1.7px) } button, p { font: 14px sans-serif }",
+        ));
+        Runtime::new(Page(shown), stylist, SystemText::new())
+    };
+    let draw = |renderer: &mut GpuRenderer, runtime: &mut Runtime<Page, SystemText>| {
+        let PreparedFrame::Ready { display_list, .. } = runtime.view_mut().prepare(surface) else {
+            panic!("a new frame");
+        };
+        assert_parity(renderer, display_list, surface, 2, "moved text");
+        renderer.atlas_entry_count()
+    };
+    let mut fresh = GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let hidden = draw(&mut fresh, &mut page(false));
+    let mut renderer =
+        GpuRenderer::new_headless(GpuFormat::Bgra8Unorm).expect("headless GPU adapter");
+    let mut runtime = page(true);
+    assert!(draw(&mut renderer, &mut runtime) > hidden);
+    let doc = &runtime.view().doc;
+    let button = doc
+        .descendants(doc.root())
+        .into_iter()
+        .find(|&n| doc.element(n).is_some_and(|e| e.tag == "button"))
+        .unwrap();
+    runtime.apply(vec![Action::Click(button)]);
+    assert_eq!(draw(&mut renderer, &mut runtime), hidden);
 }

@@ -1390,6 +1390,9 @@ impl GpuRenderer {
         main_view: &wgpu::TextureView,
     ) -> Result<(), GpuError> {
         let (width, height, scale) = self.validate_surface(surface)?;
+        if self.glyphs.forget_moved(list.forgotten) {
+            self.atlas.forget_moved();
+        }
         let hidden = cover::hidden(&list.items, scale, width, height);
         let bg = sanitize_color(hidden.clear.unwrap_or(surface.background))
             .expect("validated background");
@@ -4181,8 +4184,7 @@ mod tests {
                 radii: Radii::default(),
                 color: Rgba::new(0.2, 0.6, 0.3, 1.0),
             }],
-            hits: Vec::new(),
-            warnings: Vec::new(),
+            ..Default::default()
         };
         let surface = SurfaceInfo::new(24, 24, 1.0, Rgba::WHITE);
         renderer
@@ -4240,8 +4242,7 @@ mod tests {
                 radii: Radii::default(),
                 color: Rgba::new(0.2, 0.6, 0.3, 1.0),
             }],
-            hits: Vec::new(),
-            warnings: Vec::new(),
+            ..Default::default()
         };
         let frame = renderer
             .render_offscreen(&dl, SurfaceInfo::new(24, 24, 1.0, Rgba::WHITE))
@@ -4291,8 +4292,7 @@ mod tests {
                     own_layer: false,
                 },
             ],
-            hits: Vec::new(),
-            warnings: Vec::new(),
+            ..Default::default()
         };
         renderer
             .render_offscreen(&dl, SurfaceInfo::new(32, 32, 1.0, Rgba::WHITE))

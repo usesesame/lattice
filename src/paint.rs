@@ -156,6 +156,7 @@ pub struct DisplayList {
     pub items: Vec<Item>,
     pub hits: Vec<Hit>,
     pub warnings: Vec<String>,
+    pub forgotten: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

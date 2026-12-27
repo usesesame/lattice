@@ -296,8 +296,7 @@ fn long_shadow_spans_match_independent_coverage_with_fractional_clipping() {
                     },
                     Item::PopClip,
                 ],
-                hits: vec![],
-                warnings: vec![],
+                ..Default::default()
             });
             canvas
         };

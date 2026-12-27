@@ -228,6 +228,7 @@ pub struct View<M: TextMeasure> {
     scroll: HashMap<NodeRef, (f32, f32)>,
     bars: HashMap<NodeRef, BarFade>,
     glide: Option<glide::Glide>,
+    forgotten: u64,
     drag: Option<Drag>,
     touch_pan: Option<(u64, NodeRef, [bool; 2])>,
     resizing: Option<ResizeDrag>,
@@ -289,6 +290,7 @@ impl<M: TextMeasure> View<M> {
             scroll: HashMap::new(),
             bars: HashMap::new(),
             glide: None,
+            forgotten: 0,
             drag: None,
             touch_pan: None,
             resizing: None,
@@ -700,6 +702,15 @@ impl<M: TextMeasure> View<M> {
         self.base = None;
         self.frame = None;
         self.measure.forget();
+    }
+
+    pub(crate) fn forget_text(&mut self) {
+        self.measure.forget();
+        self.forgotten += 1;
+        if let Some(frame) = &mut self.frame {
+            frame.layout.kept = None;
+        }
+        let _ = self.update();
     }
 
     pub(crate) fn sync_document(&mut self) {
@@ -1779,9 +1790,10 @@ impl<M: TextMeasure> View<M> {
             self.reset_inputs();
             eprintln!("lattice: layout failed: {}", e.0);
         }
-        if self.frame.is_none() {
+        let Some(frame) = &mut self.frame else {
             return PreparedFrame::Empty;
-        }
+        };
+        frame.display_list.forgotten = self.forgotten;
         let key = SurfaceKey::of(surface);
         let frame = self.frame.as_ref().expect("frame present");
         if self.prepared == Some((self.frame_serial, key)) {
@@ -1802,6 +1814,7 @@ impl<M: TextMeasure> View<M> {
     pub fn draw(&mut self, canvas: &mut Canvas) -> Vec<PixelRect> {
         #[cfg(feature = "bench-metrics")]
         let draw_started = Instant::now();
+        canvas.glyphs.forget_moved(self.forgotten);
         let surface = canvas.surface_info();
         let frame_serial = match self.prepare(surface) {
             PreparedFrame::Empty => {

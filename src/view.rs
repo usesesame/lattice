@@ -263,6 +263,8 @@ pub struct View<M: TextMeasure> {
     render_metrics: crate::metrics::RenderMetrics,
     #[cfg(feature = "bench-metrics")]
     last_draw: crate::metrics::DrawMetrics,
+    #[cfg(feature = "bench-metrics")]
+    work: crate::metrics::RenderMetrics,
 }
 
 impl<M: TextMeasure> View<M> {
@@ -324,12 +326,27 @@ impl<M: TextMeasure> View<M> {
             render_metrics: crate::metrics::RenderMetrics::default(),
             #[cfg(feature = "bench-metrics")]
             last_draw: crate::metrics::DrawMetrics::default(),
+            #[cfg(feature = "bench-metrics")]
+            work: crate::metrics::RenderMetrics::default(),
         }
     }
 
     #[cfg(feature = "bench-metrics")]
     pub fn take_render_metrics(&mut self) -> crate::metrics::RenderMetrics {
-        std::mem::take(&mut self.render_metrics)
+        let metrics = std::mem::take(&mut self.render_metrics);
+        self.work.accumulate(&metrics);
+        metrics
+    }
+
+    #[cfg(feature = "bench-metrics")]
+    pub fn take_work(&mut self) -> crate::metrics::RenderMetrics {
+        self.take_render_metrics();
+        std::mem::take(&mut self.work)
+    }
+
+    #[cfg(feature = "bench-metrics")]
+    pub(crate) fn count_list_changes(&mut self, changes: &crate::metrics::PatchMetrics) {
+        self.render_metrics.lists.accumulate(changes);
     }
 
     #[cfg(feature = "bench-metrics")]
@@ -1767,7 +1784,7 @@ impl<M: TextMeasure> View<M> {
     pub fn prepare(&mut self, surface: SurfaceInfo) -> PreparedFrame<'_> {
         #[cfg(feature = "bench-metrics")]
         {
-            self.render_metrics = crate::metrics::RenderMetrics::default();
+            self.take_render_metrics();
         }
         self.advance_glide();
         self.drawing = true;
@@ -1807,7 +1824,7 @@ impl<M: TextMeasure> View<M> {
             PreparedFrame::Empty => {
                 #[cfg(feature = "bench-metrics")]
                 {
-                    let render_metrics = std::mem::take(&mut self.render_metrics);
+                    let render_metrics = self.take_render_metrics();
                     self.last_draw = crate::metrics::DrawMetrics {
                         total: draw_started.elapsed(),
                         render: render_metrics,
@@ -1820,7 +1837,7 @@ impl<M: TextMeasure> View<M> {
             | PreparedFrame::Ready { frame_serial, .. } => frame_serial,
         };
         #[cfg(feature = "bench-metrics")]
-        let render_metrics = std::mem::take(&mut self.render_metrics);
+        let render_metrics = self.take_render_metrics();
         if self.drawn_serial == Some((frame_serial, canvas.stamp())) {
             #[cfg(feature = "bench-metrics")]
             {

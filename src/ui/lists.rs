@@ -674,6 +674,8 @@ impl<Msg: 'static, M: TextMeasure> ListDriver<M> for Tree<Msg> {
                 continue;
             }
             if old.is_none_or(|old| old.range != window.range) {
+                #[cfg(feature = "bench-metrics")]
+                let updates = std::mem::take(&mut self.last_patch);
                 let children = list.children(&window);
                 let mut roots = std::mem::take(&mut self.mounted);
                 let mut path = mounted_path(&view.doc, node);
@@ -694,6 +696,8 @@ impl<Msg: 'static, M: TextMeasure> ListDriver<M> for Tree<Msg> {
                 }
                 self.mounted = roots;
                 self.warnings.truncate(256);
+                #[cfg(feature = "bench-metrics")]
+                view.count_list_changes(&std::mem::replace(&mut self.last_patch, updates));
             }
             view.doc.set_window(node, Some(window));
             changed = true;

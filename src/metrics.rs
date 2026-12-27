@@ -44,6 +44,7 @@ pub struct RenderMetrics {
     pub visibility_passes: usize,
     pub paint: Duration,
     pub display_items: usize,
+    pub lists: PatchMetrics,
 }
 
 impl RenderMetrics {
@@ -60,6 +61,7 @@ impl RenderMetrics {
         self.layout_reused += other.layout_reused;
         self.visibility_passes += other.visibility_passes;
         self.paint += other.paint;
+        self.lists.accumulate(&other.lists);
         if other.passes > 0 {
             self.display_items = other.display_items;
         }

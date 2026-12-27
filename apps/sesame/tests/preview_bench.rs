@@ -336,6 +336,64 @@ fn row_construction_reuse_and_stage_metrics_match_expected_counts() {
 
 #[cfg(feature = "bench-metrics")]
 #[test]
+fn rows_mounted_by_scrolling_are_counted_apart_from_application_updates() {
+    use latticeui::metrics::PatchMetrics;
+    use latticeui::platform::{App, Event};
+
+    let fixture = TempDir::new("list-changes");
+    write_valid_fixture(fixture.path());
+    let (loaded, _) = load_verified_assets(fixture.path()).unwrap();
+    let mut session = BenchSession::new(loaded, 1360, 860, false, 200).unwrap();
+    let (list, (x, y), _) = session.list_scroller_info().unwrap();
+    session.runtime.dispatch(&Event::PointerMoved { x, y });
+    session.runtime.draw(&mut session.canvas);
+
+    let mut scroll = |steps: &[f32]| {
+        let rows = |session: &BenchSession| -> HashSet<_> {
+            let doc = &session.runtime.view().doc;
+            let rows = doc.children(list).iter();
+            rows.map(|&n| doc.handle(n).unwrap()).collect()
+        };
+        let before = rows(&session);
+        let from = session.runtime.view().scroll_offset(list).1;
+        let _ = session.runtime.view_mut().take_work();
+        for &dy in steps {
+            session.runtime.dispatch(&Event::Scroll { dx: 0.0, dy });
+            assert_eq!(
+                session.runtime.last_dispatch_metrics().patch_counts,
+                PatchMetrics::default()
+            );
+        }
+        session.runtime.draw(&mut session.canvas);
+        let changes = session.runtime.view_mut().take_work().lists;
+        assert_eq!(
+            session.runtime.view_mut().take_work().lists,
+            PatchMetrics::default()
+        );
+        let moved = session.runtime.view().scroll_offset(list).1 - from;
+        assert!((moved - steps.iter().sum::<f32>()).abs() < 0.01, "{moved}");
+        let after = rows(&session);
+        let new = after.difference(&before).count();
+        let gone = before.difference(&after).count();
+        (changes, new, gone)
+    };
+
+    let (inside, new, gone) = scroll(&[3.25]);
+    assert_eq!((new, gone), (0, 0));
+    assert_eq!(inside, PatchMetrics::default());
+
+    for steps in [&[600.0][..], &[100.0; 6]] {
+        let (crossed, new, gone) = scroll(steps);
+        assert!(new > 0 && gone > 0, "{new} new, {gone} gone");
+        assert_eq!(crossed.tracked_elements_built, new);
+        assert_eq!(crossed.tracked_elements_created, new);
+        assert_eq!(crossed.tracked_elements_removed, gone);
+        assert!(crossed.dom_nodes_created > new);
+    }
+}
+
+#[cfg(feature = "bench-metrics")]
+#[test]
 fn sesame_noop_draw_skips_render_and_damage() {
     let fixture = TempDir::new("noop-draw");
     write_valid_fixture(fixture.path());

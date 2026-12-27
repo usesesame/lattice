@@ -42,6 +42,8 @@ Every action drives the normal `Runtime::dispatch` and `Runtime::draw` event pat
 - `search_clear`: presses `Escape` while `#vault-search` is focused and verifies that the query clears, the full count returns in program state and list metadata, the mounted titles match their indices, the panel heading updates and draw damage is nonempty.
 - `scroll_fixed`: sends a fixed vertical scroll event over `.entry-list` and verifies the actual vertical offset increase, mounted titles and nonempty draw damage.
 
+Each action reports its row changes from application updates and from the list's own scrolling separately, followed by the two together.
+
 CPU timings cover event dispatch through completed CPU rasterization into `Canvas`. GPU timings cover event dispatch, `View::prepare`, headless GPU command encode and submit, and GPU completion wait, with CPU staging readback reported separately. Neither target includes Wayland upload, swapchain present, compositor compositing, or presentation on screen.
 
 ## Interactive selection
@@ -55,6 +57,6 @@ for size in 100 2000 10000; do
 done
 ```
 
-The second argument counts complete rounds. Keep the first three as warmup samples. The driver scrolls near the end, sends wheel, small, burst and reversal events and exercises selection, cancellation, tagging, lock and unlock. It measures key enumeration independently on a prebuilt order. CPU time includes dispatch through the first draw. Update, patch and raster times are nested. The subsequent offscreen GPU pass reports encoding through submission and a separate device wait. These clocks exclude presentation. The build count tracks individual account elements. Rows, handlers, document and accessibility nodes count live objects. Linux supplies resident memory in KiB. Other platforms report zero for that field.
+The second argument counts complete rounds. Keep the first three as warmup samples. The driver scrolls near the end, sends wheel, small, burst and reversal events and exercises selection, cancellation, tagging, lock and unlock. It measures key enumeration independently on a prebuilt order. CPU time includes dispatch through the first draw. Update, patch and raster times are nested. The subsequent offscreen GPU pass reports encoding through submission and a separate device wait. These clocks exclude presentation. `built` counts the account elements that the application rebuilt while it handled events. `list_built` counts the ones that the list mounted as it moved, whether that happened during an event or while a frame was prepared. `all_built` adds the two once for the whole action. Rows, handlers, document and accessibility nodes count live objects. Linux supplies resident memory in KiB. Other platforms report zero for that field.
 
 Set `CHECK_PIXELS` for a separate correctness run. It compares each incremental frame with a new canvas and checks that damage covers all changed pixels. The extra draws and readbacks affect timings.

@@ -1651,6 +1651,7 @@ impl Stylist {
                 ChangeKind::Children(n)
                 | ChangeKind::Classes(n)
                 | ChangeKind::Props(n)
+                | ChangeKind::Described(n, _)
                 | ChangeKind::ElementMut(n) => Some(n),
                 _ => None,
             })

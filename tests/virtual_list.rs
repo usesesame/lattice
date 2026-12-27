@@ -1,7 +1,7 @@
 use latticeui::css::sheet::{MediaEnv, Stylesheet};
 use latticeui::layout::FixedAdvance;
 use latticeui::platform::{AccessAction, AccessRequest, App, Event, Key, KeyEvent, Modifiers};
-use latticeui::raster::Canvas;
+use latticeui::raster::{Canvas, SurfaceInfo};
 use latticeui::secret::Secret;
 use latticeui::style::cascade::Stylist;
 use latticeui::style::value::Rgba;
@@ -108,6 +108,30 @@ fn key(rt: &mut Test, key: Key, shift: bool) {
         },
         text: None,
     }));
+}
+
+#[test]
+fn going_to_a_row_ends_the_glide_of_the_wheel() {
+    let (mut rt, list) = setup(Rows::new(1_000));
+    let surface = SurfaceInfo::new(240, 200, 1., Rgba::WHITE);
+    let frame = |rt: &mut Test| {
+        rt.advance(Duration::from_millis(16));
+        rt.view_mut().prepare(surface);
+    };
+    for index in [0, 400] {
+        rt.dispatch(&Event::PointerMoved { x: 30., y: 10. });
+        rt.dispatch(&Event::Wheel { dx: 0., dy: 400. });
+        for _ in 0..3 {
+            frame(&mut rt);
+        }
+        assert!(rt.view().scroll_offset(list).1 > 0.);
+        assert!(rt.view_mut().scroll_to_index(list, index));
+        let there = rt.view().scroll_offset(list);
+        for _ in 0..40 {
+            frame(&mut rt);
+        }
+        assert_eq!(rt.view().scroll_offset(list), there);
+    }
 }
 
 #[test]

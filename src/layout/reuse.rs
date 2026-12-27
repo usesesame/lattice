@@ -215,6 +215,7 @@ mod tests {
     use crate::style::cascade::{StyleResult, Stylist};
     use crate::style::computed::ComputedStyle;
     use std::collections::HashMap;
+    use taffy::Size;
 
     const CSS: &str = "
         .page { position: relative; display: flex; flex-direction: column; height: 100% }
@@ -511,6 +512,68 @@ mod tests {
     }
 
     #[test]
+    fn a_number_changes_sides_when_the_words_before_it_are_set_apart() {
+        let mut stylist = Stylist::new(MediaEnv::default());
+        stylist.add_stylesheet(Stylesheet::parse(
+            "div { font-family: 'Wrap Fixture' } .apart { unicode-bidi: isolate }",
+        ));
+        let mut doc = Document::new();
+        let line = doc.append(doc.root(), Element::new("div"));
+        let part = doc.append(line, Element::new("span"));
+        let inner = doc.append(part, Element::new("i"));
+        doc.append_text(inner, "\u{5d0}\u{5d1}");
+        doc.append_text(line, "12");
+        let mut text = crate::text::SystemText::new();
+        text.register_font(include_bytes!("../../tests/fonts/wrap.ttf").to_vec());
+        let viewport = (400.0, 300.0);
+        let styles = stylist.compute(&doc);
+        let before = layout(&doc, &styles, viewport, &mut text).unwrap();
+        doc.set_classes(part, &["apart".to_string()]);
+        let styles = stylist.restyle(&doc, &styles);
+        let fresh = layout(&doc, &styles, viewport, &mut text).unwrap();
+        assert!(!before.differences(&fresh).is_empty());
+        let again = layout_again(
+            &doc,
+            &styles,
+            viewport,
+            &mut text,
+            &HashMap::new(),
+            Some(before),
+        )
+        .unwrap();
+        assert_eq!(again.differences(&fresh), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_skipped_box_takes_its_new_size() {
+        let mut stylist = Stylist::new(MediaEnv::default());
+        stylist.add_stylesheet(Stylesheet::parse(".part { width: max-content }"));
+        let mut doc = Document::new();
+        let part = doc.append(doc.root(), Element::new("div").class("part"));
+        let after = doc.append(doc.root(), Element::new("div"));
+        let styles = stylist.compute(&doc);
+        let mut last = None;
+        for height in [40.0, 90.0] {
+            let size = Size {
+                width: 60.0,
+                height,
+            };
+            let skipped = HashMap::from([(part, size)]);
+            let layout = layout_again(
+                &doc,
+                &styles,
+                (400.0, 300.0),
+                &mut FixedAdvance,
+                &skipped,
+                last,
+            )
+            .unwrap();
+            assert_eq!(layout.get(after).unwrap().border_box.y, height);
+            last = Some(layout);
+        }
+    }
+
+    #[test]
     fn words_stay_on_one_line_when_their_box_is_measured_after_its_layout() {
         let mut stylist = Stylist::new(MediaEnv::default());
         stylist.add_stylesheet(Stylesheet::parse(
@@ -548,13 +611,13 @@ mod tests {
         let mut last = layout(&doc, &styles, (500.0, 400.0), &mut FixedAdvance).unwrap();
         for height in [600.0, 300.0] {
             let viewport = (500.0, height);
-            let texts = HashMap::new();
+            let skipped = HashMap::new();
             let again = layout_again(
                 &doc,
                 &styles,
                 viewport,
                 &mut FixedAdvance,
-                &texts,
+                &skipped,
                 Some(last),
             )
             .unwrap();
@@ -583,13 +646,13 @@ mod tests {
         let before = layout(&doc, &styles, viewport, &mut FixedAdvance).unwrap();
         doc.append_text(menu, "word");
         let styles = stylist.restyle(&doc, &styles);
-        let texts = HashMap::new();
+        let skipped = HashMap::new();
         let again = layout_again(
             &doc,
             &styles,
             viewport,
             &mut FixedAdvance,
-            &texts,
+            &skipped,
             Some(before),
         )
         .unwrap();

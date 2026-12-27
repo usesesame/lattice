@@ -318,6 +318,7 @@ fn only_deliberate_activity_extends_the_deadline() {
             y: 4.,
         },
         Event::Scroll { dx: 0., dy: 2. },
+        Event::Wheel { dx: 0., dy: 2. },
     ] {
         let first = rt.task_deadline().unwrap();
         rt.advance(Duration::from_secs(2));
@@ -334,6 +335,7 @@ fn only_deliberate_activity_extends_the_deadline() {
         Event::Focus(false),
         Event::Focus(true),
         Event::Scroll { dx: 0., dy: 0. },
+        Event::Wheel { dx: 0., dy: 0. },
         Event::Access(AccessRequest {
             target: u64::MAX,
             action: AccessAction::Click,

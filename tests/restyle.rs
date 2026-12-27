@@ -814,6 +814,42 @@ fn a_description_restyles_only_when_a_selector_reads_it() {
     }
 }
 
+#[test]
+fn a_description_that_a_relational_rule_reads_is_remembered() {
+    let s = stylist(
+        ".row:has(.absent) { margin-top: 1px } .row[aria-expanded=true]:has(.mark) { margin-top: 2px }",
+    );
+    let mut p = page();
+    let row = p.rows[2];
+    let mark = p.doc.append(row, Element::new("i").class("mark"));
+    let mut prev = s.compute(&p.doc);
+    p.doc.set_attr(row, "aria-expanded", Some("true"));
+    for remove in [false, true] {
+        if remove {
+            p.doc.remove(mark).unwrap();
+        }
+        let next = s.restyle(&p.doc, &prev);
+        same(&next, &s.compute(&p.doc));
+        prev = next;
+    }
+}
+
+#[test]
+fn a_new_first_legend_takes_the_exemption_of_a_disabled_fieldset() {
+    let s = stylist("input:disabled { opacity: 0.25 }");
+    let mut doc = Document::new();
+    let set = doc.append(doc.root(), Element::new("fieldset").attr("disabled", ""));
+    let legend = doc.append(set, Element::new("legend"));
+    let input = doc.append(legend, Element::new("input"));
+    let before = s.compute(&doc);
+    assert_eq!(before.style(input).unwrap().opacity, 1.0);
+    doc.insert_before(set, Element::new("legend"), Some(legend))
+        .unwrap();
+    let after = s.restyle(&doc, &before);
+    assert_eq!(after.style(input).unwrap().opacity, 0.25);
+    same(&after, &s.compute(&doc));
+}
+
 const TREE_CSS: &str = "
 .box { color: rgb(1, 1, 1) }
 .box:empty { padding: 3px }

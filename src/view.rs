@@ -847,6 +847,7 @@ impl<M: TextMeasure> View<M> {
         let Some(handle) = self.doc.handle(node) else {
             return false;
         };
+        self.glide = self.glide.filter(|glide| glide.node != handle);
         if (self.frame.is_none() || self.frame_revision != self.doc.revision())
             && self.update().is_err()
         {

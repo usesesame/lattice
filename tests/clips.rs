@@ -208,6 +208,8 @@ const CSS: &str = "
 .thin { height: 26px; background-color: rgba(200, 40, 40, 0.5); border-radius: 13px }
 .faded { height: 26px; background-color: rgb(20, 120, 60); opacity: 0.5 }
 .gone { height: 26px }
+.unseen { height: 26px; background-color: rgb(90, 90, 90); opacity: 0 }
+.beside { position: absolute; left: 180px; width: 20px; height: 9px; background-color: rgb(120, 60, 150) }
 .inner { height: 60px; overflow: hidden; border-radius: 12px }
 .wide { width: 220px; height: 40px; background-color: rgba(10, 10, 10, 0.3) }
 .above { position: relative; z-index: 1; height: 20px; background-color: rgb(240, 180, 20) }
@@ -259,6 +261,27 @@ fn a_faded_or_raised_neighbour_keeps_the_order_and_the_clips() {
     });
     let (shared, apart) = check("faded and raised rows", &list);
     assert!(shared < apart, "{shared} of {apart}");
+}
+
+#[test]
+fn an_unseen_row_takes_no_neighbour_along() {
+    for boxes in 1..=8 {
+        let list = painted(CSS, |doc| {
+            let list = add(doc, doc.root(), "list round");
+            add_each(doc, list, &["unseen", "above"]);
+            for _ in 0..boxes {
+                add(doc, doc.root(), "beside");
+            }
+        });
+        let name = format!("{boxes} boxes beside an unseen row");
+        check(&name, &list);
+        let drawn = list
+            .items
+            .iter()
+            .filter(|item| matches!(item, Item::Fill { .. }))
+            .count();
+        assert_eq!((drawn, clips_in(&list.items)), (boxes + 1, 1), "{name}");
+    }
 }
 
 #[test]

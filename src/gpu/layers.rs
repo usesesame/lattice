@@ -70,6 +70,32 @@ impl LayerPool {
         self.free_bytes = 0;
     }
 
+    fn fitting(&self, width: u32, height: u32, need_bytes: u64, exact: bool) -> Option<usize> {
+        self.free
+            .iter()
+            .position(|t| t.width == width && t.height == height)
+            .or_else(|| {
+                self.free
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        !exact
+                            && t.width >= width
+                            && t.height >= height
+                            && t.byte_size() <= need_bytes.saturating_mul(2)
+                    })
+                    .min_by_key(|(_, t)| t.byte_size())
+                    .map(|(i, _)| i)
+            })
+    }
+
+    pub(crate) fn evicts_for(&self, width: u32, height: u32) -> bool {
+        let need_bytes = u64::from(width) * u64::from(height) * 4;
+        !self.free.is_empty()
+            && self.allocated_bytes().saturating_add(need_bytes) > self.cap_bytes
+            && self.fitting(width, height, need_bytes, false).is_none()
+    }
+
     pub(crate) fn acquire(
         &mut self,
         device: &wgpu::Device,
@@ -88,31 +114,7 @@ impl LayerPool {
         if need_bytes > self.cap_bytes {
             return None;
         }
-        if let Some(idx) = self
-            .free
-            .iter()
-            .position(|t| t.width == width && t.height == height)
-        {
-            let mut tex = self.free.remove(idx)?;
-            let bytes = tex.byte_size();
-            self.free_bytes = self.free_bytes.saturating_sub(bytes);
-            self.in_use_bytes.fetch_add(bytes, Ordering::AcqRel);
-            tex.in_use = Some(Arc::clone(&self.in_use_bytes));
-            return Some(tex);
-        }
-        let best_fit = self
-            .free
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| {
-                !exact
-                    && t.width >= width
-                    && t.height >= height
-                    && t.byte_size() <= need_bytes.saturating_mul(2)
-            })
-            .min_by_key(|(_, t)| t.byte_size())
-            .map(|(i, _)| i);
-        if let Some(idx) = best_fit {
+        if let Some(idx) = self.fitting(width, height, need_bytes, exact) {
             let mut tex = self.free.remove(idx)?;
             let bytes = tex.byte_size();
             self.free_bytes = self.free_bytes.saturating_sub(bytes);

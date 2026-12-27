@@ -1,5 +1,8 @@
 #[cfg(target_os = "linux")]
 mod access;
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+mod frames;
 pub mod ime;
 #[cfg(any(target_os = "macos", test))]
 mod macos_settings;

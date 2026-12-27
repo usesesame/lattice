@@ -9,12 +9,11 @@ use super::macos_settings as settings;
 #[cfg(target_os = "windows")]
 mod title_bar;
 
+use super::frames::Frames;
 use super::{
-    App, Cursor, DEFAULT_FRAME_INTERVAL, Event, Modifiers, PlatformError, Reply, Waker,
-    WindowOptions, clamped_desktop_surface, frame_interval_from_millihertz,
-    pace_animation_deadline, requires_presented_target,
+    App, Cursor, Event, Modifiers, PlatformError, Reply, Waker, WindowOptions,
+    clamped_desktop_surface, frame_interval_from_millihertz,
 };
-use crate::raster::SurfaceInfo;
 use presenter::{Frame, Presenter};
 use std::sync::{
     Arc,
@@ -57,74 +56,6 @@ fn exclude_from_capture(window: &Window) -> Result<(), PlatformError> {
     })
 }
 
-struct Frames {
-    info: Option<SurfaceInfo>,
-    hidden: bool,
-    presented: bool,
-    awaiting_session: bool,
-    requested: bool,
-    retry: Option<Instant>,
-    last_frame_start: Option<Instant>,
-    frame_interval: Duration,
-}
-
-impl Default for Frames {
-    fn default() -> Self {
-        Self {
-            info: None,
-            hidden: false,
-            presented: false,
-            awaiting_session: false,
-            requested: false,
-            retry: None,
-            last_frame_start: None,
-            frame_interval: DEFAULT_FRAME_INTERVAL,
-        }
-    }
-}
-
-impl Frames {
-    fn visible(&self) -> bool {
-        self.info.is_some() && !self.hidden
-    }
-
-    fn invalidate(&mut self) {
-        self.presented = false;
-        self.requested = false;
-        self.retry = None;
-        self.last_frame_start = None;
-    }
-
-    fn reset_session(&mut self) {
-        self.invalidate();
-        self.awaiting_session = true;
-    }
-
-    fn begin_frame(&mut self, now: Instant) {
-        self.last_frame_start = Some(now);
-    }
-
-    fn did_present(&mut self) {
-        self.presented = true;
-        self.awaiting_session = false;
-    }
-
-    fn deadline(&self, animation: Option<Instant>) -> Option<Instant> {
-        if self.visible() && !self.requested {
-            self.retry.or_else(|| {
-                pace_animation_deadline(animation, self.last_frame_start, self.frame_interval)
-            })
-        } else {
-            None
-        }
-    }
-
-    fn accepts(&self, event: &Event) -> bool {
-        (!self.awaiting_session || !event.is_session_input())
-            && (self.presented || !requires_presented_target(event))
-    }
-}
-
 struct Host<'a> {
     app: &'a mut dyn App,
     options: WindowOptions,
@@ -145,11 +76,8 @@ struct Host<'a> {
 impl Host<'_> {
     fn redraw(&mut self) {
         if let Some(window) = &self.window
-            && self.frames.visible()
-            && !self.frames.requested
-            && self.frames.retry.is_none()
+            && self.frames.request(Instant::now())
         {
-            self.frames.requested = true;
             window.request_redraw();
         }
     }
@@ -259,6 +187,15 @@ impl Host<'_> {
         }
     }
 
+    fn follow_monitor(&mut self) {
+        if let Some(window) = &self.window {
+            let rate = window
+                .current_monitor()
+                .and_then(|m| m.refresh_rate_millihertz());
+            self.frames.frame_interval = frame_interval_from_millihertz(rate);
+        }
+    }
+
     fn resize(
         &mut self,
         el: &ActiveEventLoop,
@@ -266,12 +203,7 @@ impl Host<'_> {
         scale: f64,
     ) -> Result<(), PlatformError> {
         let info = clamped_desktop_surface(size.width, size.height, scale)?;
-        if let Some(window) = &self.window {
-            let rate = window
-                .current_monitor()
-                .and_then(|m| m.refresh_rate_millihertz());
-            self.frames.frame_interval = frame_interval_from_millihertz(rate);
-        }
+        self.follow_monitor();
         if self.frames.info == info {
             return Ok(());
         }
@@ -297,6 +229,7 @@ impl Host<'_> {
     }
 
     fn draw(&mut self, el: &ActiveEventLoop) -> Result<(), PlatformError> {
+        self.frames.wanted = false;
         self.frames.requested = false;
         let Some(info) = self.frames.info else {
             return Ok(());
@@ -396,6 +329,7 @@ impl Host<'_> {
             WindowEvent::CloseRequested => self.dispatch(el, Event::CloseRequested),
             WindowEvent::Destroyed => el.exit(),
             WindowEvent::RedrawRequested => self.draw(el)?,
+            WindowEvent::Moved(_) => self.follow_monitor(),
             WindowEvent::Resized(size) => self.resize(el, size, window.scale_factor())?,
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.resize(el, window.inner_size(), scale_factor)?
@@ -668,93 +602,4 @@ pub(super) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
     host.access.close();
     result.map_err(error)?;
     host.failure.map_or(Ok(()), Err)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::platform::Button;
-
-    #[test]
-    fn minimize_and_restore_recompute_logical_size_before_accepting_input() {
-        let mut frames = Frames {
-            info: clamped_desktop_surface(1200, 900, 1.).unwrap(),
-            presented: true,
-            ..Default::default()
-        };
-        let click = Event::PointerButton {
-            button: Button::Left,
-            pressed: true,
-        };
-        assert!(frames.accepts(&click));
-        frames.info = clamped_desktop_surface(0, 900, 1.).unwrap();
-        frames.invalidate();
-        assert!(!frames.visible());
-        assert!(!frames.accepts(&click));
-        frames.info = clamped_desktop_surface(1200, 900, 1.5).unwrap();
-        assert_eq!(frames.info.unwrap().logical_size(), (800., 600.));
-        assert!(!frames.accepts(&click));
-        assert!(clamped_desktop_surface(1200, 900, f64::NAN).is_err());
-        for (w, h) in [(u32::MAX, u32::MAX), (8192, 4097)] {
-            let clamped = clamped_desktop_surface(w, h, 1.).unwrap().unwrap();
-            assert!(clamped.width > 0 && clamped.height > 0);
-            assert!(clamped.width.max(clamped.height) <= 32_768);
-            assert!((clamped.width as u64) * (clamped.height as u64) <= 8192 * 4096);
-        }
-    }
-
-    #[test]
-    fn only_a_presented_session_accepts_input_after_reset() {
-        let mut frames = Frames::default();
-        let event = Event::Modifiers(Modifiers::default());
-        frames.did_present();
-        assert!(frames.accepts(&event));
-        frames.reset_session();
-        assert!(!frames.accepts(&event));
-        frames.invalidate();
-        frames.reset_session();
-        assert!(!frames.accepts(&event));
-        assert!(frames.accepts(&Event::CloseRequested));
-        assert!(frames.accepts(&Event::Focus(false)));
-        frames.did_present();
-        assert!(frames.accepts(&event));
-    }
-
-    #[test]
-    fn deferred_or_hidden_windows_do_not_poll_overdue_animations() {
-        let now = Instant::now();
-        let later = now + Duration::from_secs(1);
-        let mut frames = Frames {
-            info: clamped_desktop_surface(640, 480, 1.).unwrap(),
-            retry: Some(later),
-            ..Default::default()
-        };
-        assert_eq!(frames.deadline(Some(now)), Some(later));
-        frames.hidden = true;
-        assert_eq!(frames.deadline(Some(now)), None);
-        frames.hidden = false;
-        frames.invalidate();
-        assert_eq!(frames.deadline(Some(now)), Some(now));
-        frames.requested = true;
-        assert_eq!(frames.deadline(Some(now)), None);
-    }
-
-    #[test]
-    fn presented_and_unchanged_frames_count_render_time_toward_the_interval() {
-        let now = Instant::now();
-        let interval = Duration::from_millis(16);
-        let mut frames = Frames {
-            info: clamped_desktop_surface(640, 480, 1.).unwrap(),
-            frame_interval: interval,
-            ..Default::default()
-        };
-        assert_eq!(frames.deadline(Some(now)), Some(now));
-        let finished = now + Duration::from_millis(7);
-        frames.begin_frame(now);
-        assert_eq!(frames.deadline(Some(finished)), Some(now + interval));
-        frames.did_present();
-        assert_eq!(frames.deadline(Some(finished)), Some(now + interval));
-        frames.reset_session();
-        assert_eq!(frames.deadline(Some(finished)), Some(finished));
-    }
 }

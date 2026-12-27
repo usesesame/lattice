@@ -1,8 +1,11 @@
 pub mod data;
+mod picture;
 use crate::layout::Rect;
 use crate::style::computed::ComputedStyle;
 use crate::style::value::Rgba;
 use crate::transform::Matrix;
+pub use picture::MAX_PICTURE_SIDE;
+pub(crate) use picture::{Picture, Placed};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use zeno::{ArcSize, ArcSweep, Command, Mask, PathBuilder, Point, Transform};
@@ -27,6 +30,7 @@ pub enum SvgError {
     OutOfRange,
     Negative,
     ViewBox,
+    Picture,
 }
 
 impl std::fmt::Display for SvgError {
@@ -39,6 +43,10 @@ impl std::fmt::Display for SvgError {
             SvgError::OutOfRange => write!(f, "a coordinate is not finite or exceeds {MAX_COORD}"),
             SvgError::Negative => f.write_str("a size or radius is negative"),
             SvgError::ViewBox => f.write_str("the view box needs a finite positive size"),
+            SvgError::Picture => write!(
+                f,
+                "a picture needs sides from 1 to {MAX_PICTURE_SIDE} and four bytes for each pixel"
+            ),
         }
     }
 }
@@ -607,14 +615,16 @@ impl Shape {
 pub struct Graphic {
     view_box: ViewBox,
     fit: Fit,
+    picture: Option<Arc<Picture>>,
     shapes: Vec<Shape>,
     fingerprint: u64,
 }
 
 impl Graphic {
-    fn compute_fingerprint(view_box: ViewBox, fit: Fit, shapes: &[Shape]) -> u64 {
+    fn named(mut self) -> Graphic {
         let mut h = DefaultHasher::new();
-        for v in [view_box.x, view_box.y, view_box.width, view_box.height] {
+        let b = self.view_box;
+        for v in [b.x, b.y, b.width, b.height] {
             let bits = if v == 0.0 {
                 0.0f32.to_bits()
             } else {
@@ -622,27 +632,36 @@ impl Graphic {
             };
             bits.hash(&mut h);
         }
-        (fit == Fit::Meet).hash(&mut h);
-        for s in shapes {
+        (self.fit == Fit::Meet).hash(&mut h);
+        self.picture.as_ref().map(|p| p.fingerprint()).hash(&mut h);
+        for s in &self.shapes {
             s.hash_into(&mut h);
         }
-        h.finish()
+        self.fingerprint = h.finish();
+        self
     }
 
     pub fn new(view_box: ViewBox) -> Graphic {
-        let fingerprint = Self::compute_fingerprint(view_box, Fit::Meet, &[]);
         Graphic {
             view_box,
             fit: Fit::Meet,
+            picture: None,
             shapes: Vec::new(),
-            fingerprint,
+            fingerprint: 0,
         }
+        .named()
+    }
+
+    pub fn picture(width: u32, height: u32, rgba: &[u8]) -> Result<Graphic, SvgError> {
+        let picture = Picture::new(width, height, rgba)?;
+        let mut graphic = Graphic::new(ViewBox::new(0.0, 0.0, width as f32, height as f32)?);
+        graphic.picture = Some(Arc::new(picture));
+        Ok(graphic.named())
     }
 
     pub fn fit(mut self, fit: Fit) -> Graphic {
         self.fit = fit;
-        self.fingerprint = Self::compute_fingerprint(self.view_box, self.fit, &self.shapes);
-        self
+        self.named()
     }
 
     pub fn with(mut self, shape: Shape) -> Result<Graphic, SvgError> {
@@ -650,8 +669,7 @@ impl Graphic {
             return Err(SvgError::TooManyShapes);
         }
         self.shapes.push(shape);
-        self.fingerprint = Self::compute_fingerprint(self.view_box, self.fit, &self.shapes);
-        Ok(self)
+        Ok(self.named())
     }
 
     pub fn path(self, data: &str) -> Result<Graphic, SvgError> {
@@ -709,6 +727,21 @@ pub struct Drawing {
     pub graphic: Arc<Graphic>,
     pub map: Matrix,
     pub paints: Vec<ShapePaint>,
+}
+
+impl Drawing {
+    pub fn is_blank(&self) -> bool {
+        self.graphic.picture.is_none()
+            && self
+                .paints
+                .iter()
+                .all(|p| p.fill.is_none() && p.stroke.is_none())
+    }
+
+    pub(crate) fn placed_picture(&self, device: Matrix) -> Option<(&Picture, Placed)> {
+        let picture = self.graphic.picture.as_deref()?;
+        Some((picture, picture.place(device)?))
+    }
 }
 
 pub fn viewport_map(view_box: ViewBox, fit: Fit, content: Rect) -> Option<Matrix> {
@@ -1013,7 +1046,10 @@ pub(crate) fn inks(drawing: &Drawing) -> impl Iterator<Item = (&Shape, Ink, Rgba
 }
 
 pub fn local_ink(drawing: &Drawing) -> Option<Rect> {
-    let mut ink: Option<(f32, f32, f32, f32)> = None;
+    let mut ink = drawing.graphic.picture.as_ref().map(|picture| {
+        let r = drawing.map.bounds(picture.area());
+        (r.x, r.y, r.x + r.width, r.y + r.height)
+    });
     for (shape, kind, _) in inks(drawing) {
         let Some(r) = prepare(shape, kind, drawing.map).and_then(|p| p.exact_bounds()) else {
             continue;

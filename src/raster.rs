@@ -101,7 +101,7 @@ fn graphic_ink_bounds(scale: f32, matrix: Matrix, d: &crate::svg::Drawing) -> Op
         return None;
     }
     let device = InkMetrics::graphic_device(scale, matrix, d);
-    let mut ink: Option<(f32, f32, f32, f32)> = None;
+    let mut ink = d.placed_picture(device).map(|(_, placed)| placed.bounds());
     for (shape, kind, _) in crate::svg::inks(d) {
         let Some(r) = crate::svg::prepare(shape, kind, device).and_then(|p| p.bounds()) else {
             continue;
@@ -857,6 +857,10 @@ impl Canvas {
                     self.matrix = local_matrix;
                     let device = self.graphic_device(d);
                     self.matrix = saved_matrix;
+                    if let Some((_, placed)) = d.placed_picture(device) {
+                        let (a, b, c, d) = self.pixel_range(placed.bounds());
+                        add(a, b, c, d);
+                    }
                     for (shape, kind, _) in crate::svg::inks(d) {
                         if let Some(bounds) =
                             crate::svg::prepare(shape, kind, device).and_then(|p| p.bounds())
@@ -1360,6 +1364,18 @@ impl Canvas {
 
     fn draw_graphic(&mut self, d: &crate::svg::Drawing) {
         let device = self.graphic_device(d);
+        if let Some((picture, placed)) = d.placed_picture(device) {
+            let bounds = placed.bounds();
+            let (x0, y0, x1, y1) = self.pixel_range(bounds);
+            if x0 < x1 && y0 < y1 {
+                let drawn = picture.draw(&placed);
+                self.pixels(bounds, None, |px, py| {
+                    let (x, y) = ((px - bounds.0) as usize, (py - bounds.1) as usize);
+                    let pixel = drawn.get(y * placed.width + x)?;
+                    (pixel[3] > 0).then(|| Px(pixel.map(|v| f32::from(v) / 255.0)))
+                });
+            }
+        }
         for (shape, kind, color) in crate::svg::inks(d) {
             let Some(prepared) = crate::svg::prepare(shape, kind, device) else {
                 continue;

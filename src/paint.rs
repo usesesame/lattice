@@ -1477,11 +1477,7 @@ impl<'a> Painter<'a> {
         let Some(drawing) = crate::svg::resolve(graphic, s, content) else {
             return;
         };
-        if drawing
-            .paints
-            .iter()
-            .all(|p| p.fill.is_none() && p.stroke.is_none())
-        {
+        if drawing.is_blank() {
             return;
         }
         let clip =

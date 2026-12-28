@@ -333,7 +333,14 @@ impl Host<'_> {
             WindowEvent::Destroyed => el.exit(),
             WindowEvent::RedrawRequested => self.draw(el)?,
             WindowEvent::Moved(_) => self.follow_monitor(),
-            WindowEvent::Resized(size) => self.resize(el, size, window.scale_factor())?,
+            WindowEvent::Resized(size) => {
+                let size = if self.options.panel {
+                    window.inner_size()
+                } else {
+                    size
+                };
+                self.resize(el, size, window.scale_factor())?
+            }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.resize(el, window.inner_size(), scale_factor)?
             }

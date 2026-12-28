@@ -1,6 +1,7 @@
 mod access;
 mod clipboard;
 mod input;
+mod panel;
 mod presenter;
 #[cfg(target_os = "windows")]
 mod settings;
@@ -436,8 +437,13 @@ impl ApplicationHandler for Host<'_> {
                 self.options.width.clamp(1, 16384),
                 self.options.height.clamp(1, 16384),
             ));
+        let attrs = if self.options.panel {
+            panel::attributes(attrs)
+        } else {
+            attrs
+        };
         #[cfg(target_os = "windows")]
-        let bar = self.app.windows_title_bar();
+        let bar = self.app.windows_title_bar().filter(|_| !self.options.panel);
         #[cfg(target_os = "windows")]
         let attrs = if let Some(bar) = bar {
             attrs
@@ -462,6 +468,11 @@ impl ApplicationHandler for Host<'_> {
             Ok(window) => Arc::new(window),
             Err(e) => return self.fail(el, error(e)),
         };
+        if self.options.panel
+            && let Some(spot) = panel::Spot::find(el, &self.options)
+        {
+            spot.apply(&window);
+        }
         #[cfg(target_os = "windows")]
         if self.app.excluded_from_capture()
             && let Err(e) = exclude_from_capture(&window)
@@ -488,6 +499,9 @@ impl ApplicationHandler for Host<'_> {
             return;
         }
         window.set_visible(true);
+        if self.options.panel {
+            window.focus_window();
+        }
         if self.options.start_minimized {
             window.set_minimized(true);
         }

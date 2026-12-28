@@ -1427,6 +1427,7 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
     }));
 
     app.connect(waker.clone());
+    app.copies_in_background(true);
     if let Some(monitor) = app.session_monitor() {
         monitor.attach(waker);
     }

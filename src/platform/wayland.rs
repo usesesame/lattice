@@ -3,8 +3,8 @@ use super::ime::{Purpose, Request, Session};
 use super::requires_presented_target;
 use super::title_bar::{Bar, Delivery, Grab, Support, window_buttons};
 use super::transfer::{
-    MAX_WRITERS, Owner, PasteFrom, Pump, Reader, Writer, add_mime, copy_target, data_for,
-    offered_mimes, paste_from,
+    MAX_PASTE_BYTES, MAX_WRITERS, Owner, PasteFrom, Pump, Reader, Writer, add_mime, copy_target,
+    data_for, offered_mimes, paste_from,
 };
 use super::xkb::{Keyboard, MAX_KEYMAP_BYTES};
 use super::{
@@ -16,11 +16,12 @@ use super::{GpuPrepareStep, prepare_for_gpu};
 use crate::raster::{Canvas, PixelRect};
 use crate::secret::Secret;
 use crate::style::value::Rgba;
+use background_copy::{Background, Source};
 use panel::{Overlay, Panel};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::fs::{MemfdFlags, SealFlags};
 use std::fs::File;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 use wayland_client::backend::WaylandError;
@@ -739,7 +740,7 @@ fn send_ime(input: &zwp_text_input_v3::ZwpTextInputV3, request: Request, origin:
 }
 
 struct Held {
-    source: wl_data_source::WlDataSource,
+    source: Source,
     id: u64,
     text: Secret,
     sensitive: bool,
@@ -749,6 +750,8 @@ struct Held {
 struct Clip {
     manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     device: Option<wl_data_device::WlDataDevice>,
+    background: Option<Background>,
+    focused: bool,
     input_serial: Option<u32>,
     offers: Vec<(wl_data_offer::WlDataOffer, Vec<String>)>,
     selection: Option<wl_data_offer::WlDataOffer>,
@@ -804,6 +807,55 @@ impl Clip {
         self.writers.clear();
     }
 
+    fn send(&mut self, id: u64, mime: &str, fd: OwnedFd) {
+        let Some(h) = self.held.as_ref().filter(|h| h.id == id) else {
+            return;
+        };
+        if self.writers.len() >= MAX_WRITERS {
+            return;
+        }
+        let Some(data) = data_for(mime, &h.text, h.sensitive) else {
+            return;
+        };
+        match Writer::new(fd, data, Instant::now()) {
+            Ok(w) => self.writers.push(w),
+            Err(e) => eprintln!("lattice: could not send the copy: {e}"),
+        }
+    }
+
+    fn cancelled(&mut self, id: u64) {
+        if self.held.as_ref().is_some_and(|h| h.id == id) {
+            self.release();
+        }
+    }
+
+    fn offer(
+        &self,
+        qh: &QueueHandle<State>,
+        id: u64,
+        len: usize,
+        mimes: &[&str],
+    ) -> Result<Source, &'static str> {
+        if let Some(background) = self.background.as_ref().filter(|_| !self.focused) {
+            if len > MAX_PASTE_BYTES {
+                return Err("the copy is larger than the clipboard limit");
+            }
+            return Ok(background.offer(qh, id, mimes));
+        }
+        let (manager, device, serial) = copy_target(
+            self.manager.as_ref(),
+            self.device.as_ref(),
+            self.input_serial,
+            len,
+        )?;
+        let source = manager.create_data_source(qh, id);
+        for mime in mimes {
+            source.offer((*mime).to_owned());
+        }
+        device.set_selection(Some(&source), serial);
+        Ok(Source::Window(source))
+    }
+
     fn copy(
         &mut self,
         qh: &QueueHandle<State>,
@@ -811,25 +863,15 @@ impl Clip {
         sensitive: bool,
         clear_after: Option<Duration>,
     ) -> bool {
-        let (manager, device, serial) = match copy_target(
-            self.manager.as_ref(),
-            self.device.as_ref(),
-            self.input_serial,
-            text.len(),
-        ) {
-            Ok(t) => t,
+        let id = self.next_id + 1;
+        let source = match self.offer(qh, id, text.len(), &offered_mimes(sensitive)) {
+            Ok(source) => source,
             Err(why) => {
                 eprintln!("lattice: {why}, so nothing was copied");
                 return false;
             }
         };
-        self.next_id += 1;
-        let id = self.next_id;
-        let source = manager.create_data_source(qh, id);
-        for mime in offered_mimes(sensitive) {
-            source.offer(mime.to_string());
-        }
-        device.set_selection(Some(&source), serial);
+        self.next_id = id;
         self.release();
         self.held = Some(Held {
             source,
@@ -1160,6 +1202,11 @@ impl State {
         Pacing::of(self).deadline(wake)
     }
 
+    fn focus(&mut self, focused: bool) {
+        self.clip.focused = focused;
+        self.events.push(Event::Focus(focused));
+    }
+
     fn stop_repeat(&mut self) {
         self.repeat = None;
     }
@@ -1183,8 +1230,8 @@ impl State {
         self.starved = false;
         self.stop_repeat();
         self.presses.clear();
-        self.events
-            .extend([Event::TouchCancel, Event::PointerLeft, Event::Focus(false)]);
+        self.events.extend([Event::TouchCancel, Event::PointerLeft]);
+        self.focus(false);
         presenter.hidden();
     }
 
@@ -1403,6 +1450,7 @@ fn run_on(
         clip: Clip {
             manager: data_manager,
             device: data_device,
+            background: Background::find(&globals, seat.as_ref(), &qh),
             ..Clip::default()
         },
         access: Access::new(&options.title),
@@ -1467,6 +1515,9 @@ fn run_on(
     {
         d.release();
     }
+    if let Some(background) = state.clip.background.take() {
+        background.close();
+    }
     if let Some(f) = fraction {
         f.destroy();
     }
@@ -1519,6 +1570,7 @@ fn event_loop(
 ) -> Result<(), PlatformError> {
     let wake = WakeFd::new()?;
     app.connect(wake.waker());
+    app.copies_in_background(state.clip.background.is_some());
     let dispatch = |e: DispatchError| err("wayland dispatch", e);
     loop {
         queue.dispatch_pending(state).map_err(dispatch)?;
@@ -1749,7 +1801,8 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
             state.keyboard = None;
             state
                 .events
-                .extend([Event::TouchCancel, Event::PointerLeft, Event::Focus(false)]);
+                .extend([Event::TouchCancel, Event::PointerLeft]);
+            state.focus(false);
         }
     }
 }
@@ -1865,30 +1918,12 @@ impl Dispatch<wl_data_source::WlDataSource, u64> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let clip = &mut state.clip;
-        let current = clip.held.as_ref().filter(|h| h.id == *id);
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
-                let Some(h) = current else {
-                    return;
-                };
-                if clip.writers.len() >= MAX_WRITERS {
-                    return;
-                }
-                let Some(data) = data_for(&mime_type, &h.text, h.sensitive) else {
-                    return;
-                };
-                match Writer::new(fd, data, Instant::now()) {
-                    Ok(w) => clip.writers.push(w),
-                    Err(e) => eprintln!("lattice: could not send the copy: {e}"),
-                }
+                state.clip.send(*id, &mime_type, fd);
             }
             wl_data_source::Event::Cancelled => {
-                if current.is_some() {
-                    clip.held = None;
-                    clip.owner.cancelled(*id);
-                    clip.writers.clear();
-                }
+                state.clip.cancelled(*id);
                 source.destroy();
             }
             _ => {}
@@ -2317,14 +2352,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             }
             wl_keyboard::Event::Enter { serial, .. } => {
                 state.clip.input_serial = Some(serial);
-                state.events.push(Event::Focus(true));
+                state.focus(true);
             }
             wl_keyboard::Event::Leave { .. } => {
                 state.stop_repeat();
                 if let Some(kb) = &state.xkb {
                     kb.reset_compose();
                 }
-                state.events.push(Event::Focus(false));
+                state.focus(false);
             }
             wl_keyboard::Event::Modifiers {
                 mods_depressed,
@@ -2407,6 +2442,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     }
 }
 
+mod background_copy;
 mod panel;
 
 #[cfg(test)]

@@ -487,6 +487,7 @@ pub trait App {
         None
     }
     fn clipboard_written(&mut self, _success: bool) {}
+    fn copies_in_background(&mut self, _available: bool) {}
     fn windows_title_bar(&self) -> Option<TitleBar> {
         None
     }

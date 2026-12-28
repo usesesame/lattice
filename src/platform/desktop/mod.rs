@@ -583,6 +583,7 @@ pub(super) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
         }
     }));
     app.connect(waker.clone());
+    app.copies_in_background(true);
     let mut host = Host {
         app,
         options,

@@ -15,7 +15,15 @@ enum Seen {
     Closed,
     Placed(i32, i32),
     Fixed(u32, u32),
+    Copied(Through),
+    Uncopied(Through),
     Broken(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Through {
+    Window,
+    Control,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -24,6 +32,11 @@ enum Offers {
     Windows,
     Layers {
         click: Option<Where>,
+    },
+    Clipboard {
+        control: bool,
+        keyboard: bool,
+        steals: bool,
     },
 }
 
@@ -51,6 +64,11 @@ enum Object {
     Layer,
     Seat,
     Pointer,
+    Keyboard,
+    Data(Through),
+    Device(Through),
+    Source(Through),
+    Offer,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -78,6 +96,7 @@ struct Desktop {
     limits: [Option<(u32, u32)>; 2],
     surface: u32,
     pointer: u32,
+    keyboard: u32,
     backdrop: Backdrop,
 }
 
@@ -93,6 +112,7 @@ struct Backdrop {
 
 const SCREEN: [u32; 2] = [1280, 720];
 const LEFT_BUTTON: u32 = 0x110;
+const OFFER: u32 = 0xff00_0000;
 
 fn words(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_ne_bytes()).collect()
@@ -116,6 +136,7 @@ impl Desktop {
             limits: [None; 2],
             surface: 0,
             pointer: 0,
+            keyboard: 0,
             backdrop: Backdrop::default(),
         }
     }
@@ -197,7 +218,26 @@ impl Desktop {
         }
     }
 
+    fn copied(&mut self, device: u32, source: u32) {
+        let Some(Object::Source(through)) = self.objects.get(&source).copied() else {
+            return self.tell(Seen::Broken("a copy from nowhere"));
+        };
+        self.tell(Seen::Copied(through));
+        if through == Through::Control {
+            self.objects.insert(OFFER, Object::Offer);
+            self.send(device, 0, &words(&[OFFER]));
+            self.send(device, 1, &words(&[OFFER]));
+        }
+        if matches!(self.offers, Offers::Clipboard { steals: true, .. }) {
+            self.send(source, if through == Through::Control { 1 } else { 2 }, &[]);
+        }
+    }
+
     fn click(&mut self) {
+        if self.keyboard != 0 {
+            let enter = words(&[20, self.surface, 0]);
+            self.send(self.keyboard, 1, &enter);
+        }
         let Offers::Layers { click: Some(place) } = self.offers else {
             return;
         };
@@ -241,7 +281,14 @@ impl Desktop {
                     self.global(body[0], 1, "wl_compositor", 4);
                     self.global(body[0], 2, "wl_shm", 1);
                     self.global(body[0], 3, "xdg_wm_base", 1);
-                    if self.offers != Offers::Windows {
+                    if let Offers::Clipboard { control, .. } = self.offers {
+                        self.global(body[0], 7, "wl_seat", 1);
+                        self.global(body[0], 8, "wl_data_device_manager", 1);
+                        if control {
+                            self.global(body[0], 9, "ext_data_control_manager_v1", 1);
+                        }
+                    }
+                    if matches!(self.offers, Offers::Layers { .. }) {
                         self.global(body[0], 4, "wl_subcompositor", 1);
                         self.global(body[0], 5, "wp_viewporter", 1);
                         self.global(body[0], 6, "zwlr_layer_shell_v1", 4);
@@ -263,13 +310,34 @@ impl Desktop {
                     4 => Object::Subcompositor,
                     5 => Object::Viewporter,
                     6 => Object::LayerShell,
-                    _ => Object::Seat,
+                    7 => Object::Seat,
+                    8 => Object::Data(Through::Window),
+                    _ => Object::Data(Through::Control),
                 };
                 let id = *body.last().unwrap();
                 self.objects.insert(id, made);
                 if made == Object::Seat {
-                    self.send(id, 0, &words(&[1]));
+                    let keyboard = matches!(self.offers, Offers::Clipboard { keyboard: true, .. });
+                    self.send(id, 0, &words(&[if keyboard { 2 } else { 1 }]));
                 }
+            }
+            (Object::Seat, 1) => {
+                self.objects.insert(body[0], Object::Keyboard);
+                self.keyboard = body[0];
+            }
+            (Object::Data(through), 0) => {
+                self.objects.insert(body[0], Object::Source(through));
+            }
+            (Object::Data(through), 1) => {
+                self.objects.insert(body[0], Object::Device(through));
+            }
+            (Object::Device(Through::Window), 1) | (Object::Device(Through::Control), 0) => {
+                self.copied(object, body[0]);
+            }
+            (Object::Device(Through::Control), 1) => self.forget(object),
+            (Object::Source(through), 1) => {
+                self.tell(Seen::Uncopied(through));
+                self.forget(object);
             }
             (Object::Seat, 0) => {
                 self.objects.insert(body[0], Object::Pointer);
@@ -305,6 +373,7 @@ impl Desktop {
             }
             (Object::Compositor, 0) => {
                 self.objects.insert(body[0], Object::Surface);
+                self.surface = body[0];
             }
             (Object::Shm, 0) => {
                 self.objects.insert(body[0], Object::Pool);
@@ -378,9 +447,20 @@ struct Page {
     events: Sender<Event>,
     maximized: Sender<bool>,
     backgrounds: Sender<Rgba>,
+    copies: Receiver<Option<Duration>>,
+    copied: Sender<bool>,
+    in_background: Sender<bool>,
 }
 
 impl App for Page {
+    fn copies_in_background(&mut self, available: bool) {
+        self.in_background.send(available).unwrap();
+    }
+
+    fn clipboard_written(&mut self, success: bool) {
+        self.copied.send(success).unwrap();
+    }
+
     fn event(&mut self, event: &Event) -> Reply {
         let _ = self.events.send(event.clone());
         Reply::default()
@@ -410,7 +490,14 @@ impl App for Page {
     }
 
     fn clipboard(&mut self) -> Vec<ClipboardRequest> {
-        Vec::new()
+        self.copies
+            .try_iter()
+            .map(|clear_after| ClipboardRequest::Copy {
+                text: "fictional".into(),
+                sensitive: true,
+                clear_after,
+            })
+            .collect()
     }
 
     fn accessibility(&mut self, _: &str, _: bool) -> accesskit::TreeUpdate {
@@ -441,6 +528,9 @@ struct Session {
     events: Receiver<Event>,
     maximized: Receiver<bool>,
     backgrounds: Receiver<Rgba>,
+    copies: Sender<Option<Duration>>,
+    copied: Receiver<bool>,
+    in_background: Receiver<bool>,
     waker: Waker,
     window: std::thread::JoinHandle<Result<(), PlatformError>>,
 }
@@ -459,6 +549,9 @@ impl Session {
         let (sent, events) = mpsc::channel();
         let (changed, maximized) = mpsc::channel();
         let (painted, backgrounds) = mpsc::channel();
+        let (copies, wanted) = mpsc::channel();
+        let (wrote, copied) = mpsc::channel();
+        let (told, in_background) = mpsc::channel();
         let window = std::thread::spawn(move || {
             let mut page = Page {
                 commands: orders,
@@ -468,6 +561,9 @@ impl Session {
                 events: sent,
                 maximized: changed,
                 backgrounds: painted,
+                copies: wanted,
+                copied: wrote,
+                in_background: told,
             };
             let conn = Connection::from_socket(ours).expect("libwayland-client must be installed");
             let options = WindowOptions {
@@ -483,6 +579,9 @@ impl Session {
             events,
             maximized,
             backgrounds,
+            copies,
+            copied,
+            in_background,
             waker,
             window,
         }
@@ -499,11 +598,18 @@ impl Session {
         }
     }
 
-    fn loses_focus(&self) {
-        while !matches!(
-            self.events.recv_timeout(PATIENCE).unwrap(),
-            Event::Focus(false)
-        ) {}
+    fn focus(&self, wanted: bool) {
+        while self.events.recv_timeout(PATIENCE).unwrap() != Event::Focus(wanted) {}
+    }
+
+    fn copy(&self, clear_after: Option<Duration>) -> bool {
+        self.copies.send(clear_after).unwrap();
+        self.waker.wake();
+        self.copied.recv_timeout(PATIENCE).unwrap()
+    }
+
+    fn copies_in_background(&self) -> bool {
+        self.in_background.recv_timeout(PATIENCE).unwrap()
     }
 
     fn turns_maximized(&self) {
@@ -550,7 +656,7 @@ fn a_hidden_window_takes_orders_and_stays_hidden() {
     session.sees(&[OPENED, Seen::Shown]);
     session.order(WindowCommand::Hide);
     session.sees(&[Seen::Hidden, Seen::Closed]);
-    session.loses_focus();
+    session.focus(false);
     for command in [
         WindowCommand::Hide,
         WindowCommand::Minimize,
@@ -622,5 +728,74 @@ fn a_window_stays_a_window_where_overlays_exist() {
     let session = Session::open(Offers::Layers { click: None }, false);
     session.sees(&[OPENED, Seen::Shown]);
     assert_eq!(session.background(), Rgba::WHITE);
+    session.end();
+}
+
+fn with_clipboard(control: bool, keyboard: bool, steals: bool) -> Session {
+    let offers = Offers::Clipboard {
+        control,
+        keyboard,
+        steals,
+    };
+    let session = Session::open(offers, false);
+    session.sees(&[OPENED, Seen::Shown]);
+    if keyboard {
+        session.focus(true);
+    }
+    session
+}
+
+#[test]
+fn a_window_without_the_keyboard_copies_and_clears_again() {
+    let session = with_clipboard(true, false, false);
+    assert!(session.copies_in_background());
+    assert!(session.copy(Some(Duration::from_millis(20))));
+    session.sees(&[
+        Seen::Copied(Through::Control),
+        Seen::Uncopied(Through::Control),
+    ]);
+    session.end();
+}
+
+#[test]
+fn a_hidden_window_copies_in_the_background() {
+    let session = with_clipboard(true, true, false);
+    session.order(WindowCommand::Hide);
+    session.sees(&[Seen::Hidden, Seen::Closed]);
+    session.focus(false);
+    assert!(session.copy(None));
+    session.sees(&[Seen::Copied(Through::Control)]);
+    assert!(session.copy(None));
+    session.sees(&[
+        Seen::Copied(Through::Control),
+        Seen::Uncopied(Through::Control),
+    ]);
+    session.end();
+}
+
+#[test]
+fn a_window_with_the_keyboard_copies_as_the_window() {
+    let session = with_clipboard(true, true, false);
+    assert!(session.copy(None));
+    session.sees(&[Seen::Copied(Through::Window)]);
+    session.end();
+}
+
+#[test]
+fn a_copy_replaced_by_another_app_is_given_up() {
+    let session = with_clipboard(true, false, true);
+    assert!(session.copy(Some(Duration::from_secs(60))));
+    session.sees(&[
+        Seen::Copied(Through::Control),
+        Seen::Uncopied(Through::Control),
+    ]);
+    session.end();
+}
+
+#[test]
+fn a_desktop_without_clipboard_control_says_so() {
+    let session = with_clipboard(false, false, false);
+    assert!(!session.copies_in_background());
+    assert!(!session.copy(None));
     session.end();
 }

@@ -255,7 +255,12 @@ impl LinuxSniItem {
 
     #[zbus(property)]
     fn tool_tip(&self) -> SniToolTip<'_> {
-        ("", Vec::new(), &self.title, &self.tooltip)
+        let more = if self.tooltip == self.title {
+            ""
+        } else {
+            &self.tooltip
+        };
+        ("", Vec::new(), &self.title, more)
     }
 
     fn activate(&self, _x: i32, _y: i32) {

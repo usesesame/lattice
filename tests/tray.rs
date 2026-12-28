@@ -101,6 +101,9 @@ fn the_icon_follows_the_bar_and_leaves_with_its_handle() {
     let pictures: Vec<(i32, i32, Vec<u8>)> = item.get_property("IconPixmap").unwrap();
     assert_eq!(pictures, [(1, 1, vec![40, 10, 20, 30])]);
     assert_eq!(item.get_property::<String>("IconName").unwrap(), "");
+    type Tip = (String, Vec<(i32, i32, Vec<u8>)>, String, String);
+    let (_, _, title, more) = item.get_property::<Tip>("ToolTip").unwrap();
+    assert_eq!((title.as_str(), more.as_str()), ("Harbour", ""));
 
     drop(tray);
     let owners = DBusProxy::new(&visitor).unwrap();

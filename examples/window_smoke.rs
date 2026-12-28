@@ -24,6 +24,8 @@ struct Probe {
     shutdowns: usize,
     activation_deadline: Option<Instant>,
     accessibility_updates: usize,
+    copy: Option<ClipboardRequest>,
+    copied: Vec<bool>,
     #[cfg(target_os = "windows")]
     excluded_before_shown: bool,
 }
@@ -130,6 +132,13 @@ impl App for Probe {
     }
 
     fn tick(&mut self, now: Instant) -> Reply {
+        if self.worker.load(Ordering::Acquire) && self.copied.is_empty() {
+            self.copy.get_or_insert_with(|| ClipboardRequest::Copy {
+                text: "asked for by a worker".into(),
+                sensitive: true,
+                clear_after: Some(Duration::from_secs(20)),
+            });
+        }
         Reply {
             redraw: !self.redrawn && self.worker.load(Ordering::Acquire),
             close: self.task_deadline().is_some_and(|t| t <= now),
@@ -147,7 +156,10 @@ impl App for Probe {
         self.shutdowns += 1;
     }
     fn clipboard(&mut self) -> Vec<ClipboardRequest> {
-        Vec::new()
+        self.copy.take().into_iter().collect()
+    }
+    fn clipboard_written(&mut self, success: bool) {
+        self.copied.push(success);
     }
     fn text_input(&mut self) -> Option<platform::ime::TextInput> {
         None
@@ -212,6 +224,11 @@ fn main() {
     }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
+        assert_eq!(
+            probe.copied,
+            [true],
+            "a copy asked for by a worker must reach the clipboard"
+        );
         assert!(platform::run(options, &mut probe).is_err());
         assert_eq!(probe.shutdowns, 2);
     }

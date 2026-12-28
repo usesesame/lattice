@@ -96,6 +96,8 @@ mod tests {
         let asked = attributes(WindowAttributes::default());
         assert!(!asked.decorations && !asked.resizable);
         assert_eq!(asked.window_level, WindowLevel::AlwaysOnTop);
+        #[cfg(target_os = "windows")]
+        assert!(format!("{asked:?}").contains("skip_taskbar: true"));
     }
 
     #[test]

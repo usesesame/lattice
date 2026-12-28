@@ -105,7 +105,11 @@ impl Host<'_> {
         if reply.session_reset {
             self.reset_session();
         }
-        drop(self.app.clipboard());
+        if reply.close || reply.session_reset {
+            drop(self.app.clipboard());
+        } else {
+            self.clipboard.copy_late(self.app, self.window.as_ref());
+        }
         if reply.close {
             el.exit();
             return;

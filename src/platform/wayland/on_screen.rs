@@ -33,11 +33,15 @@ enum Offers {
     Layers {
         click: Option<Where>,
     },
-    Clipboard {
-        control: bool,
-        keyboard: bool,
-        steals: bool,
-    },
+    Clipboard(Clipboard),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Clipboard {
+    control: bool,
+    keyboard: bool,
+    steals: bool,
+    retires: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,6 +101,8 @@ struct Desktop {
     surface: u32,
     pointer: u32,
     keyboard: u32,
+    offered: u32,
+    retired: bool,
     backdrop: Backdrop,
 }
 
@@ -112,7 +118,7 @@ struct Backdrop {
 
 const SCREEN: [u32; 2] = [1280, 720];
 const LEFT_BUTTON: u32 = 0x110;
-const OFFER: u32 = 0xff00_0000;
+const FIRST_OFFER: u32 = 0xff00_0000;
 
 fn words(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_ne_bytes()).collect()
@@ -137,6 +143,8 @@ impl Desktop {
             surface: 0,
             pointer: 0,
             keyboard: 0,
+            offered: 0,
+            retired: false,
             backdrop: Backdrop::default(),
         }
     }
@@ -146,6 +154,13 @@ impl Desktop {
         let mut message = words(&[object, size << 16 | event]);
         message.extend_from_slice(body);
         let _ = self.stream.write_all(&message);
+    }
+
+    fn clipboard(&self) -> Clipboard {
+        match self.offers {
+            Offers::Clipboard(clipboard) => clipboard,
+            _ => Clipboard::default(),
+        }
     }
 
     fn tell(&self, seen: Seen) {
@@ -224,11 +239,17 @@ impl Desktop {
         };
         self.tell(Seen::Copied(through));
         if through == Through::Control {
-            self.objects.insert(OFFER, Object::Offer);
-            self.send(device, 0, &words(&[OFFER]));
-            self.send(device, 1, &words(&[OFFER]));
+            let offer = FIRST_OFFER + self.offered;
+            self.offered += 1;
+            self.objects.insert(offer, Object::Offer);
+            self.send(device, 0, &words(&[offer]));
+            self.send(device, 1, &words(&[offer]));
         }
-        if matches!(self.offers, Offers::Clipboard { steals: true, .. }) {
+        if self.clipboard().retires {
+            self.retired = true;
+            self.send(device, 2, &[]);
+        }
+        if self.clipboard().steals {
             self.send(source, if through == Through::Control { 1 } else { 2 }, &[]);
         }
     }
@@ -281,7 +302,7 @@ impl Desktop {
                     self.global(body[0], 1, "wl_compositor", 4);
                     self.global(body[0], 2, "wl_shm", 1);
                     self.global(body[0], 3, "xdg_wm_base", 1);
-                    if let Offers::Clipboard { control, .. } = self.offers {
+                    if let Offers::Clipboard(Clipboard { control, .. }) = self.offers {
                         self.global(body[0], 7, "wl_seat", 1);
                         self.global(body[0], 8, "wl_data_device_manager", 1);
                         if control {
@@ -317,7 +338,7 @@ impl Desktop {
                 let id = *body.last().unwrap();
                 self.objects.insert(id, made);
                 if made == Object::Seat {
-                    let keyboard = matches!(self.offers, Offers::Clipboard { keyboard: true, .. });
+                    let keyboard = self.clipboard().keyboard;
                     self.send(id, 0, &words(&[if keyboard { 2 } else { 1 }]));
                 }
             }
@@ -334,7 +355,14 @@ impl Desktop {
             (Object::Device(Through::Window), 1) | (Object::Device(Through::Control), 0) => {
                 self.copied(object, body[0]);
             }
-            (Object::Device(Through::Control), 1) => self.forget(object),
+            (Object::Device(Through::Control), 1) => {
+                if !std::mem::take(&mut self.retired) {
+                    self.tell(Seen::Broken(
+                        "a clipboard left while an offer was on its way",
+                    ));
+                }
+                self.forget(object);
+            }
             (Object::Source(through), 1) => {
                 self.tell(Seen::Uncopied(through));
                 self.forget(object);
@@ -731,15 +759,10 @@ fn a_window_stays_a_window_where_overlays_exist() {
     session.end();
 }
 
-fn with_clipboard(control: bool, keyboard: bool, steals: bool) -> Session {
-    let offers = Offers::Clipboard {
-        control,
-        keyboard,
-        steals,
-    };
-    let session = Session::open(offers, false);
+fn with_clipboard(clipboard: Clipboard) -> Session {
+    let session = Session::open(Offers::Clipboard(clipboard), false);
     session.sees(&[OPENED, Seen::Shown]);
-    if keyboard {
+    if clipboard.keyboard {
         session.focus(true);
     }
     session
@@ -747,7 +770,10 @@ fn with_clipboard(control: bool, keyboard: bool, steals: bool) -> Session {
 
 #[test]
 fn a_window_without_the_keyboard_copies_and_clears_again() {
-    let session = with_clipboard(true, false, false);
+    let session = with_clipboard(Clipboard {
+        control: true,
+        ..Clipboard::default()
+    });
     assert!(session.copies_in_background());
     assert!(session.copy(Some(Duration::from_millis(20))));
     session.sees(&[
@@ -759,7 +785,11 @@ fn a_window_without_the_keyboard_copies_and_clears_again() {
 
 #[test]
 fn a_hidden_window_copies_in_the_background() {
-    let session = with_clipboard(true, true, false);
+    let session = with_clipboard(Clipboard {
+        control: true,
+        keyboard: true,
+        ..Clipboard::default()
+    });
     session.order(WindowCommand::Hide);
     session.sees(&[Seen::Hidden, Seen::Closed]);
     session.focus(false);
@@ -774,8 +804,29 @@ fn a_hidden_window_copies_in_the_background() {
 }
 
 #[test]
+fn a_clipboard_the_desktop_retires_is_replaced_before_the_next_copy() {
+    let session = with_clipboard(Clipboard {
+        control: true,
+        retires: true,
+        ..Clipboard::default()
+    });
+    for _ in 0..3 {
+        assert!(session.copy(Some(Duration::from_millis(1))));
+        session.sees(&[
+            Seen::Copied(Through::Control),
+            Seen::Uncopied(Through::Control),
+        ]);
+    }
+    session.end();
+}
+
+#[test]
 fn a_window_with_the_keyboard_copies_as_the_window() {
-    let session = with_clipboard(true, true, false);
+    let session = with_clipboard(Clipboard {
+        control: true,
+        keyboard: true,
+        ..Clipboard::default()
+    });
     assert!(session.copy(None));
     session.sees(&[Seen::Copied(Through::Window)]);
     session.end();
@@ -783,7 +834,11 @@ fn a_window_with_the_keyboard_copies_as_the_window() {
 
 #[test]
 fn a_copy_replaced_by_another_app_is_given_up() {
-    let session = with_clipboard(true, false, true);
+    let session = with_clipboard(Clipboard {
+        control: true,
+        steals: true,
+        ..Clipboard::default()
+    });
     assert!(session.copy(Some(Duration::from_secs(60))));
     session.sees(&[
         Seen::Copied(Through::Control),
@@ -794,7 +849,7 @@ fn a_copy_replaced_by_another_app_is_given_up() {
 
 #[test]
 fn a_desktop_without_clipboard_control_says_so() {
-    let session = with_clipboard(false, false, false);
+    let session = with_clipboard(Clipboard::default());
     assert!(!session.copies_in_background());
     assert!(!session.copy(None));
     session.end();

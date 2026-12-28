@@ -1,4 +1,5 @@
 use super::State;
+use std::cell::OnceCell;
 use wayland_client::globals::GlobalList;
 use wayland_client::protocol::{wl_data_source::WlDataSource, wl_seat::WlSeat};
 use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop, event_created_child};
@@ -12,11 +13,12 @@ use wayland_protocols::ext::data_control::v1::client::{
 pub(super) struct Background {
     manager: ExtDataControlManagerV1,
     seat: WlSeat,
+    device: OnceCell<ExtDataControlDeviceV1>,
 }
 
 pub(super) enum Source {
     Window(WlDataSource),
-    Background(ExtDataControlSourceV1, ExtDataControlDeviceV1),
+    Background(ExtDataControlSourceV1),
 }
 
 impl Background {
@@ -28,6 +30,7 @@ impl Background {
         Some(Self {
             seat: seat?.clone(),
             manager: globals.bind(qh, 1..=1, ()).ok()?,
+            device: OnceCell::new(),
         })
     }
 
@@ -36,12 +39,20 @@ impl Background {
         for mime in mimes {
             source.offer((*mime).to_owned());
         }
-        let device = self.manager.get_data_device(&self.seat, qh, ());
-        device.set_selection(Some(&source));
-        Source::Background(source, device)
+        self.device
+            .get_or_init(|| self.manager.get_data_device(&self.seat, qh, ()))
+            .set_selection(Some(&source));
+        Source::Background(source)
     }
 
-    pub fn close(self) {
+    fn retire(&mut self) {
+        if let Some(device) = self.device.take() {
+            device.destroy();
+        }
+    }
+
+    pub fn close(mut self) {
+        self.retire();
         self.manager.destroy();
     }
 }
@@ -50,10 +61,7 @@ impl Source {
     pub fn destroy(&self) {
         match self {
             Self::Window(source) => source.destroy(),
-            Self::Background(source, device) => {
-                source.destroy();
-                device.destroy();
-            }
+            Self::Background(source) => source.destroy(),
         }
     }
 }
@@ -82,17 +90,22 @@ impl Dispatch<ExtDataControlSourceV1, u64> for State {
 
 impl Dispatch<ExtDataControlDeviceV1, ()> for State {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &ExtDataControlDeviceV1,
         event: ext_data_control_device_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let ext_data_control_device_v1::Event::Selection { id: Some(offer) }
-        | ext_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } = event
-        {
-            offer.destroy();
+        use ext_data_control_device_v1::Event::{Finished, PrimarySelection, Selection};
+        match event {
+            Selection { id: Some(offer) } | PrimarySelection { id: Some(offer) } => offer.destroy(),
+            Finished => {
+                if let Some(background) = state.clip.background.as_mut() {
+                    background.retire();
+                }
+            }
+            _ => {}
         }
     }
 

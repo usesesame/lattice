@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use super::hyprland::{self, Hyprland};
 use super::{ShellError, validate_app_id};
 use std::time::Duration;
 
@@ -81,6 +83,45 @@ impl QuickAccessShortcut {
             ShortcutKey::Function(n) => out.push_str(&format!("F{n}")),
         }
         out
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn to_hyprland_parts(self) -> (u32, String) {
+        let held = self.modifiers;
+        let mask = [
+            (held.shift, 1),
+            (held.ctrl, 4),
+            (held.alt, 8),
+            (held.super_key, 64),
+        ];
+        let key = match self.key {
+            ShortcutKey::Letter(c) => c.to_ascii_uppercase().to_string(),
+            ShortcutKey::Digit(d) => d.to_string(),
+            ShortcutKey::Function(n) => format!("F{n}"),
+        };
+        (
+            mask.into_iter()
+                .filter_map(|(on, bit)| on.then_some(bit))
+                .sum(),
+            key,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn to_hyprland(self) -> String {
+        let held = self.modifiers;
+        let mut names: Vec<_> = [
+            (held.super_key, "SUPER"),
+            (held.ctrl, "CTRL"),
+            (held.alt, "ALT"),
+            (held.shift, "SHIFT"),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect();
+        let key = self.to_hyprland_parts().1;
+        names.push(&key);
+        names.join(" + ")
     }
 
     pub fn to_win32_parts(self) -> (u32, u32) {
@@ -284,20 +325,59 @@ pub(crate) fn linux_portal_available() -> bool {
         .is_ok()
 }
 
+pub struct GlobalShortcut<'a> {
+    pub app_id: &'a str,
+    pub desktop_entry: &'a str,
+    pub keys: QuickAccessShortcut,
+}
+
 pub fn register_global_shortcut<F>(
-    app_id: &str,
-    shortcut: QuickAccessShortcut,
+    shortcut: GlobalShortcut<'_>,
     on_trigger: F,
 ) -> Result<GlobalShortcutHandle, ShellError>
 where
     F: Fn() + Send + Sync + 'static,
 {
-    let id = validate_app_id(app_id)?;
-    register_platform(id, shortcut, on_trigger)
+    validate_app_id(shortcut.app_id)?;
+    validate_app_id(shortcut.desktop_entry)?;
+    #[cfg(target_os = "linux")]
+    {
+        let on_trigger = std::sync::Arc::new(on_trigger);
+        if let Some(desktop) = Hyprland::running() {
+            let pressed = on_trigger.clone();
+            let key =
+                hyprland::Key::register(desktop, shortcut.app_id, shortcut.keys, move || pressed());
+            match key {
+                Ok(key) => return Ok(GlobalShortcutHandle(Held::Hyprland(key))),
+                Err(taken @ ShellError::Rejected(_)) => return Err(taken),
+                Err(_) => {}
+            }
+        }
+        if !linux_portal_available() {
+            return Err(ShellError::Unavailable(
+                "XDG GlobalShortcuts portal is unavailable in this session".into(),
+            ));
+        }
+        let conn = zbus::blocking::Connection::session()
+            .map_err(|e| ShellError::Unavailable(format!("session D-Bus unavailable: {e}")))?;
+        let key = register_with_portal(conn, &shortcut, move || on_trigger())?;
+        Ok(GlobalShortcutHandle(Held::Portal(key)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    register_platform(shortcut.app_id, shortcut.keys, on_trigger)
 }
 
 #[cfg(target_os = "linux")]
-pub struct GlobalShortcutHandle {
+pub struct GlobalShortcutHandle(Held);
+
+#[cfg(target_os = "linux")]
+enum Held {
+    Hyprland(#[expect(dead_code)] hyprland::Key),
+    Portal(PortalKey),
+}
+
+#[cfg(target_os = "linux")]
+struct PortalKey {
     conn: Option<zbus::blocking::Connection>,
     thread: Option<std::thread::JoinHandle<()>>,
     has_keys: bool,
@@ -306,7 +386,10 @@ pub struct GlobalShortcutHandle {
 impl GlobalShortcutHandle {
     pub fn has_keys(&self) -> bool {
         #[cfg(target_os = "linux")]
-        return self.has_keys;
+        return match &self.0 {
+            Held::Hyprland(_) => true,
+            Held::Portal(key) => key.has_keys,
+        };
         #[cfg(not(target_os = "linux"))]
         true
     }
@@ -371,7 +454,7 @@ fn desktop_gave_keys(
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for GlobalShortcutHandle {
+impl Drop for PortalKey {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
             let _ = conn.close();
@@ -383,28 +466,28 @@ impl Drop for GlobalShortcutHandle {
 }
 
 #[cfg(target_os = "linux")]
-fn register_platform<F>(
-    app_id: &str,
-    shortcut: QuickAccessShortcut,
+fn register_with_portal<F>(
+    conn: zbus::blocking::Connection,
+    shortcut: &GlobalShortcut<'_>,
     on_trigger: F,
-) -> Result<GlobalShortcutHandle, ShellError>
+) -> Result<PortalKey, ShellError>
 where
     F: Fn() + Send + Sync + 'static,
 {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use zbus::blocking::{Connection, MessageIterator};
+    use zbus::blocking::MessageIterator;
     use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
     static SEQ: AtomicU64 = AtomicU64::new(1);
 
-    if !linux_portal_available() {
-        return Err(ShellError::Unavailable(
-            "XDG GlobalShortcuts portal is unavailable in this session".into(),
-        ));
-    }
-    let conn = Connection::session()
-        .map_err(|e| ShellError::Unavailable(format!("session D-Bus unavailable: {e}")))?;
+    let _ = conn.call_method(
+        Some("org.freedesktop.portal.Desktop"),
+        "/org/freedesktop/portal/desktop",
+        Some("org.freedesktop.host.portal.Registry"),
+        "Register",
+        &(shortcut.desktop_entry, HashMap::<&str, Value>::new()),
+    );
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let session_token = format!("lattice_gs_{}_{}", std::process::id(), seq);
     let req_token = format!("lattice_gs_req_{}_{}", std::process::id(), seq);
@@ -500,14 +583,14 @@ where
     )
     .map_err(|e| ShellError::Unavailable(format!("could not watch BindShortcuts response: {e}")))?;
 
-    let shortcut_id = format!("{app_id}.quick-access");
+    let shortcut_id = format!("{}.quick-access", shortcut.app_id);
     let mut shortcut_opts: HashMap<String, OwnedValue> = HashMap::new();
     shortcut_opts.insert(
         "description".into(),
         OwnedValue::try_from(Value::from("Quick access"))
             .map_err(|e| ShellError::Io(e.to_string()))?,
     );
-    let trigger = shortcut.to_xdg_trigger();
+    let trigger = shortcut.keys.to_xdg_trigger();
     shortcut_opts.insert(
         "preferred_trigger".into(),
         OwnedValue::try_from(Value::from(trigger.as_str()))
@@ -575,7 +658,7 @@ where
         })
         .map_err(|e| ShellError::Io(format!("could not spawn shortcut thread: {e}")))?;
 
-    Ok(GlobalShortcutHandle {
+    Ok(PortalKey {
         conn: Some(conn),
         thread: Some(thread),
         has_keys,
@@ -633,8 +716,8 @@ where
             let tid = unsafe { GetCurrentThreadId() };
             let ok = unsafe { RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID, mods, vk) } != 0;
             if !ok {
-                let _ = tx.send(Err(ShellError::Unavailable(
-                    "Windows could not register the requested global shortcut".into(),
+                let _ = tx.send(Err(ShellError::Rejected(
+                    "another shortcut already uses these keys",
                 )));
                 return;
             }
@@ -966,6 +1049,132 @@ mod tests {
         assert_eq!(read(vec![said("/other", 0, HashMap::new())]), None);
     }
 
+    #[cfg(target_os = "linux")]
+    mod portal {
+        use super::super::{GlobalShortcut, parse_shortcut, register_with_portal};
+        use crate::platform::settings::tests::{connect, private_bus};
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex, mpsc::channel};
+        use std::time::Duration;
+        use zbus::fdo;
+        use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+
+        const REQUESTS: &str = "/org/freedesktop/portal/desktop/request";
+        const SESSION: &str = "/org/freedesktop/portal/desktop/session/harbour";
+        const SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
+
+        #[derive(Clone, Default)]
+        struct Named(Arc<Mutex<Vec<String>>>);
+
+        #[zbus::interface(name = "org.freedesktop.host.portal.Registry")]
+        impl Named {
+            fn register(&self, app_id: String, _options: HashMap<String, OwnedValue>) {
+                self.0.lock().unwrap().push(app_id);
+            }
+        }
+
+        struct Keys(Named);
+
+        impl Keys {
+            async fn answer(
+                conn: &zbus::Connection,
+                asked: &zbus::message::Header<'_>,
+                options: &HashMap<String, OwnedValue>,
+                results: HashMap<&str, Value<'_>>,
+            ) -> OwnedObjectPath {
+                let sender = asked.sender().unwrap().trim_start_matches(':');
+                let sender = sender.replace('.', "_");
+                let token = <&str>::try_from(&options["handle_token"]).unwrap();
+                let request = format!("{REQUESTS}/{sender}/{token}");
+                let request = OwnedObjectPath::try_from(request).unwrap();
+                conn.emit_signal(
+                    None::<&str>,
+                    &request,
+                    "org.freedesktop.portal.Request",
+                    "Response",
+                    &(0u32, results),
+                )
+                .await
+                .unwrap();
+                request
+            }
+        }
+
+        #[zbus::interface(name = "org.freedesktop.portal.GlobalShortcuts")]
+        impl Keys {
+            async fn create_session(
+                &self,
+                options: HashMap<String, OwnedValue>,
+                #[zbus(connection)] conn: &zbus::Connection,
+                #[zbus(header)] asked: zbus::message::Header<'_>,
+            ) -> fdo::Result<OwnedObjectPath> {
+                if self.0.0.lock().unwrap().is_empty() {
+                    return Err(fdo::Error::AccessDenied("An app id is required".into()));
+                }
+                let results = HashMap::from([("session_handle", SESSION.into())]);
+                Ok(Self::answer(conn, &asked, &options, results).await)
+            }
+
+            async fn bind_shortcuts(
+                &self,
+                _session: OwnedObjectPath,
+                shortcuts: Vec<(String, HashMap<String, OwnedValue>)>,
+                _parent: String,
+                options: HashMap<String, OwnedValue>,
+                #[zbus(connection)] conn: &zbus::Connection,
+                #[zbus(header)] asked: zbus::message::Header<'_>,
+            ) -> OwnedObjectPath {
+                let bound: Vec<(String, HashMap<String, Value>)> = shortcuts
+                    .into_iter()
+                    .map(|(id, _)| {
+                        let keys = ("trigger_description".into(), "Ctrl+Alt+S".into());
+                        (id, HashMap::from([keys]))
+                    })
+                    .collect();
+                let results = HashMap::from([("shortcuts", bound.into())]);
+                Self::answer(conn, &asked, &options, results).await
+            }
+        }
+
+        fn shortcut(desktop_entry: &str) -> GlobalShortcut<'_> {
+            GlobalShortcut {
+                app_id: "org.example.vault",
+                desktop_entry,
+                keys: parse_shortcut("Ctrl+Alt+S").unwrap(),
+            }
+        }
+
+        #[test]
+        fn an_app_says_who_it_is_before_it_asks_for_keys() {
+            let (_bus, address) = private_bus();
+            let named = Named::default();
+            let portal = connect(&address);
+            let server = portal.object_server();
+            let path = "/org/freedesktop/portal/desktop";
+            server.at(path, named.clone()).unwrap();
+            server.at(path, Keys(named.clone())).unwrap();
+            portal
+                .request_name("org.freedesktop.portal.Desktop")
+                .unwrap();
+            let (pressed, presses) = channel();
+            let key = register_with_portal(connect(&address), &shortcut("Vault"), move || {
+                let _ = pressed.send(());
+            })
+            .unwrap();
+            assert!(key.has_keys);
+            assert_eq!(*named.0.lock().unwrap(), ["Vault"]);
+            let session = ObjectPath::try_from(SESSION).unwrap();
+            for id in ["org.example.other", "org.example.vault.quick-access"] {
+                let press = (&session, id, 7u64, HashMap::<&str, Value>::new());
+                portal
+                    .emit_signal(None::<&str>, path, SHORTCUTS, "Activated", &press)
+                    .unwrap();
+            }
+            presses.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(presses.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn shortcut_parser_normalizes_valid_inputs_and_rejects_unsafe_bare_keys() {
         let parsed = parse_shortcut(DEFAULT_QUICK_ACCESS_SHORTCUT).unwrap();
@@ -1071,7 +1280,12 @@ mod tests {
     fn macos_global_shortcut_fails_closed_off_main_thread() {
         let shortcut = parse_shortcut(DEFAULT_QUICK_ACCESS_SHORTCUT).unwrap();
         let err = std::thread::spawn(move || {
-            register_global_shortcut("dev.sesame.test", shortcut, || {}).err()
+            let shortcut = GlobalShortcut {
+                app_id: "dev.sesame.test",
+                desktop_entry: "Sesame",
+                keys: shortcut,
+            };
+            register_global_shortcut(shortcut, || {}).err()
         })
         .join()
         .unwrap();

@@ -260,7 +260,7 @@ fn watch(conn: &zbus::blocking::Connection, shared: &Shared) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::platform::title_bar::{Notice, Support, window_buttons};
     use crate::platform::{TitleBarState, WindowCommand};
@@ -296,7 +296,7 @@ mod tests {
         assert!(d.settings().reduced_motion);
     }
 
-    struct Bus {
+    pub(in crate::platform) struct Bus {
         daemon: std::process::Child,
         dir: std::path::PathBuf,
     }
@@ -309,7 +309,7 @@ mod tests {
         }
     }
 
-    fn private_bus() -> (Bus, String) {
+    pub(in crate::platform) fn private_bus() -> (Bus, String) {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir =
@@ -332,7 +332,7 @@ mod tests {
         (bus, address)
     }
 
-    fn connect(address: &str) -> zbus::blocking::Connection {
+    pub(in crate::platform) fn connect(address: &str) -> zbus::blocking::Connection {
         zbus::blocking::connection::Builder::address(address)
             .and_then(|b| b.build())
             .expect("connect to the private bus")

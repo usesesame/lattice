@@ -26,11 +26,15 @@ struct Probe {
     accessibility_updates: usize,
     copy: Option<ClipboardRequest>,
     copied: Vec<bool>,
+    closer: Option<Waker>,
+    leaving: bool,
+    leave: Arc<AtomicBool>,
     #[cfg(target_os = "windows")]
     excluded_before_shown: bool,
 }
 
 const TITLE: &str = "Lattice window test";
+const LONGEST_GOODBYE: Duration = Duration::from_secs(5);
 
 #[cfg(target_os = "windows")]
 fn excluded_and_hidden() -> bool {
@@ -49,6 +53,20 @@ fn excluded_and_hidden() -> bool {
 }
 
 impl Probe {
+    fn leave_from_a_worker(&mut self) {
+        self.leaving = true;
+        let leave = self.leave.clone();
+        let waker = self.closer.take().unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            leave.store(true, Ordering::Release);
+            waker.wake();
+            std::thread::sleep(LONGEST_GOODBYE);
+            eprintln!("the window stayed after a worker asked it to close");
+            std::process::exit(1);
+        });
+    }
+
     fn scene(&mut self, surface: SurfaceInfo) {
         let (width, height) = surface.logical_size();
         let x = if self.worker.load(Ordering::Acquire) {
@@ -72,6 +90,7 @@ impl Probe {
 
 impl App for Probe {
     fn connect(&mut self, waker: Waker) {
+        self.closer = Some(waker.clone());
         self.waker = Some(waker);
     }
 
@@ -139,15 +158,20 @@ impl App for Probe {
                 clear_after: Some(Duration::from_secs(20)),
             });
         }
+        if self.task_deadline().is_some_and(|t| t <= now) {
+            self.leave_from_a_worker();
+        }
         Reply {
             redraw: !self.redrawn && self.worker.load(Ordering::Acquire),
-            close: self.task_deadline().is_some_and(|t| t <= now),
+            close: self.leave.load(Ordering::Acquire),
             ..Default::default()
         }
     }
 
     fn task_deadline(&self) -> Option<Instant> {
-        self.activation_deadline.or(self.timer)
+        self.activation_deadline
+            .or(self.timer)
+            .filter(|_| !self.leaving)
     }
     fn wake(&mut self) -> Option<Instant> {
         None

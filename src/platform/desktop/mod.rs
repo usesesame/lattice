@@ -57,6 +57,11 @@ fn exclude_from_capture(window: &Window) -> Result<(), PlatformError> {
     })
 }
 
+fn end(el: &ActiveEventLoop) {
+    el.set_control_flow(ControlFlow::Poll);
+    el.exit();
+}
+
 struct Host<'a> {
     app: &'a mut dyn App,
     options: WindowOptions,
@@ -111,7 +116,7 @@ impl Host<'_> {
             self.clipboard.copy_late(self.app, self.window.as_ref());
         }
         if reply.close {
-            el.exit();
+            end(el);
             return;
         }
         if let Some(window) = &self.window
@@ -132,7 +137,7 @@ impl Host<'_> {
                     #[cfg(target_os = "windows")]
                     title_bar::command(window, command);
                     #[cfg(not(target_os = "windows"))]
-                    el.exit();
+                    end(el);
                 }
             }
         }
@@ -256,7 +261,7 @@ impl Host<'_> {
             self.reset_session();
         }
         if reply.close {
-            el.exit();
+            end(el);
             return Ok(());
         }
         let window = self.window.as_ref().unwrap();
@@ -334,7 +339,7 @@ impl Host<'_> {
                 self.reply(el, reply);
             }
             WindowEvent::CloseRequested => self.dispatch(el, Event::CloseRequested),
-            WindowEvent::Destroyed => el.exit(),
+            WindowEvent::Destroyed => end(el),
             WindowEvent::RedrawRequested => self.draw(el)?,
             WindowEvent::Moved(_) => self.follow_monitor(),
             WindowEvent::Resized(size) => {
@@ -432,7 +437,7 @@ impl Host<'_> {
 
     fn fail(&mut self, el: &ActiveEventLoop, error: PlatformError) {
         self.failure = Some(error);
-        el.exit();
+        end(el);
     }
 }
 

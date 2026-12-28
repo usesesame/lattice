@@ -1,11 +1,11 @@
 #![cfg(target_os = "linux")]
 
-use latticeui::platform::shell::{TrayConfig, create_tray};
+use latticeui::platform::shell::{TrayConfig, TrayPicture, TrayReport, create_tray};
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
-use zbus::blocking::{Connection, connection::Builder, fdo::DBusProxy};
+use zbus::blocking::{Connection, Proxy, connection::Builder, fdo::DBusProxy};
 
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -61,27 +61,49 @@ impl Drop for Bus {
 }
 
 #[test]
-fn the_icon_returns_when_the_bar_restarts_and_leaves_with_its_handle() {
+fn the_icon_follows_the_bar_and_leaves_with_its_handle() {
     let bus = Bus::start();
     unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &bus.address) };
-    let (first, names) = bus.bar();
     let config = TrayConfig {
         app_id: "dev.lattice.harbour".into(),
         title: "Harbour".into(),
         tooltip: "Harbour".into(),
+        pictures: vec![TrayPicture::from_rgba(1, &[10, 20, 30, 40])],
+        ..TrayConfig::default()
     };
-    let tray = create_tray(config, |_| {}).unwrap();
-    let name = names.recv_timeout(PATIENCE).unwrap();
+    let (sent, reports) = mpsc::channel();
+    let tray = create_tray(config, move |report| sent.send(report).unwrap()).unwrap();
+    let shown = || reports.recv_timeout(PATIENCE);
+    assert_eq!(shown(), Ok(TrayReport::Shown(false)));
 
-    for _ in 0..2 {
-        first.release_name(WATCHER).unwrap();
+    let mut name = None;
+    for _ in 0..3 {
         let (bar, names) = bus.bar();
-        assert_eq!(names.recv_timeout(PATIENCE).as_ref(), Ok(&name));
+        let icon = names.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(name.get_or_insert(icon.clone()), &icon);
+        assert_eq!(shown(), Ok(TrayReport::Shown(true)));
         bar.release_name(WATCHER).unwrap();
+        assert_eq!(shown(), Ok(TrayReport::Shown(false)));
     }
 
+    let name = name.unwrap();
+    let visitor = Builder::address(bus.address.as_str())
+        .unwrap()
+        .build()
+        .unwrap();
+    let item = Proxy::new(
+        &visitor,
+        name.as_str(),
+        "/StatusNotifierItem",
+        "org.kde.StatusNotifierItem",
+    )
+    .unwrap();
+    let pictures: Vec<(i32, i32, Vec<u8>)> = item.get_property("IconPixmap").unwrap();
+    assert_eq!(pictures, [(1, 1, vec![40, 10, 20, 30])]);
+    assert_eq!(item.get_property::<String>("IconName").unwrap(), "");
+
     drop(tray);
-    let owners = DBusProxy::new(&first).unwrap();
+    let owners = DBusProxy::new(&visitor).unwrap();
     let name = zbus::names::BusName::try_from(name.as_str()).unwrap();
     let start = Instant::now();
     while owners.name_has_owner(name.clone()).unwrap() {

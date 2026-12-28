@@ -1,4 +1,10 @@
+#[cfg(target_os = "windows")]
+mod windows;
+
 use super::{ShellError, ShellEvent, validate_app_id};
+
+const MAX_PICTURES: usize = 8;
+const MAX_PICTURE_SIDE: u32 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayMenuAction {
@@ -73,11 +79,43 @@ impl TrayMenuAction {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayReport {
+    Chosen(TrayMenuAction),
+    Shown(bool),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayPicture {
+    pub side: u32,
+    pub argb: Vec<u8>,
+}
+
+impl TrayPicture {
+    pub fn from_rgba(side: u32, rgba: &[u8]) -> Self {
+        let argb = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b, a]| [a, r, g, b])
+            .collect();
+        Self { side, argb }
+    }
+
+    fn is_whole(&self) -> bool {
+        (1..=MAX_PICTURE_SIDE).contains(&self.side)
+            && self.argb.len() == (self.side * self.side * 4) as usize
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrayConfig {
     pub app_id: String,
     pub title: String,
     pub tooltip: String,
+    pub pictures: Vec<TrayPicture>,
+    pub windows_icon: Option<u16>,
+    pub windows_id: u32,
 }
 
 impl TrayConfig {
@@ -99,33 +137,26 @@ impl TrayConfig {
                 "tray tooltip must be 1 to 120 printable characters",
             ));
         }
+        if self.pictures.len() > MAX_PICTURES || !self.pictures.iter().all(TrayPicture::is_whole) {
+            return Err(ShellError::InvalidInput(
+                "tray pictures must be whole squares of at most 256 pixels",
+            ));
+        }
         Ok(())
     }
 }
 
-pub fn create_tray<F>(config: TrayConfig, on_action: F) -> Result<TrayHandle, ShellError>
+pub fn create_tray<F>(config: TrayConfig, report: F) -> Result<TrayHandle, ShellError>
 where
-    F: Fn(TrayMenuAction) + Send + Sync + 'static,
+    F: Fn(TrayReport) + Send + Sync + 'static,
 {
     config.validate()?;
-    create_tray_platform(config, on_action)
+    create_tray_platform(config, report)
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn linux_watcher_available() -> bool {
-    let Ok(conn) = zbus::blocking::Connection::session() else {
-        return false;
-    };
-    conn.call_method(
-        Some("org.freedesktop.DBus"),
-        "/org/freedesktop/DBus",
-        Some("org.freedesktop.DBus"),
-        "NameHasOwner",
-        &("org.kde.StatusNotifierWatcher",),
-    )
-    .ok()
-    .and_then(|reply| reply.body().deserialize::<bool>().ok())
-    .unwrap_or(false)
+pub(crate) fn linux_bus_available() -> bool {
+    zbus::blocking::Connection::session().is_ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -143,7 +174,13 @@ impl Drop for TrayHandle {
 }
 
 #[cfg(target_os = "linux")]
-type SniToolTip<'a> = (&'a str, Vec<(i32, i32, Vec<u8>)>, &'a str, &'a str);
+type SniPicture<'a> = (i32, i32, &'a [u8]);
+
+#[cfg(target_os = "linux")]
+type SniToolTip<'a> = (&'a str, Vec<SniPicture<'a>>, &'a str, &'a str);
+
+#[cfg(target_os = "linux")]
+type Report = std::sync::Arc<dyn Fn(TrayReport) + Send + Sync>;
 
 #[cfg(target_os = "linux")]
 type DbusMenuProperties = std::collections::HashMap<String, zbus::zvariant::OwnedValue>;
@@ -159,7 +196,8 @@ struct LinuxSniItem {
     id: String,
     title: String,
     tooltip: String,
-    on_action: std::sync::Arc<dyn Fn(TrayMenuAction) + Send + Sync>,
+    pictures: Vec<TrayPicture>,
+    report: Report,
 }
 
 #[cfg(target_os = "linux")]
@@ -187,7 +225,22 @@ impl LinuxSniItem {
 
     #[zbus(property)]
     fn icon_name(&self) -> &str {
-        "dialog-password"
+        if self.pictures.is_empty() {
+            "dialog-password"
+        } else {
+            ""
+        }
+    }
+
+    #[zbus(property)]
+    fn icon_pixmap(&self) -> Vec<SniPicture<'_>> {
+        self.pictures
+            .iter()
+            .map(|picture| {
+                let side = picture.side.cast_signed();
+                (side, side, picture.argb.as_slice())
+            })
+            .collect()
     }
 
     #[zbus(property)]
@@ -206,15 +259,15 @@ impl LinuxSniItem {
     }
 
     fn activate(&self, _x: i32, _y: i32) {
-        (self.on_action)(TrayMenuAction::Open);
+        (self.report)(TrayReport::Chosen(TrayMenuAction::Open));
     }
 
     fn secondary_activate(&self, _x: i32, _y: i32) {
-        (self.on_action)(TrayMenuAction::QuickAccess);
+        (self.report)(TrayReport::Chosen(TrayMenuAction::QuickAccess));
     }
 
     fn context_menu(&self, _x: i32, _y: i32) {
-        (self.on_action)(TrayMenuAction::Open);
+        (self.report)(TrayReport::Chosen(TrayMenuAction::Open));
     }
 }
 
@@ -251,7 +304,7 @@ fn unknown_menu_item(id: i32) -> zbus::fdo::Error {
 
 #[cfg(target_os = "linux")]
 struct LinuxDbusMenu {
-    on_action: std::sync::Arc<dyn Fn(TrayMenuAction) + Send + Sync>,
+    report: Report,
 }
 
 #[cfg(target_os = "linux")]
@@ -356,7 +409,7 @@ impl LinuxDbusMenu {
         if event_id == "clicked"
             && let Some(action) = action
         {
-            (self.on_action)(action);
+            (self.report)(TrayReport::Chosen(action));
         }
         action.is_some() || id == MENU_ROOT
     }
@@ -392,27 +445,22 @@ fn watch_for_bars(
 }
 
 #[cfg(target_os = "linux")]
-fn create_tray_platform<F>(config: TrayConfig, on_action: F) -> Result<TrayHandle, ShellError>
+fn create_tray_platform<F>(config: TrayConfig, report: F) -> Result<TrayHandle, ShellError>
 where
-    F: Fn(TrayMenuAction) + Send + Sync + 'static,
+    F: Fn(TrayReport) + Send + Sync + 'static,
 {
-    use std::sync::Arc;
     use zbus::blocking::connection::Builder;
 
-    if !linux_watcher_available() {
-        return Err(ShellError::Unavailable(
-            "StatusNotifierWatcher is unavailable in this desktop session".into(),
-        ));
-    }
-    let callback: Arc<dyn Fn(TrayMenuAction) + Send + Sync> = Arc::new(on_action);
+    let report: Report = std::sync::Arc::new(report);
     let item = LinuxSniItem {
         id: config.app_id,
         title: config.title,
         tooltip: config.tooltip,
-        on_action: Arc::clone(&callback),
+        pictures: config.pictures,
+        report: report.clone(),
     };
     let menu = LinuxDbusMenu {
-        on_action: callback,
+        report: report.clone(),
     };
     let conn = Builder::session()
         .map_err(|e| ShellError::Unavailable(format!("session D-Bus unavailable: {e}")))?
@@ -430,16 +478,18 @@ where
         .to_owned();
     let bars = watch_for_bars(&conn)
         .map_err(|e| ShellError::Io(format!("could not watch for tray hosts: {e}")))?;
-    register_item(&conn, &bus_name)
-        .map_err(|e| ShellError::Unavailable(format!("RegisterStatusNotifierItem failed: {e}")))?;
     let announced = conn.clone();
+    let announce = move |bar: bool| {
+        let shown = bar && register_item(&announced, &bus_name).is_ok();
+        report(TrayReport::Shown(shown));
+    };
+    announce(true);
     std::thread::Builder::new()
         .name("lattice-tray".into())
         .spawn(move || {
             for change in bars.flatten() {
-                let owner = change.body().deserialize::<(String, String, String)>();
-                if owner.is_ok_and(|(_, _, new)| !new.is_empty()) {
-                    let _ = register_item(&announced, &bus_name);
+                if let Ok((_, _, owner)) = change.body().deserialize::<(String, String, String)>() {
+                    announce(!owner.is_empty());
                 }
             }
         })
@@ -449,241 +499,19 @@ where
 }
 
 #[cfg(target_os = "windows")]
-pub struct TrayHandle {
-    hwnd: std::sync::Arc<std::sync::atomic::AtomicIsize>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
+pub use windows::TrayHandle;
 
 #[cfg(target_os = "windows")]
-impl Drop for TrayHandle {
-    fn drop(&mut self) {
-        use windows_sys::Win32::{
-            Foundation::HWND,
-            UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE},
-        };
-        let raw = self.hwnd.load(std::sync::atomic::Ordering::Acquire);
-        if raw != 0 {
-            unsafe {
-                PostMessageW(raw as HWND, WM_CLOSE, 0, 0);
-            }
-        }
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-const TRAY_CALLBACK_MSG: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 1;
-
-#[cfg(target_os = "windows")]
-struct WinTrayState {
-    on_action: Box<dyn Fn(TrayMenuAction) + Send + Sync>,
-}
-
-#[cfg(target_os = "windows")]
-fn wide_null(s: &str) -> Vec<u16> {
-    let mut out: Vec<u16> = s.encode_utf16().collect();
-    out.push(0);
-    out
-}
-
-#[cfg(target_os = "windows")]
-unsafe extern "system" fn win_tray_proc(
-    hwnd: windows_sys::Win32::Foundation::HWND,
-    msg: u32,
-    wparam: windows_sys::Win32::Foundation::WPARAM,
-    lparam: windows_sys::Win32::Foundation::LPARAM,
-) -> windows_sys::Win32::Foundation::LRESULT {
-    use windows_sys::Win32::{
-        Foundation::POINT,
-        UI::WindowsAndMessaging::{
-            AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow,
-            GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, MF_STRING, PostQuitMessage,
-            SetForegroundWindow, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD, TrackPopupMenu,
-            WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
-        },
-    };
-
-    if msg == WM_CLOSE {
-        let mut nid: windows_sys::Win32::UI::Shell::NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-        nid.cbSize = size_of::<windows_sys::Win32::UI::Shell::NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
-        nid.uID = 1;
-        unsafe {
-            windows_sys::Win32::UI::Shell::Shell_NotifyIconW(
-                windows_sys::Win32::UI::Shell::NIM_DELETE,
-                &nid,
-            );
-            DestroyWindow(hwnd);
-        }
-        return 0;
-    }
-    if msg == WM_DESTROY {
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            PostQuitMessage(0);
-        }
-        return 0;
-    }
-    if msg == TRAY_CALLBACK_MSG {
-        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WinTrayState;
-        if !ptr.is_null() {
-            let state = unsafe { &*ptr };
-            let event = (lparam & 0xFFFF) as u32;
-            if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
-                (state.on_action)(TrayMenuAction::Open);
-                return 0;
-            }
-            if event == WM_RBUTTONUP {
-                let menu = unsafe { CreatePopupMenu() };
-                if !menu.is_null() {
-                    for action in TrayMenuAction::ALL {
-                        let label = wide_null(action.label());
-                        unsafe {
-                            AppendMenuW(menu, MF_STRING, action.menu_id() as usize, label.as_ptr());
-                        }
-                    }
-                    let mut pt = POINT::default();
-                    unsafe {
-                        GetCursorPos(&mut pt);
-                        SetForegroundWindow(hwnd);
-                    }
-                    let selected = unsafe {
-                        TrackPopupMenu(
-                            menu,
-                            TPM_RETURNCMD | TPM_NONOTIFY,
-                            pt.x,
-                            pt.y,
-                            0,
-                            hwnd,
-                            std::ptr::null(),
-                        )
-                    };
-                    unsafe { DestroyMenu(menu) };
-                    if let Some(action) = TrayMenuAction::from_menu_id(selected) {
-                        (state.on_action)(action);
-                    }
-                }
-                return 0;
-            }
-        }
-    }
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-}
-
-#[cfg(target_os = "windows")]
-fn create_tray_platform<F>(config: TrayConfig, on_action: F) -> Result<TrayHandle, ShellError>
+fn create_tray_platform<F>(config: TrayConfig, report: F) -> Result<TrayHandle, ShellError>
 where
-    F: Fn(TrayMenuAction) + Send + Sync + 'static,
+    F: Fn(TrayReport) + Send + Sync + 'static,
 {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicIsize, Ordering};
-    use windows_sys::Win32::UI::{
-        Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAW, Shell_NotifyIconW},
-        WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
-            HWND_MESSAGE, IDI_APPLICATION, LoadIconW, MSG, RegisterClassExW, SetWindowLongPtrW,
-            TranslateMessage, UnregisterClassW, WNDCLASSEXW,
-        },
-    };
-
-    let class_name = wide_null(&format!("LatticeTrayClass_{}", config.app_id));
-    let tooltip_wide: Vec<u16> = config.tooltip.encode_utf16().collect();
-    let hwnd_slot = Arc::new(AtomicIsize::new(0));
-    let thread_hwnd = Arc::clone(&hwnd_slot);
-    let (tx, rx) = std::sync::mpsc::channel();
-    let thread = std::thread::Builder::new()
-        .name("lattice-tray".into())
-        .spawn(move || {
-            let wc = WNDCLASSEXW {
-                cbSize: size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(win_tray_proc),
-                lpszClassName: class_name.as_ptr(),
-                ..Default::default()
-            };
-            unsafe { RegisterClassExW(&wc) };
-            let hwnd = unsafe {
-                CreateWindowExW(
-                    0,
-                    class_name.as_ptr(),
-                    std::ptr::null(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    HWND_MESSAGE,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                )
-            };
-            if hwnd.is_null() {
-                let _ = tx.send(Err(ShellError::Io(
-                    "could not create Windows tray window".into(),
-                )));
-                unsafe { UnregisterClassW(class_name.as_ptr(), std::ptr::null_mut()) };
-                return;
-            }
-            let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = hwnd;
-            nid.uID = 1;
-            nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-            nid.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
-            nid.uCallbackMessage = TRAY_CALLBACK_MSG;
-            let copy_len = tooltip_wide.len().min(nid.szTip.len().saturating_sub(1));
-            nid.szTip[..copy_len].copy_from_slice(&tooltip_wide[..copy_len]);
-            if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } == 0 {
-                let _ = tx.send(Err(ShellError::Unavailable(
-                    "Windows could not install tray icon".into(),
-                )));
-                unsafe {
-                    DestroyWindow(hwnd);
-                    UnregisterClassW(class_name.as_ptr(), std::ptr::null_mut());
-                }
-                return;
-            }
-            let state_ptr = Box::into_raw(Box::new(WinTrayState {
-                on_action: Box::new(on_action),
-            }));
-            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
-            thread_hwnd.store(hwnd as isize, Ordering::Release);
-            let _ = tx.send(Ok(()));
-            let mut msg = MSG::default();
-            while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
-                unsafe {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-            unsafe {
-                drop(Box::from_raw(state_ptr));
-                UnregisterClassW(class_name.as_ptr(), std::ptr::null_mut());
-            }
-        })
-        .map_err(|e| ShellError::Io(format!("could not spawn tray thread: {e}")))?;
-
-    match rx.recv() {
-        Ok(Ok(())) => Ok(TrayHandle {
-            hwnd: hwnd_slot,
-            thread: Some(thread),
-        }),
-        Ok(Err(e)) => {
-            let _ = thread.join();
-            Err(e)
-        }
-        Err(_) => {
-            let _ = thread.join();
-            Err(ShellError::Io("tray thread exited unexpectedly".into()))
-        }
-    }
+    windows::create(config, report)
 }
 
 #[cfg(target_os = "macos")]
 mod macos_tray {
-    use super::{ShellError, TrayConfig, TrayMenuAction};
+    use super::{ShellError, TrayConfig, TrayMenuAction, TrayReport};
     use objc2::exception::catch;
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{NSObject, NSObjectProtocol};
@@ -696,7 +524,7 @@ mod macos_tray {
     use std::sync::Arc;
 
     struct MacTrayTargetIvars {
-        on_action: Arc<dyn Fn(TrayMenuAction) + Send + Sync>,
+        report: Arc<dyn Fn(TrayReport) + Send + Sync>,
     }
 
     declare_class!(
@@ -725,7 +553,7 @@ mod macos_tray {
                         && let Some(action) = TrayMenuAction::from_menu_id(id)
                     {
                         let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            (self.ivars().on_action)(action);
+                            (self.ivars().report)(TrayReport::Chosen(action));
                         }));
                     }
                 });
@@ -736,8 +564,8 @@ mod macos_tray {
     );
 
     impl MacTrayTarget {
-        fn new(on_action: Arc<dyn Fn(TrayMenuAction) + Send + Sync>) -> Retained<Self> {
-            let this = Self::alloc().set_ivars(MacTrayTargetIvars { on_action });
+        fn new(report: Arc<dyn Fn(TrayReport) + Send + Sync>) -> Retained<Self> {
+            let this = Self::alloc().set_ivars(MacTrayTargetIvars { report });
             unsafe { msg_send_id![super(this), init] }
         }
     }
@@ -765,22 +593,23 @@ mod macos_tray {
         }
     }
 
-    pub fn create<F>(config: TrayConfig, on_action: F) -> Result<MacTrayHandle, ShellError>
+    pub fn create<F>(config: TrayConfig, report: F) -> Result<MacTrayHandle, ShellError>
     where
-        F: Fn(TrayMenuAction) + Send + Sync + 'static,
+        F: Fn(TrayReport) + Send + Sync + 'static,
     {
         let Some(mtm) = MainThreadMarker::new() else {
             return Err(ShellError::Unavailable(
                 "macOS system tray must be created on the main thread".into(),
             ));
         };
-        let on_action: Arc<dyn Fn(TrayMenuAction) + Send + Sync> = Arc::new(on_action);
+        let report: Arc<dyn Fn(TrayReport) + Send + Sync> = Arc::new(report);
+        let shown = report.clone();
         autoreleasepool(|_| {
             unsafe {
                 catch(AssertUnwindSafe(|| {
                     let title = NSString::from_str(&config.title);
                     let tooltip = NSString::from_str(&config.tooltip);
-                    let target = MacTrayTarget::new(on_action);
+                    let target = MacTrayTarget::new(report);
                     let menu = NSMenu::initWithTitle(mtm.alloc(), &title);
                     for action in TrayMenuAction::ALL {
                         let label = NSString::from_str(action.label());
@@ -809,6 +638,7 @@ mod macos_tray {
                 }))
             }
             .map_err(|_| ShellError::Io("macOS system tray threw an Objective-C exception".into()))
+            .inspect(|_| shown(TrayReport::Shown(true)))
         })
     }
 }
@@ -817,20 +647,20 @@ mod macos_tray {
 pub type TrayHandle = macos_tray::MacTrayHandle;
 
 #[cfg(target_os = "macos")]
-fn create_tray_platform<F>(config: TrayConfig, on_action: F) -> Result<TrayHandle, ShellError>
+fn create_tray_platform<F>(config: TrayConfig, report: F) -> Result<TrayHandle, ShellError>
 where
-    F: Fn(TrayMenuAction) + Send + Sync + 'static,
+    F: Fn(TrayReport) + Send + Sync + 'static,
 {
-    macos_tray::create(config, on_action)
+    macos_tray::create(config, report)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub struct TrayHandle;
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-fn create_tray_platform<F>(_config: TrayConfig, _on_action: F) -> Result<TrayHandle, ShellError>
+fn create_tray_platform<F>(_config: TrayConfig, _report: F) -> Result<TrayHandle, ShellError>
 where
-    F: Fn(TrayMenuAction) + Send + Sync + 'static,
+    F: Fn(TrayReport) + Send + Sync + 'static,
 {
     Err(ShellError::Unavailable(
         "system tray is unsupported on this platform".into(),
@@ -847,8 +677,15 @@ mod tests {
             app_id: "dev.sesame.desktop".into(),
             title: "Sesame".into(),
             tooltip: "Sesame local vault".into(),
+            pictures: vec![TrayPicture::from_rgba(2, &[1, 2, 3, 4].repeat(4))],
+            ..TrayConfig::default()
         };
         assert!(good.validate().is_ok());
+        assert_eq!(good.pictures[0].argb, [4, 1, 2, 3].repeat(4));
+        let picture = |side, bytes| TrayPicture {
+            side,
+            argb: vec![0; bytes],
+        };
 
         for bad in [
             TrayConfig {
@@ -869,6 +706,22 @@ mod tests {
             },
             TrayConfig {
                 tooltip: "\r\nSesame\t".into(),
+                ..good.clone()
+            },
+            TrayConfig {
+                pictures: vec![picture(0, 0)],
+                ..good.clone()
+            },
+            TrayConfig {
+                pictures: vec![picture(4, 63)],
+                ..good.clone()
+            },
+            TrayConfig {
+                pictures: vec![picture(257, 257 * 257 * 4)],
+                ..good.clone()
+            },
+            TrayConfig {
+                pictures: vec![picture(1, 4); 9],
                 ..good.clone()
             },
         ] {
@@ -899,6 +752,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod linux;
 
+    #[cfg(target_os = "windows")]
+    mod windows;
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_tray_fails_closed_off_main_thread() {
@@ -908,6 +764,7 @@ mod tests {
                     app_id: "dev.sesame.test".into(),
                     title: "Sesame".into(),
                     tooltip: "Sesame local vault".into(),
+                    ..TrayConfig::default()
                 },
                 |_| {},
             )

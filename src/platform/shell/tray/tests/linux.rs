@@ -29,7 +29,11 @@ impl Bar {
         let (menu_end, bar_end) = UnixStream::pair().unwrap();
         let (sent, actions) = mpsc::channel();
         let menu = LinuxDbusMenu {
-            on_action: Arc::new(move |action| sent.send(action).unwrap()),
+            report: Arc::new(move |report| {
+                if let TrayReport::Chosen(action) = report {
+                    sent.send(action).unwrap();
+                }
+            }),
         };
         let serving = std::thread::spawn(move || {
             Builder::async_io_unix_stream(menu_end)

@@ -115,6 +115,23 @@ impl Clipboard {
         deadline != Some(now) && self.publish(access, text, sensitive, deadline)
     }
 
+    pub(super) fn copy_late(&mut self, app: &mut dyn App, window: Option<&Arc<Window>>) {
+        for request in app.clipboard() {
+            let ClipboardRequest::Copy {
+                text,
+                sensitive,
+                clear_after,
+            } = request
+            else {
+                continue;
+            };
+            let written = Session::new(app.session_monitor().map(|m| m.gate()))
+                .and_then(|session| Access::for_window(window?, session))
+                .is_some_and(|access| self.write(&access, &text, sensitive, clear_after));
+            app.clipboard_written(written);
+        }
+    }
+
     pub(super) fn dispatch(
         &mut self,
         app: &mut dyn App,

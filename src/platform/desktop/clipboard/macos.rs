@@ -18,7 +18,7 @@ pub(super) struct Access {
 
 impl Access {
     pub(super) fn for_window(window: &Arc<Window>, session: Session) -> Option<Self> {
-        window.has_focus().then(|| Self {
+        Some(Self {
             window: window.clone(),
             session,
         })
@@ -118,7 +118,7 @@ impl Clipboard {
             text,
             sensitive,
             deadline,
-            || access.current(),
+            || access.session.current(),
         )
     }
 

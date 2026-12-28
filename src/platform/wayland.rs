@@ -3,8 +3,8 @@ use super::ime::{Purpose, Request, Session};
 use super::requires_presented_target;
 use super::title_bar::{Bar, Delivery, Grab, Support, window_buttons};
 use super::transfer::{
-    MAX_WRITERS, Owner, PasteFrom, Pump, Reader, Writer, add_mime, copy_target, data_for,
-    offered_mimes, paste_from,
+    MAX_PASTE_BYTES, MAX_WRITERS, Owner, PasteFrom, Pump, Reader, Writer, add_mime, copy_target,
+    data_for, offered_mimes, paste_from,
 };
 use super::xkb::{Keyboard, MAX_KEYMAP_BYTES};
 use super::{
@@ -16,10 +16,12 @@ use super::{GpuPrepareStep, prepare_for_gpu};
 use crate::raster::{Canvas, PixelRect};
 use crate::secret::Secret;
 use crate::style::value::Rgba;
+use background_copy::{Background, Source};
+use panel::{Overlay, Panel};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::fs::{MemfdFlags, SealFlags};
 use std::fs::File;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 use wayland_client::backend::WaylandError;
@@ -234,6 +236,10 @@ trait Presenter {
     }
 
     fn reset_session(&mut self) {}
+
+    fn hidden(&mut self) {
+        self.reset_session();
+    }
 }
 
 #[cfg(feature = "gpu")]
@@ -332,6 +338,11 @@ impl Presenter for GpuPresenter {
         self.gpu.scrub_session();
         self.deferred = true;
     }
+
+    fn hidden(&mut self) {
+        self.reset_session();
+        self.gpu.expect_new_surface();
+    }
 }
 
 fn present_with_fallback<P, F>(
@@ -374,7 +385,7 @@ impl PresenterHost {
             &mut self.active,
             &mut self.fallback_shm,
             |p| p.present(target, surface, viewport, qh, app),
-            |shm| Box::new(ShmPresenter::new(shm)) as Box<dyn Presenter>,
+            |shm| Box::new(ShmPresenter::new(shm, Rgba::WHITE)) as Box<dyn Presenter>,
         )
     }
 
@@ -385,6 +396,10 @@ impl PresenterHost {
     fn reset_session(&mut self) {
         self.active.reset_session();
     }
+
+    fn hidden(&mut self) {
+        self.active.hidden();
+    }
 }
 
 struct ShmPresenter {
@@ -392,16 +407,18 @@ struct ShmPresenter {
     slots: Vec<Slot>,
     retired: Vec<Slot>,
     canvas: Canvas,
+    background: Rgba,
     bytes: Vec<u8>,
 }
 
 impl ShmPresenter {
-    fn new(shm: wl_shm::WlShm) -> ShmPresenter {
+    fn new(shm: wl_shm::WlShm, background: Rgba) -> ShmPresenter {
         ShmPresenter {
             shm,
             slots: Vec::new(),
             retired: Vec::new(),
-            canvas: Canvas::new(1, 1, 1.0, Rgba::WHITE),
+            canvas: Canvas::new(1, 1, 1.0, background),
+            background,
             bytes: Vec::new(),
         }
     }
@@ -484,7 +501,7 @@ impl Presenter for ShmPresenter {
             target.buffer_width as usize,
             target.buffer_height as usize,
             target.scale,
-            Rgba::WHITE,
+            self.background,
         );
         let areas = app.draw(&mut self.canvas);
         if areas.is_empty() {
@@ -559,15 +576,101 @@ impl Presenter for ShmPresenter {
     }
 
     fn reset_session(&mut self) {
-        self.canvas.reset(1, 1, 1.0, Rgba::WHITE);
+        self.canvas.reset(1, 1, 1.0, self.background);
         self.canvas.glyphs.clear();
         zeroize::Zeroize::zeroize(&mut self.bytes);
         self.bytes.clear();
     }
 }
 
+struct Shell {
+    wm_base: xdg_wm_base::XdgWmBase,
+    decorations: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
+    title: String,
+    app_id: String,
+    panel: Option<(i32, i32)>,
+    overlay: Option<Overlay>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    Normal,
+    Minimized,
+    Maximized,
+}
+
+impl Shell {
+    fn open(
+        &self,
+        surface: &wl_surface::WlSurface,
+        qh: &QueueHandle<State>,
+        opening: Opening,
+    ) -> Role {
+        if let (Some(size), Some(overlay)) = (self.panel, &self.overlay) {
+            return Role::Panel(overlay.open(surface, size, &self.app_id, qh));
+        }
+        let xdg = self.wm_base.get_xdg_surface(surface, qh, ());
+        let toplevel = xdg.get_toplevel(qh, ());
+        toplevel.set_title(self.title.clone());
+        toplevel.set_app_id(self.app_id.clone());
+        if let Some((width, height)) = self.panel {
+            toplevel.set_min_size(width, height);
+            toplevel.set_max_size(width, height);
+        }
+        match opening {
+            Opening::Normal => {}
+            Opening::Minimized => toplevel.set_minimized(),
+            Opening::Maximized => toplevel.set_maximized(),
+        }
+        let decoration = self.decorations.as_ref().map(|manager| {
+            let decoration = manager.get_toplevel_decoration(&toplevel, qh, ());
+            decoration.set_mode(if self.panel.is_some() {
+                zxdg_toplevel_decoration_v1::Mode::ClientSide
+            } else {
+                zxdg_toplevel_decoration_v1::Mode::ServerSide
+            });
+            decoration
+        });
+        surface.commit();
+        Role::Window(Window {
+            xdg,
+            toplevel,
+            decoration,
+        })
+    }
+}
+
+struct Window {
+    xdg: xdg_surface::XdgSurface,
+    toplevel: xdg_toplevel::XdgToplevel,
+    decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
+}
+
+enum Role {
+    Window(Window),
+    Panel(Panel),
+}
+
+impl Role {
+    fn close(self) {
+        match self {
+            Role::Window(window) => {
+                if let Some(decoration) = window.decoration {
+                    decoration.destroy();
+                }
+                window.toplevel.destroy();
+                window.xdg.destroy();
+            }
+            Role::Panel(panel) => panel.close(),
+        }
+    }
+}
+
 struct State {
     qh: QueueHandle<State>,
+    shell: Shell,
+    role: Option<Role>,
+    reopen: Opening,
     surface: wl_surface::WlSurface,
     viewport: Option<wp_viewport::WpViewport>,
     cursor_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
@@ -578,6 +681,7 @@ struct State {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     cursor_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     pointer_serial: Option<u32>,
+    pointer_outside: bool,
     wheel: bool,
     wheel_steps: [i32; 2],
     cursor: Cursor,
@@ -585,6 +689,7 @@ struct State {
     toplevel: Configure,
     presses: Vec<Press>,
     size: (i32, i32),
+    unmaximized: (i32, i32),
     pending_size: Option<(i32, i32)>,
     fractional_scale: Option<f64>,
     integer_scale: i32,
@@ -607,7 +712,7 @@ struct State {
     ime: Session,
 }
 
-fn send_ime(input: &zwp_text_input_v3::ZwpTextInputV3, request: Request) {
+fn send_ime(input: &zwp_text_input_v3::ZwpTextInputV3, request: Request, origin: (i32, i32)) {
     use zwp_text_input_v3::{ChangeCause, ContentHint, ContentPurpose};
     match request {
         Request::Enable => input.enable(),
@@ -628,13 +733,15 @@ fn send_ime(input: &zwp_text_input_v3::ZwpTextInputV3, request: Request) {
                 Purpose::Number => ContentPurpose::Number,
             },
         ),
-        Request::CursorRect(r) => input.set_cursor_rectangle(r.x, r.y, r.width, r.height),
+        Request::CursorRect(r) => {
+            input.set_cursor_rectangle(r.x + origin.0, r.y + origin.1, r.width, r.height)
+        }
         Request::Commit => input.commit(),
     }
 }
 
 struct Held {
-    source: wl_data_source::WlDataSource,
+    source: Source,
     id: u64,
     text: Secret,
     sensitive: bool,
@@ -644,6 +751,8 @@ struct Held {
 struct Clip {
     manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     device: Option<wl_data_device::WlDataDevice>,
+    background: Option<Background>,
+    focused: bool,
     input_serial: Option<u32>,
     offers: Vec<(wl_data_offer::WlDataOffer, Vec<String>)>,
     selection: Option<wl_data_offer::WlDataOffer>,
@@ -699,6 +808,55 @@ impl Clip {
         self.writers.clear();
     }
 
+    fn send(&mut self, id: u64, mime: &str, fd: OwnedFd) {
+        let Some(h) = self.held.as_ref().filter(|h| h.id == id) else {
+            return;
+        };
+        if self.writers.len() >= MAX_WRITERS {
+            return;
+        }
+        let Some(data) = data_for(mime, &h.text, h.sensitive) else {
+            return;
+        };
+        match Writer::new(fd, data, Instant::now()) {
+            Ok(w) => self.writers.push(w),
+            Err(e) => eprintln!("lattice: could not send the copy: {e}"),
+        }
+    }
+
+    fn cancelled(&mut self, id: u64) {
+        if self.held.as_ref().is_some_and(|h| h.id == id) {
+            self.release();
+        }
+    }
+
+    fn offer(
+        &self,
+        qh: &QueueHandle<State>,
+        id: u64,
+        len: usize,
+        mimes: &[&str],
+    ) -> Result<Source, &'static str> {
+        if let Some(background) = self.background.as_ref().filter(|_| !self.focused) {
+            if len > MAX_PASTE_BYTES {
+                return Err("the copy is larger than the clipboard limit");
+            }
+            return Ok(background.offer(qh, id, mimes));
+        }
+        let (manager, device, serial) = copy_target(
+            self.manager.as_ref(),
+            self.device.as_ref(),
+            self.input_serial,
+            len,
+        )?;
+        let source = manager.create_data_source(qh, id);
+        for mime in mimes {
+            source.offer((*mime).to_owned());
+        }
+        device.set_selection(Some(&source), serial);
+        Ok(Source::Window(source))
+    }
+
     fn copy(
         &mut self,
         qh: &QueueHandle<State>,
@@ -706,25 +864,15 @@ impl Clip {
         sensitive: bool,
         clear_after: Option<Duration>,
     ) -> bool {
-        let (manager, device, serial) = match copy_target(
-            self.manager.as_ref(),
-            self.device.as_ref(),
-            self.input_serial,
-            text.len(),
-        ) {
-            Ok(t) => t,
+        let id = self.next_id + 1;
+        let source = match self.offer(qh, id, text.len(), &offered_mimes(sensitive)) {
+            Ok(source) => source,
             Err(why) => {
                 eprintln!("lattice: {why}, so nothing was copied");
                 return false;
             }
         };
-        self.next_id += 1;
-        let id = self.next_id;
-        let source = manager.create_data_source(qh, id);
-        for mime in offered_mimes(sensitive) {
-            source.offer(mime.to_string());
-        }
-        device.set_selection(Some(&source), serial);
+        self.next_id = id;
         self.release();
         self.held = Some(Held {
             source,
@@ -853,6 +1001,49 @@ pub fn integer_buffer_scale(size: (i32, i32), scale: i32) -> i32 {
 }
 
 impl State {
+    fn window(&self) -> Option<&Window> {
+        match self.role.as_ref()? {
+            Role::Window(window) => Some(window),
+            Role::Panel(_) => None,
+        }
+    }
+
+    fn panel(&self) -> Option<&Panel> {
+        match self.role.as_ref()? {
+            Role::Panel(panel) => Some(panel),
+            Role::Window(_) => None,
+        }
+    }
+
+    fn panel_mut(&mut self) -> Option<&mut Panel> {
+        match self.role.as_mut()? {
+            Role::Panel(panel) => Some(panel),
+            Role::Window(_) => None,
+        }
+    }
+
+    fn is_outside(&self, surface: &wl_surface::WlSurface) -> bool {
+        self.panel().is_some_and(|panel| panel.is_behind(surface))
+    }
+
+    fn origin(&self) -> (i32, i32) {
+        self.panel().map_or((0, 0), Panel::origin)
+    }
+
+    fn settle(&mut self, size: (i32, i32)) {
+        self.size = size;
+        self.toplevel.commit();
+        if !self.toplevel.current.maximized {
+            self.unmaximized = size;
+        }
+        self.configured = true;
+        self.note_resize();
+    }
+
+    fn ask_to_close(&mut self) {
+        self.events.push(Event::CloseRequested);
+    }
+
     fn scale_key(&self) -> u64 {
         match self.fractional_scale {
             Some(s) if self.viewport.is_some() => s.to_bits(),
@@ -897,9 +1088,10 @@ impl State {
         if let Some(kb) = &self.xkb {
             kb.reset_compose();
         }
+        let origin = self.origin();
         if let Some(input) = &self.text_input {
             for request in self.ime.reset_session() {
-                send_ime(input, request);
+                send_ime(input, request, origin);
             }
         }
     }
@@ -1014,8 +1206,54 @@ impl State {
         Pacing::of(self).deadline(wake)
     }
 
+    fn focus(&mut self, focused: bool) {
+        self.clip.focused = focused;
+        self.events.push(Event::Focus(focused));
+    }
+
     fn stop_repeat(&mut self) {
         self.repeat = None;
+    }
+
+    fn hide(&mut self, presenter: &mut PresenterHost) {
+        let Some(role) = self.role.take() else {
+            return;
+        };
+        self.reopen = if self.toplevel.current.maximized {
+            Opening::Maximized
+        } else {
+            Opening::Normal
+        };
+        role.close();
+        self.surface.attach(None, 0, 0);
+        self.surface.commit();
+        self.toplevel = Configure::default();
+        self.pending_size = None;
+        self.configured = false;
+        self.frame_pending = false;
+        self.starved = false;
+        self.stop_repeat();
+        self.presses.clear();
+        self.events.extend([Event::TouchCancel, Event::PointerLeft]);
+        self.focus(false);
+        presenter.hidden();
+    }
+
+    fn show(&mut self) {
+        if self.role.is_none() {
+            self.role = Some(self.shell.open(&self.surface, &self.qh, self.reopen));
+        }
+        self.dirty = true;
+    }
+
+    fn toggle_maximized(&self) {
+        if let Some(window) = self.window() {
+            if self.toplevel.current.maximized {
+                window.toplevel.unset_maximized();
+            } else {
+                window.toplevel.set_maximized();
+            }
+        }
     }
 }
 
@@ -1097,6 +1335,15 @@ fn poll_timeout(next: Option<Instant>) -> Option<Timespec> {
 
 pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformError> {
     let conn = Connection::connect_to_env().map_err(|e| err("wayland connect", e))?;
+    run_on(conn, RendererChoice::from_env(), options, app)
+}
+
+fn run_on(
+    conn: Connection,
+    choice: RendererChoice,
+    options: WindowOptions,
+    app: &mut dyn App,
+) -> Result<(), PlatformError> {
     let (globals, mut queue) =
         registry_queue_init::<State>(&conn).map_err(|e| err("wayland registry", e))?;
     let qh = queue.handle();
@@ -1129,18 +1376,6 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
     };
 
     let surface = compositor.create_surface(&qh, ());
-    let xdg = wm_base.get_xdg_surface(&surface, &qh, ());
-    let toplevel = xdg.get_toplevel(&qh, ());
-    toplevel.set_title(options.title.clone());
-    toplevel.set_app_id(options.app_id.clone());
-    if options.start_minimized {
-        toplevel.set_minimized();
-    }
-    let decoration = decorations.as_ref().map(|m| {
-        let d = m.get_toplevel_decoration(&toplevel, &qh, ());
-        d.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
-        d
-    });
     let (viewport, fraction) = match (&viewporter, &fractional) {
         (Some(v), Some(f)) => (
             Some(v.get_viewport(&surface, &qh, ())),
@@ -1148,11 +1383,35 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         ),
         _ => (None, None),
     };
-    surface.commit();
     let fallback = starting_size(&options);
+    let shell = Shell {
+        wm_base,
+        decorations,
+        title: options.title.clone(),
+        app_id: options.app_id.clone(),
+        panel: options.panel.then_some(fallback),
+        overlay: options
+            .panel
+            .then(|| Overlay::find(&globals, &compositor, &shm, viewporter.as_ref(), &qh))
+            .flatten(),
+    };
+    let (choice, background) = if options.panel {
+        (RendererChoice::Cpu, Rgba::TRANSPARENT)
+    } else {
+        (choice, Rgba::WHITE)
+    };
+    let opening = if options.start_minimized {
+        Opening::Minimized
+    } else {
+        Opening::Normal
+    };
+    let role = Some(shell.open(&surface, &qh, opening));
 
     let mut state = State {
         qh: qh.clone(),
+        shell,
+        role,
+        reopen: Opening::Normal,
         surface,
         viewport,
         cursor_manager,
@@ -1168,6 +1427,7 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         keyboard: None,
         cursor_device: None,
         pointer_serial: None,
+        pointer_outside: false,
         wheel: false,
         wheel_steps: [0; 2],
         cursor: Cursor::Default,
@@ -1175,6 +1435,7 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         toplevel: Configure::default(),
         presses: Vec::new(),
         size: fallback,
+        unmaximized: fallback,
         pending_size: None,
         fractional_scale: None,
         integer_scale: 1,
@@ -1194,6 +1455,7 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         clip: Clip {
             manager: data_manager,
             device: data_device,
+            background: Background::find(&globals, seat.as_ref(), &qh),
             ..Clip::default()
         },
         access: Access::new(&options.title),
@@ -1203,7 +1465,6 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
     if seat.is_none() {
         eprintln!("lattice: no wl_seat, so the window takes no input");
     }
-    let choice = RendererChoice::from_env();
     let shm_for_fallback = shm.clone();
     let mut presenter = match select_presenter(
         choice,
@@ -1219,7 +1480,7 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
                 Err::<Box<dyn Presenter>, String>("built without the gpu feature".into())
             }
         },
-        || Box::new(ShmPresenter::new(shm)) as Box<dyn Presenter>,
+        || Box::new(ShmPresenter::new(shm, background)) as Box<dyn Presenter>,
     ) {
         PresenterChoice::Gpu(active) => PresenterHost {
             active,
@@ -1241,14 +1502,7 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         }
     };
 
-    let result = event_loop(
-        &conn,
-        &mut queue,
-        &mut state,
-        &toplevel,
-        app,
-        &mut presenter,
-    );
+    let result = event_loop(&conn, &mut queue, &mut state, app, &mut presenter);
     drop(presenter);
     if let Some(t) = state.text_input.take() {
         t.destroy();
@@ -1266,14 +1520,15 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
     {
         d.release();
     }
-    if let Some(d) = decoration {
-        d.destroy();
+    if let Some(background) = state.clip.background.take() {
+        background.close();
     }
     if let Some(f) = fraction {
         f.destroy();
     }
-    toplevel.destroy();
-    xdg.destroy();
+    if let Some(role) = state.role.take() {
+        role.close();
+    }
     let _ = conn.flush();
     result
 }
@@ -1306,14 +1561,6 @@ impl WakeFd {
     }
 }
 
-fn toggle_maximized(toplevel: &xdg_toplevel::XdgToplevel, maximized: bool) {
-    if maximized {
-        toplevel.unset_maximized();
-    } else {
-        toplevel.set_maximized();
-    }
-}
-
 fn session_pending(app: &dyn App) -> bool {
     app.session_monitor()
         .is_some_and(super::session::Monitor::pending)
@@ -1323,12 +1570,12 @@ fn event_loop(
     conn: &Connection,
     queue: &mut wayland_client::EventQueue<State>,
     state: &mut State,
-    toplevel: &xdg_toplevel::XdgToplevel,
     app: &mut dyn App,
     presenter: &mut PresenterHost,
 ) -> Result<(), PlatformError> {
     let wake = WakeFd::new()?;
     app.connect(wake.waker());
+    app.copies_in_background(state.clip.background.is_some());
     let dispatch = |e: DispatchError| err("wayland dispatch", e);
     loop {
         queue.dispatch_pending(state).map_err(dispatch)?;
@@ -1396,13 +1643,15 @@ fn event_loop(
             let r = match sent {
                 Delivery::App(reply) => reply,
                 Delivery::Taken(Grab::Move) => {
-                    if let (Some(seat), Some(press)) = (&state.seat, press) {
-                        toplevel._move(seat, press.serial);
+                    if let (Some(window), Some(seat), Some(press)) =
+                        (state.window(), &state.seat, press)
+                    {
+                        window.toplevel._move(seat, press.serial);
                     }
                     continue;
                 }
                 Delivery::Taken(Grab::ToggleMaximize) => {
-                    toggle_maximized(toplevel, state.toplevel.current.maximized);
+                    state.toggle_maximized();
                     continue;
                 }
                 Delivery::Released(_) | Delivery::Withheld => continue,
@@ -1420,15 +1669,14 @@ fn event_loop(
         }
         if let Some(command) = app.take_window_command() {
             match command {
-                super::WindowCommand::Minimize | super::WindowCommand::Hide => {
-                    toplevel.set_minimized();
+                super::WindowCommand::Minimize => {
+                    if let Some(window) = state.window() {
+                        window.toplevel.set_minimized();
+                    }
                 }
-                super::WindowCommand::ToggleMaximize => {
-                    toggle_maximized(toplevel, state.toplevel.current.maximized);
-                }
-                super::WindowCommand::ShowAndFocus => {
-                    state.dirty = true;
-                }
+                super::WindowCommand::Hide => state.hide(presenter),
+                super::WindowCommand::ToggleMaximize => state.toggle_maximized(),
+                super::WindowCommand::ShowAndFocus => state.show(),
                 super::WindowCommand::Close => return Ok(()),
             }
         }
@@ -1475,9 +1723,10 @@ fn event_loop(
         if let Some(a) = state.access.as_mut() {
             a.sync(app);
         }
+        let origin = state.origin();
         if let Some(input) = state.text_input.as_ref() {
             for request in state.ime.sync(app.text_input()) {
-                send_ime(input, request);
+                send_ime(input, request, origin);
             }
         }
         let want_write = match conn.flush() {
@@ -1557,7 +1806,8 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
             state.keyboard = None;
             state
                 .events
-                .extend([Event::TouchCancel, Event::PointerLeft, Event::Focus(false)]);
+                .extend([Event::TouchCancel, Event::PointerLeft]);
+            state.focus(false);
         }
     }
 }
@@ -1585,8 +1835,10 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for State {
     ) {
         use zwp_text_input_v3::Event as E;
         match event {
-            E::Enter { surface } if surface == state.surface => state.ime.enter(),
-            E::Leave { surface } if surface == state.surface => {
+            E::Enter { surface } if surface == state.surface || state.is_outside(&surface) => {
+                state.ime.enter()
+            }
+            E::Leave { surface } if surface == state.surface || state.is_outside(&surface) => {
                 let reset = state.ime.leave();
                 state.events.push(Event::Ime(reset));
             }
@@ -1671,30 +1923,12 @@ impl Dispatch<wl_data_source::WlDataSource, u64> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let clip = &mut state.clip;
-        let current = clip.held.as_ref().filter(|h| h.id == *id);
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
-                let Some(h) = current else {
-                    return;
-                };
-                if clip.writers.len() >= MAX_WRITERS {
-                    return;
-                }
-                let Some(data) = data_for(&mime_type, &h.text, h.sensitive) else {
-                    return;
-                };
-                match Writer::new(fd, data, Instant::now()) {
-                    Ok(w) => clip.writers.push(w),
-                    Err(e) => eprintln!("lattice: could not send the copy: {e}"),
-                }
+                state.clip.send(*id, &mime_type, fd);
             }
             wl_data_source::Event::Cancelled => {
-                if current.is_some() {
-                    clip.held = None;
-                    clip.owner.cancelled(*id);
-                    clip.writers.clear();
-                }
+                state.clip.cancelled(*id);
                 source.destroy();
             }
             _ => {}
@@ -1792,14 +2026,13 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if state.window().is_none_or(|window| &window.xdg != xdg) {
+            return;
+        }
         if let xdg_surface::Event::Configure { serial } = event {
             xdg.ack_configure(serial);
-            if let Some(size) = state.pending_size.take() {
-                state.size = size;
-            }
-            state.toplevel.commit();
-            state.configured = true;
-            state.note_resize();
+            let size = state.pending_size.take().unwrap_or(state.size);
+            state.settle(size);
         }
     }
 }
@@ -1819,12 +2052,16 @@ fn toplevel_states_has_maximized(states: &[u8]) -> bool {
 impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for State {
     fn event(
         state: &mut Self,
-        _: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+        decoration: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
         event: zxdg_toplevel_decoration_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let current = state.window().and_then(|window| window.decoration.as_ref());
+        if current != Some(decoration) {
+            return;
+        }
         if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
             state.toplevel.decorated(mode);
         }
@@ -1834,18 +2071,29 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for Sta
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
     fn event(
         state: &mut Self,
-        _: &xdg_toplevel::XdgToplevel,
+        toplevel: &xdg_toplevel::XdgToplevel,
         event: xdg_toplevel::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if state
+            .window()
+            .is_none_or(|window| &window.toplevel != toplevel)
+        {
+            return;
+        }
         state.toplevel.describe(&event);
         match event {
             xdg_toplevel::Event::Configure { width, height, .. } => {
-                state.pending_size = Some(clamp_logical(width, height, state.size));
+                let ours = if state.toplevel.pending.maximized {
+                    state.size
+                } else {
+                    state.unmaximized
+                };
+                state.pending_size = Some(clamp_logical(width, height, ours));
             }
-            xdg_toplevel::Event::Close => state.events.push(Event::CloseRequested),
+            xdg_toplevel::Event::Close => state.ask_to_close(),
             _ => {}
         }
     }
@@ -1903,7 +2151,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
             if let Some(kb) = &state.xkb {
                 kb.reset_compose();
             }
-            state.events.push(Event::Focus(false));
+            state.focus(false);
             if seat_version(seat) >= 3 {
                 k.release();
             }
@@ -1932,6 +2180,9 @@ impl Dispatch<wl_touch::WlTouch, ()> for State {
                 y,
                 ..
             } => {
+                if state.is_outside(&surface) {
+                    return state.ask_to_close();
+                }
                 let Some(down) = state
                     .clip
                     .touch_down(surface == state.surface, serial, id, x, y)
@@ -1970,17 +2221,41 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
         match event {
             wl_pointer::Event::Enter {
                 serial,
+                surface,
                 surface_x,
                 surface_y,
-                ..
             } => {
                 state.pointer_serial = Some(serial);
+                state.pointer_outside = state.is_outside(&surface);
+                if state.pointer_outside {
+                    state.cursor = Cursor::Default;
+                }
                 state.apply_cursor();
+                if state.pointer_outside {
+                    return;
+                }
                 state.events.push(Event::PointerMoved {
                     x: surface_x as f32,
                     y: surface_y as f32,
                 });
             }
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer_serial = None;
+                state.pointer_outside = false;
+                state.events.push(Event::PointerLeft);
+            }
+            wl_pointer::Event::Button {
+                state: WEnum::Value(pressed),
+                ..
+            } if state.pointer_outside => {
+                if pressed == wl_pointer::ButtonState::Pressed {
+                    state.ask_to_close();
+                }
+            }
+            wl_pointer::Event::Motion { .. }
+            | wl_pointer::Event::Axis { .. }
+            | wl_pointer::Event::AxisDiscrete { .. }
+                if state.pointer_outside => {}
             wl_pointer::Event::Motion {
                 surface_x,
                 surface_y,
@@ -1989,10 +2264,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 x: surface_x as f32,
                 y: surface_y as f32,
             }),
-            wl_pointer::Event::Leave { .. } => {
-                state.pointer_serial = None;
-                state.events.push(Event::PointerLeft);
-            }
             wl_pointer::Event::Button {
                 button,
                 serial,
@@ -2091,14 +2362,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             }
             wl_keyboard::Event::Enter { serial, .. } => {
                 state.clip.input_serial = Some(serial);
-                state.events.push(Event::Focus(true));
+                state.focus(true);
             }
             wl_keyboard::Event::Leave { .. } => {
                 state.stop_repeat();
                 if let Some(kb) = &state.xkb {
                     kb.reset_compose();
                 }
-                state.events.push(Event::Focus(false));
+                state.focus(false);
             }
             wl_keyboard::Event::Modifiers {
                 mods_depressed,
@@ -2181,6 +2452,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     }
 }
 
+mod background_copy;
+mod panel;
+
+#[cfg(test)]
+mod on_screen;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2258,13 +2535,7 @@ mod tests {
             (0, 0),
             (1, u32::MAX),
         ] {
-            let (w, h) = starting_size(&WindowOptions {
-                title: String::new(),
-                app_id: String::new(),
-                width,
-                height,
-                start_minimized: true,
-            });
+            let (w, h) = starting_size(&WindowOptions::new("", "", width, height));
             assert!(w >= 1 && h >= 1);
             assert!(w as i64 * h as i64 <= MAX_BUFFER_PIXELS, "{width}x{height}");
         }

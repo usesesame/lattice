@@ -583,6 +583,20 @@ impl X11Window {
                     | PROPERTY_CHANGE_MASK,
             );
             (lib.select_input)(display, root, PROPERTY_CHANGE_MASK);
+            if options.panel {
+                for property in panel_properties(width, height, &intern) {
+                    (lib.change_property)(
+                        display,
+                        window,
+                        property.name,
+                        property.kind,
+                        32,
+                        PROP_MODE_REPLACE,
+                        property.values.as_ptr().cast(),
+                        property.values.len() as c_int,
+                    );
+                }
+            }
             (lib.map_window)(display, window);
             if options.start_minimized {
                 (lib.iconify_window)(display, window, screen);
@@ -1267,6 +1281,48 @@ fn frame_support(
     }
 }
 
+struct PanelProperty {
+    name: Atom,
+    kind: Atom,
+    values: Vec<c_ulong>,
+}
+
+fn panel_properties(width: u32, height: u32, intern: &dyn Fn(&CStr) -> Atom) -> [PanelProperty; 4] {
+    const DECORATIONS: c_ulong = 2;
+    const FIXED_SIZE: c_ulong = 16 | 32;
+    let (width, height) = (c_ulong::from(width), c_ulong::from(height));
+    let mut size = vec![0; 18];
+    size[0] = FIXED_SIZE;
+    size[5..9].copy_from_slice(&[width, height, width, height]);
+    let motif = intern(c"_MOTIF_WM_HINTS");
+    [
+        PanelProperty {
+            name: motif,
+            kind: motif,
+            values: vec![DECORATIONS, 0, 0, 0, 0],
+        },
+        PanelProperty {
+            name: intern(c"_NET_WM_WINDOW_TYPE"),
+            kind: XA_ATOM,
+            values: vec![intern(c"_NET_WM_WINDOW_TYPE_DIALOG")],
+        },
+        PanelProperty {
+            name: intern(c"_NET_WM_STATE"),
+            kind: XA_ATOM,
+            values: vec![
+                intern(c"_NET_WM_STATE_ABOVE"),
+                intern(c"_NET_WM_STATE_SKIP_TASKBAR"),
+                intern(c"_NET_WM_STATE_SKIP_PAGER"),
+            ],
+        },
+        PanelProperty {
+            name: intern(c"WM_NORMAL_HINTS"),
+            kind: intern(c"WM_SIZE_HINTS"),
+            values: size,
+        },
+    ]
+}
+
 pub(crate) fn clamp_x11_size(width: u32, height: u32) -> (u32, u32) {
     let mut w = u64::from(width.clamp(1, MAX_DIM));
     let mut h = u64::from(height.clamp(1, MAX_DIM));
@@ -1427,6 +1483,7 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
     }));
 
     app.connect(waker.clone());
+    app.copies_in_background(true);
     if let Some(monitor) = app.session_monitor() {
         monitor.attach(waker);
     }
@@ -2014,6 +2071,37 @@ pub(crate) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
 mod tests {
     use super::*;
     use crate::platform::Key;
+
+    #[test]
+    fn a_panel_has_no_frame_and_one_size_and_stays_on_top() {
+        let names = std::cell::RefCell::new(Vec::new());
+        let intern = |name: &CStr| {
+            let mut names = names.borrow_mut();
+            let name = name.to_str().unwrap().to_owned();
+            let at = names.iter().position(|known| *known == name);
+            at.unwrap_or_else(|| {
+                names.push(name);
+                names.len() - 1
+            }) as Atom
+                + 100
+        };
+        let properties = panel_properties(620, 486, &intern);
+        let values = |name: &CStr| {
+            let name = intern(name);
+            let found = properties.iter().find(|property| property.name == name);
+            found.unwrap().values.clone()
+        };
+        assert_eq!(values(c"_MOTIF_WM_HINTS"), [2, 0, 0, 0, 0]);
+        assert_eq!(
+            values(c"_NET_WM_WINDOW_TYPE"),
+            [intern(c"_NET_WM_WINDOW_TYPE_DIALOG")]
+        );
+        assert!(values(c"_NET_WM_STATE").contains(&intern(c"_NET_WM_STATE_ABOVE")));
+        assert!(values(c"_NET_WM_STATE").contains(&intern(c"_NET_WM_STATE_SKIP_TASKBAR")));
+        let size = values(c"WM_NORMAL_HINTS");
+        assert_eq!((size.len(), size[0]), (18, 48));
+        assert_eq!(size[5..9], [620, 486, 620, 486]);
+    }
 
     #[test]
     fn x11_size_clamping_modifiers_and_keysyms_behave_deterministically() {

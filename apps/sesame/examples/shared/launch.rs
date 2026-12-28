@@ -61,11 +61,13 @@ pub fn run(
         eprintln!("warning: {w}");
     }
     let options = WindowOptions {
-        title: "Sesame preview".into(),
-        app_id: "dev.lattice.sesame-preview".into(),
-        width,
-        height,
         start_minimized: platform::shell::launched_minimized(std::env::args_os().skip(1)),
+        ..WindowOptions::new(
+            "Sesame preview",
+            "dev.lattice.sesame-preview",
+            width,
+            height,
+        )
     };
     platform::run(options, &mut window).map_err(|e| format!("Window failed: {e}"))
 }

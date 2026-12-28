@@ -1,5 +1,7 @@
 pub mod autostart;
 pub mod file_dialog;
+#[cfg(target_os = "linux")]
+mod hyprland;
 pub mod quick_access;
 pub mod single_instance;
 pub mod tray;
@@ -16,9 +18,9 @@ pub use file_dialog::{
     validate_suggested_name,
 };
 pub use quick_access::{
-    BLUR_GRACE, BLUR_POINTER_LINGER, BlurStep, DEFAULT_QUICK_ACCESS_SHORTCUT, GlobalShortcutHandle,
-    QuickAccessShortcut, ShortcutKey, ShortcutModifiers, blur_step, parse_shortcut,
-    register_global_shortcut,
+    BLUR_GRACE, BLUR_POINTER_LINGER, BlurStep, DEFAULT_QUICK_ACCESS_SHORTCUT, GlobalShortcut,
+    GlobalShortcutHandle, QuickAccessShortcut, ShortcutKey, ShortcutModifiers, blur_step,
+    parse_shortcut, register_global_shortcut,
 };
 pub use single_instance::{
     ActivationKind, SingleInstance, SingleInstanceGuard, SingleInstanceRole,
@@ -104,7 +106,8 @@ pub fn capabilities() -> ShellCapabilities {
             single_instance: true,
             autostart: true,
             system_tray: tray::linux_bus_available(),
-            global_shortcuts: quick_access::linux_portal_available(),
+            global_shortcuts: hyprland::Hyprland::running().is_some()
+                || quick_access::linux_portal_available(),
             minimized_startup: true,
         }
     }

@@ -1,7 +1,7 @@
 use latticeui::layout::Rect;
 use latticeui::paint::{DisplayList, Item};
 use latticeui::platform::{
-    self, App, ClipboardRequest, Event, FrameBackend, Reply, Waker, WindowOptions,
+    self, App, ClipboardRequest, Event, FrameBackend, Reply, Waker, WindowCommand, WindowOptions,
 };
 use latticeui::raster::{Canvas, PixelRect, SurfaceInfo};
 use latticeui::style::value::Rgba;
@@ -24,11 +24,19 @@ struct Probe {
     shutdowns: usize,
     activation_deadline: Option<Instant>,
     accessibility_updates: usize,
+    copy: Option<ClipboardRequest>,
+    copied: Vec<bool>,
+    closer: Option<Waker>,
+    in_front: bool,
+    hidden: bool,
+    leaving: bool,
+    leave: Arc<AtomicBool>,
     #[cfg(target_os = "windows")]
     excluded_before_shown: bool,
 }
 
 const TITLE: &str = "Lattice window test";
+const LONGEST_GOODBYE: Duration = Duration::from_secs(5);
 
 #[cfg(target_os = "windows")]
 fn excluded_and_hidden() -> bool {
@@ -47,6 +55,20 @@ fn excluded_and_hidden() -> bool {
 }
 
 impl Probe {
+    fn leave_from_a_worker(&mut self) {
+        self.leaving = true;
+        let leave = self.leave.clone();
+        let waker = self.closer.take().unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            leave.store(true, Ordering::Release);
+            waker.wake();
+            std::thread::sleep(LONGEST_GOODBYE);
+            eprintln!("the window stayed after a worker asked it to close");
+            std::process::exit(1);
+        });
+    }
+
     fn scene(&mut self, surface: SurfaceInfo) {
         let (width, height) = surface.logical_size();
         let x = if self.worker.load(Ordering::Acquire) {
@@ -70,6 +92,7 @@ impl Probe {
 
 impl App for Probe {
     fn connect(&mut self, waker: Waker) {
+        self.closer = Some(waker.clone());
         self.waker = Some(waker);
     }
 
@@ -81,6 +104,9 @@ impl App for Probe {
         #[cfg(target_os = "windows")]
         if matches!(event, Event::Settings(_)) && !self.resized {
             self.excluded_before_shown |= excluded_and_hidden();
+        }
+        if let Event::Focus(focused) = event {
+            self.in_front = *focused;
         }
         if let Event::Resized {
             width,
@@ -130,24 +156,43 @@ impl App for Probe {
     }
 
     fn tick(&mut self, now: Instant) -> Reply {
+        if self.hidden && !self.in_front && self.copied.is_empty() {
+            self.copy.get_or_insert_with(|| ClipboardRequest::Copy {
+                text: "asked for behind another window".into(),
+                sensitive: true,
+                clear_after: Some(Duration::from_secs(20)),
+            });
+        }
+        if self.task_deadline().is_some_and(|t| t <= now) {
+            self.leave_from_a_worker();
+        }
         Reply {
             redraw: !self.redrawn && self.worker.load(Ordering::Acquire),
-            close: self.task_deadline().is_some_and(|t| t <= now),
+            close: self.leave.load(Ordering::Acquire),
             ..Default::default()
         }
     }
 
     fn task_deadline(&self) -> Option<Instant> {
-        self.activation_deadline.or(self.timer)
+        self.activation_deadline
+            .or(self.timer)
+            .filter(|_| !self.leaving)
     }
     fn wake(&mut self) -> Option<Instant> {
         None
+    }
+    fn take_window_command(&mut self) -> Option<WindowCommand> {
+        (!std::mem::replace(&mut self.hidden, self.redrawn) && self.redrawn)
+            .then_some(WindowCommand::Hide)
     }
     fn shutdown(&mut self) {
         self.shutdowns += 1;
     }
     fn clipboard(&mut self) -> Vec<ClipboardRequest> {
-        Vec::new()
+        self.copy.take().into_iter().collect()
+    }
+    fn clipboard_written(&mut self, success: bool) {
+        self.copied.push(success);
     }
     fn text_input(&mut self) -> Option<platform::ime::TextInput> {
         None
@@ -212,6 +257,11 @@ fn main() {
     }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
+        assert_eq!(
+            probe.copied,
+            [true],
+            "a copy asked for behind another window must reach the clipboard"
+        );
         assert!(platform::run(options, &mut probe).is_err());
         assert_eq!(probe.shutdowns, 2);
     }

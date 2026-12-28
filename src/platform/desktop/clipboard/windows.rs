@@ -186,7 +186,7 @@ impl Clipboard {
         sensitive: bool,
         deadline: Option<Instant>,
     ) -> bool {
-        if !access.target.current() {
+        if !access.target.session.current() {
             return false;
         }
         let Some(payload) = Block::text(text) else {
@@ -211,7 +211,7 @@ impl Clipboard {
         let Some(open) = Open::new(access.hwnd) else {
             return false;
         };
-        if !access.target.current() || unsafe { EmptyClipboard() } == 0 {
+        if !access.target.session.current() || unsafe { EmptyClipboard() } == 0 {
             return false;
         }
         self.owned = None;
@@ -221,10 +221,10 @@ impl Clipboard {
             return false;
         }
         let tracked = sensitive || deadline.is_some();
-        if !access.target.current()
+        if !access.target.session.current()
             || (tracked && unsafe { GetClipboardSequenceNumber() } == 0)
             || !payload.submit(&open, TEXT)
-            || !access.target.current()
+            || !access.target.session.current()
         {
             unsafe { EmptyClipboard() };
             return false;
@@ -240,7 +240,7 @@ impl Clipboard {
                 sequence,
                 deadline,
             });
-            if !access.target.current() {
+            if !access.target.session.current() {
                 self.clear();
                 return false;
             }
@@ -291,6 +291,57 @@ mod tests {
         assert!(monitor.take());
         assert!(!target.valid_for(hwnd));
         assert!(Session::new(Some(monitor.gate())).is_some());
+    }
+
+    #[test]
+    fn a_copy_needs_no_focus_but_never_outlives_the_session() {
+        use crate::platform::session::{HostState, Monitor};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE,
+        };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                windows_sys::core::w!("Static"),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        let (monitor, mut source) = Monitor::from_host(HostState::Active);
+        let access = Access {
+            hwnd,
+            target: Target {
+                window: hwnd.addr(),
+                session: Session::new(Some(monitor.gate())).unwrap(),
+            },
+        };
+        let mut clipboard = Clipboard::new(crate::platform::Waker(Arc::new(|| {})));
+        let text = Secret::from("harbour lantern");
+        assert!(!access.target.current());
+        assert!(clipboard.publish(&access, &text, true, None));
+        assert_eq!(unsafe { GetClipboardOwner() }, hwnd);
+        assert_eq!(
+            Open::new(hwnd).and_then(|open| open.read(|| true)),
+            Some(text)
+        );
+        source.notify(HostState::Blocked);
+        assert!(!clipboard.publish(&access, &Secret::from("too late"), true, None));
+        clipboard.shutdown();
+        assert!(
+            Open::new(hwnd)
+                .and_then(|open| open.read(|| true))
+                .is_none()
+        );
+        unsafe { DestroyWindow(hwnd) };
     }
 
     #[test]

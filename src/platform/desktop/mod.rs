@@ -1,6 +1,7 @@
 mod access;
 mod clipboard;
 mod input;
+mod panel;
 mod presenter;
 #[cfg(target_os = "windows")]
 mod settings;
@@ -56,6 +57,11 @@ fn exclude_from_capture(window: &Window) -> Result<(), PlatformError> {
     })
 }
 
+fn end(el: &ActiveEventLoop) {
+    el.set_control_flow(ControlFlow::Poll);
+    el.exit();
+}
+
 struct Host<'a> {
     app: &'a mut dyn App,
     options: WindowOptions,
@@ -104,9 +110,13 @@ impl Host<'_> {
         if reply.session_reset {
             self.reset_session();
         }
-        drop(self.app.clipboard());
+        if reply.close || reply.session_reset {
+            drop(self.app.clipboard());
+        } else {
+            self.clipboard.copy_late(self.app, self.window.as_ref());
+        }
         if reply.close {
-            el.exit();
+            end(el);
             return;
         }
         if let Some(window) = &self.window
@@ -127,7 +137,7 @@ impl Host<'_> {
                     #[cfg(target_os = "windows")]
                     title_bar::command(window, command);
                     #[cfg(not(target_os = "windows"))]
-                    el.exit();
+                    end(el);
                 }
             }
         }
@@ -251,7 +261,7 @@ impl Host<'_> {
             self.reset_session();
         }
         if reply.close {
-            el.exit();
+            end(el);
             return Ok(());
         }
         let window = self.window.as_ref().unwrap();
@@ -329,10 +339,17 @@ impl Host<'_> {
                 self.reply(el, reply);
             }
             WindowEvent::CloseRequested => self.dispatch(el, Event::CloseRequested),
-            WindowEvent::Destroyed => el.exit(),
+            WindowEvent::Destroyed => end(el),
             WindowEvent::RedrawRequested => self.draw(el)?,
             WindowEvent::Moved(_) => self.follow_monitor(),
-            WindowEvent::Resized(size) => self.resize(el, size, window.scale_factor())?,
+            WindowEvent::Resized(size) => {
+                let size = if self.options.panel {
+                    window.inner_size()
+                } else {
+                    size
+                };
+                self.resize(el, size, window.scale_factor())?
+            }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.resize(el, window.inner_size(), scale_factor)?
             }
@@ -420,7 +437,7 @@ impl Host<'_> {
 
     fn fail(&mut self, el: &ActiveEventLoop, error: PlatformError) {
         self.failure = Some(error);
-        el.exit();
+        end(el);
     }
 }
 
@@ -436,8 +453,13 @@ impl ApplicationHandler for Host<'_> {
                 self.options.width.clamp(1, 16384),
                 self.options.height.clamp(1, 16384),
             ));
+        let attrs = if self.options.panel {
+            panel::attributes(attrs)
+        } else {
+            attrs
+        };
         #[cfg(target_os = "windows")]
-        let bar = self.app.windows_title_bar();
+        let bar = self.app.windows_title_bar().filter(|_| !self.options.panel);
         #[cfg(target_os = "windows")]
         let attrs = if let Some(bar) = bar {
             attrs
@@ -462,6 +484,11 @@ impl ApplicationHandler for Host<'_> {
             Ok(window) => Arc::new(window),
             Err(e) => return self.fail(el, error(e)),
         };
+        if self.options.panel
+            && let Some(spot) = panel::Spot::find(el, &self.options)
+        {
+            spot.apply(&window);
+        }
         #[cfg(target_os = "windows")]
         if self.app.excluded_from_capture()
             && let Err(e) = exclude_from_capture(&window)
@@ -488,6 +515,9 @@ impl ApplicationHandler for Host<'_> {
             return;
         }
         window.set_visible(true);
+        if self.options.panel {
+            window.focus_window();
+        }
         if self.options.start_minimized {
             window.set_minimized(true);
         }
@@ -583,6 +613,7 @@ pub(super) fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), Platf
         }
     }));
     app.connect(waker.clone());
+    app.copies_in_background(true);
     let mut host = Host {
         app,
         options,

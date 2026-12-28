@@ -9,6 +9,13 @@ pub enum TrayMenuAction {
 }
 
 impl TrayMenuAction {
+    const ALL: [TrayMenuAction; 4] = [
+        TrayMenuAction::Open,
+        TrayMenuAction::QuickAccess,
+        TrayMenuAction::Lock,
+        TrayMenuAction::Quit,
+    ];
+
     pub fn id(self) -> &'static str {
         match self {
             TrayMenuAction::Open => "sesame.open",
@@ -139,11 +146,10 @@ impl Drop for TrayHandle {
 type SniToolTip<'a> = (&'a str, Vec<(i32, i32, Vec<u8>)>, &'a str, &'a str);
 
 #[cfg(target_os = "linux")]
-type DbusMenuNode = (
-    i32,
-    std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
-    Vec<zbus::zvariant::OwnedValue>,
-);
+type DbusMenuProperties = std::collections::HashMap<String, zbus::zvariant::OwnedValue>;
+
+#[cfg(target_os = "linux")]
+type DbusMenuNode = (i32, DbusMenuProperties, Vec<zbus::zvariant::OwnedValue>);
 
 #[cfg(target_os = "linux")]
 type DbusMenuLayout = (u32, DbusMenuNode);
@@ -213,6 +219,37 @@ impl LinuxSniItem {
 }
 
 #[cfg(target_os = "linux")]
+const MENU_ROOT: i32 = 0;
+
+#[cfg(target_os = "linux")]
+fn menu_properties(id: i32, names: &[String]) -> Option<DbusMenuProperties> {
+    use zbus::zvariant::{OwnedValue, Str};
+
+    let properties: Vec<(&str, OwnedValue)> = if id == MENU_ROOT {
+        vec![("children-display", Str::from("submenu").into())]
+    } else {
+        let action = TrayMenuAction::from_menu_id(id)?;
+        vec![
+            ("label", Str::from(action.label()).into()),
+            ("enabled", true.into()),
+            ("visible", true.into()),
+        ]
+    };
+    Some(
+        properties
+            .into_iter()
+            .filter(|(name, _)| names.is_empty() || names.iter().any(|wanted| wanted == name))
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn unknown_menu_item(id: i32) -> zbus::fdo::Error {
+    zbus::fdo::Error::InvalidArgs(format!("the menu has no item {id}"))
+}
+
+#[cfg(target_os = "linux")]
 struct LinuxDbusMenu {
     on_action: std::sync::Arc<dyn Fn(TrayMenuAction) + Send + Sync>,
 }
@@ -230,51 +267,98 @@ impl LinuxDbusMenu {
         "normal"
     }
 
+    #[zbus(property)]
+    fn text_direction(&self) -> &str {
+        "ltr"
+    }
+
+    #[zbus(property)]
+    fn icon_theme_path(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     fn get_layout(
         &self,
-        _parent_id: i32,
-        _recursion_depth: i32,
-        _property_names: Vec<String>,
-    ) -> DbusMenuLayout {
-        use std::collections::HashMap;
+        parent_id: i32,
+        recursion_depth: i32,
+        property_names: Vec<String>,
+    ) -> zbus::fdo::Result<DbusMenuLayout> {
         use zbus::zvariant::{OwnedValue, Value};
 
-        let items = [
-            TrayMenuAction::Open,
-            TrayMenuAction::QuickAccess,
-            TrayMenuAction::Lock,
-            TrayMenuAction::Quit,
-        ];
-        let mut children: Vec<OwnedValue> = Vec::with_capacity(items.len());
-        for item in items {
-            let mut props: HashMap<String, OwnedValue> = HashMap::new();
-            if let Ok(lbl) = OwnedValue::try_from(Value::from(item.label())) {
-                props.insert("label".into(), lbl);
-            }
-            props.insert("enabled".into(), OwnedValue::from(true));
-            props.insert("visible".into(), OwnedValue::from(true));
-            let child_tuple = (item.menu_id(), props, Vec::<OwnedValue>::new());
-            if let Ok(val) = OwnedValue::try_from(Value::from(child_tuple)) {
-                children.push(val);
+        let properties = menu_properties(parent_id, &property_names)
+            .ok_or_else(|| unknown_menu_item(parent_id))?;
+        let mut children = Vec::new();
+        if parent_id == MENU_ROOT && recursion_depth != 0 {
+            for action in TrayMenuAction::ALL {
+                let id = action.menu_id();
+                let item = menu_properties(id, &property_names).unwrap_or_default();
+                let node = Value::from((id, item, Vec::<OwnedValue>::new()));
+                children.push(OwnedValue::try_from(node).map_err(zbus::Error::from)?);
             }
         }
-        let mut root_props: HashMap<String, OwnedValue> = HashMap::new();
-        if let Ok(cd) = OwnedValue::try_from(Value::from("submenu")) {
-            root_props.insert("children-display".into(), cd);
-        }
-        (1, (0, root_props, children))
+        Ok((1, (parent_id, properties, children)))
+    }
+
+    fn get_group_properties(
+        &self,
+        ids: Vec<i32>,
+        property_names: Vec<String>,
+    ) -> Vec<(i32, DbusMenuProperties)> {
+        let ids = if ids.is_empty() {
+            std::iter::once(MENU_ROOT)
+                .chain(TrayMenuAction::ALL.map(TrayMenuAction::menu_id))
+                .collect()
+        } else {
+            ids
+        };
+        ids.into_iter()
+            .filter_map(|id| Some((id, menu_properties(id, &property_names)?)))
+            .collect()
+    }
+
+    fn get_property(&self, id: i32, name: &str) -> zbus::fdo::Result<zbus::zvariant::OwnedValue> {
+        menu_properties(id, &[])
+            .ok_or_else(|| unknown_menu_item(id))?
+            .remove(name)
+            .ok_or_else(|| {
+                zbus::fdo::Error::InvalidArgs(format!("menu item {id} has no property {name}"))
+            })
     }
 
     fn event(&self, id: i32, event_id: &str, _data: zbus::zvariant::Value<'_>, _timestamp: u32) {
-        if event_id == "clicked"
-            && let Some(action) = TrayMenuAction::from_menu_id(id)
-        {
-            (self.on_action)(action);
-        }
+        self.act(id, event_id);
+    }
+
+    fn event_group(&self, events: Vec<(i32, String, zbus::zvariant::OwnedValue, u32)>) -> Vec<i32> {
+        events
+            .into_iter()
+            .filter_map(|(id, event_id, _, _)| (!self.act(id, &event_id)).then_some(id))
+            .collect()
     }
 
     fn about_to_show(&self, _id: i32) -> bool {
         false
+    }
+
+    fn about_to_show_group(&self, ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
+        let unknown = ids
+            .into_iter()
+            .filter(|&id| menu_properties(id, &[]).is_none())
+            .collect();
+        (Vec::new(), unknown)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxDbusMenu {
+    fn act(&self, id: i32, event_id: &str) -> bool {
+        let action = TrayMenuAction::from_menu_id(id);
+        if event_id == "clicked"
+            && let Some(action) = action
+        {
+            (self.on_action)(action);
+        }
+        action.is_some() || id == MENU_ROOT
     }
 }
 
@@ -417,12 +501,7 @@ unsafe extern "system" fn win_tray_proc(
             if event == WM_RBUTTONUP {
                 let menu = unsafe { CreatePopupMenu() };
                 if !menu.is_null() {
-                    for action in [
-                        TrayMenuAction::Open,
-                        TrayMenuAction::QuickAccess,
-                        TrayMenuAction::Lock,
-                        TrayMenuAction::Quit,
-                    ] {
+                    for action in TrayMenuAction::ALL {
                         let label = wide_null(action.label());
                         unsafe {
                             AppendMenuW(menu, MF_STRING, action.menu_id() as usize, label.as_ptr());
@@ -666,12 +745,7 @@ mod macos_tray {
                     let tooltip = NSString::from_str(&config.tooltip);
                     let target = MacTrayTarget::new(on_action);
                     let menu = NSMenu::initWithTitle(mtm.alloc(), &title);
-                    for action in [
-                        TrayMenuAction::Open,
-                        TrayMenuAction::QuickAccess,
-                        TrayMenuAction::Lock,
-                        TrayMenuAction::Quit,
-                    ] {
+                    for action in TrayMenuAction::ALL {
                         let label = NSString::from_str(action.label());
                         let menu_item = NSMenuItem::initWithTitle_action_keyEquivalent(
                             mtm.alloc(),
@@ -784,6 +858,9 @@ mod tests {
             ShellEvent::TrayQuit
         );
     }
+
+    #[cfg(target_os = "linux")]
+    mod linux;
 
     #[cfg(target_os = "macos")]
     #[test]

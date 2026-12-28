@@ -1,14 +1,16 @@
 use super::*;
+use crate::platform::shell::tray::windows;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
     NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect,
     Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetParent, IsWindow, IsWindowVisible, RegisterWindowMessageW, SendMessageW,
-    WM_CLOSE,
+    FindWindowW, GA_PARENT, GetAncestor, GetDesktopWindow, IsWindow, IsWindowVisible,
+    RegisterWindowMessageW, SendMessageW, WM_CLOSE,
 };
 
 const ID: u32 = 2;
@@ -86,7 +88,7 @@ fn only_its_handle_takes_the_icon_away() {
     let mut bar = Taskbar::new("dev.lattice.close");
     assert_eq!(bar.report(), TrayReport::Shown(true));
     unsafe {
-        assert!(GetParent(bar.window).is_null());
+        assert_eq!(GetAncestor(bar.window, GA_PARENT), GetDesktopWindow());
         assert_eq!(IsWindowVisible(bar.window), 0);
         SendMessageW(bar.window, WM_CLOSE, 0, 0);
         assert_ne!(IsWindow(bar.window), 0);
@@ -95,4 +97,37 @@ fn only_its_handle_takes_the_icon_away() {
     drop(bar.tray.take());
     assert_eq!(unsafe { IsWindow(bar.window) }, 0);
     assert!(!bar.holds_the_icon());
+}
+
+#[test]
+fn an_icon_windows_refuses_is_offered_again_with_the_apps_own_picture() {
+    const WARNING: u16 = 101;
+    let system = || unsafe { GetModuleHandleW(windows_sys::w!("user32.dll")) };
+    let generic = windows::picture(system(), None);
+    assert_eq!(windows::picture(system(), Some(9999)), generic);
+
+    let (offered, icons) = mpsc::channel();
+    let (sent, reports) = mpsc::channel();
+    let taskbar = windows::Taskbar {
+        add: Box::new({
+            let refused = std::cell::Cell::new(false);
+            move |icon| {
+                offered.send(icon.hIcon as isize).unwrap();
+                refused.replace(true)
+            }
+        }),
+        pictures: system,
+    };
+    let config = TrayConfig {
+        app_id: "dev.lattice.refused".into(),
+        windows_icon: Some(WARNING),
+        ..TrayConfig::default()
+    };
+    let _tray = windows::create(config, taskbar, move |report| sent.send(report).unwrap()).unwrap();
+    for shown in [false, true] {
+        let report = reports.recv_timeout(Duration::from_secs(5));
+        assert_eq!(report, Ok(TrayReport::Shown(shown)));
+        let icon = icons.try_recv().unwrap();
+        assert!(icon != 0 && icon != generic as isize);
+    }
 }

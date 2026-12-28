@@ -3,7 +3,7 @@ use crate::platform::shell::ShellError;
 use std::cell::Cell;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
@@ -40,8 +40,27 @@ impl Drop for TrayHandle {
     }
 }
 
+type Add = Box<dyn Fn(&NOTIFYICONDATAW) -> bool + Send>;
+
+pub(super) struct Taskbar {
+    pub add: Add,
+    pub pictures: fn() -> HMODULE,
+}
+
+impl Default for Taskbar {
+    fn default() -> Self {
+        Self {
+            add: Box::new(|icon| unsafe {
+                Shell_NotifyIconW(NIM_ADD, icon) != 0 || Shell_NotifyIconW(NIM_MODIFY, icon) != 0
+            }),
+            pictures: || unsafe { GetModuleHandleW(std::ptr::null()) },
+        }
+    }
+}
+
 struct Tray {
     icon: NOTIFYICONDATAW,
+    add: Add,
     taskbar_created: u32,
     retries: Cell<u32>,
     report: Box<dyn Fn(TrayReport) + Send + Sync>,
@@ -49,10 +68,7 @@ struct Tray {
 
 impl Tray {
     fn place(&self) {
-        let placed = unsafe {
-            Shell_NotifyIconW(NIM_ADD, &self.icon) != 0
-                || Shell_NotifyIconW(NIM_MODIFY, &self.icon) != 0
-        };
+        let placed = (self.add)(&self.icon);
         if placed {
             self.retries.set(0);
         } else if self.retries.get() < RETRIES {
@@ -100,10 +116,10 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-fn picture(resource: Option<u16>) -> HICON {
+pub(super) fn picture(module: HMODULE, resource: Option<u16>) -> HICON {
     let own = resource.map(|id| unsafe {
         LoadImageW(
-            GetModuleHandleW(std::ptr::null()),
+            module,
             usize::from(id) as *const u16,
             IMAGE_ICON,
             GetSystemMetrics(SM_CXSMICON),
@@ -161,6 +177,7 @@ pub(super) fn class_name(app_id: &str) -> Vec<u16> {
 
 fn serve(
     config: &TrayConfig,
+    taskbar: Taskbar,
     report: Box<dyn Fn(TrayReport) + Send + Sync>,
     opened: &mpsc::Sender<Option<isize>>,
 ) {
@@ -197,7 +214,7 @@ fn serve(
         hWnd: window,
         uID: config.windows_id,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-        hIcon: picture(config.windows_icon),
+        hIcon: picture((taskbar.pictures)(), config.windows_icon),
         uCallbackMessage: CLICKED,
         ..Default::default()
     };
@@ -205,6 +222,7 @@ fn serve(
     icon.szTip[..tip.len()].copy_from_slice(&tip);
     let tray = Box::new(Tray {
         icon,
+        add: taskbar.add,
         taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
         retries: Cell::new(0),
         report,
@@ -225,12 +243,13 @@ fn serve(
 
 pub(super) fn create(
     config: TrayConfig,
+    taskbar: Taskbar,
     report: impl Fn(TrayReport) + Send + Sync + 'static,
 ) -> Result<TrayHandle, ShellError> {
     let (opened, window) = mpsc::channel();
     let thread = std::thread::Builder::new()
         .name("lattice-tray".into())
-        .spawn(move || serve(&config, Box::new(report), &opened))
+        .spawn(move || serve(&config, taskbar, Box::new(report), &opened))
         .map_err(|e| ShellError::Io(format!("could not start the tray thread: {e}")))?;
     match window.recv() {
         Ok(Some(window)) => Ok(TrayHandle {

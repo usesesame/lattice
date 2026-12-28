@@ -511,7 +511,7 @@ fn create_tray_platform<F>(config: TrayConfig, report: F) -> Result<TrayHandle, 
 where
     F: Fn(TrayReport) + Send + Sync + 'static,
 {
-    windows::create(config, report)
+    windows::create(config, windows::Taskbar::default(), report)
 }
 
 #[cfg(target_os = "macos")]

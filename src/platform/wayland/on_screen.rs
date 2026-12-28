@@ -13,7 +13,24 @@ enum Seen {
     Shown,
     Hidden,
     Closed,
+    Placed(i32, i32),
+    Fixed(u32, u32),
     Broken(&'static str),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Offers {
+    #[default]
+    Windows,
+    Layers {
+        click: Option<Where>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Where {
+    Inside,
+    Outside,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,6 +44,13 @@ enum Object {
     WmBase,
     Xdg,
     Toplevel,
+    Subcompositor,
+    Subsurface,
+    Viewporter,
+    LayerShell,
+    Layer,
+    Seat,
+    Pointer,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -50,14 +74,32 @@ struct Desktop {
     content: bool,
     shown: bool,
     frames: Vec<u32>,
+    offers: Offers,
+    limits: [Option<(u32, u32)>; 2],
+    surface: u32,
+    pointer: u32,
+    backdrop: Backdrop,
 }
+
+#[derive(Default)]
+struct Backdrop {
+    surface: u32,
+    layer: u32,
+    covers: bool,
+    takes_keys: bool,
+    filled: bool,
+    place: (i32, i32),
+}
+
+const SCREEN: [u32; 2] = [1280, 720];
+const LEFT_BUTTON: u32 = 0x110;
 
 fn words(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_ne_bytes()).collect()
 }
 
 impl Desktop {
-    fn new(stream: UnixStream, seen: Sender<Seen>) -> Self {
+    fn new(stream: UnixStream, seen: Sender<Seen>, offers: Offers) -> Self {
         Self {
             stream,
             seen,
@@ -70,6 +112,11 @@ impl Desktop {
             content: false,
             shown: false,
             frames: Vec::new(),
+            offers,
+            limits: [None; 2],
+            surface: 0,
+            pointer: 0,
+            backdrop: Backdrop::default(),
         }
     }
 
@@ -112,7 +159,12 @@ impl Desktop {
         if self.content && self.step != Step::Acknowledged {
             self.tell(Seen::Broken("a picture before the desktop was ready"));
         }
-        if self.step == Step::Opening {
+        if self.step == Step::Opening && self.backdrop.surface == 0 {
+            if let [Some(least), Some(most)] = self.limits
+                && least == most
+            {
+                self.tell(Seen::Fixed(least.0, least.1));
+            }
             self.step = Step::Configured;
             self.tell(Seen::Opened {
                 maximized: self.maximized,
@@ -139,6 +191,44 @@ impl Desktop {
         if shown != self.shown {
             self.shown = shown;
             self.tell(if shown { Seen::Shown } else { Seen::Hidden });
+            if shown {
+                self.click();
+            }
+        }
+    }
+
+    fn click(&mut self) {
+        let Offers::Layers { click: Some(place) } = self.offers else {
+            return;
+        };
+        let surface = match place {
+            Where::Inside => self.surface,
+            Where::Outside => self.backdrop.surface,
+        };
+        self.send(self.pointer, 0, &words(&[21, surface, 40 << 8, 30 << 8]));
+        for pressed in [1, 0] {
+            self.send(self.pointer, 3, &words(&[22, 500, LEFT_BUTTON, pressed]));
+        }
+    }
+
+    fn change_backdrop(&mut self, request: u32, body: &[u32]) {
+        match request {
+            1 => self.backdrop.filled = body[0] != 0,
+            6 if self.step == Step::Opening => {
+                if !self.backdrop.covers || !self.backdrop.takes_keys {
+                    self.tell(Seen::Broken("a panel that misses keys or clicks"));
+                }
+                self.step = Step::Configured;
+                self.tell(OPENED);
+                let size = words(&[9, SCREEN[0], SCREEN[1]]);
+                self.send(self.backdrop.layer, 0, &size);
+            }
+            6 if self.backdrop.filled => {
+                let (x, y) = self.backdrop.place;
+                self.tell(Seen::Placed(x, y));
+                self.look();
+            }
+            _ => {}
         }
     }
 
@@ -151,6 +241,12 @@ impl Desktop {
                     self.global(body[0], 1, "wl_compositor", 4);
                     self.global(body[0], 2, "wl_shm", 1);
                     self.global(body[0], 3, "xdg_wm_base", 1);
+                    if self.offers != Offers::Windows {
+                        self.global(body[0], 4, "wl_subcompositor", 1);
+                        self.global(body[0], 5, "wp_viewporter", 1);
+                        self.global(body[0], 6, "zwlr_layer_shell_v1", 4);
+                        self.global(body[0], 7, "wl_seat", 1);
+                    }
                 }
             }
             return;
@@ -163,9 +259,49 @@ impl Desktop {
                 let made = match body[0] {
                     1 => Object::Compositor,
                     2 => Object::Shm,
-                    _ => Object::WmBase,
+                    3 => Object::WmBase,
+                    4 => Object::Subcompositor,
+                    5 => Object::Viewporter,
+                    6 => Object::LayerShell,
+                    _ => Object::Seat,
                 };
-                self.objects.insert(*body.last().unwrap(), made);
+                let id = *body.last().unwrap();
+                self.objects.insert(id, made);
+                if made == Object::Seat {
+                    self.send(id, 0, &words(&[1]));
+                }
+            }
+            (Object::Seat, 0) => {
+                self.objects.insert(body[0], Object::Pointer);
+                self.pointer = body[0];
+            }
+            (Object::LayerShell, 0) => {
+                self.objects.insert(body[0], Object::Layer);
+                self.step = Step::Opening;
+                self.backdrop = Backdrop {
+                    surface: body[1],
+                    layer: body[0],
+                    ..Backdrop::default()
+                };
+            }
+            (Object::Layer, 1) => self.backdrop.covers = body[0] == 15,
+            (Object::Layer, 4) => self.backdrop.takes_keys = body[0] == 1,
+            (Object::Layer, 6) => self.step = Step::Acknowledged,
+            (Object::Layer, 7) => {
+                self.step = Step::None;
+                self.look();
+                self.tell(Seen::Closed);
+                self.forget(object);
+            }
+            (Object::Subcompositor, 1) => {
+                self.objects.insert(body[0], Object::Subsurface);
+                self.surface = body[1];
+            }
+            (Object::Subsurface, 1) => {
+                self.backdrop.place = (body[0].cast_signed(), body[1].cast_signed());
+            }
+            (Object::Surface, _) if object == self.backdrop.surface => {
+                self.change_backdrop(request, body);
             }
             (Object::Compositor, 0) => {
                 self.objects.insert(body[0], Object::Surface);
@@ -195,6 +331,9 @@ impl Desktop {
             }
             (Object::Xdg, 4) => self.step = Step::Acknowledged,
             (Object::Xdg, 0) => self.forget(object),
+            (Object::Toplevel, 7 | 8) => {
+                self.limits[request as usize - 7] = Some((body[0], body[1]));
+            }
             (Object::Toplevel, 9) => {
                 self.maximized = true;
                 if self.step == Step::Acknowledged {
@@ -238,6 +377,7 @@ struct Page {
     drawn: Option<u64>,
     events: Sender<Event>,
     maximized: Sender<bool>,
+    backgrounds: Sender<Rgba>,
 }
 
 impl App for Page {
@@ -250,6 +390,7 @@ impl App for Page {
         if self.drawn.replace(canvas.stamp()) == Some(canvas.stamp()) {
             return Vec::new();
         }
+        let _ = self.backgrounds.send(canvas.surface_info().background);
         vec![canvas.full()]
     }
 
@@ -299,19 +440,25 @@ struct Session {
     commands: Sender<WindowCommand>,
     events: Receiver<Event>,
     maximized: Receiver<bool>,
+    backgrounds: Receiver<Rgba>,
     waker: Waker,
     window: std::thread::JoinHandle<Result<(), PlatformError>>,
 }
 
 impl Session {
     fn start() -> Self {
+        Self::open(Offers::Windows, false)
+    }
+
+    fn open(offers: Offers, panel: bool) -> Self {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let (tell, seen) = mpsc::channel();
-        std::thread::spawn(move || Desktop::new(theirs, tell).serve());
+        std::thread::spawn(move || Desktop::new(theirs, tell, offers).serve());
         let (commands, orders) = mpsc::channel();
         let (wakers, woken) = mpsc::channel();
         let (sent, events) = mpsc::channel();
         let (changed, maximized) = mpsc::channel();
+        let (painted, backgrounds) = mpsc::channel();
         let window = std::thread::spawn(move || {
             let mut page = Page {
                 commands: orders,
@@ -320,9 +467,13 @@ impl Session {
                 drawn: None,
                 events: sent,
                 maximized: changed,
+                backgrounds: painted,
             };
             let conn = Connection::from_socket(ours).expect("libwayland-client must be installed");
-            let options = WindowOptions::new("Harbour", "dev.lattice.harbour", 320, 200);
+            let options = WindowOptions {
+                panel,
+                ..WindowOptions::new("Harbour", "dev.lattice.harbour", 320, 200)
+            };
             run_on(conn, RendererChoice::Cpu, options, &mut page)
         });
         let waker = woken.recv_timeout(PATIENCE).unwrap();
@@ -331,6 +482,7 @@ impl Session {
             commands,
             events,
             maximized,
+            backgrounds,
             waker,
             window,
         }
@@ -356,6 +508,19 @@ impl Session {
 
     fn turns_maximized(&self) {
         while !self.maximized.recv_timeout(PATIENCE).unwrap() {}
+    }
+
+    fn background(&self) -> Rgba {
+        self.backgrounds.recv_timeout(PATIENCE).unwrap()
+    }
+
+    fn press_or_close(&self) -> Event {
+        loop {
+            let event = self.events.recv_timeout(PATIENCE).unwrap();
+            if matches!(event, Event::PointerButton { .. } | Event::CloseRequested) {
+                return event;
+            }
+        }
     }
 
     fn end(self) {
@@ -410,5 +575,52 @@ fn a_maximized_window_comes_back_maximized() {
     session.sees(&[Seen::Hidden, Seen::Closed]);
     session.order(WindowCommand::ShowAndFocus);
     session.sees(&[Seen::Opened { maximized: true }, Seen::Shown]);
+    session.end();
+}
+
+const PLACED: Seen = Seen::Placed(480, 144);
+
+#[test]
+fn a_panel_floats_over_the_screen_and_shows_what_is_behind_it() {
+    let session = Session::open(Offers::Layers { click: None }, true);
+    session.sees(&[OPENED, PLACED, Seen::Shown]);
+    assert_eq!(session.background(), Rgba::TRANSPARENT);
+    session.order(WindowCommand::Hide);
+    session.sees(&[Seen::Hidden, Seen::Closed]);
+    session.order(WindowCommand::ShowAndFocus);
+    session.sees(&[OPENED, PLACED, Seen::Shown]);
+    session.end();
+}
+
+#[test]
+fn a_click_beside_a_panel_asks_it_to_close() {
+    let click = |place| Offers::Layers { click: Some(place) };
+    let session = Session::open(click(Where::Outside), true);
+    assert_eq!(session.press_or_close(), Event::CloseRequested);
+    session.end();
+    let session = Session::open(click(Where::Inside), true);
+    for pressed in [true, false] {
+        let button = Button::Left;
+        assert_eq!(
+            session.press_or_close(),
+            Event::PointerButton { button, pressed }
+        );
+    }
+    session.end();
+}
+
+#[test]
+fn a_desktop_without_overlays_gets_a_panel_of_one_size() {
+    let session = Session::open(Offers::Windows, true);
+    session.sees(&[Seen::Fixed(320, 200), OPENED, Seen::Shown]);
+    assert_eq!(session.background(), Rgba::TRANSPARENT);
+    session.end();
+}
+
+#[test]
+fn a_window_stays_a_window_where_overlays_exist() {
+    let session = Session::open(Offers::Layers { click: None }, false);
+    session.sees(&[OPENED, Seen::Shown]);
+    assert_eq!(session.background(), Rgba::WHITE);
     session.end();
 }

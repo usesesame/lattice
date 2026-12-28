@@ -16,6 +16,7 @@ use super::{GpuPrepareStep, prepare_for_gpu};
 use crate::raster::{Canvas, PixelRect};
 use crate::secret::Secret;
 use crate::style::value::Rgba;
+use panel::{Overlay, Panel};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::fs::{MemfdFlags, SealFlags};
 use std::fs::File;
@@ -383,7 +384,7 @@ impl PresenterHost {
             &mut self.active,
             &mut self.fallback_shm,
             |p| p.present(target, surface, viewport, qh, app),
-            |shm| Box::new(ShmPresenter::new(shm)) as Box<dyn Presenter>,
+            |shm| Box::new(ShmPresenter::new(shm, Rgba::WHITE)) as Box<dyn Presenter>,
         )
     }
 
@@ -405,16 +406,18 @@ struct ShmPresenter {
     slots: Vec<Slot>,
     retired: Vec<Slot>,
     canvas: Canvas,
+    background: Rgba,
     bytes: Vec<u8>,
 }
 
 impl ShmPresenter {
-    fn new(shm: wl_shm::WlShm) -> ShmPresenter {
+    fn new(shm: wl_shm::WlShm, background: Rgba) -> ShmPresenter {
         ShmPresenter {
             shm,
             slots: Vec::new(),
             retired: Vec::new(),
-            canvas: Canvas::new(1, 1, 1.0, Rgba::WHITE),
+            canvas: Canvas::new(1, 1, 1.0, background),
+            background,
             bytes: Vec::new(),
         }
     }
@@ -497,7 +500,7 @@ impl Presenter for ShmPresenter {
             target.buffer_width as usize,
             target.buffer_height as usize,
             target.scale,
-            Rgba::WHITE,
+            self.background,
         );
         let areas = app.draw(&mut self.canvas);
         if areas.is_empty() {
@@ -572,7 +575,7 @@ impl Presenter for ShmPresenter {
     }
 
     fn reset_session(&mut self) {
-        self.canvas.reset(1, 1, 1.0, Rgba::WHITE);
+        self.canvas.reset(1, 1, 1.0, self.background);
         self.canvas.glyphs.clear();
         zeroize::Zeroize::zeroize(&mut self.bytes);
         self.bytes.clear();
@@ -584,6 +587,8 @@ struct Shell {
     decorations: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     title: String,
     app_id: String,
+    panel: Option<(i32, i32)>,
+    overlay: Option<Overlay>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -600,10 +605,17 @@ impl Shell {
         qh: &QueueHandle<State>,
         opening: Opening,
     ) -> Role {
+        if let (Some(size), Some(overlay)) = (self.panel, &self.overlay) {
+            return Role::Panel(overlay.open(surface, size, &self.app_id, qh));
+        }
         let xdg = self.wm_base.get_xdg_surface(surface, qh, ());
         let toplevel = xdg.get_toplevel(qh, ());
         toplevel.set_title(self.title.clone());
         toplevel.set_app_id(self.app_id.clone());
+        if let Some((width, height)) = self.panel {
+            toplevel.set_min_size(width, height);
+            toplevel.set_max_size(width, height);
+        }
         match opening {
             Opening::Normal => {}
             Opening::Minimized => toplevel.set_minimized(),
@@ -611,31 +623,45 @@ impl Shell {
         }
         let decoration = self.decorations.as_ref().map(|manager| {
             let decoration = manager.get_toplevel_decoration(&toplevel, qh, ());
-            decoration.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+            decoration.set_mode(if self.panel.is_some() {
+                zxdg_toplevel_decoration_v1::Mode::ClientSide
+            } else {
+                zxdg_toplevel_decoration_v1::Mode::ServerSide
+            });
             decoration
         });
         surface.commit();
-        Role {
+        Role::Window(Window {
             xdg,
             toplevel,
             decoration,
-        }
+        })
     }
 }
 
-struct Role {
+struct Window {
     xdg: xdg_surface::XdgSurface,
     toplevel: xdg_toplevel::XdgToplevel,
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
 }
 
+enum Role {
+    Window(Window),
+    Panel(Panel),
+}
+
 impl Role {
     fn close(self) {
-        if let Some(decoration) = self.decoration {
-            decoration.destroy();
+        match self {
+            Role::Window(window) => {
+                if let Some(decoration) = window.decoration {
+                    decoration.destroy();
+                }
+                window.toplevel.destroy();
+                window.xdg.destroy();
+            }
+            Role::Panel(panel) => panel.close(),
         }
-        self.toplevel.destroy();
-        self.xdg.destroy();
     }
 }
 
@@ -654,6 +680,7 @@ struct State {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     cursor_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     pointer_serial: Option<u32>,
+    pointer_outside: bool,
     wheel: bool,
     wheel_steps: [i32; 2],
     cursor: Cursor,
@@ -683,7 +710,7 @@ struct State {
     ime: Session,
 }
 
-fn send_ime(input: &zwp_text_input_v3::ZwpTextInputV3, request: Request) {
+fn send_ime(input: &zwp_text_input_v3::ZwpTextInputV3, request: Request, origin: (i32, i32)) {
     use zwp_text_input_v3::{ChangeCause, ContentHint, ContentPurpose};
     match request {
         Request::Enable => input.enable(),
@@ -704,7 +731,9 @@ fn send_ime(input: &zwp_text_input_v3::ZwpTextInputV3, request: Request) {
                 Purpose::Number => ContentPurpose::Number,
             },
         ),
-        Request::CursorRect(r) => input.set_cursor_rectangle(r.x, r.y, r.width, r.height),
+        Request::CursorRect(r) => {
+            input.set_cursor_rectangle(r.x + origin.0, r.y + origin.1, r.width, r.height)
+        }
         Request::Commit => input.commit(),
     }
 }
@@ -929,6 +958,46 @@ pub fn integer_buffer_scale(size: (i32, i32), scale: i32) -> i32 {
 }
 
 impl State {
+    fn window(&self) -> Option<&Window> {
+        match self.role.as_ref()? {
+            Role::Window(window) => Some(window),
+            Role::Panel(_) => None,
+        }
+    }
+
+    fn panel(&self) -> Option<&Panel> {
+        match self.role.as_ref()? {
+            Role::Panel(panel) => Some(panel),
+            Role::Window(_) => None,
+        }
+    }
+
+    fn panel_mut(&mut self) -> Option<&mut Panel> {
+        match self.role.as_mut()? {
+            Role::Panel(panel) => Some(panel),
+            Role::Window(_) => None,
+        }
+    }
+
+    fn is_outside(&self, surface: &wl_surface::WlSurface) -> bool {
+        self.panel().is_some_and(|panel| panel.is_behind(surface))
+    }
+
+    fn origin(&self) -> (i32, i32) {
+        self.panel().map_or((0, 0), Panel::origin)
+    }
+
+    fn settle(&mut self, size: (i32, i32)) {
+        self.size = size;
+        self.toplevel.commit();
+        self.configured = true;
+        self.note_resize();
+    }
+
+    fn ask_to_close(&mut self) {
+        self.events.push(Event::CloseRequested);
+    }
+
     fn scale_key(&self) -> u64 {
         match self.fractional_scale {
             Some(s) if self.viewport.is_some() => s.to_bits(),
@@ -973,9 +1042,10 @@ impl State {
         if let Some(kb) = &self.xkb {
             kb.reset_compose();
         }
+        let origin = self.origin();
         if let Some(input) = &self.text_input {
             for request in self.ime.reset_session() {
-                send_ime(input, request);
+                send_ime(input, request, origin);
             }
         }
     }
@@ -1126,11 +1196,11 @@ impl State {
     }
 
     fn toggle_maximized(&self) {
-        if let Some(role) = &self.role {
+        if let Some(window) = self.window() {
             if self.toplevel.current.maximized {
-                role.toplevel.unset_maximized();
+                window.toplevel.unset_maximized();
             } else {
-                role.toplevel.set_maximized();
+                window.toplevel.set_maximized();
             }
         }
     }
@@ -1262,11 +1332,22 @@ fn run_on(
         ),
         _ => (None, None),
     };
+    let fallback = starting_size(&options);
     let shell = Shell {
         wm_base,
         decorations,
         title: options.title.clone(),
         app_id: options.app_id.clone(),
+        panel: options.panel.then_some(fallback),
+        overlay: options
+            .panel
+            .then(|| Overlay::find(&globals, &compositor, &shm, viewporter.as_ref(), &qh))
+            .flatten(),
+    };
+    let (choice, background) = if options.panel {
+        (RendererChoice::Cpu, Rgba::TRANSPARENT)
+    } else {
+        (choice, Rgba::WHITE)
     };
     let opening = if options.start_minimized {
         Opening::Minimized
@@ -1274,7 +1355,6 @@ fn run_on(
         Opening::Normal
     };
     let role = Some(shell.open(&surface, &qh, opening));
-    let fallback = starting_size(&options);
 
     let mut state = State {
         qh: qh.clone(),
@@ -1296,6 +1376,7 @@ fn run_on(
         keyboard: None,
         cursor_device: None,
         pointer_serial: None,
+        pointer_outside: false,
         wheel: false,
         wheel_steps: [0; 2],
         cursor: Cursor::Default,
@@ -1346,7 +1427,7 @@ fn run_on(
                 Err::<Box<dyn Presenter>, String>("built without the gpu feature".into())
             }
         },
-        || Box::new(ShmPresenter::new(shm)) as Box<dyn Presenter>,
+        || Box::new(ShmPresenter::new(shm, background)) as Box<dyn Presenter>,
     ) {
         PresenterChoice::Gpu(active) => PresenterHost {
             active,
@@ -1505,9 +1586,10 @@ fn event_loop(
             let r = match sent {
                 Delivery::App(reply) => reply,
                 Delivery::Taken(Grab::Move) => {
-                    if let (Some(role), Some(seat), Some(press)) = (&state.role, &state.seat, press)
+                    if let (Some(window), Some(seat), Some(press)) =
+                        (state.window(), &state.seat, press)
                     {
-                        role.toplevel._move(seat, press.serial);
+                        window.toplevel._move(seat, press.serial);
                     }
                     continue;
                 }
@@ -1531,8 +1613,8 @@ fn event_loop(
         if let Some(command) = app.take_window_command() {
             match command {
                 super::WindowCommand::Minimize => {
-                    if let Some(role) = &state.role {
-                        role.toplevel.set_minimized();
+                    if let Some(window) = state.window() {
+                        window.toplevel.set_minimized();
                     }
                 }
                 super::WindowCommand::Hide => state.hide(presenter),
@@ -1584,9 +1666,10 @@ fn event_loop(
         if let Some(a) = state.access.as_mut() {
             a.sync(app);
         }
+        let origin = state.origin();
         if let Some(input) = state.text_input.as_ref() {
             for request in state.ime.sync(app.text_input()) {
-                send_ime(input, request);
+                send_ime(input, request, origin);
             }
         }
         let want_write = match conn.flush() {
@@ -1694,8 +1777,10 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for State {
     ) {
         use zwp_text_input_v3::Event as E;
         match event {
-            E::Enter { surface } if surface == state.surface => state.ime.enter(),
-            E::Leave { surface } if surface == state.surface => {
+            E::Enter { surface } if surface == state.surface || state.is_outside(&surface) => {
+                state.ime.enter()
+            }
+            E::Leave { surface } if surface == state.surface || state.is_outside(&surface) => {
                 let reset = state.ime.leave();
                 state.events.push(Event::Ime(reset));
             }
@@ -1901,17 +1986,13 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if state.role.as_ref().is_none_or(|role| &role.xdg != xdg) {
+        if state.window().is_none_or(|window| &window.xdg != xdg) {
             return;
         }
         if let xdg_surface::Event::Configure { serial } = event {
             xdg.ack_configure(serial);
-            if let Some(size) = state.pending_size.take() {
-                state.size = size;
-            }
-            state.toplevel.commit();
-            state.configured = true;
-            state.note_resize();
+            let size = state.pending_size.take().unwrap_or(state.size);
+            state.settle(size);
         }
     }
 }
@@ -1937,10 +2018,7 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for Sta
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let current = state
-            .role
-            .as_ref()
-            .and_then(|role| role.decoration.as_ref());
+        let current = state.window().and_then(|window| window.decoration.as_ref());
         if current != Some(decoration) {
             return;
         }
@@ -1960,9 +2038,8 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         if state
-            .role
-            .as_ref()
-            .is_none_or(|role| &role.toplevel != toplevel)
+            .window()
+            .is_none_or(|window| &window.toplevel != toplevel)
         {
             return;
         }
@@ -1971,7 +2048,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
             xdg_toplevel::Event::Configure { width, height, .. } => {
                 state.pending_size = Some(clamp_logical(width, height, state.size));
             }
-            xdg_toplevel::Event::Close => state.events.push(Event::CloseRequested),
+            xdg_toplevel::Event::Close => state.ask_to_close(),
             _ => {}
         }
     }
@@ -2058,6 +2135,9 @@ impl Dispatch<wl_touch::WlTouch, ()> for State {
                 y,
                 ..
             } => {
+                if state.is_outside(&surface) {
+                    return state.ask_to_close();
+                }
                 let Some(down) = state
                     .clip
                     .touch_down(surface == state.surface, serial, id, x, y)
@@ -2096,17 +2176,41 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
         match event {
             wl_pointer::Event::Enter {
                 serial,
+                surface,
                 surface_x,
                 surface_y,
-                ..
             } => {
                 state.pointer_serial = Some(serial);
+                state.pointer_outside = state.is_outside(&surface);
+                if state.pointer_outside {
+                    state.cursor = Cursor::Default;
+                }
                 state.apply_cursor();
+                if state.pointer_outside {
+                    return;
+                }
                 state.events.push(Event::PointerMoved {
                     x: surface_x as f32,
                     y: surface_y as f32,
                 });
             }
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer_serial = None;
+                state.pointer_outside = false;
+                state.events.push(Event::PointerLeft);
+            }
+            wl_pointer::Event::Button {
+                state: WEnum::Value(pressed),
+                ..
+            } if state.pointer_outside => {
+                if pressed == wl_pointer::ButtonState::Pressed {
+                    state.ask_to_close();
+                }
+            }
+            wl_pointer::Event::Motion { .. }
+            | wl_pointer::Event::Axis { .. }
+            | wl_pointer::Event::AxisDiscrete { .. }
+                if state.pointer_outside => {}
             wl_pointer::Event::Motion {
                 surface_x,
                 surface_y,
@@ -2115,10 +2219,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 x: surface_x as f32,
                 y: surface_y as f32,
             }),
-            wl_pointer::Event::Leave { .. } => {
-                state.pointer_serial = None;
-                state.events.push(Event::PointerLeft);
-            }
             wl_pointer::Event::Button {
                 button,
                 serial,
@@ -2307,8 +2407,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     }
 }
 
+mod panel;
+
 #[cfg(test)]
-mod hiding;
+mod on_screen;
 
 #[cfg(test)]
 mod tests {
@@ -2387,13 +2489,7 @@ mod tests {
             (0, 0),
             (1, u32::MAX),
         ] {
-            let (w, h) = starting_size(&WindowOptions {
-                title: String::new(),
-                app_id: String::new(),
-                width,
-                height,
-                start_minimized: true,
-            });
+            let (w, h) = starting_size(&WindowOptions::new("", "", width, height));
             assert!(w >= 1 && h >= 1);
             assert!(w as i64 * h as i64 <= MAX_BUFFER_PIXELS, "{width}x{height}");
         }

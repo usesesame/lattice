@@ -6,6 +6,8 @@ mod frames;
 pub mod ime;
 #[cfg(any(target_os = "macos", test))]
 mod macos_settings;
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+mod panel;
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 mod paste;
 pub mod session;
@@ -538,6 +540,7 @@ pub struct WindowOptions {
     pub width: u32,
     pub height: u32,
     pub start_minimized: bool,
+    pub panel: bool,
 }
 
 impl WindowOptions {
@@ -553,6 +556,7 @@ impl WindowOptions {
             width,
             height,
             start_minimized: false,
+            panel: false,
         }
     }
 }
@@ -692,18 +696,28 @@ pub(crate) fn select_linux_backend(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_backend() -> LinuxDisplayBackend {
+    let wayland_socket = std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty());
+    let wayland_available = wayland_socket
+        || (std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+            && wayland_client::Connection::connect_to_env().is_ok());
+    let x11_display = std::env::var_os("DISPLAY");
+    select_linux_backend(wayland_available, x11_display.as_deref())
+}
+
+pub fn panel_shows_what_is_behind() -> bool {
+    #[cfg(target_os = "linux")]
+    return linux_backend() == LinuxDisplayBackend::Wayland;
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
 pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformError> {
     #[cfg(target_os = "linux")]
-    let result = {
-        let wayland_socket = std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty());
-        let wayland_available = wayland_socket
-            || (std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-                && wayland_client::Connection::connect_to_env().is_ok());
-        let x11_display = std::env::var_os("DISPLAY");
-        match select_linux_backend(wayland_available, x11_display.as_deref()) {
-            LinuxDisplayBackend::Wayland => wayland::run(options, app),
-            LinuxDisplayBackend::X11 => x11::run(options, app),
-        }
+    let result = match linux_backend() {
+        LinuxDisplayBackend::Wayland => wayland::run(options, app),
+        LinuxDisplayBackend::X11 => x11::run(options, app),
     };
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     let result = desktop::run(options, app);

@@ -327,6 +327,11 @@ impl GpuSurface {
         self.renderer.scrub_session();
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn expect_new_surface(&mut self) {
+        self.configured = false;
+    }
+
     pub fn render_and_present(
         &mut self,
         list: &DisplayList,

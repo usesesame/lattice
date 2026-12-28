@@ -234,6 +234,10 @@ trait Presenter {
     }
 
     fn reset_session(&mut self) {}
+
+    fn hidden(&mut self) {
+        self.reset_session();
+    }
 }
 
 #[cfg(feature = "gpu")]
@@ -332,6 +336,11 @@ impl Presenter for GpuPresenter {
         self.gpu.scrub_session();
         self.deferred = true;
     }
+
+    fn hidden(&mut self) {
+        self.reset_session();
+        self.gpu.expect_new_surface();
+    }
 }
 
 fn present_with_fallback<P, F>(
@@ -384,6 +393,10 @@ impl PresenterHost {
 
     fn reset_session(&mut self) {
         self.active.reset_session();
+    }
+
+    fn hidden(&mut self) {
+        self.active.hidden();
     }
 }
 
@@ -566,8 +579,71 @@ impl Presenter for ShmPresenter {
     }
 }
 
+struct Shell {
+    wm_base: xdg_wm_base::XdgWmBase,
+    decorations: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
+    title: String,
+    app_id: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    Normal,
+    Minimized,
+    Maximized,
+}
+
+impl Shell {
+    fn open(
+        &self,
+        surface: &wl_surface::WlSurface,
+        qh: &QueueHandle<State>,
+        opening: Opening,
+    ) -> Role {
+        let xdg = self.wm_base.get_xdg_surface(surface, qh, ());
+        let toplevel = xdg.get_toplevel(qh, ());
+        toplevel.set_title(self.title.clone());
+        toplevel.set_app_id(self.app_id.clone());
+        match opening {
+            Opening::Normal => {}
+            Opening::Minimized => toplevel.set_minimized(),
+            Opening::Maximized => toplevel.set_maximized(),
+        }
+        let decoration = self.decorations.as_ref().map(|manager| {
+            let decoration = manager.get_toplevel_decoration(&toplevel, qh, ());
+            decoration.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+            decoration
+        });
+        surface.commit();
+        Role {
+            xdg,
+            toplevel,
+            decoration,
+        }
+    }
+}
+
+struct Role {
+    xdg: xdg_surface::XdgSurface,
+    toplevel: xdg_toplevel::XdgToplevel,
+    decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
+}
+
+impl Role {
+    fn close(self) {
+        if let Some(decoration) = self.decoration {
+            decoration.destroy();
+        }
+        self.toplevel.destroy();
+        self.xdg.destroy();
+    }
+}
+
 struct State {
     qh: QueueHandle<State>,
+    shell: Shell,
+    role: Option<Role>,
+    reopen: Opening,
     surface: wl_surface::WlSurface,
     viewport: Option<wp_viewport::WpViewport>,
     cursor_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
@@ -1017,6 +1093,47 @@ impl State {
     fn stop_repeat(&mut self) {
         self.repeat = None;
     }
+
+    fn hide(&mut self, presenter: &mut PresenterHost) {
+        let Some(role) = self.role.take() else {
+            return;
+        };
+        self.reopen = if self.toplevel.current.maximized {
+            Opening::Maximized
+        } else {
+            Opening::Normal
+        };
+        role.close();
+        self.surface.attach(None, 0, 0);
+        self.surface.commit();
+        self.toplevel = Configure::default();
+        self.pending_size = None;
+        self.configured = false;
+        self.frame_pending = false;
+        self.starved = false;
+        self.stop_repeat();
+        self.presses.clear();
+        self.events
+            .extend([Event::TouchCancel, Event::PointerLeft, Event::Focus(false)]);
+        presenter.hidden();
+    }
+
+    fn show(&mut self) {
+        if self.role.is_none() {
+            self.role = Some(self.shell.open(&self.surface, &self.qh, self.reopen));
+        }
+        self.dirty = true;
+    }
+
+    fn toggle_maximized(&self) {
+        if let Some(role) = &self.role {
+            if self.toplevel.current.maximized {
+                role.toplevel.unset_maximized();
+            } else {
+                role.toplevel.set_maximized();
+            }
+        }
+    }
 }
 
 fn apply_draw_gate(outcome: PresentOutcome, input_blocked: &mut bool, awaiting_session: &mut bool) {
@@ -1097,6 +1214,15 @@ fn poll_timeout(next: Option<Instant>) -> Option<Timespec> {
 
 pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformError> {
     let conn = Connection::connect_to_env().map_err(|e| err("wayland connect", e))?;
+    run_on(conn, RendererChoice::from_env(), options, app)
+}
+
+fn run_on(
+    conn: Connection,
+    choice: RendererChoice,
+    options: WindowOptions,
+    app: &mut dyn App,
+) -> Result<(), PlatformError> {
     let (globals, mut queue) =
         registry_queue_init::<State>(&conn).map_err(|e| err("wayland registry", e))?;
     let qh = queue.handle();
@@ -1129,18 +1255,6 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
     };
 
     let surface = compositor.create_surface(&qh, ());
-    let xdg = wm_base.get_xdg_surface(&surface, &qh, ());
-    let toplevel = xdg.get_toplevel(&qh, ());
-    toplevel.set_title(options.title.clone());
-    toplevel.set_app_id(options.app_id.clone());
-    if options.start_minimized {
-        toplevel.set_minimized();
-    }
-    let decoration = decorations.as_ref().map(|m| {
-        let d = m.get_toplevel_decoration(&toplevel, &qh, ());
-        d.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
-        d
-    });
     let (viewport, fraction) = match (&viewporter, &fractional) {
         (Some(v), Some(f)) => (
             Some(v.get_viewport(&surface, &qh, ())),
@@ -1148,11 +1262,25 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         ),
         _ => (None, None),
     };
-    surface.commit();
+    let shell = Shell {
+        wm_base,
+        decorations,
+        title: options.title.clone(),
+        app_id: options.app_id.clone(),
+    };
+    let opening = if options.start_minimized {
+        Opening::Minimized
+    } else {
+        Opening::Normal
+    };
+    let role = Some(shell.open(&surface, &qh, opening));
     let fallback = starting_size(&options);
 
     let mut state = State {
         qh: qh.clone(),
+        shell,
+        role,
+        reopen: Opening::Normal,
         surface,
         viewport,
         cursor_manager,
@@ -1203,7 +1331,6 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
     if seat.is_none() {
         eprintln!("lattice: no wl_seat, so the window takes no input");
     }
-    let choice = RendererChoice::from_env();
     let shm_for_fallback = shm.clone();
     let mut presenter = match select_presenter(
         choice,
@@ -1241,14 +1368,7 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
         }
     };
 
-    let result = event_loop(
-        &conn,
-        &mut queue,
-        &mut state,
-        &toplevel,
-        app,
-        &mut presenter,
-    );
+    let result = event_loop(&conn, &mut queue, &mut state, app, &mut presenter);
     drop(presenter);
     if let Some(t) = state.text_input.take() {
         t.destroy();
@@ -1266,14 +1386,12 @@ pub fn run(options: WindowOptions, app: &mut dyn App) -> Result<(), PlatformErro
     {
         d.release();
     }
-    if let Some(d) = decoration {
-        d.destroy();
-    }
     if let Some(f) = fraction {
         f.destroy();
     }
-    toplevel.destroy();
-    xdg.destroy();
+    if let Some(role) = state.role.take() {
+        role.close();
+    }
     let _ = conn.flush();
     result
 }
@@ -1306,14 +1424,6 @@ impl WakeFd {
     }
 }
 
-fn toggle_maximized(toplevel: &xdg_toplevel::XdgToplevel, maximized: bool) {
-    if maximized {
-        toplevel.unset_maximized();
-    } else {
-        toplevel.set_maximized();
-    }
-}
-
 fn session_pending(app: &dyn App) -> bool {
     app.session_monitor()
         .is_some_and(super::session::Monitor::pending)
@@ -1323,7 +1433,6 @@ fn event_loop(
     conn: &Connection,
     queue: &mut wayland_client::EventQueue<State>,
     state: &mut State,
-    toplevel: &xdg_toplevel::XdgToplevel,
     app: &mut dyn App,
     presenter: &mut PresenterHost,
 ) -> Result<(), PlatformError> {
@@ -1396,13 +1505,14 @@ fn event_loop(
             let r = match sent {
                 Delivery::App(reply) => reply,
                 Delivery::Taken(Grab::Move) => {
-                    if let (Some(seat), Some(press)) = (&state.seat, press) {
-                        toplevel._move(seat, press.serial);
+                    if let (Some(role), Some(seat), Some(press)) = (&state.role, &state.seat, press)
+                    {
+                        role.toplevel._move(seat, press.serial);
                     }
                     continue;
                 }
                 Delivery::Taken(Grab::ToggleMaximize) => {
-                    toggle_maximized(toplevel, state.toplevel.current.maximized);
+                    state.toggle_maximized();
                     continue;
                 }
                 Delivery::Released(_) | Delivery::Withheld => continue,
@@ -1420,15 +1530,14 @@ fn event_loop(
         }
         if let Some(command) = app.take_window_command() {
             match command {
-                super::WindowCommand::Minimize | super::WindowCommand::Hide => {
-                    toplevel.set_minimized();
+                super::WindowCommand::Minimize => {
+                    if let Some(role) = &state.role {
+                        role.toplevel.set_minimized();
+                    }
                 }
-                super::WindowCommand::ToggleMaximize => {
-                    toggle_maximized(toplevel, state.toplevel.current.maximized);
-                }
-                super::WindowCommand::ShowAndFocus => {
-                    state.dirty = true;
-                }
+                super::WindowCommand::Hide => state.hide(presenter),
+                super::WindowCommand::ToggleMaximize => state.toggle_maximized(),
+                super::WindowCommand::ShowAndFocus => state.show(),
                 super::WindowCommand::Close => return Ok(()),
             }
         }
@@ -1792,6 +1901,9 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if state.role.as_ref().is_none_or(|role| &role.xdg != xdg) {
+            return;
+        }
         if let xdg_surface::Event::Configure { serial } = event {
             xdg.ack_configure(serial);
             if let Some(size) = state.pending_size.take() {
@@ -1819,12 +1931,19 @@ fn toplevel_states_has_maximized(states: &[u8]) -> bool {
 impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for State {
     fn event(
         state: &mut Self,
-        _: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+        decoration: &zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
         event: zxdg_toplevel_decoration_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let current = state
+            .role
+            .as_ref()
+            .and_then(|role| role.decoration.as_ref());
+        if current != Some(decoration) {
+            return;
+        }
         if let zxdg_toplevel_decoration_v1::Event::Configure { mode } = event {
             state.toplevel.decorated(mode);
         }
@@ -1834,12 +1953,19 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ()> for Sta
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
     fn event(
         state: &mut Self,
-        _: &xdg_toplevel::XdgToplevel,
+        toplevel: &xdg_toplevel::XdgToplevel,
         event: xdg_toplevel::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if state
+            .role
+            .as_ref()
+            .is_none_or(|role| &role.toplevel != toplevel)
+        {
+            return;
+        }
         state.toplevel.describe(&event);
         match event {
             xdg_toplevel::Event::Configure { width, height, .. } => {
@@ -2180,6 +2306,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
         }
     }
 }
+
+#[cfg(test)]
+mod hiding;
 
 #[cfg(test)]
 mod tests {

@@ -144,7 +144,16 @@ fn a_bar_can_read_the_layout_and_one_item_of_it() {
     let all: Vec<String> = Vec::new();
     let (_, (root, _, items)): DbusMenuLayout =
         bar.call("GetLayout", &(0, -1, all.clone())).unwrap();
-    assert_eq!((root, items.len()), (0, LABELS.len()));
+    let named: Vec<(i32, String)> = items
+        .into_iter()
+        .map(|item| {
+            let item = zbus::zvariant::Structure::try_from(item).unwrap();
+            let (id, mut item, _): DbusMenuNode = item.try_into().unwrap();
+            (id, String::try_from(item.remove("label").unwrap()).unwrap())
+        })
+        .collect();
+    assert_eq!(root, 0);
+    assert_eq!(named, LABELS.map(|(id, label)| (id, label.to_owned())));
     let (_, (_, _, items)): DbusMenuLayout = bar.call("GetLayout", &(0, 0, all.clone())).unwrap();
     assert!(items.is_empty());
     let (_, (id, mut item, items)): DbusMenuLayout =

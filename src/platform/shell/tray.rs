@@ -363,6 +363,35 @@ impl LinuxDbusMenu {
 }
 
 #[cfg(target_os = "linux")]
+const TRAY_WATCHER: &str = "org.kde.StatusNotifierWatcher";
+
+#[cfg(target_os = "linux")]
+fn register_item(conn: &zbus::blocking::Connection, bus_name: &str) -> zbus::Result<()> {
+    conn.call_method(
+        Some(TRAY_WATCHER),
+        "/StatusNotifierWatcher",
+        Some(TRAY_WATCHER),
+        "RegisterStatusNotifierItem",
+        &(bus_name,),
+    )
+    .map(drop)
+}
+
+#[cfg(target_os = "linux")]
+fn watch_for_bars(
+    conn: &zbus::blocking::Connection,
+) -> zbus::Result<zbus::blocking::MessageIterator> {
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.freedesktop.DBus")?
+        .interface("org.freedesktop.DBus")?
+        .member("NameOwnerChanged")?
+        .arg(0, TRAY_WATCHER)?
+        .build();
+    zbus::blocking::MessageIterator::for_match_rule(rule, conn, None)
+}
+
+#[cfg(target_os = "linux")]
 fn create_tray_platform<F>(config: TrayConfig, on_action: F) -> Result<TrayHandle, ShellError>
 where
     F: Fn(TrayMenuAction) + Send + Sync + 'static,
@@ -399,14 +428,22 @@ where
         .ok_or_else(|| ShellError::Unavailable("missing D-Bus unique name".into()))?
         .as_str()
         .to_owned();
-    conn.call_method(
-        Some("org.kde.StatusNotifierWatcher"),
-        "/StatusNotifierWatcher",
-        Some("org.kde.StatusNotifierWatcher"),
-        "RegisterStatusNotifierItem",
-        &(bus_name.as_str(),),
-    )
-    .map_err(|e| ShellError::Unavailable(format!("RegisterStatusNotifierItem failed: {e}")))?;
+    let bars = watch_for_bars(&conn)
+        .map_err(|e| ShellError::Io(format!("could not watch for tray hosts: {e}")))?;
+    register_item(&conn, &bus_name)
+        .map_err(|e| ShellError::Unavailable(format!("RegisterStatusNotifierItem failed: {e}")))?;
+    let announced = conn.clone();
+    std::thread::Builder::new()
+        .name("lattice-tray".into())
+        .spawn(move || {
+            for change in bars.flatten() {
+                let owner = change.body().deserialize::<(String, String, String)>();
+                if owner.is_ok_and(|(_, _, new)| !new.is_empty()) {
+                    let _ = register_item(&announced, &bus_name);
+                }
+            }
+        })
+        .map_err(|e| ShellError::Io(format!("could not start the tray thread: {e}")))?;
 
     Ok(TrayHandle { conn: Some(conn) })
 }

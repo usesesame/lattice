@@ -149,6 +149,7 @@ fn shortcut_blur_tray_and_window_shell_boundaries_hold() {
         app_id: "dev.sesame.integration".into(),
         title: "Sesame".into(),
         tooltip: "Sesame local vault".into(),
+        ..TrayConfig::default()
     };
     assert!(tray.validate().is_ok());
     assert_eq!(

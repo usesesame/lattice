@@ -25,7 +25,7 @@ pub use quick_access::{
 pub use single_instance::{
     ActivationKind, SingleInstance, SingleInstanceGuard, SingleInstanceRole,
 };
-pub use tray::{TrayConfig, TrayHandle, TrayMenuAction, create_tray};
+pub use tray::{TrayConfig, TrayHandle, TrayMenuAction, TrayPicture, TrayReport, create_tray};
 pub use url::{UrlPolicy, open_external_url, strip_query_and_fragment, validate_external_url};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,7 +105,7 @@ pub fn capabilities() -> ShellCapabilities {
             file_dialogs: portal,
             single_instance: true,
             autostart: true,
-            system_tray: tray::linux_watcher_available(),
+            system_tray: tray::linux_bus_available(),
             global_shortcuts: hyprland::Hyprland::running().is_some()
                 || quick_access::linux_portal_available(),
             minimized_startup: true,

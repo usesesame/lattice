@@ -300,6 +300,42 @@ where
 pub struct GlobalShortcutHandle {
     conn: Option<zbus::blocking::Connection>,
     thread: Option<std::thread::JoinHandle<()>>,
+    has_keys: bool,
+}
+
+impl GlobalShortcutHandle {
+    pub fn has_keys(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.has_keys;
+        #[cfg(not(target_os = "linux"))]
+        true
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_gave_keys(
+    results: &std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+    id: &str,
+) -> bool {
+    use std::collections::HashMap;
+    use zbus::zvariant::{OwnedValue, Value};
+    type Bound = Vec<(String, HashMap<String, OwnedValue>)>;
+    let bound = results
+        .get("shortcuts")
+        .and_then(|value| value.try_clone().ok())
+        .and_then(|value| Bound::try_from(value).ok());
+    let Some(bound) = bound else {
+        return true;
+    };
+    bound
+        .iter()
+        .find(|(bound, _)| bound == id)
+        .is_some_and(|(_, about)| {
+            !matches!(
+                about.get("trigger_description").map(|keys| &**keys),
+                Some(Value::Str(keys)) if keys.trim().is_empty()
+            )
+        })
 }
 
 #[cfg(target_os = "linux")]
@@ -465,7 +501,7 @@ where
         .deserialize()
         .map_err(|e| ShellError::Io(format!("invalid BindShortcuts handle: {e}")))?;
 
-    let mut bound = false;
+    let mut has_keys = None;
     for msg in &mut messages {
         let Ok(msg) = msg else { break };
         let hdr = msg.header();
@@ -476,7 +512,7 @@ where
         {
             continue;
         }
-        let Ok((code, _results)) = msg
+        let Ok((code, results)) = msg
             .body()
             .deserialize::<(u32, HashMap<String, OwnedValue>)>()
         else {
@@ -487,14 +523,12 @@ where
                 "GlobalShortcuts binding was declined".into(),
             ));
         }
-        bound = true;
+        has_keys = Some(desktop_gave_keys(&results, &shortcut_id));
         break;
     }
-    if !bound {
-        return Err(ShellError::Unavailable(
-            "GlobalShortcuts portal closed before confirming binding".into(),
-        ));
-    }
+    let has_keys = has_keys.ok_or_else(|| {
+        ShellError::Unavailable("GlobalShortcuts portal closed before confirming binding".into())
+    })?;
 
     conn.call_method(
         Some("org.freedesktop.DBus"),
@@ -535,6 +569,7 @@ where
     Ok(GlobalShortcutHandle {
         conn: Some(conn),
         thread: Some(thread),
+        has_keys,
     })
 }
 
@@ -879,6 +914,45 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_desktop_that_gives_the_shortcut_no_keys_is_noticed() {
+        use std::collections::HashMap;
+        use zbus::zvariant::{OwnedValue, Value};
+        let answer = |bound: &[(&str, Option<&str>)]| {
+            let bound: Vec<(String, HashMap<String, Value>)> = bound
+                .iter()
+                .map(|(id, keys)| {
+                    let mut about =
+                        HashMap::from([("description".to_owned(), Value::from("Quick access"))]);
+                    if let Some(keys) = keys {
+                        about.insert("trigger_description".to_owned(), Value::from(*keys));
+                    }
+                    ((*id).to_owned(), about)
+                })
+                .collect();
+            let results = HashMap::from([("shortcuts", Value::from(bound))]);
+            let message = zbus::Message::signal("/a", "a.b", "Response")
+                .unwrap()
+                .build(&(0u32, results))
+                .unwrap();
+            let (_, results) = message
+                .body()
+                .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+                .unwrap();
+            desktop_gave_keys(&results, "dev.harbour.quick-access")
+        };
+        let ours = "dev.harbour.quick-access";
+        assert!(answer(&[(ours, Some("Ctrl+Alt+S"))]));
+        assert!(answer(&[("other", Some("")), (ours, Some("Meta+S"))]));
+        assert!(!answer(&[(ours, Some(""))]));
+        assert!(!answer(&[(ours, Some(" "))]));
+        assert!(!answer(&[("other", Some("Ctrl+Alt+S"))]));
+        assert!(!answer(&[]));
+        assert!(answer(&[(ours, None)]));
+        assert!(desktop_gave_keys(&HashMap::new(), ours));
+    }
 
     #[test]
     fn shortcut_parser_normalizes_valid_inputs_and_rejects_unsafe_bare_keys() {

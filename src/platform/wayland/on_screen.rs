@@ -1,13 +1,17 @@
 use super::*;
+use crate::platform::ime::{CursorRect, Purpose, TextInput};
 use crate::platform::{Reply, Waker, WindowCommand};
+use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{IoSlice, Read, Write};
+use std::mem::MaybeUninit;
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 const PATIENCE: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Seen {
     Opened { maximized: bool },
     Shown,
@@ -15,6 +19,9 @@ enum Seen {
     Closed,
     Placed(i32, i32),
     Fixed(u32, u32),
+    Drawn(u32, u32),
+    Typing(u32, u32),
+    Pasted(String, String),
     Copied(Through),
     Uncopied(Through),
     Broken(&'static str),
@@ -30,9 +37,8 @@ enum Through {
 enum Offers {
     #[default]
     Windows,
-    Layers {
-        click: Option<Where>,
-    },
+    Sizes,
+    Layers(Option<Act>),
     Clipboard(Clipboard),
 }
 
@@ -42,6 +48,16 @@ struct Clipboard {
     keyboard: bool,
     steals: bool,
     retires: bool,
+    pastes: bool,
+    unplugs: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Act {
+    Click(Where),
+    Tap(Where),
+    Type,
+    Dismiss,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,7 +72,7 @@ enum Object {
     Compositor,
     Shm,
     Pool,
-    Buffer,
+    Buffer(u32, u32),
     Surface,
     WmBase,
     Xdg,
@@ -68,7 +84,10 @@ enum Object {
     Layer,
     Seat,
     Pointer,
+    Touch,
     Keyboard,
+    Typing,
+    TextInput,
     Data(Through),
     Device(Through),
     Source(Through),
@@ -98,9 +117,16 @@ struct Desktop {
     frames: Vec<u32>,
     offers: Offers,
     limits: [Option<(u32, u32)>; 2],
+    picture: (u32, u32),
+    drawn: (u32, u32),
+    sized: bool,
+    types: Vec<String>,
     surface: u32,
+    seat: u32,
     pointer: u32,
+    touch: u32,
     keyboard: u32,
+    text_input: u32,
     offered: u32,
     retired: bool,
     backdrop: Backdrop,
@@ -111,6 +137,7 @@ struct Backdrop {
     surface: u32,
     layer: u32,
     covers: bool,
+    over_bars: bool,
     takes_keys: bool,
     filled: bool,
     place: (i32, i32),
@@ -140,9 +167,16 @@ impl Desktop {
             frames: Vec::new(),
             offers,
             limits: [None; 2],
+            picture: (0, 0),
+            drawn: (0, 0),
+            sized: false,
+            types: Vec::new(),
             surface: 0,
+            seat: 0,
             pointer: 0,
+            touch: 0,
             keyboard: 0,
+            text_input: 0,
             offered: 0,
             retired: false,
             backdrop: Backdrop::default(),
@@ -208,13 +242,22 @@ impl Desktop {
             self.configure();
         }
         self.look();
+        if self.offers == Offers::Sizes && self.shown && self.drawn != self.picture {
+            self.drawn = self.picture;
+            self.tell(Seen::Drawn(self.drawn.0, self.drawn.1));
+        }
         for callback in std::mem::take(&mut self.frames) {
             self.finish(callback);
         }
     }
 
     fn configure(&mut self) {
-        let mut size = words(&[0, 0, 4 * u32::from(self.maximized)]);
+        let given = match self.offers {
+            Offers::Sizes if self.maximized => SCREEN,
+            Offers::Sizes if !std::mem::replace(&mut self.sized, true) => [640, 400],
+            _ => [0, 0],
+        };
+        let mut size = words(&[given[0], given[1], 4 * u32::from(self.maximized)]);
         if self.maximized {
             size.extend(words(&[xdg_toplevel::State::Maximized as u32]));
         }
@@ -226,10 +269,38 @@ impl Desktop {
         let shown = self.content && self.step == Step::Acknowledged;
         if shown != self.shown {
             self.shown = shown;
+            self.drawn = (0, 0);
             self.tell(if shown { Seen::Shown } else { Seen::Hidden });
             if shown {
-                self.click();
+                self.act();
             }
+        }
+    }
+
+    fn paste(&mut self, source: u32, through: Through) {
+        for mime in std::mem::take(&mut self.types) {
+            let (mut reader, writer) = std::io::pipe().unwrap();
+            let mut body = words(&[mime.len() as u32 + 1]);
+            body.extend_from_slice(mime.as_bytes());
+            body.resize(4 + (mime.len() + 4) / 4 * 4, 0);
+            let event = u32::from(through == Through::Window);
+            let mut message = words(&[source, (8 + body.len() as u32) << 16 | event]);
+            message.extend(body);
+            let pipe = [writer.as_fd()];
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut control = SendAncillaryBuffer::new(&mut space);
+            assert!(control.push(SendAncillaryMessage::ScmRights(&pipe)));
+            let sent = sendmsg(
+                &self.stream,
+                &[IoSlice::new(&message)],
+                &mut control,
+                SendFlags::empty(),
+            );
+            assert_eq!(sent, Ok(message.len()));
+            drop(writer);
+            let mut text = String::new();
+            reader.read_to_string(&mut text).unwrap();
+            self.tell(Seen::Pasted(mime, text));
         }
     }
 
@@ -249,26 +320,45 @@ impl Desktop {
             self.retired = true;
             self.send(device, 2, &[]);
         }
+        if self.clipboard().pastes {
+            self.paste(source, through);
+        }
+        if self.clipboard().unplugs {
+            self.send(self.seat, 0, &words(&[0]));
+        }
         if self.clipboard().steals {
             self.send(source, if through == Through::Control { 1 } else { 2 }, &[]);
         }
     }
 
-    fn click(&mut self) {
+    fn act(&mut self) {
         if self.keyboard != 0 {
             let enter = words(&[20, self.surface, 0]);
             self.send(self.keyboard, 1, &enter);
         }
-        let Offers::Layers { click: Some(place) } = self.offers else {
+        let Offers::Layers(Some(act)) = self.offers else {
             return;
         };
-        let surface = match place {
+        let surface = |place| match place {
             Where::Inside => self.surface,
             Where::Outside => self.backdrop.surface,
         };
-        self.send(self.pointer, 0, &words(&[21, surface, 40 << 8, 30 << 8]));
-        for pressed in [1, 0] {
-            self.send(self.pointer, 3, &words(&[22, 500, LEFT_BUTTON, pressed]));
+        match act {
+            Act::Click(place) => {
+                let enter = words(&[21, surface(place), 40 << 8, 30 << 8]);
+                self.send(self.pointer, 0, &enter);
+                for pressed in [1, 0] {
+                    self.send(self.pointer, 3, &words(&[22, 500, LEFT_BUTTON, pressed]));
+                }
+            }
+            Act::Tap(place) => {
+                let down = words(&[21, 500, surface(place), 1, 40 << 8, 30 << 8]);
+                self.send(self.touch, 0, &down);
+                self.send(self.touch, 1, &words(&[22, 510, 1]));
+                self.send(self.touch, 3, &[]);
+            }
+            Act::Type => self.send(self.text_input, 0, &words(&[self.backdrop.surface])),
+            Act::Dismiss => self.send(self.backdrop.layer, 1, &[]),
         }
     }
 
@@ -276,7 +366,8 @@ impl Desktop {
         match request {
             1 => self.backdrop.filled = body[0] != 0,
             6 if self.step == Step::Opening => {
-                if !self.backdrop.covers || !self.backdrop.takes_keys {
+                let backdrop = &self.backdrop;
+                if !backdrop.covers || !backdrop.over_bars || !backdrop.takes_keys {
                     self.tell(Seen::Broken("a panel that misses keys or clicks"));
                 }
                 self.step = Step::Configured;
@@ -309,11 +400,14 @@ impl Desktop {
                             self.global(body[0], 9, "ext_data_control_manager_v1", 1);
                         }
                     }
-                    if matches!(self.offers, Offers::Layers { .. }) {
+                    if let Offers::Layers(act) = self.offers {
                         self.global(body[0], 4, "wl_subcompositor", 1);
                         self.global(body[0], 5, "wp_viewporter", 1);
                         self.global(body[0], 6, "zwlr_layer_shell_v1", 4);
                         self.global(body[0], 7, "wl_seat", 1);
+                        if act == Some(Act::Type) {
+                            self.global(body[0], 10, "zwp_text_input_manager_v3", 1);
+                        }
                     }
                 }
             }
@@ -333,21 +427,33 @@ impl Desktop {
                     6 => Object::LayerShell,
                     7 => Object::Seat,
                     8 => Object::Data(Through::Window),
+                    10 => Object::Typing,
                     _ => Object::Data(Through::Control),
                 };
                 let id = *body.last().unwrap();
                 self.objects.insert(id, made);
                 if made == Object::Seat {
                     let keyboard = self.clipboard().keyboard;
-                    self.send(id, 0, &words(&[if keyboard { 2 } else { 1 }]));
+                    self.seat = id;
+                    self.send(id, 0, &words(&[if keyboard { 2 } else { 5 }]));
                 }
             }
+            (Object::Seat, 2) => {
+                self.objects.insert(body[0], Object::Touch);
+                self.touch = body[0];
+            }
+            (Object::Typing, 1) => {
+                self.objects.insert(body[0], Object::TextInput);
+                self.text_input = body[0];
+            }
+            (Object::TextInput, 6) => self.tell(Seen::Typing(body[0], body[1])),
             (Object::Seat, 1) => {
                 self.objects.insert(body[0], Object::Keyboard);
                 self.keyboard = body[0];
             }
             (Object::Data(through), 0) => {
                 self.objects.insert(body[0], Object::Source(through));
+                self.types.clear();
             }
             (Object::Data(through), 1) => {
                 self.objects.insert(body[0], Object::Device(through));
@@ -362,6 +468,11 @@ impl Desktop {
                     ));
                 }
                 self.forget(object);
+            }
+            (Object::Source(_), 0) => {
+                let bytes = words(&body[1..]);
+                let mime = String::from_utf8(bytes[..body[0] as usize - 1].to_vec());
+                self.types.push(mime.unwrap());
             }
             (Object::Source(through), 1) => {
                 self.tell(Seen::Uncopied(through));
@@ -381,6 +492,7 @@ impl Desktop {
                 };
             }
             (Object::Layer, 1) => self.backdrop.covers = body[0] == 15,
+            (Object::Layer, 2) => self.backdrop.over_bars = body[0].cast_signed() == -1,
             (Object::Layer, 4) => self.backdrop.takes_keys = body[0] == 1,
             (Object::Layer, 6) => self.step = Step::Acknowledged,
             (Object::Layer, 7) => {
@@ -407,10 +519,16 @@ impl Desktop {
                 self.objects.insert(body[0], Object::Pool);
             }
             (Object::Pool, 0) => {
-                self.objects.insert(body[0], Object::Buffer);
+                self.objects
+                    .insert(body[0], Object::Buffer(body[2], body[3]));
             }
-            (Object::Pool, 1) | (Object::Buffer, 0) => self.forget(object),
-            (Object::Surface, 1) => self.attached = Some(body[0]),
+            (Object::Pool, 1) | (Object::Buffer(..), 0) => self.forget(object),
+            (Object::Surface, 1) => {
+                self.attached = Some(body[0]);
+                if let Some(Object::Buffer(width, height)) = self.objects.get(&body[0]) {
+                    self.picture = (*width, *height);
+                }
+            }
             (Object::Surface, 3) => self.frames.push(body[0]),
             (Object::Surface, 6) => self.commit(),
             (Object::WmBase, 2) => {
@@ -431,8 +549,8 @@ impl Desktop {
             (Object::Toplevel, 7 | 8) => {
                 self.limits[request as usize - 7] = Some((body[0], body[1]));
             }
-            (Object::Toplevel, 9) => {
-                self.maximized = true;
+            (Object::Toplevel, 9 | 10) => {
+                self.maximized = request == 9;
                 if self.step == Step::Acknowledged {
                     self.configure();
                 }
@@ -478,6 +596,7 @@ struct Page {
     copies: Receiver<Option<Duration>>,
     copied: Sender<bool>,
     in_background: Sender<bool>,
+    typing: bool,
 }
 
 impl App for Page {
@@ -537,8 +656,16 @@ impl App for Page {
         }
     }
 
-    fn text_input(&mut self) -> Option<crate::platform::ime::TextInput> {
-        None
+    fn text_input(&mut self) -> Option<TextInput> {
+        self.typing.then(|| TextInput {
+            field: 1,
+            purpose: Purpose::Normal,
+            text: String::new(),
+            cursor: 0,
+            anchor: 0,
+            rect: CursorRect::around(10., 20., 1., 16.),
+            from_input_method: false,
+        })
     }
 
     fn tick(&mut self, _: Instant) -> Reply {
@@ -592,6 +719,7 @@ impl Session {
                 copies: wanted,
                 copied: wrote,
                 in_background: told,
+                typing: offers == Offers::Layers(Some(Act::Type)),
             };
             let conn = Connection::from_socket(ours).expect("libwayland-client must be installed");
             let options = WindowOptions {
@@ -651,7 +779,10 @@ impl Session {
     fn press_or_close(&self) -> Event {
         loop {
             let event = self.events.recv_timeout(PATIENCE).unwrap();
-            if matches!(event, Event::PointerButton { .. } | Event::CloseRequested) {
+            if matches!(
+                event,
+                Event::PointerButton { .. } | Event::TouchDown { .. } | Event::CloseRequested
+            ) {
                 return event;
             }
         }
@@ -712,11 +843,33 @@ fn a_maximized_window_comes_back_maximized() {
     session.end();
 }
 
+#[test]
+fn a_window_comes_back_at_the_size_it_had() {
+    let given = Seen::Drawn(640, 400);
+    let whole = Seen::Drawn(SCREEN[0], SCREEN[1]);
+    let maximized = Seen::Opened { maximized: true };
+    let session = Session::open(Offers::Sizes, false);
+    session.sees(&[OPENED, Seen::Shown, given.clone()]);
+    session.order(WindowCommand::Hide);
+    session.sees(&[Seen::Hidden, Seen::Closed]);
+    session.order(WindowCommand::ShowAndFocus);
+    session.sees(&[OPENED, Seen::Shown, given.clone()]);
+    session.order(WindowCommand::ToggleMaximize);
+    session.sees(std::slice::from_ref(&whole));
+    session.order(WindowCommand::Hide);
+    session.sees(&[Seen::Hidden, Seen::Closed]);
+    session.order(WindowCommand::ShowAndFocus);
+    session.sees(&[maximized, Seen::Shown, whole]);
+    session.order(WindowCommand::ToggleMaximize);
+    session.sees(&[given]);
+    session.end();
+}
+
 const PLACED: Seen = Seen::Placed(480, 144);
 
 #[test]
 fn a_panel_floats_over_the_screen_and_shows_what_is_behind_it() {
-    let session = Session::open(Offers::Layers { click: None }, true);
+    let session = Session::open(Offers::Layers(None), true);
     session.sees(&[OPENED, PLACED, Seen::Shown]);
     assert_eq!(session.background(), Rgba::TRANSPARENT);
     session.order(WindowCommand::Hide);
@@ -728,7 +881,7 @@ fn a_panel_floats_over_the_screen_and_shows_what_is_behind_it() {
 
 #[test]
 fn a_click_beside_a_panel_asks_it_to_close() {
-    let click = |place| Offers::Layers { click: Some(place) };
+    let click = |place| Offers::Layers(Some(Act::Click(place)));
     let session = Session::open(click(Where::Outside), true);
     assert_eq!(session.press_or_close(), Event::CloseRequested);
     session.end();
@@ -744,6 +897,31 @@ fn a_click_beside_a_panel_asks_it_to_close() {
 }
 
 #[test]
+fn a_tap_beside_a_panel_asks_it_to_close() {
+    let tap = |place| Offers::Layers(Some(Act::Tap(place)));
+    let session = Session::open(tap(Where::Outside), true);
+    assert_eq!(session.press_or_close(), Event::CloseRequested);
+    session.end();
+    let session = Session::open(tap(Where::Inside), true);
+    assert!(matches!(session.press_or_close(), Event::TouchDown { .. }));
+    session.end();
+}
+
+#[test]
+fn a_desktop_that_takes_a_panel_away_closes_it() {
+    let session = Session::open(Offers::Layers(Some(Act::Dismiss)), true);
+    assert_eq!(session.press_or_close(), Event::CloseRequested);
+    session.end();
+}
+
+#[test]
+fn typing_help_opens_beside_the_text_in_a_panel() {
+    let session = Session::open(Offers::Layers(Some(Act::Type)), true);
+    session.sees(&[OPENED, PLACED, Seen::Shown, Seen::Typing(490, 164)]);
+    session.end();
+}
+
+#[test]
 fn a_desktop_without_overlays_gets_a_panel_of_one_size() {
     let session = Session::open(Offers::Windows, true);
     session.sees(&[Seen::Fixed(320, 200), OPENED, Seen::Shown]);
@@ -753,7 +931,7 @@ fn a_desktop_without_overlays_gets_a_panel_of_one_size() {
 
 #[test]
 fn a_window_stays_a_window_where_overlays_exist() {
-    let session = Session::open(Offers::Layers { click: None }, false);
+    let session = Session::open(Offers::Layers(None), false);
     session.sees(&[OPENED, Seen::Shown]);
     assert_eq!(session.background(), Rgba::WHITE);
     session.end();
@@ -800,6 +978,50 @@ fn a_hidden_window_copies_in_the_background() {
         Seen::Copied(Through::Control),
         Seen::Uncopied(Through::Control),
     ]);
+    session.end();
+}
+
+#[test]
+fn a_copy_can_be_pasted_and_carries_the_password_hint() {
+    for keyboard in [false, true] {
+        let session = with_clipboard(Clipboard {
+            control: true,
+            keyboard,
+            pastes: true,
+            ..Clipboard::default()
+        });
+        assert!(session.copy(None));
+        let through = if keyboard {
+            Through::Window
+        } else {
+            Through::Control
+        };
+        session.sees(&[Seen::Copied(through)]);
+        let pasted = |mime: &str, text: &str| Seen::Pasted(mime.into(), text.into());
+        session.sees(&[
+            pasted("text/plain;charset=utf-8", "fictional"),
+            pasted("UTF8_STRING", "fictional"),
+            pasted("text/plain", "fictional"),
+            pasted("TEXT", "fictional"),
+            pasted("x-kde-passwordManagerHint", "secret"),
+        ]);
+        session.end();
+    }
+}
+
+#[test]
+fn a_copy_after_the_keyboard_is_unplugged_goes_through_the_background() {
+    let session = with_clipboard(Clipboard {
+        control: true,
+        keyboard: true,
+        unplugs: true,
+        ..Clipboard::default()
+    });
+    assert!(session.copy(None));
+    session.sees(&[Seen::Copied(Through::Window)]);
+    session.focus(false);
+    assert!(session.copy(None));
+    session.sees(&[Seen::Copied(Through::Control)]);
     session.end();
 }
 

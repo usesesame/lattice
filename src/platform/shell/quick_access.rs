@@ -313,6 +313,38 @@ impl GlobalShortcutHandle {
 }
 
 #[cfg(target_os = "linux")]
+fn binding(
+    mut messages: impl Iterator<Item = zbus::Message>,
+    request: &str,
+    id: &str,
+) -> Result<bool, ShellError> {
+    use std::collections::HashMap;
+    let answer = messages.find(|message| {
+        let header = message.header();
+        header.message_type() == zbus::message::Type::Signal
+            && header.path().is_some_and(|path| path == request)
+            && header
+                .interface()
+                .is_some_and(|name| name == "org.freedesktop.portal.Request")
+            && header.member().is_some_and(|name| name == "Response")
+    });
+    let answer = answer.and_then(|message| {
+        let body = message.body();
+        body.deserialize::<(u32, HashMap<String, zbus::zvariant::OwnedValue>)>()
+            .ok()
+    });
+    match answer {
+        Some((0, results)) => Ok(desktop_gave_keys(&results, id)),
+        Some(_) => Err(ShellError::Unavailable(
+            "GlobalShortcuts binding was declined".into(),
+        )),
+        None => Err(ShellError::Unavailable(
+            "GlobalShortcuts portal closed before confirming binding".into(),
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn desktop_gave_keys(
     results: &std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
     id: &str,
@@ -501,34 +533,11 @@ where
         .deserialize()
         .map_err(|e| ShellError::Io(format!("invalid BindShortcuts handle: {e}")))?;
 
-    let mut has_keys = None;
-    for msg in &mut messages {
-        let Ok(msg) = msg else { break };
-        let hdr = msg.header();
-        if hdr.message_type() != zbus::message::Type::Signal
-            || hdr.path().map(|p| p.as_str()) != Some(bind_handle.as_str())
-            || hdr.interface().map(|i| i.as_str()) != Some("org.freedesktop.portal.Request")
-            || hdr.member().map(|m| m.as_str()) != Some("Response")
-        {
-            continue;
-        }
-        let Ok((code, results)) = msg
-            .body()
-            .deserialize::<(u32, HashMap<String, OwnedValue>)>()
-        else {
-            break;
-        };
-        if code != 0 {
-            return Err(ShellError::Unavailable(
-                "GlobalShortcuts binding was declined".into(),
-            ));
-        }
-        has_keys = Some(desktop_gave_keys(&results, &shortcut_id));
-        break;
-    }
-    let has_keys = has_keys.ok_or_else(|| {
-        ShellError::Unavailable("GlobalShortcuts portal closed before confirming binding".into())
-    })?;
+    let has_keys = binding(
+        messages.by_ref().map_while(Result::ok),
+        bind_handle.as_str(),
+        &shortcut_id,
+    )?;
 
     conn.call_method(
         Some("org.freedesktop.DBus"),
@@ -919,7 +928,16 @@ mod tests {
     #[test]
     fn a_desktop_that_gives_the_shortcut_no_keys_is_noticed() {
         use std::collections::HashMap;
-        use zbus::zvariant::{OwnedValue, Value};
+        use zbus::zvariant::Value;
+        const REQUEST: &str = "org.freedesktop.portal.Request";
+        let ours = "dev.harbour.quick-access";
+        let said = |path: &str, code: u32, results: HashMap<&str, Value>| {
+            zbus::Message::signal(path.to_owned(), REQUEST, "Response")
+                .unwrap()
+                .build(&(code, results))
+                .unwrap()
+        };
+        let read = |messages: Vec<zbus::Message>| binding(messages.into_iter(), "/ours", ours).ok();
         let answer = |bound: &[(&str, Option<&str>)]| {
             let bound: Vec<(String, HashMap<String, Value>)> = bound
                 .iter()
@@ -933,17 +951,9 @@ mod tests {
                 })
                 .collect();
             let results = HashMap::from([("shortcuts", Value::from(bound))]);
-            let message = zbus::Message::signal("/a", "a.b", "Response")
-                .unwrap()
-                .build(&(0u32, results))
-                .unwrap();
-            let (_, results) = message
-                .body()
-                .deserialize::<(u32, HashMap<String, OwnedValue>)>()
-                .unwrap();
-            desktop_gave_keys(&results, "dev.harbour.quick-access")
+            let stranger = said("/other", 1, HashMap::new());
+            read(vec![stranger, said("/ours", 0, results)]).unwrap()
         };
-        let ours = "dev.harbour.quick-access";
         assert!(answer(&[(ours, Some("Ctrl+Alt+S"))]));
         assert!(answer(&[("other", Some("")), (ours, Some("Meta+S"))]));
         assert!(!answer(&[(ours, Some(""))]));
@@ -951,7 +961,9 @@ mod tests {
         assert!(!answer(&[("other", Some("Ctrl+Alt+S"))]));
         assert!(!answer(&[]));
         assert!(answer(&[(ours, None)]));
-        assert!(desktop_gave_keys(&HashMap::new(), ours));
+        assert_eq!(read(vec![said("/ours", 0, HashMap::new())]), Some(true));
+        assert_eq!(read(vec![said("/ours", 1, HashMap::new())]), None);
+        assert_eq!(read(vec![said("/other", 0, HashMap::new())]), None);
     }
 
     #[test]

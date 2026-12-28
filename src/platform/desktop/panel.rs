@@ -92,6 +92,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_panel_has_no_frame_and_one_size_and_stays_on_top() {
+        let asked = attributes(WindowAttributes::default());
+        assert!(!asked.decorations && !asked.resizable);
+        assert_eq!(asked.window_level, WindowLevel::AlwaysOnTop);
+    }
+
+    #[test]
     fn a_panel_follows_the_screen_and_its_scale() {
         let spot = Spot::on(
             PhysicalPosition::new(-2560, 40),

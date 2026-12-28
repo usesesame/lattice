@@ -689,6 +689,7 @@ struct State {
     toplevel: Configure,
     presses: Vec<Press>,
     size: (i32, i32),
+    unmaximized: (i32, i32),
     pending_size: Option<(i32, i32)>,
     fractional_scale: Option<f64>,
     integer_scale: i32,
@@ -1032,6 +1033,9 @@ impl State {
     fn settle(&mut self, size: (i32, i32)) {
         self.size = size;
         self.toplevel.commit();
+        if !self.toplevel.current.maximized {
+            self.unmaximized = size;
+        }
         self.configured = true;
         self.note_resize();
     }
@@ -1431,6 +1435,7 @@ fn run_on(
         toplevel: Configure::default(),
         presses: Vec::new(),
         size: fallback,
+        unmaximized: fallback,
         pending_size: None,
         fractional_scale: None,
         integer_scale: 1,
@@ -2081,7 +2086,12 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
         state.toplevel.describe(&event);
         match event {
             xdg_toplevel::Event::Configure { width, height, .. } => {
-                state.pending_size = Some(clamp_logical(width, height, state.size));
+                let ours = if state.toplevel.pending.maximized {
+                    state.size
+                } else {
+                    state.unmaximized
+                };
+                state.pending_size = Some(clamp_logical(width, height, ours));
             }
             xdg_toplevel::Event::Close => state.ask_to_close(),
             _ => {}
@@ -2141,7 +2151,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
             if let Some(kb) = &state.xkb {
                 kb.reset_compose();
             }
-            state.events.push(Event::Focus(false));
+            state.focus(false);
             if seat_version(seat) >= 3 {
                 k.release();
             }

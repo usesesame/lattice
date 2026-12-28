@@ -181,7 +181,8 @@ impl Drop for Key {
 
 #[cfg(test)]
 mod tests {
-    use super::super::parse_shortcut;
+    use super::super::quick_access::{Held, hold};
+    use super::super::{GlobalShortcut, parse_shortcut};
     use super::*;
     use std::os::unix::net::UnixListener;
     use std::sync::mpsc::{Receiver, Sender, channel};
@@ -281,7 +282,8 @@ mod tests {
         let (_key, presses, mut events, token) = desk.key("Ctrl+Alt+S");
         let bound = desk.next();
         assert!(bound.contains("hl.bind('CTRL + ALT + S', hl.dsp.event('org.example.vault."));
-        assert!(bound.contains(&token));
+        assert!(bound.contains(&format!("by = '{token}'")));
+        assert!(bound.contains(&format!("hl.dsp.event('{token}')")));
         events.write_all(b"activewindow>>\xff\xfe,title\n").unwrap();
         writeln!(events, "custom>>{token}0").unwrap();
         writeln!(events, "custom>>org.example.vault.quick-access").unwrap();
@@ -303,6 +305,46 @@ mod tests {
         assert!(desk.next().contains("held.key.remove"));
         assert_eq!(desk.next(), "/binds");
         assert!(desk.asked.try_recv().is_err());
+    }
+
+    #[test]
+    fn taken_keys_are_refused_and_only_a_silent_desktop_leads_to_the_portal() {
+        let shortcut = GlobalShortcut {
+            app_id: "org.example.vault",
+            desktop_entry: "Vault",
+            keys: parse_shortcut("Ctrl+Alt+S").unwrap(),
+        };
+        for (used, silent, asks_the_portal) in [
+            (true, false, false),
+            (false, false, false),
+            (false, true, true),
+        ] {
+            let desk = Desk::new("ok");
+            let desktop = desk.desktop();
+            if used {
+                *desk.binds.lock().unwrap() = bind(12, "", "S");
+            }
+            if silent {
+                std::fs::remove_file(desktop.folder.join(".socket2.sock")).unwrap();
+            }
+            let mut asked = false;
+            let held = hold(
+                Some(desktop),
+                &shortcut,
+                || {},
+                |_| {
+                    asked = true;
+                    Err(ShellError::Unavailable("no portal here".into()))
+                },
+            );
+            assert_eq!(asked, asks_the_portal);
+            match held {
+                Ok(Held::Hyprland(_)) => assert!(!used && !silent),
+                Err(ShellError::Rejected(_)) => assert!(used),
+                Err(ShellError::Unavailable(_)) => assert!(silent),
+                _ => panic!("an unexpected answer"),
+            }
+        }
     }
 
     #[test]
@@ -351,6 +393,7 @@ mod tests {
         drop(old);
         let removed = desk.next();
         assert!(removed.contains(&format!("held.by == '{old_token}'")));
+        assert!(removed.contains("held.key.remove"));
         assert!(!removed.contains(&token) && !removed.contains("hl.unbind"));
     }
 

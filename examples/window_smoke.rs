@@ -1,7 +1,7 @@
 use latticeui::layout::Rect;
 use latticeui::paint::{DisplayList, Item};
 use latticeui::platform::{
-    self, App, ClipboardRequest, Event, FrameBackend, Reply, Waker, WindowOptions,
+    self, App, ClipboardRequest, Event, FrameBackend, Reply, Waker, WindowCommand, WindowOptions,
 };
 use latticeui::raster::{Canvas, PixelRect, SurfaceInfo};
 use latticeui::style::value::Rgba;
@@ -27,6 +27,8 @@ struct Probe {
     copy: Option<ClipboardRequest>,
     copied: Vec<bool>,
     closer: Option<Waker>,
+    in_front: bool,
+    hidden: bool,
     leaving: bool,
     leave: Arc<AtomicBool>,
     #[cfg(target_os = "windows")]
@@ -103,6 +105,9 @@ impl App for Probe {
         if matches!(event, Event::Settings(_)) && !self.resized {
             self.excluded_before_shown |= excluded_and_hidden();
         }
+        if let Event::Focus(focused) = event {
+            self.in_front = *focused;
+        }
         if let Event::Resized {
             width,
             height,
@@ -151,7 +156,7 @@ impl App for Probe {
     }
 
     fn tick(&mut self, now: Instant) -> Reply {
-        if self.worker.load(Ordering::Acquire) && self.copied.is_empty() {
+        if self.hidden && !self.in_front && self.copied.is_empty() {
             self.copy.get_or_insert_with(|| ClipboardRequest::Copy {
                 text: "asked for by a worker".into(),
                 sensitive: true,
@@ -175,6 +180,10 @@ impl App for Probe {
     }
     fn wake(&mut self) -> Option<Instant> {
         None
+    }
+    fn take_window_command(&mut self) -> Option<WindowCommand> {
+        (!std::mem::replace(&mut self.hidden, self.redrawn) && self.redrawn)
+            .then_some(WindowCommand::Hide)
     }
     fn shutdown(&mut self) {
         self.shutdowns += 1;
@@ -251,7 +260,7 @@ fn main() {
         assert_eq!(
             probe.copied,
             [true],
-            "a copy asked for by a worker must reach the clipboard"
+            "a copy asked for behind another window must reach the clipboard"
         );
         assert!(platform::run(options, &mut probe).is_err());
         assert_eq!(probe.shutdowns, 2);

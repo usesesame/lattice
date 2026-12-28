@@ -181,7 +181,7 @@ impl Drop for Key {
 
 #[cfg(test)]
 mod tests {
-    use super::super::quick_access::{Held, hold};
+    use super::super::quick_access::hold;
     use super::super::{GlobalShortcut, parse_shortcut};
     use super::*;
     use std::os::unix::net::UnixListener;
@@ -289,10 +289,9 @@ mod tests {
         writeln!(events, "custom>>org.example.vault.quick-access").unwrap();
         writeln!(events, "windowtitle>>custom>>{token}").unwrap();
         writeln!(events, "custom>>{token}").unwrap();
-        presses.recv_timeout(SOON).unwrap();
         writeln!(events, "custom>>{token}").unwrap();
-        presses.recv_timeout(SOON).unwrap();
-        assert!(presses.try_recv().is_err());
+        drop(events);
+        assert_eq!(presses.iter().count(), 2);
     }
 
     #[test]
@@ -328,10 +327,13 @@ mod tests {
                 std::fs::remove_file(desktop.folder.join(".socket2.sock")).unwrap();
             }
             let mut asked = false;
+            let (pressed, presses) = channel();
             let held = hold(
                 Some(desktop),
                 &shortcut,
-                || {},
+                move || {
+                    let _ = pressed.send(());
+                },
                 |_| {
                     asked = true;
                     Err(ShellError::Unavailable("no portal here".into()))
@@ -339,10 +341,17 @@ mod tests {
             );
             assert_eq!(asked, asks_the_portal);
             match held {
-                Ok(Held::Hyprland(_)) => assert!(!used && !silent),
+                Ok(held) => {
+                    assert!(!used && !silent && held.has_keys());
+                    let (mut events, _) = desk.events.accept().unwrap();
+                    let [_, _, bound] = [desk.next(), desk.next(), desk.next()];
+                    let (_, event) = bound.split_once("hl.dsp.event('").unwrap();
+                    let (token, _) = event.split_once('\'').unwrap();
+                    writeln!(events, "custom>>{token}").unwrap();
+                    presses.recv_timeout(SOON).unwrap();
+                }
                 Err(ShellError::Rejected(_)) => assert!(used),
-                Err(ShellError::Unavailable(_)) => assert!(silent),
-                _ => panic!("an unexpected answer"),
+                Err(error) => assert!(silent && matches!(error, ShellError::Unavailable(_))),
             }
         }
     }

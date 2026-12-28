@@ -353,7 +353,6 @@ where
                 .map_err(|e| ShellError::Unavailable(format!("session D-Bus unavailable: {e}")))?;
             register_with_portal(conn, &shortcut, move || on_trigger())
         })
-        .map(GlobalShortcutHandle)
     }
     #[cfg(not(target_os = "linux"))]
     register_platform(shortcut.app_id, shortcut.keys, on_trigger)
@@ -365,7 +364,7 @@ pub(super) fn hold<F>(
     shortcut: &GlobalShortcut<'_>,
     on_trigger: F,
     portal: impl FnOnce(std::sync::Arc<F>) -> Result<PortalKey, ShellError>,
-) -> Result<Held, ShellError>
+) -> Result<GlobalShortcutHandle, ShellError>
 where
     F: Fn() + Send + Sync + 'static,
 {
@@ -373,19 +372,19 @@ where
     if let Some(desktop) = desktop {
         let pressed = on_trigger.clone();
         match hyprland::Key::register(desktop, shortcut.app_id, shortcut.keys, move || pressed()) {
-            Ok(key) => return Ok(Held::Hyprland(key)),
+            Ok(key) => return Ok(GlobalShortcutHandle(Held::Hyprland(key))),
             Err(taken @ ShellError::Rejected(_)) => return Err(taken),
             Err(_) => {}
         }
     }
-    portal(on_trigger).map(Held::Portal)
+    portal(on_trigger).map(|key| GlobalShortcutHandle(Held::Portal(key)))
 }
 
 #[cfg(target_os = "linux")]
 pub struct GlobalShortcutHandle(Held);
 
 #[cfg(target_os = "linux")]
-pub(super) enum Held {
+enum Held {
     Hyprland(#[expect(dead_code)] hyprland::Key),
     Portal(PortalKey),
 }

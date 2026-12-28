@@ -158,7 +158,7 @@ impl App for Probe {
     fn tick(&mut self, now: Instant) -> Reply {
         if self.hidden && !self.in_front && self.copied.is_empty() {
             self.copy.get_or_insert_with(|| ClipboardRequest::Copy {
-                text: "asked for by a worker".into(),
+                text: "asked for behind another window".into(),
                 sensitive: true,
                 clear_after: Some(Duration::from_secs(20)),
             });

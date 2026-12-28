@@ -47,7 +47,7 @@ cargo run --locked --release --example window_smoke
 cargo run --locked --release --example window_smoke -- --require-gpu
 ```
 
-The test paints half the window, wakes the event loop from a worker, moves the paint to the other half and closes on a timer. It checks shutdown after a successful run and after a second startup attempt fails. Apps can implement `App::presented` to observe the backend after each successful presentation.
+The test paints half the window, wakes the event loop from a worker, moves the paint to the other half, hides the window and closes when a worker asks. On Windows and macOS it also copies while hidden. It checks shutdown after a successful run and after a second startup attempt fails. Apps can implement `App::presented` to observe the backend after each successful presentation.
 
 The [window renderer](src/gpu/surface/window.rs) tries discrete GPUs first within each backend, then integrated GPUs and other adapters. It excludes adapters reported as CPUs. A worker creates the device and pipelines. The window stays responsive while the host waits up to eight seconds for each attempt. A timeout or permanent failure moves on to the next adapter. A transient surface error keeps the current GPU. Lattice discards late results, but a blocked driver call can continue in the background.
 

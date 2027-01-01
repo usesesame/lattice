@@ -382,12 +382,18 @@ mod tests {
             command
         }
 
-        fn wait_for(path: &Path) {
+        fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
             let start = Instant::now();
-            while !path.exists() {
-                assert!(start.elapsed() < PATIENCE, "{path:?} never appeared");
+            while !done() {
+                assert!(start.elapsed() < PATIENCE, "{what} took too long");
                 std::thread::sleep(Duration::from_millis(10));
             }
+        }
+
+        fn connections(folder: &Path) -> usize {
+            let bus = format!(" {}", folder.join("bus").display());
+            let sockets = std::fs::read_to_string("/proc/net/unix").unwrap();
+            sockets.lines().filter(|line| line.ends_with(&bus)).count()
         }
 
         #[test]
@@ -426,6 +432,7 @@ mod tests {
                 let unlocked = Arc::new(AtomicBool::new(true));
                 let (asked, answered) = channel();
                 let still_unlocked = unlocked.clone();
+                let before = connections(folder);
                 launch_in_background(
                     "https://example.test/private",
                     creates(&folder.join("private")),
@@ -436,7 +443,7 @@ mod tests {
                     },
                 )
                 .unwrap();
-                std::thread::sleep(Duration::from_millis(200));
+                wait_until("connecting", || connections(folder) > before);
                 unlocked.store(false, Ordering::SeqCst);
                 std::fs::create_dir(folder.join("locked")).unwrap();
                 answered.recv_timeout(PATIENCE).unwrap();
@@ -455,7 +462,8 @@ mod tests {
                 "a_link_still_connecting_when_sesame_locks_is_dropped",
                 &address,
             );
-            wait_for(&folder(&address).join("locked"));
+            let locked = folder(&address).join("locked");
+            wait_until("locking", || locked.exists());
             bus.signal("CONT");
             let mut heard = vec![links.recv_timeout(PATIENCE).unwrap()];
             finish(app);
@@ -478,7 +486,7 @@ mod tests {
                     answered.recv_timeout(PATIENCE).unwrap();
                 }
                 launch_in_background(LINK, creates(&folder.join("wanted")), || true).unwrap();
-                wait_for(&folder.join("wanted"));
+                wait_until("the fallback", || folder.join("wanted").exists());
                 assert!(!folder.join("private").exists());
                 return;
             }

@@ -4,6 +4,8 @@ mod access;
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod frames;
 pub mod ime;
+#[cfg(target_os = "linux")]
+mod last_input;
 #[cfg(any(target_os = "macos", test))]
 mod macos_settings;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
@@ -24,6 +26,9 @@ mod wayland;
 mod x11;
 #[cfg(target_os = "linux")]
 mod xkb;
+
+#[cfg(target_os = "linux")]
+pub use last_input::LastInput;
 
 use crate::raster::Canvas;
 use crate::secret::Secret;

@@ -301,6 +301,16 @@ pub(super) mod tests {
         dir: std::path::PathBuf,
     }
 
+    impl Bus {
+        pub(in crate::platform) fn signal(&self, name: &str) {
+            let command = format!("kill -{name} {}", self.daemon.id());
+            let sent = std::process::Command::new("sh")
+                .args(["-c", &command])
+                .status();
+            assert!(sent.unwrap().success());
+        }
+    }
+
     impl Drop for Bus {
         fn drop(&mut self) {
             let _ = self.daemon.kill();
@@ -325,7 +335,7 @@ pub(super) mod tests {
             .expect("dbus-daemon must be installed to run this test");
         let bus = Bus { daemon, dir };
         let start = std::time::Instant::now();
-        while !socket.exists() {
+        while std::os::unix::net::UnixStream::connect(&socket).is_err() {
             assert!(start.elapsed().as_secs() < 10, "dbus-daemon did not start");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }

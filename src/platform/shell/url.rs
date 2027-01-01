@@ -119,39 +119,62 @@ pub fn strip_query_and_fragment(validated_url: &str) -> String {
     validated_url[..end].to_owned()
 }
 
-pub fn open_external_url(raw: &str, policy: UrlPolicy) -> Result<(), ShellError> {
+pub fn open_external_url(
+    raw: &str,
+    policy: UrlPolicy,
+    still_wanted: impl Fn() -> bool + Send + 'static,
+) -> Result<(), ShellError> {
     let validated = validate_external_url(raw, policy)?;
-    launch_validated_url(&validated)
+    launch_validated_url(&validated, still_wanted)
 }
 
 #[cfg(target_os = "linux")]
-fn launch_validated_url(url: &str) -> Result<(), ShellError> {
-    if launch_via_linux_portal(url).is_ok() {
-        return Ok(());
-    }
-    let status = std::process::Command::new("/usr/bin/xdg-open")
+fn launch_validated_url(
+    url: &str,
+    still_wanted: impl Fn() -> bool + Send + 'static,
+) -> Result<(), ShellError> {
+    launch_in_background(url, xdg_open(url), still_wanted)
+}
+
+#[cfg(target_os = "linux")]
+fn launch_in_background(
+    url: &str,
+    mut fallback: std::process::Command,
+    still_wanted: impl Fn() -> bool + Send + 'static,
+) -> Result<(), ShellError> {
+    let url = url.to_owned();
+    std::thread::Builder::new()
+        .name("lattice-open-url".into())
+        .spawn(move || {
+            if launch_via_linux_portal(&url, &still_wanted).is_err() && still_wanted() {
+                let _ = fallback.status();
+            }
+        })
+        .map_err(|e| ShellError::Io(format!("could not start the link thread: {e}")))?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn xdg_open(url: &str) -> std::process::Command {
+    let mut opener = std::process::Command::new("/usr/bin/xdg-open");
+    opener
         .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| ShellError::Io(format!("could not invoke xdg-open: {e}")))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(ShellError::Io(
-            "external URL launcher exited with an error".into(),
-        ))
-    }
+        .stderr(std::process::Stdio::null());
+    opener
 }
 
 #[cfg(target_os = "linux")]
-fn launch_via_linux_portal(url: &str) -> Result<(), ShellError> {
+fn launch_via_linux_portal(url: &str, still_wanted: &impl Fn() -> bool) -> Result<(), ShellError> {
     use std::collections::HashMap;
     use zbus::zvariant::Value;
 
     let conn = zbus::blocking::Connection::session()
         .map_err(|e| ShellError::Unavailable(format!("session D-Bus unavailable: {e}")))?;
+    if !still_wanted() {
+        return Err(ShellError::Rejected("the link is no longer wanted"));
+    }
     let options: HashMap<&str, Value<'_>> = HashMap::new();
     conn.call_method(
         Some("org.freedesktop.portal.Desktop"),
@@ -165,7 +188,7 @@ fn launch_via_linux_portal(url: &str) -> Result<(), ShellError> {
 }
 
 #[cfg(target_os = "windows")]
-fn launch_validated_url(url: &str) -> Result<(), ShellError> {
+fn launch_validated_url(url: &str, _still_wanted: impl Fn() -> bool) -> Result<(), ShellError> {
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
     let mut verb: Vec<u16> = "open".encode_utf16().collect();
@@ -190,7 +213,7 @@ fn launch_validated_url(url: &str) -> Result<(), ShellError> {
 }
 
 #[cfg(target_os = "macos")]
-fn launch_validated_url(url: &str) -> Result<(), ShellError> {
+fn launch_validated_url(url: &str, _still_wanted: impl Fn() -> bool) -> Result<(), ShellError> {
     let status = std::process::Command::new("/usr/bin/open")
         .arg(url)
         .stdin(std::process::Stdio::null())
@@ -208,7 +231,7 @@ fn launch_validated_url(url: &str) -> Result<(), ShellError> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-fn launch_validated_url(_url: &str) -> Result<(), ShellError> {
+fn launch_validated_url(_url: &str, _still_wanted: impl Fn() -> bool) -> Result<(), ShellError> {
     Err(ShellError::Unavailable(
         "external URL opening is unsupported on this platform".into(),
     ))
@@ -279,5 +302,203 @@ mod tests {
             strip_query_and_fragment("https://example.test/plain"),
             "https://example.test/plain"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use super::*;
+        use crate::platform::settings::tests::{connect, private_bus};
+        use std::collections::HashMap;
+        use std::io::Read;
+        use std::path::Path;
+        use std::process::{Child, Command, Stdio};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::{Receiver, channel};
+        use std::time::{Duration, Instant};
+        use zbus::zvariant::OwnedValue;
+
+        const PORTAL: &str = "org.freedesktop.portal.Desktop";
+        const FOLDER: &str = "LATTICE_TEST_FOLDER";
+        const LINK: &str = "https://example.test/";
+        const PATIENCE: Duration = Duration::from_secs(10);
+
+        fn folder(bus: &str) -> &Path {
+            Path::new(bus.strip_prefix("unix:path=").unwrap())
+                .parent()
+                .unwrap()
+        }
+
+        fn app(test: &str, bus: &str) -> Child {
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("platform::shell::url::tests::linux::{test}"),
+                ])
+                .env(FOLDER, folder(bus))
+                .env("DBUS_SESSION_BUS_ADDRESS", bus)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap()
+        }
+
+        fn finish(mut app: Child) {
+            drop(app.stdin.take());
+            let start = Instant::now();
+            while app.try_wait().unwrap().is_none() && start.elapsed() < PATIENCE {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = app.kill();
+            assert!(app.wait().unwrap().success(), "the app froze on the link");
+        }
+
+        #[test]
+        fn xdg_open_gets_the_exact_link() {
+            let link = "https://example.test/?a=$(id)&b=`id`;'\"|*<>#--help";
+            let opener = xdg_open(&validate_external_url(link, UrlPolicy::Web).unwrap());
+            assert_eq!(opener.get_program(), "/usr/bin/xdg-open");
+            assert_eq!(opener.get_args().collect::<Vec<_>>(), [link]);
+        }
+
+        fn record_links(portal: &zbus::blocking::Connection) -> Receiver<String> {
+            let (heard, links) = channel();
+            let messages = zbus::blocking::MessageIterator::from(portal);
+            std::thread::spawn(move || {
+                for message in messages.flatten() {
+                    if message.header().member().is_some_and(|m| m == "OpenURI") {
+                        let body = message.body();
+                        let (_, link, _): (String, String, HashMap<String, OwnedValue>) =
+                            body.deserialize().unwrap();
+                        let _ = heard.send(link);
+                    }
+                }
+            });
+            links
+        }
+
+        fn creates(path: &Path) -> Command {
+            let mut command = Command::new("mkdir");
+            command.arg(path);
+            command
+        }
+
+        fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+            let start = Instant::now();
+            while !done() {
+                assert!(start.elapsed() < PATIENCE, "{what} took too long");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn connections(folder: &Path) -> usize {
+            let bus = format!(" {}", folder.join("bus").display());
+            let sockets = std::fs::read_to_string("/proc/net/unix").unwrap();
+            sockets.lines().filter(|line| line.ends_with(&bus)).count()
+        }
+
+        #[test]
+        fn a_silent_portal_gets_only_the_allowed_link_and_does_not_hold_the_window() {
+            if std::env::var_os(FOLDER).is_some() {
+                for refused in ["file:///etc/passwd", "--help", "https://user@example.test/"] {
+                    assert!(open_external_url(refused, UrlPolicy::Web, || true).is_err());
+                }
+                assert!(
+                    open_external_url("http://example.test/", UrlPolicy::HttpsOnly, || true)
+                        .is_err()
+                );
+                open_external_url(LINK, UrlPolicy::Web, || true).unwrap();
+                let _ = std::io::stdin().read(&mut [0]);
+                return;
+            }
+
+            let (_bus, address) = private_bus();
+            let portal = connect(&address);
+            portal.request_name(PORTAL).unwrap();
+            let links = record_links(&portal);
+            let app = app(
+                "a_silent_portal_gets_only_the_allowed_link_and_does_not_hold_the_window",
+                &address,
+            );
+            let mut heard = vec![links.recv_timeout(PATIENCE).unwrap()];
+            finish(app);
+            heard.extend(links.try_iter());
+            assert_eq!(heard, [LINK]);
+        }
+
+        #[test]
+        fn a_link_still_connecting_when_sesame_locks_is_dropped() {
+            if let Some(folder) = std::env::var_os(FOLDER) {
+                let folder = Path::new(&folder);
+                let unlocked = Arc::new(AtomicBool::new(true));
+                let (asked, answered) = channel();
+                let still_unlocked = unlocked.clone();
+                let before = connections(folder);
+                launch_in_background(
+                    "https://example.test/private",
+                    creates(&folder.join("private")),
+                    move || {
+                        let wanted = still_unlocked.load(Ordering::SeqCst);
+                        let _ = asked.send(());
+                        wanted
+                    },
+                )
+                .unwrap();
+                wait_until("connecting", || connections(folder) > before);
+                unlocked.store(false, Ordering::SeqCst);
+                std::fs::create_dir(folder.join("locked")).unwrap();
+                answered.recv_timeout(PATIENCE).unwrap();
+                open_external_url(LINK, UrlPolicy::Web, || true).unwrap();
+                let _ = std::io::stdin().read(&mut [0]);
+                assert!(!folder.join("private").exists());
+                return;
+            }
+
+            let (bus, address) = private_bus();
+            let portal = connect(&address);
+            portal.request_name(PORTAL).unwrap();
+            let links = record_links(&portal);
+            bus.signal("STOP");
+            let app = app(
+                "a_link_still_connecting_when_sesame_locks_is_dropped",
+                &address,
+            );
+            let locked = folder(&address).join("locked");
+            wait_until("locking", || locked.exists());
+            bus.signal("CONT");
+            let mut heard = vec![links.recv_timeout(PATIENCE).unwrap()];
+            finish(app);
+            heard.extend(links.try_iter());
+            assert_eq!(heard, [LINK]);
+        }
+
+        #[test]
+        fn a_refusing_portal_leaves_only_a_still_wanted_link_to_the_fallback() {
+            if let Some(folder) = std::env::var_os(FOLDER) {
+                let folder = Path::new(&folder);
+                let (asked, answered) = channel();
+                let unlocked = AtomicBool::new(true);
+                launch_in_background(LINK, creates(&folder.join("private")), move || {
+                    let _ = asked.send(());
+                    unlocked.swap(false, Ordering::SeqCst)
+                })
+                .unwrap();
+                for _ in ["before the portal", "before the fallback"] {
+                    answered.recv_timeout(PATIENCE).unwrap();
+                }
+                launch_in_background(LINK, creates(&folder.join("wanted")), || true).unwrap();
+                wait_until("the fallback", || folder.join("wanted").exists());
+                assert!(!folder.join("private").exists());
+                return;
+            }
+
+            let (_bus, address) = private_bus();
+            let portal = connect(&address);
+            portal.object_server();
+            portal.request_name(PORTAL).unwrap();
+            finish(app(
+                "a_refusing_portal_leaves_only_a_still_wanted_link_to_the_fallback",
+                &address,
+            ));
+        }
     }
 }

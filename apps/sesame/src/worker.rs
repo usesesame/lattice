@@ -290,6 +290,17 @@ impl Worker {
             }))
             .map_err(|_| Failure::Busy)
     }
+    pub(super) fn same_session(&self) -> impl Fn() -> bool + Send + use<> {
+        let permit = self.gate.clone().map(|gate| (gate.generation(), gate));
+        let current = self.epoch.clone();
+        let epoch = current.load(Ordering::SeqCst);
+        move || {
+            permit
+                .as_ref()
+                .is_none_or(|(id, gate)| id.is_some() && gate.generation() == *id)
+                && current.load(Ordering::SeqCst) == epoch
+        }
+    }
     pub(super) fn lock(&mut self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         if let Some(revoke) = &self.revoke {
@@ -435,5 +446,58 @@ mod tests {
         assert_eq!(rt.program.entry_count(), 0);
         assert!(rt.program.page.is_none() && !rt.program.editing());
         assert!(prior.send(Msg::Refresh).is_err());
+    }
+
+    #[test]
+    fn a_link_is_wanted_only_until_sesame_or_the_screen_locks() {
+        use crate::integrations::IntegrationMsg;
+        use crate::shell_bridge::ShellHost;
+        use latticeui::platform::session::{HostState, Monitor};
+        use latticeui::platform::shell::{ShellCapabilities, capabilities};
+        struct Browser(mpsc::Sender<Box<dyn Fn() -> bool + Send>>);
+        impl ShellHost for Browser {
+            fn capabilities(&self) -> ShellCapabilities {
+                capabilities()
+            }
+            fn open_external_url(
+                &mut self,
+                _: &str,
+                still_wanted: Box<dyn Fn() -> bool + Send>,
+            ) -> Result<(), String> {
+                self.0.send(still_wanted).map_err(|e| e.to_string())
+            }
+            fn set_autostart(&mut self, _: bool, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn apply_quick_access_shortcut(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        for screen_locks in [false, true] {
+            let (events, _rx) = mpsc::channel();
+            let (_tx, resume) = mpsc::channel();
+            let (browser, opened) = mpsc::channel();
+            let (monitor, mut host) = Monitor::from_host(HostState::Active);
+            let model = Desktop::with_vault(false, Vec::new(), PausedVault { events, resume });
+            let mut rt = Application::new(model)
+                .with_shell_host(Browser(browser))
+                .watch_session(monitor)
+                .into_runtime(
+                    stylist(Stylesheet::parse(""), 1100., 800., false),
+                    FixedAdvance,
+                );
+            let link = IntegrationMsg::OpenExternalUrl("https://example.test/".into());
+            rt.program
+                .handle_integration(link, &mut latticeui::ui::Context::default());
+            let still_wanted = opened.try_recv().unwrap();
+            assert!(still_wanted());
+            if screen_locks {
+                host.notify(HostState::Blocked);
+            } else {
+                rt.sender().send(Msg::Lock).unwrap();
+                rt.advance(Duration::ZERO);
+            }
+            assert!(!still_wanted());
+        }
     }
 }

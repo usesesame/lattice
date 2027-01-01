@@ -301,6 +301,16 @@ pub(super) mod tests {
         dir: std::path::PathBuf,
     }
 
+    impl Bus {
+        pub(in crate::platform) fn signal(&self, name: &str) {
+            let command = format!("kill -{name} {}", self.daemon.id());
+            let sent = std::process::Command::new("sh")
+                .args(["-c", &command])
+                .status();
+            assert!(sent.unwrap().success());
+        }
+    }
+
     impl Drop for Bus {
         fn drop(&mut self) {
             let _ = self.daemon.kill();

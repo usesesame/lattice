@@ -126,23 +126,32 @@ pub fn open_external_url(raw: &str, policy: UrlPolicy) -> Result<(), ShellError>
 
 #[cfg(target_os = "linux")]
 fn launch_validated_url(url: &str) -> Result<(), ShellError> {
-    if launch_via_linux_portal(url).is_ok() {
-        return Ok(());
-    }
-    let status = std::process::Command::new("/usr/bin/xdg-open")
+    launch_in_background(url, xdg_open(url))
+}
+
+#[cfg(target_os = "linux")]
+fn launch_in_background(url: &str, mut fallback: std::process::Command) -> Result<(), ShellError> {
+    let url = url.to_owned();
+    std::thread::Builder::new()
+        .name("lattice-open-url".into())
+        .spawn(move || {
+            if launch_via_linux_portal(&url).is_err() {
+                let _ = fallback.status();
+            }
+        })
+        .map_err(|e| ShellError::Io(format!("could not start the link thread: {e}")))?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn xdg_open(url: &str) -> std::process::Command {
+    let mut opener = std::process::Command::new("/usr/bin/xdg-open");
+    opener
         .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| ShellError::Io(format!("could not invoke xdg-open: {e}")))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(ShellError::Io(
-            "external URL launcher exited with an error".into(),
-        ))
-    }
+        .stderr(std::process::Stdio::null());
+    opener
 }
 
 #[cfg(target_os = "linux")]
@@ -279,5 +288,119 @@ mod tests {
             strip_query_and_fragment("https://example.test/plain"),
             "https://example.test/plain"
         );
+    }
+
+    #[test]
+    fn a_refused_link_is_never_handed_over() {
+        for refused in ["file:///etc/passwd", "--help", "https://user@example.test/"] {
+            assert!(open_external_url(refused, UrlPolicy::Web).is_err());
+        }
+        assert!(open_external_url("http://example.test/", UrlPolicy::HttpsOnly).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use super::*;
+        use crate::platform::settings::tests::{connect, private_bus};
+        use std::collections::HashMap;
+        use std::io::Read;
+        use std::process::{Child, Command, Stdio};
+        use std::time::{Duration, Instant};
+        use zbus::zvariant::OwnedValue;
+
+        const PORTAL: &str = "org.freedesktop.portal.Desktop";
+        const OPENED: &str = "LATTICE_TEST_OPENED";
+        const LINK: &str = "https://example.test/";
+
+        fn app(test: &str, bus: &str, opened: &std::path::Path) -> Child {
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("platform::shell::url::tests::linux::{test}"),
+                ])
+                .env(OPENED, opened)
+                .env("DBUS_SESSION_BUS_ADDRESS", bus)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap()
+        }
+
+        fn finish(mut app: Child) {
+            drop(app.stdin.take());
+            let start = Instant::now();
+            while app.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = app.kill();
+            assert!(app.wait().unwrap().success(), "the app froze on the link");
+        }
+
+        #[test]
+        fn xdg_open_gets_the_exact_link() {
+            let link = "https://example.test/?a=$(id)&b=`id`;'\"|*<>#--help";
+            let opener = xdg_open(&validate_external_url(link, UrlPolicy::Web).unwrap());
+            assert_eq!(opener.get_program(), "/usr/bin/xdg-open");
+            assert_eq!(opener.get_args().collect::<Vec<_>>(), [link]);
+        }
+
+        #[test]
+        fn a_silent_portal_gets_the_link_and_does_not_hold_the_window() {
+            if std::env::var_os(OPENED).is_some() {
+                open_external_url(LINK, UrlPolicy::Web).unwrap();
+                let _ = std::io::stdin().read(&mut [0]);
+                return;
+            }
+
+            let (_bus, address) = private_bus();
+            let portal = connect(&address);
+            portal.request_name(PORTAL).unwrap();
+            let (heard, links) = std::sync::mpsc::channel();
+            let messages = zbus::blocking::MessageIterator::from(&portal);
+            std::thread::spawn(move || {
+                for message in messages.flatten() {
+                    if message.header().member().is_some_and(|m| m == "OpenURI") {
+                        let body = message.body();
+                        let (_, link, _): (String, String, HashMap<String, OwnedValue>) =
+                            body.deserialize().unwrap();
+                        let _ = heard.send(link);
+                    }
+                }
+            });
+            let app = app(
+                "a_silent_portal_gets_the_link_and_does_not_hold_the_window",
+                &address,
+                std::path::Path::new("unused"),
+            );
+            let link = links.recv_timeout(Duration::from_secs(10));
+            finish(app);
+            assert_eq!(link.unwrap(), LINK);
+        }
+
+        #[test]
+        fn a_refusing_portal_leaves_the_link_to_the_fallback() {
+            if let Some(opened) = std::env::var_os(OPENED) {
+                let mut fallback = Command::new("mkdir");
+                fallback.arg(&opened);
+                launch_in_background(LINK, fallback).unwrap();
+                let start = Instant::now();
+                while !std::path::Path::new(&opened).exists() {
+                    assert!(start.elapsed() < Duration::from_secs(5), "nothing opened");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                return;
+            }
+
+            let (_bus, address) = private_bus();
+            let portal = connect(&address);
+            portal.object_server();
+            portal.request_name(PORTAL).unwrap();
+            let opened = std::path::Path::new(address.strip_prefix("unix:path=").unwrap())
+                .with_file_name("opened");
+            finish(app(
+                "a_refusing_portal_leaves_the_link_to_the_fallback",
+                &address,
+                &opened,
+            ));
+        }
     }
 }

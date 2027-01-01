@@ -325,7 +325,7 @@ pub(super) mod tests {
             .expect("dbus-daemon must be installed to run this test");
         let bus = Bus { daemon, dir };
         let start = std::time::Instant::now();
-        while !socket.exists() {
+        while std::os::unix::net::UnixStream::connect(&socket).is_err() {
             assert!(start.elapsed().as_secs() < 10, "dbus-daemon did not start");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }

@@ -29,8 +29,8 @@ cargo run --locked --release --example task_picker
 
 ## Light, dark and motion
 
-- **Light and dark** follow the system, also while the app is open. Put `light` or `dark` after an example to choose how it starts. The task picker
-  then keeps your choice. The controls example still follows when the system changes.
+- **Light and dark** follow the system, also while the app is open. The controls example accepts `-- dark` as an initial preference. The
+  system theme can override it before the first frame or later. The task picker keeps an explicit theme choice.
 - **Your app** hears about a change in `App::system_theme_changed`, also before the first frame. The `Runtime` updates `prefers-color-scheme` for
   you. If you wrap it, pass the call on while the person follows the system.
 - **Reduced motion** and the blinking of the text cursor are read at the start and whenever the window gets focus. Changed the setting? Switch
@@ -68,7 +68,8 @@ such as Plasma 5 and Sway 1.9, never say what they can do. When they draw the fr
 
 > [!WARNING]
 > Other programs can read what you copy, and may have saved it before it is gone. Lattice asks the system to keep secrets out of its history.
-> It removes a secret later only if you give `copy_secret` a time. With `None` it stays, and a crash or a busy clipboard can leave it there too.
+> Give `copy_secret` a time to request automatic removal. With `None` there is no expiry timer. A session reset or shutdown can still remove the
+> copy. A crash or a busy clipboard can prevent cleanup.
 
 | | Windows | macOS |
 | --- | --- | --- |

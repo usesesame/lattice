@@ -40,8 +40,11 @@ You need [Rust](https://rustup.rs). On Debian or Ubuntu, also install the
 cargo run --locked --release --example controls
 ```
 
-That is the window in the picture. Put `-- dark` at the end to start with the dark
-one, then have a look at the others:
+That is the window in the picture. The controls example accepts `-- dark` as an
+initial preference. The system theme can override it before the first frame or later.
+The task picker keeps an explicit theme choice.
+
+Then have a look at the others:
 
 | Example | What you get |
 | --- | --- |

@@ -17,6 +17,7 @@ use crate::raster::{Canvas, PixelRect};
 use crate::secret::Secret;
 use crate::style::value::Rgba;
 use background_copy::{Background, Source};
+pub(super) use idle_watch::IdleWatch;
 use panel::{Overlay, Panel};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::fs::{MemfdFlags, SealFlags};
@@ -2453,6 +2454,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
 }
 
 mod background_copy;
+mod idle_watch;
 mod panel;
 
 #[cfg(test)]

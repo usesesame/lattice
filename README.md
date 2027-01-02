@@ -179,6 +179,16 @@ fn idle_reset(&self) -> Option<(std::time::Duration, Msg)> {
 
 The runtime arms the deadline when the program enables it. A key press, pointer press, touch down, scroll, accepted accessibility action or input method edit renews it. Key repeats, pointer motion, window focus changes and worker messages leave it alone. On expiry the runtime resets the session before sending the message. An explicit host reset takes priority. Return `None` on the signed out screen. A policy that remains enabled after reset waits for fresh activity before starting again.
 
+On Wayland, `latticeui::platform::LastInput` tells how long the computer has gone without input, so that work in other apps can renew the deadline through `Context::used_elsewhere`. Call `LastInput::watch()` at startup and `idle_for()` when you need the answer. It never reads what was typed or where the pointer is. Without an answer it returns `None`.
+
+It asks the desktop to report 20 seconds without input, and every four seconds whether it still answers. While no report comes, someone used the computer within about the last 20 seconds, and `idle_for()` counts from the start of them. So it reads 20 to 26 seconds while someone is at the computer. Once they leave, it is up to six seconds too long.
+
+It can also be too short, because a desktop that pauses counts input from when it continues and reports late. The answer can then be too short by more than the pause itself, because the delay before the report counts too. One pause at the last input and another when the report is due can together make it up to 12 seconds too short. This assumes that a desktop that continues sends a report that is due within four seconds.
+
+There is no answer once more than six seconds have passed since the last answered question was sent. Those six seconds include the wait before the next question, so a pause of less than six seconds can be enough. Watching then starts over. It also starts over when the seat or the notifier goes away or the seat gains or loses its keyboard, pointer or touch. Then, and after `watch()`, the first answer usually comes after about 28 seconds, and only if someone uses the computer. A second keyboard or mouse that leaves the seat's kinds of devices the same is not seen. Time asleep is left out, and only one seat is watched.
+
+This needs version 2 of `ext_idle_notifier_v1`, which leaves out films and calls that keep the screen awake. On X11 there is no answer.
+
 On Windows and Linux, opt in before starting the window. Windows uses a [separate listener](PLATFORMS.md#check-windows-session-locking) for session and power changes. Linux subscribes to logind on the system bus for the session that owns this process. Apps started by the Linux user manager can opt into `Monitor::system_or_user_display()`. If the process has no session, this accepts only the caller's single local Wayland or X11 login. Starting or ending any login session on the system, or changing the display, ends fallback monitoring and blocks access until restart. If monitoring is required, handle a startup error before showing private data.
 
 ```rust

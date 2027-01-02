@@ -184,9 +184,9 @@ impl Program for Desktop {
                 self.copy.finish(id, success, cx, &mut self.workflows);
                 return;
             }
-            Msg::LinkFinished(opened) => {
+            Msg::LinkFinished(id, opened) => {
                 if !cx.from_input() {
-                    self.finish_link(opened);
+                    self.integrations.about.finish_link(id, opened);
                 }
                 return;
             }
@@ -469,7 +469,7 @@ impl Program for Desktop {
                 self.workflows.clear_settings_inputs();
                 self.integrations.close_settings_forms();
                 self.retire_release(cx);
-                self.integrations.about.link_error = None;
+                self.integrations.about.forget_link();
                 self.workflows.leave_page();
                 self.page = Some(Page::Vault);
                 self.list.detail = self.list.pinned_list;
@@ -484,7 +484,7 @@ impl Program for Desktop {
                 self.integrations.close_settings_forms();
                 self.bulk = None;
                 self.retire_release(cx);
-                self.integrations.about.link_error = None;
+                self.integrations.about.forget_link();
                 cx.forget_item();
                 self.workflows.leave_page();
                 self.page = Some(view);
@@ -579,7 +579,7 @@ impl Program for Desktop {
                 } else if self.list.detail {
                     if self.list.selected != Some(target) {
                         self.retire_release(cx);
-                        self.integrations.about.link_error = None;
+                        self.integrations.about.forget_link();
                         self.list.open(target);
                     }
                 } else {
@@ -598,7 +598,7 @@ impl Program for Desktop {
                 if self.page == Some(Page::Vault) && available {
                     if self.list.selected != Some(i) {
                         self.retire_release(cx);
-                        self.integrations.about.link_error = None;
+                        self.integrations.about.forget_link();
                     }
                     if !self.list.detail || recent {
                         cx.remember_item("results", i);
@@ -610,7 +610,7 @@ impl Program for Desktop {
             Msg::Back => {
                 self.list.detail = false;
                 self.retire_release(cx);
-                self.integrations.about.link_error = None;
+                self.integrations.about.forget_link();
                 if self
                     .list
                     .selected
@@ -693,7 +693,7 @@ impl Program for Desktop {
             Msg::OpenLogin(i) => {
                 if self.logins.get(i).is_some_and(|l| !l.deleted) {
                     self.retire_release(cx);
-                    self.integrations.about.link_error = None;
+                    self.integrations.about.forget_link();
                     self.list.query.clear();
                     self.list.clear_filters();
                     self.search_vault(cx);

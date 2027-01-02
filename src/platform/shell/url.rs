@@ -426,6 +426,22 @@ mod tests {
             links
         }
 
+        type Finished = Box<dyn FnOnce(Result<(), ShellError>) + Send>;
+
+        fn outcome(start: impl FnOnce(Finished)) -> Result<(), ShellError> {
+            let (report, reported) = channel();
+            start(Box::new(move |outcome| report.send(outcome).unwrap()));
+            let outcome = reported.recv_timeout(PATIENCE).unwrap();
+            if let Err(failure) = &outcome {
+                assert!(!format!("{failure} {failure:?}").contains("example.test"));
+            }
+            outcome
+        }
+
+        fn open(link: &str, finished: Finished) {
+            open_external_url(link, UrlPolicy::Web, || true, finished).unwrap();
+        }
+
         fn creates(path: &Path) -> Command {
             let mut command = Command::new("mkdir");
             command.arg(path);
@@ -559,21 +575,20 @@ mod tests {
                 assert!(reported.recv().is_err());
                 assert!(!folder.join("private").exists());
 
-                let outcome = |fallback: Command| {
-                    let (report, reported) = channel();
-                    let finished = move |outcome| report.send(outcome).unwrap();
-                    launch_in_background(LINK, fallback, || true, finished).unwrap();
-                    reported.recv_timeout(PATIENCE).unwrap()
+                let run = |fallback: Command| {
+                    outcome(|finished| {
+                        launch_in_background(LINK, fallback, || true, finished).unwrap()
+                    })
                 };
-                assert_eq!(outcome(creates(&folder.join("wanted"))), Ok(()));
+                assert_eq!(run(creates(&folder.join("wanted"))), Ok(()));
                 assert!(folder.join("wanted").exists());
-                assert!(outcome(creates(&folder.join("wanted"))).is_err());
-                assert!(outcome(Command::new(folder.join("missing"))).is_err());
-                let mut open_browser = Command::new("sleep");
-                open_browser.arg("8");
-                let start = Instant::now();
-                assert_eq!(outcome(open_browser), Ok(()));
-                assert!(start.elapsed() < Duration::from_secs(8));
+                assert!(run(creates(&folder.join("wanted"))).is_err());
+                assert!(run(Command::new(folder.join("missing"))).is_err());
+                let mut open_browser = Command::new("sh");
+                open_browser
+                    .args(["-c", "while [ -d \"$0\" ]; do sleep 0.1; done"])
+                    .arg(folder);
+                assert_eq!(run(open_browser), Ok(()));
                 return;
             }
 
@@ -591,17 +606,10 @@ mod tests {
             );
         }
 
-        fn open_and_hear() -> Result<(), ShellError> {
-            let (report, reported) = channel();
-            let finished = move |outcome| report.send(outcome).unwrap();
-            open_external_url(LINK, UrlPolicy::Web, || true, finished).unwrap();
-            reported.recv_timeout(PATIENCE).unwrap()
-        }
-
         #[test]
         fn a_link_the_portal_takes_counts_as_opened() {
             if std::env::var_os(FOLDER).is_some() {
-                assert_eq!(open_and_hear(), Ok(()));
+                assert_eq!(outcome(|finished| open(LINK, finished)), Ok(()));
                 return;
             }
             let (_bus, address) = private_bus();
@@ -617,9 +625,9 @@ mod tests {
         }
 
         #[test]
-        fn a_failing_browser_is_reported_and_its_output_stays_hidden() {
+        fn a_failing_browser_is_reported_without_the_address() {
             if std::env::var_os(FOLDER).is_some() {
-                assert!(open_and_hear().is_err());
+                assert!(outcome(|finished| open(LINK, finished)).is_err());
                 return;
             }
             let (_bus, address) = private_bus();
@@ -632,7 +640,7 @@ mod tests {
             std::fs::write(&browser, script).unwrap();
             std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
             let output = app(
-                "a_failing_browser_is_reported_and_its_output_stays_hidden",
+                "a_failing_browser_is_reported_without_the_address",
                 &address,
             )
             .env_clear()

@@ -327,8 +327,18 @@ pub(super) mod tests {
         std::fs::create_dir_all(&dir).expect("bus folder");
         let socket = dir.join("bus");
         let address = format!("unix:path={}", socket.display());
+        let config = dir.join("bus.conf");
+        let rules = format!(
+            r#"<busconfig><type>session</type><listen>{address}</listen>
+            <policy context="default">
+            <allow send_destination="*" eavesdrop="true"/>
+            <allow eavesdrop="true"/>
+            <allow own="*"/>
+            </policy></busconfig>"#
+        );
+        std::fs::write(&config, rules).expect("bus rules without installed services");
         let daemon = std::process::Command::new("dbus-daemon")
-            .args(["--session", "--nofork", &format!("--address={address}")])
+            .args(["--nofork", &format!("--config-file={}", config.display())])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()

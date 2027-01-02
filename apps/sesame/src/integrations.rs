@@ -605,6 +605,33 @@ pub(super) struct AboutState {
     pub(super) update_status: UpdateStatus,
     pub(super) last_opened_url: Option<String>,
     pub(super) link_error: Option<&'static str>,
+    links: u64,
+    opening: Option<(u64, String)>,
+}
+
+impl AboutState {
+    fn start_link(&mut self, url: String) -> u64 {
+        self.forget_link();
+        self.links += 1;
+        self.opening = Some((self.links, url));
+        self.links
+    }
+
+    pub(super) fn finish_link(&mut self, id: u64, opened: bool) {
+        let Some((_, url)) = self.opening.take_if(|(current, _)| *current == id) else {
+            return;
+        };
+        if opened {
+            self.last_opened_url = Some(url);
+        } else {
+            self.link_error = Some("The link didn't open. Check your default browser.");
+        }
+    }
+
+    pub(super) fn forget_link(&mut self) {
+        self.link_error = None;
+        self.opening = None;
+    }
 }
 
 impl Default for AboutState {
@@ -619,6 +646,8 @@ impl Default for AboutState {
             },
             last_opened_url: None,
             link_error: None,
+            links: 0,
+            opening: None,
         }
     }
 }
@@ -689,7 +718,7 @@ impl Integrations {
         self.account.custom_server_input.clear();
         self.account.inspected_server = None;
         self.about.last_opened_url = None;
-        self.about.link_error = None;
+        self.about.forget_link();
     }
 }
 
@@ -1457,37 +1486,24 @@ impl Desktop {
                             Some("Link was rejected by the desktop URL policy.");
                         return;
                     }
-                    self.integrations.about.link_error = None;
-                    let Some(host) = self.shell_host.as_mut() else {
-                        self.finish_link(Some(url));
-                        return;
-                    };
+                    let id = self.integrations.about.start_link(url.clone());
                     let sender = cx.sender();
-                    let link = url.clone();
-                    let finished = Box::new(move |opened: bool| {
-                        let _ = sender.send(Msg::LinkFinished(opened.then_some(link)));
+                    let finished = Box::new(move |opened| {
+                        let _ = sender.send(Msg::LinkFinished(id, opened));
                     });
-                    if host
-                        .open_external_url(&url, self.store.same_session(), finished)
-                        .is_err()
-                    {
-                        self.finish_link(None);
+                    let started = self.shell_host.as_mut().map(|host| {
+                        host.open_external_url(&url, self.store.same_session(), finished)
+                    });
+                    match started {
+                        Some(Ok(())) => {}
+                        Some(Err(_)) => self.integrations.about.finish_link(id, false),
+                        None => self.integrations.about.finish_link(id, true),
                     }
                 }
                 Err(err) => {
                     self.integrations.about.link_error = Some(err);
                 }
             },
-        }
-    }
-
-    pub(super) fn finish_link(&mut self, opened: Option<String>) {
-        let about = &mut self.integrations.about;
-        match opened {
-            Some(url) => about.last_opened_url = Some(url),
-            None => {
-                about.link_error = Some("The link didn't open. Check your default browser.");
-            }
         }
     }
 }

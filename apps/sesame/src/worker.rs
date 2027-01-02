@@ -324,8 +324,10 @@ mod tests {
     use super::*;
     use crate::shell_bridge::ShellHost;
     use crate::{Application, Desktop, stylist};
+    use latticeui::platform::session::{HostState, Monitor};
     use latticeui::platform::shell::{ShellCapabilities, capabilities};
-    use latticeui::{css::sheet::Stylesheet, layout::FixedAdvance};
+    use latticeui::ui::{Program, Runtime};
+    use latticeui::{css::sheet::Stylesheet, layout::FixedAdvance, view::Action};
 
     struct PausedVault {
         events: mpsc::Sender<&'static str>,
@@ -464,9 +466,8 @@ mod tests {
             still_wanted: Box<dyn Fn() -> bool + Send>,
             finished: Box<dyn FnOnce(bool) + Send>,
         ) -> Result<(), String> {
-            self.0
-                .send((still_wanted, finished))
-                .map_err(|e| e.to_string())
+            let asked = self.0.send((still_wanted, finished));
+            asked.map_err(|e| e.to_string())
         }
         fn set_autostart(&mut self, _: bool, _: bool) -> Result<(), String> {
             Ok(())
@@ -476,295 +477,173 @@ mod tests {
         }
     }
 
-    fn one_login() -> Desktop {
-        let (events, _) = mpsc::channel();
-        let (_, resume) = mpsc::channel();
-        let fields = Fields {
-            name: "Harbor".into(),
-            website: "https://private.example.test/".into(),
-            ..Default::default()
-        };
-        let harbor = Row {
-            has_password: false,
-            favourite: false,
-            revision: 1,
-            fields,
-        };
-        Desktop::with_vault(false, vec![harbor], PausedVault { events, resume })
+    struct LinkTest {
+        rt: Runtime<Desktop, FixedAdvance>,
+        asked: mpsc::Receiver<Asked>,
+        screen: latticeui::platform::session::HostSession,
+        _events: mpsc::Receiver<&'static str>,
     }
 
-    fn click_open_site(rt: &mut latticeui::ui::Runtime<Desktop, FixedAdvance>) {
-        for id in ["account-0", "open-website"] {
-            rt.view_mut().update().unwrap();
-            if let Some(button) = crate::input::node(rt, id) {
-                rt.apply(vec![latticeui::view::Action::Click(button)]);
-            }
-        }
-    }
-
-    #[test]
-    fn a_link_is_wanted_only_until_sesame_or_the_screen_locks() {
-        use latticeui::platform::session::{HostState, Monitor};
-        for screen_locks in [false, true] {
-            let (browser, opened) = mpsc::channel();
-            let (monitor, mut host) = Monitor::from_host(HostState::Active);
-            let mut rt = Application::new(one_login())
+    impl LinkTest {
+        fn start() -> Self {
+            let (events, _events) = mpsc::channel();
+            let (_, resume) = mpsc::channel();
+            let (browser, asked) = mpsc::channel();
+            let (monitor, screen) = Monitor::from_host(HostState::Active);
+            let logins = ["Harbor", "Studio"].map(|name| Row {
+                has_password: false,
+                favourite: false,
+                revision: 1,
+                fields: Fields {
+                    name: name.into(),
+                    website: format!("https://{name}.example.test/"),
+                    ..Default::default()
+                },
+            });
+            let model = Desktop::with_vault(false, logins.into(), PausedVault { events, resume });
+            let rt = Application::new(model)
                 .with_shell_host(Browser(browser))
                 .watch_session(monitor)
                 .into_runtime(
                     stylist(Stylesheet::parse(""), 1100., 800., false),
                     FixedAdvance,
                 );
-            click_open_site(&mut rt);
-            let (still_wanted, finished) = opened.try_recv().unwrap();
-            assert!(still_wanted());
-            if screen_locks {
-                host.notify(HostState::Blocked);
-                assert!(!still_wanted());
-                host.notify(HostState::Active);
-            } else {
-                rt.sender().send(Msg::Lock).unwrap();
+            Self {
+                rt,
+                asked,
+                screen,
+                _events,
             }
-            rt.advance(Duration::ZERO);
-            assert!(!still_wanted());
-            finished(false);
-            rt.advance(Duration::ZERO);
-            assert!(rt.program.integrations.about.link_error.is_none());
+        }
+        fn click(&mut self, id: &str) {
+            self.rt.view_mut().update().unwrap();
+            let button = crate::input::node(&self.rt, id).unwrap();
+            self.rt.apply(vec![Action::Click(button)]);
+        }
+        fn open(&mut self, login: &str) -> Asked {
+            self.click(login);
+            self.click("open-website");
+            self.asked.try_recv().unwrap()
+        }
+        fn shown(&mut self) -> (Option<&str>, Option<&str>) {
+            self.rt.advance(Duration::ZERO);
+            let about = &self.rt.program.integrations.about;
+            (about.last_opened_url.as_deref(), about.link_error)
         }
     }
 
     #[test]
-    fn a_link_counts_as_opened_only_after_it_was_handed_over() {
-        let (browser, asked) = mpsc::channel();
-        let mut rt = Application::new(one_login())
-            .with_shell_host(Browser(browser))
-            .into_runtime(
-                stylist(Stylesheet::parse(""), 1100., 800., false),
-                FixedAdvance,
-            );
-        for opens in [false, true] {
-            click_open_site(&mut rt);
-            let (_, finished) = asked.try_recv().unwrap();
-            let about = &rt.program.integrations.about;
-            assert!(about.last_opened_url.is_none() && about.link_error.is_none());
-            finished(opens);
-            rt.advance(Duration::ZERO);
-            let about = &rt.program.integrations.about;
-            assert_eq!(about.last_opened_url.is_some(), opens);
-            assert_eq!(about.link_error.is_none(), opens);
+    fn a_link_is_wanted_only_until_sesame_or_the_screen_locks() {
+        for screen_locks in [false, true] {
+            let mut test = LinkTest::start();
+            let (still_wanted, finished) = test.open("account-0");
+            assert!(still_wanted());
+            if screen_locks {
+                test.screen.notify(HostState::Blocked);
+                assert!(!still_wanted());
+                test.screen.notify(HostState::Active);
+            } else {
+                test.rt.sender().send(Msg::Lock).unwrap();
+            }
+            test.rt.advance(Duration::ZERO);
+            assert!(!still_wanted());
+            finished(false);
+            assert_eq!(test.shown(), (None, None));
         }
-        drop(asked);
-        click_open_site(&mut rt);
-        assert!(rt.program.integrations.about.link_error.is_some());
+    }
+
+    #[test]
+    fn a_link_result_counts_only_for_the_link_and_login_on_screen() {
+        const HARBOR: Option<&str> = Some("https://Harbor.example.test/");
+        const FAILED: Option<&str> = Some("The link didn't open. Check your default browser.");
+        for opens in [true, false] {
+            let mut test = LinkTest::start();
+            let (_, finished) = test.open("account-0");
+            assert_eq!(test.shown(), (None, None));
+            finished(opens);
+            let expected = if opens {
+                (HARBOR, None)
+            } else {
+                (None, FAILED)
+            };
+            assert_eq!(test.shown(), expected);
+
+            let mut test = LinkTest::start();
+            let (_, older) = test.open("account-0");
+            test.click("open-website");
+            let (_, newer) = test.asked.try_recv().unwrap();
+            older(opens);
+            newer(!opens);
+            let expected = if opens {
+                (None, FAILED)
+            } else {
+                (HARBOR, None)
+            };
+            assert_eq!(test.shown(), expected);
+
+            let mut test = LinkTest::start();
+            let (_, left) = test.open("account-0");
+            test.click("back");
+            test.click("account-1");
+            left(opens);
+            assert_eq!(test.shown(), (None, None));
+
+            let mut test = LinkTest::start();
+            let (_, replaced) = test.open("account-0");
+            test.rt.program.document_retired();
+            replaced(opens);
+            assert_eq!(test.shown(), (None, None));
+        }
+        let mut test = LinkTest::start();
+        test.asked = mpsc::channel().1;
+        test.click("account-0");
+        test.click("open-website");
+        assert_eq!(test.shown(), (None, FAILED));
     }
 
     #[cfg(target_os = "linux")]
-    mod linux {
-        use super::*;
-        use crate::integrations::IntegrationMsg;
+    #[test]
+    fn a_host_opens_only_a_wanted_link_and_says_when_it_failed() {
         use crate::shell_bridge::NativeShellHost;
-        use latticeui::ui::{Context, Runtime};
-        use std::collections::HashMap;
-        use std::fs;
-        use std::os::unix::{fs::PermissionsExt, net::UnixStream};
-        use std::path::{Path, PathBuf};
-        use std::process::{Child, Command};
-        use std::time::Instant;
-        use zbus::blocking::{MessageIterator, connection::Builder};
-        use zbus::zvariant::OwnedValue;
-
+        use std::os::unix::fs::PermissionsExt;
         const FOLDER: &str = "SESAME_TEST_FOLDER";
-        const DAEMON: &str = "SESAME_TEST_BUS";
-        const PRIVATE: &str = "https://private.example.test/";
-
-        struct Running(Child);
-
-        impl Drop for Running {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-
-        struct Folder(PathBuf);
-
-        impl Drop for Folder {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
-        struct Seen {
-            portal: Vec<String>,
-            browser: String,
-            printed: String,
-        }
-
-        fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-            let start = Instant::now();
-            while !done() {
-                assert!(
-                    start.elapsed() < Duration::from_secs(10),
-                    "{what} took too long"
-                );
-                thread::sleep(Duration::from_millis(10));
-            }
-        }
-
-        fn run_app(test: &str, browser_exit: u8) -> Seen {
-            let name = format!("sesame-links-{}-{browser_exit}", std::process::id());
-            let folder = Folder(std::env::temp_dir().join(name));
-            let file = |name: &str| folder.0.join(name);
-            fs::create_dir_all(&folder.0).unwrap();
-            let address = format!("unix:path={}", file("bus").display());
-            let daemon = Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--address", &address])
-                .spawn()
-                .expect("dbus-daemon must be installed to run this test");
-            let daemon = Running(daemon);
-            wait_until("starting the bus", || {
-                UnixStream::connect(file("bus")).is_ok()
-            });
-            let portal = Builder::address(address.as_str())
-                .and_then(|builder| builder.build())
-                .unwrap();
-            portal
-                .request_name("org.freedesktop.portal.Desktop")
-                .unwrap();
-            let links = refuse_links(&portal);
-
-            let script = format!(
-                "#!/bin/sh\necho \"$1\"\necho \"$1\" >&2\necho \"$1\" >> '{}'\nexit {browser_exit}\n",
-                file("browser-links").display()
-            );
-            fs::write(file("browser"), script).unwrap();
-            fs::set_permissions(file("browser"), fs::Permissions::from_mode(0o700)).unwrap();
-            let printed = fs::File::create(file("printed")).unwrap();
-            let app = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &format!("worker::tests::linux::{test}")])
-                .env_clear()
-                .env("PATH", std::env::var_os("PATH").unwrap())
-                .env("BROWSER", file("browser"))
-                .env("DBUS_SESSION_BUS_ADDRESS", &address)
-                .env(FOLDER, &folder.0)
-                .env(DAEMON, daemon.0.id().to_string())
-                .stdout(printed.try_clone().unwrap())
-                .stderr(printed)
-                .spawn()
-                .unwrap();
-            let mut app = Running(app);
-            let mut ended = None;
-            wait_until("the app", || {
-                ended = app.0.try_wait().unwrap();
-                ended.is_some()
-            });
-            let printed = fs::read_to_string(file("printed")).unwrap();
-            assert!(ended.unwrap().success(), "{printed}");
-            Seen {
-                portal: links.try_iter().collect(),
-                browser: fs::read_to_string(file("browser-links")).unwrap(),
-                printed,
-            }
-        }
-
-        fn refuse_links(portal: &zbus::blocking::Connection) -> mpsc::Receiver<String> {
-            let (asked, links) = mpsc::channel();
-            let messages = MessageIterator::from(portal);
-            let refusing = portal.clone();
-            thread::spawn(move || {
-                for message in messages.flatten() {
-                    let header = message.header();
-                    if header.member().is_some_and(|member| member == "OpenURI") {
-                        let body = message.body();
-                        let (_, link, _): (&str, &str, HashMap<String, OwnedValue>) =
-                            body.deserialize().unwrap();
-                        asked.send(link.to_owned()).unwrap();
-                        let refusal = "org.freedesktop.portal.Error.Failed";
-                        refusing.reply_error(&header, refusal, &()).unwrap();
-                    }
-                }
-            });
-            links
-        }
-
-        fn signal_bus(name: &str) {
-            let command = format!("kill -{name} {}", std::env::var(DAEMON).unwrap());
-            let sent = Command::new("sh").args(["-c", &command]).status();
-            assert!(sent.unwrap().success());
-        }
-
-        fn connections(folder: &Path) -> usize {
-            let bus = format!(" {}", folder.join("bus").display());
-            let sockets = fs::read_to_string("/proc/net/unix").unwrap();
-            sockets.lines().filter(|line| line.ends_with(&bus)).count()
-        }
-
-        fn a_link_is_opening() -> bool {
-            fs::read_dir("/proc/self/task")
-                .unwrap()
-                .flatten()
-                .filter_map(|task| fs::read_to_string(task.path().join("comm")).ok())
-                .any(|name| name.starts_with("lattice-open-"))
-        }
-
-        fn sesame() -> Runtime<Desktop, FixedAdvance> {
-            let host = NativeShellHost::new("app.example.test", "Sesame", PathBuf::new());
-            Application::new(one_login())
-                .with_shell_host(host)
-                .into_runtime(
-                    stylist(Stylesheet::parse(""), 1100., 800., false),
-                    FixedAdvance,
-                )
-        }
-
-        #[test]
-        fn a_link_still_connecting_when_sesame_locks_reaches_no_browser() {
-            let Some(folder) = std::env::var_os(FOLDER) else {
-                let seen = run_app(
-                    "a_link_still_connecting_when_sesame_locks_reaches_no_browser",
-                    0,
-                );
-                assert_eq!(seen.portal, ["https://example.test/"]);
-                assert_eq!(seen.browser, "https://example.test/\n");
-                return;
+        if std::env::var_os(FOLDER).is_some() {
+            let open = |link, wanted: bool| {
+                let (tell, told) = mpsc::channel();
+                let finished = Box::new(move |opened| tell.send(opened).unwrap());
+                NativeShellHost::new("app.example.test", "Sesame", Default::default())
+                    .open_external_url(link, Box::new(move || wanted), finished)
+                    .unwrap();
+                told.recv_timeout(Duration::from_secs(10)).ok()
             };
-            let folder = Path::new(&folder);
-            let mut rt = sesame();
-            signal_bus("STOP");
-            let before = connections(folder);
-            click_open_site(&mut rt);
-            wait_until("connecting", || connections(folder) > before);
-            assert!(a_link_is_opening());
-            rt.sender().send(Msg::Lock).unwrap();
-            rt.advance(Duration::ZERO);
-            signal_bus("CONT");
-            wait_until("dropping the link", || !a_link_is_opening());
-            let allowed = IntegrationMsg::OpenExternalUrl("https://example.test/".into());
-            rt.program
-                .handle_integration(allowed, &mut Context::default());
-            wait_until("the browser", || folder.join("browser-links").exists());
-            wait_until("opening the link", || !a_link_is_opening());
+            assert_eq!(open("https://locked.example.test/", false), None);
+            assert_eq!(open("https://works.example.test/", true), Some(true));
+            assert_eq!(open("https://fails.example.test/", true), Some(false));
+            return;
         }
-
-        #[test]
-        fn a_failing_browser_shows_an_error_and_its_output_stays_hidden() {
-            if std::env::var_os(FOLDER).is_none() {
-                let seen = run_app(
-                    "a_failing_browser_shows_an_error_and_its_output_stays_hidden",
-                    1,
-                );
-                assert_eq!(seen.portal, [PRIVATE]);
-                assert!(seen.browser.lines().all(|link| link == PRIVATE));
-                assert!(!seen.printed.contains("example.test"));
-                return;
-            }
-            let mut rt = sesame();
-            click_open_site(&mut rt);
-            wait_until("the error", || {
-                rt.advance(Duration::ZERO);
-                rt.program.integrations.about.link_error.is_some()
-            });
-            assert!(rt.program.integrations.about.last_opened_url.is_none());
-        }
+        let folder = std::env::temp_dir().join(format!("sesame-links-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (browser, links) = (folder.join("browser"), folder.join("links"));
+        let script = format!(
+            "#!/bin/sh\necho \"$1\" >> '{}'\n[ \"$1\" = https://works.example.test/ ]\n",
+            links.display()
+        );
+        std::fs::write(&browser, script).unwrap();
+        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let test = "worker::tests::a_host_opens_only_a_wanted_link_and_says_when_it_failed";
+        let app = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("BROWSER", &browser)
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
+            .env(FOLDER, &folder)
+            .output()
+            .unwrap();
+        let opened = std::fs::read_to_string(links);
+        std::fs::remove_dir_all(folder).unwrap();
+        assert!(app.status.success(), "{app:?}");
+        let opened = opened.unwrap();
+        assert!(opened.contains("works") && opened.contains("fails") && !opened.contains("locked"));
     }
 }

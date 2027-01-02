@@ -10,7 +10,7 @@ cargo run --locked --release --example sesame_preview -- light grid 1260x772
 cargo test --locked --release -p sesame-native-ui --lib --example sesame_preview
 ```
 
-See the [preview guide](../../README.md#sesame-vault-preview) for other scenes and controls.
+See the [preview guide](../../PREVIEW.md) for other scenes and controls.
 
 ## Windows launcher
 
@@ -18,7 +18,7 @@ The [graphical launcher](examples/windows_preview.rs) shares the [preview code](
 
 Build from the workspace root with `cargo build --locked --release --example windows_preview`. For the icon and file properties, compile [preview.rc](windows/preview.rc) with the Windows resource compiler and the Sesame desktop `src-tauri/icons` directory on its include path. Pass the resulting resource to the linker with `cargo rustc --locked --release -p sesame-native-ui --example windows_preview -- -C link-arg=preview.res`. Use an absolute resource path if your compiler writes it elsewhere.
 
-Copy the executable as `Sesame Preview.exe`. Beside it, put the desktop files `design/tokens.css`, `design/fonts` with their licenses and `src/app.css` under `assets`, keeping their relative paths. See the [platform checks](../../PLATFORMS.md#try-a-packaged-preview).
+Copy the executable as `Sesame Preview.exe`. Beside it, put the desktop files `design/tokens.css`, `design/fonts` with their licenses and `src/app.css` under `assets`, keeping their relative paths. See the [platform checks](../../PREVIEW.md#try-a-packaged-preview).
 
 ## Where to make changes
 
@@ -29,7 +29,7 @@ Copy the executable as `Sesame Preview.exe`. Beside it, put the desktop files `d
 
 ## Starting locked
 
-Use `Application::locked_records(dark, vault, monitor)` to start with an empty window and a master password prompt. The constructor calls `vault.lock()` before starting the worker. Supply a trusted [session monitor](../../README.md#ending-a-session). The bundled preview still uses fictional data.
+Use `Application::locked_records(dark, vault, monitor)` to start with an empty window and a master password prompt. The constructor calls `vault.lock()` before starting the worker. Supply a trusted [session monitor](../../SESSIONS.md). The bundled preview still uses fictional data.
 
 Implement [RecordVault::unlock](src/backend/records.rs) in the host. The worker passes the password as a `Secret` and a function called `live`. Authenticate with the host's existing password checks and attempt limits. Return a complete `Snapshot` only after successful authentication. Use `Failure::Denied` for rejected credentials and `Failure::Busy` for a temporary delay. The default implementation refuses the request. This path never calls the disposable vault's `reopen` method.
 
@@ -65,7 +65,7 @@ The host receives a `Draft<String, String>` with the original login ID and revis
 
 ## Connecting an existing disposable vault
 
-A separate host can depend on this package and implement [Vault](src/backend.rs). Pass the initial rows and the adapter to `Desktop::with_vault`, then build `Application::new(model)`. Pass a [session monitor](../../README.md#ending-a-session) to `watch_session` before calling `window` or `into_runtime`. Both paths bind the same monitor to the worker and the UI. Linux, macOS and Windows provide a system source. Other hosts must supply their own trusted source. The [session check](examples/session_check.rs) exercises the preview with fictional rows.
+A separate host can depend on this package and implement [Vault](src/backend.rs). Pass the initial rows and the adapter to `Desktop::with_vault`, then build `Application::new(model)`. Pass a [session monitor](../../SESSIONS.md) to `watch_session` before calling `window` or `into_runtime`. Both paths bind the same monitor to the worker and the UI. Linux, macOS and Windows provide a system source. Other hosts must supply their own trusted source. The [session check](examples/session_check.rs) exercises the preview with fictional rows.
 
 The [worker](src/worker.rs) serializes requests on one thread. Keep row indices stable until reopen. Return matching indices for search and a complete row with its new revision after save. The adapter owns authorization, revision checks and the write. Check the supplied `live` function again immediately before admitting a write. Lock can run more than once. A write already admitted can finish after lock. The old reply cannot update the reopened window.
 

@@ -1,19 +1,35 @@
-# Lattice
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.png">
+    <img src="docs/hero-light.png" alt="Write Rust. Style with CSS. Below the words, a small reading app with a slider, radio buttons, a switch and a page of text">
+  </picture>
+</h1>
 
-Lattice is a Rust library for building desktop apps. You write the screen in
-Rust and style it with CSS. There is no browser inside.
+<p align="center">
+  <b>Lattice is a Rust library for desktop apps. There is no browser inside.</b><br>
+  You describe the screen in Rust, you style it with the CSS you already know,<br>
+  and Lattice draws every pixel itself.
+</p>
 
-Sesame, a [password manager](https://github.com/usesesame/sesame-desktop), is
-built on it.
+<p align="center">
+  <a href="#try-it"><b>Try it</b></a>
+  &nbsp;·&nbsp;
+  <a href="GUIDE.md">Guide</a>
+  &nbsp;·&nbsp;
+  <a href="CSS.md">CSS it understands</a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/usesesame/sesame-desktop">An app made with it</a>
+</p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/controls-dark.png">
-  <img src="docs/controls-light.png" alt="The reading preferences example, with a slider, radio buttons, a switch and a checkbox beside a page of text">
-</picture>
+## Why it exists
 
-Lattice is experimental and can change at any time. It runs on Linux with
-Wayland. Windows and macOS support is newer, and the
-[platform guide](PLATFORMS.md) says what works there.
+[Sesame](https://github.com/usesesame/sesame-desktop) is a password manager, and a
+whole web browser is a lot to carry around next to somebody's passwords. So we
+built the small part we needed: real CSS, real text, and nothing that can load a
+web page.
+
+Sesame runs on it every day. Lattice still changes often, so pin the version you
+use.
 
 ## Try it
 
@@ -24,9 +40,10 @@ You need [Rust](https://rustup.rs). On Debian or Ubuntu, also install the
 cargo run --locked --release --example controls
 ```
 
-Add `-- dark` for the dark colours. Other examples to try:
+That is the window in the picture. Put `-- dark` at the end for the dark one, then
+have a look at the others:
 
-| Example | What it shows |
+| Example | What you get |
 | --- | --- |
 | `task_picker` | Search and filter 2,000 rows |
 | `picker` | A dropdown |
@@ -35,9 +52,12 @@ Add `-- dark` for the dark colours. Other examples to try:
 | `collection` | 10,000 items as a list or a grid |
 | `context_menu` | A menu on right click |
 
-## A small program
+Lattice is at home on Linux with Wayland. [Platforms](PLATFORMS.md) says what works
+on Windows and macOS.
 
-A program holds your data, draws it and changes it when a message arrives.
+## A whole app on one page
+
+Your app is some data, a picture of that data, and a way to change it:
 
 ```rust
 use latticeui::{
@@ -78,20 +98,26 @@ fn main() {
 }
 ```
 
-The [guide](GUIDE.md) continues from here, with forms, long lists, dialogs, menus
-and timers.
+Click the button, `update` changes the number, and `view` draws it again. The
+[guide](GUIDE.md) goes on from here with forms, long lists, dialogs, menus and
+timers.
 
-## What it does
+## What it does for you
 
-- Lays out pages with block, Flexbox and Grid, using real CSS. The
-  [CSS guide](CSS.md) lists what is supported, and anything else gives a warning.
-- Redraws only what changed, and builds only the visible rows of a long list.
-- Draws with the graphics card, and with the processor when there is no usable
-  one.
-- Tells screen readers what is on the screen.
-- Keeps what people type in password fields out of logs and screen readers.
+- **Layout you know.** Block, Flexbox and Grid. If you write CSS it doesn't
+  understand, it tells you.
+- **Only the work that is needed.** It redraws what changed, and a list with
+  10,000 rows builds only the ones you can see.
+- **It runs anywhere it can draw.** It uses the graphics card, or the processor
+  when there is no usable card.
+- **Everyone can use it.** Screen readers hear what is on the screen.
+- **It keeps secrets.** What people type in a password field stays out of logs and
+  screen readers.
 
-## Where things are
+<details>
+<summary><b>Look inside</b></summary>
+
+<br>
 
 | Folder | What it holds |
 | --- | --- |
@@ -102,6 +128,8 @@ and timers.
 | `src/view/` | Input, focus and accessibility |
 | `src/platform/` | Windows on each system |
 | `apps/sesame/` | The Sesame [preview](PREVIEW.md) |
+
+</details>
 
 ## Run the tests
 
@@ -123,15 +151,15 @@ cargo test --locked --release --no-fail-fast
 A pull request runs them again with `--no-default-features`, which leaves out
 graphics card support, and with `--features bench-metrics`.
 
-## Read more
+## Find your way
 
-- [Guide](GUIDE.md): how to build an app.
-- [CSS](CSS.md): what is supported.
-- [Platforms](PLATFORMS.md): Windows and macOS.
-- [Benchmark](BENCHMARK.md): how to measure speed.
-- [Security](SECURITY.md): how to report a problem.
-
-## Licence
+| You want to | Go to |
+| --- | --- |
+| Build an app | [Guide](GUIDE.md) |
+| Know which CSS works | [CSS](CSS.md) |
+| Use Windows or macOS | [Platforms](PLATFORMS.md) |
+| Measure speed | [Benchmark](BENCHMARK.md) |
+| Report a security problem | [Security](SECURITY.md) |
 
 Lattice is under the [MIT licence](LICENSE), and so is the copy of Taffy in
 `vendor/taffy`.

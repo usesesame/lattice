@@ -358,6 +358,22 @@ pub(super) mod tests {
             .expect("connect to the private bus")
     }
 
+    #[test]
+    fn the_private_bus_starts_no_installed_service() {
+        let (_bus, address) = private_bus();
+        let reply = connect(&address)
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "ListActivatableNames",
+                &(),
+            )
+            .unwrap();
+        let names: Vec<String> = reply.body().deserialize().unwrap();
+        assert_eq!(names, ["org.freedesktop.DBus"]);
+    }
+
     fn emit(conn: &zbus::blocking::Connection, namespace: &str, key: &str, value: Value<'_>) {
         conn.emit_signal(
             None::<&str>,

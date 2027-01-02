@@ -2213,6 +2213,7 @@ version = "0.1.0"
 dependencies = [
  "latticeui",
  "windows-sys 0.61.2",
+ "zbus",
 ]
 
 [[package]]

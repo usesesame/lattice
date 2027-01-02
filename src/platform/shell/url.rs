@@ -225,7 +225,8 @@ fn launch_validated_url(
     _still_wanted: impl Fn() -> bool,
     finished: impl FnOnce(Result<(), ShellError>),
 ) -> Result<(), ShellError> {
-    finished(launch(url));
+    launch(url)?;
+    finished(Ok(()));
     Ok(())
 }
 

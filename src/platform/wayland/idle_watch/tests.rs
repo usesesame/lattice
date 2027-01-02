@@ -369,6 +369,8 @@ fn a_removed_notifier_gives_no_answer_until_there_is_a_new_one() {
     becomes(&watch, true);
     desktop.says(registry, 1, &[NEW_NOTIFIER]);
     becomes(&watch, false);
+    let seat = desktop.seats.recv_timeout(LONG).unwrap();
+    desktop.says(seat, 0, &[KEYBOARD]);
     let older = global(registry, NEW_NOTIFIER + 1, "ext_idle_notifier_v1", 1);
     desktop.stream.write_all(&older).unwrap();
     std::thread::sleep(QUICK.quiet + QUICK.every * 4);

@@ -1,6 +1,4 @@
 use super::ShellError;
-#[cfg(target_os = "linux")]
-use std::time::{Duration, Instant};
 
 const MAX_EXTERNAL_URL_BYTES: usize = 2048;
 
@@ -157,32 +155,13 @@ fn launch_in_background(
             if !still_wanted() {
                 return;
             }
-            match fallback.spawn() {
-                Ok(mut opener) => {
-                    finished(wait_for_launch(&mut opener));
-                    let _ = opener.wait();
-                }
-                Err(e) => finished(Err(ShellError::Io(format!(
-                    "could not start xdg-open: {e}"
-                )))),
-            }
+            finished(match fallback.status() {
+                Ok(status) if status.success() => Ok(()),
+                Ok(_) => Err(ShellError::Io("xdg-open could not open the link".into())),
+                Err(e) => Err(ShellError::Io(format!("could not run xdg-open: {e}"))),
+            });
         })
         .map_err(|e| ShellError::Io(format!("could not start the link thread: {e}")))?;
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn wait_for_launch(opener: &mut std::process::Child) -> Result<(), ShellError> {
-    const LONGEST_FAILURE: Duration = Duration::from_secs(5);
-    let start = Instant::now();
-    while start.elapsed() < LONGEST_FAILURE {
-        match opener.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(_)) => return Err(ShellError::Io("xdg-open could not open the link".into())),
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => return Err(ShellError::Io(format!("could not follow xdg-open: {e}"))),
-        }
-    }
     Ok(())
 }
 
@@ -363,6 +342,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc::{Receiver, channel};
+        use std::time::{Duration, Instant};
         use zbus::zvariant::{ObjectPath, OwnedValue};
 
         const PORTAL: &str = "org.freedesktop.portal.Desktop";
@@ -585,11 +565,21 @@ mod tests {
                 assert!(folder.join("wanted").exists());
                 assert!(run(creates(&folder.join("wanted"))).is_err());
                 assert!(run(Command::new(folder.join("missing"))).is_err());
+
+                let running = folder.join("running");
                 let mut open_browser = Command::new("sh");
                 open_browser
-                    .args(["-c", "while [ -d \"$0\" ]; do sleep 0.1; done"])
-                    .arg(folder);
-                assert_eq!(run(open_browser), Ok(()));
+                    .args([
+                        "-c",
+                        "mkdir \"$0\"; while [ -d \"$0\" ]; do sleep 0.1; done",
+                    ])
+                    .arg(&running);
+                let (report, reported) = channel();
+                let finished = move |outcome| report.send(outcome).unwrap();
+                launch_in_background(LINK, open_browser, || true, finished).unwrap();
+                wait_until("starting the browser", || running.exists());
+                assert_eq!(run(creates(&folder.join("second"))), Ok(()));
+                assert!(reported.try_recv().is_err());
                 return;
             }
 
@@ -604,6 +594,25 @@ mod tests {
                 )
                 .spawn()
                 .unwrap(),
+            );
+        }
+
+        #[test]
+        fn a_browser_that_fails_late_is_reported() {
+            if std::env::var_os(FOLDER).is_some() {
+                let mut fails_late = Command::new("sh");
+                fails_late.args(["-c", "sleep 5.5; exit 1"]);
+                let outcome = outcome(|finished| {
+                    launch_in_background(LINK, fails_late, || true, finished).unwrap()
+                });
+                assert!(outcome.is_err());
+                return;
+            }
+            let (_bus, address) = private_bus();
+            finish(
+                app("a_browser_that_fails_late_is_reported", &address)
+                    .spawn()
+                    .unwrap(),
             );
         }
 

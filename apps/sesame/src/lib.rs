@@ -126,6 +126,7 @@ pub enum Msg {
     CopyPassword(usize),
     CopyWebsite(usize),
     CopyResult(u64, bool),
+    LinkFinished(Option<String>),
     ClearCopy(u64),
     Sort(usize),
     ToggleFavourite(usize),

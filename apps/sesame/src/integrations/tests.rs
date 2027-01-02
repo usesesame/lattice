@@ -840,6 +840,7 @@ fn shell_events_and_shell_host_bridge_enforce_lock_and_round2_followups() {
             &mut self,
             url: &str,
             _: Box<dyn Fn() -> bool + Send>,
+            _: Box<dyn FnOnce(bool) + Send>,
         ) -> Result<(), String> {
             let mut log = self.0.lock().unwrap();
             if log.fail_next {

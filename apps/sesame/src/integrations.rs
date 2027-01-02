@@ -1457,22 +1457,37 @@ impl Desktop {
                             Some("Link was rejected by the desktop URL policy.");
                         return;
                     }
-                    if let Some(host) = self.shell_host.as_mut()
-                        && host
-                            .open_external_url(&url, self.store.same_session())
-                            .is_err()
-                    {
-                        self.integrations.about.link_error =
-                            Some("Desktop browser could not open the link.");
-                        return;
-                    }
-                    self.integrations.about.last_opened_url = Some(url);
                     self.integrations.about.link_error = None;
+                    let Some(host) = self.shell_host.as_mut() else {
+                        self.finish_link(Some(url));
+                        return;
+                    };
+                    let sender = cx.sender();
+                    let link = url.clone();
+                    let finished = Box::new(move |opened: bool| {
+                        let _ = sender.send(Msg::LinkFinished(opened.then_some(link)));
+                    });
+                    if host
+                        .open_external_url(&url, self.store.same_session(), finished)
+                        .is_err()
+                    {
+                        self.finish_link(None);
+                    }
                 }
                 Err(err) => {
                     self.integrations.about.link_error = Some(err);
                 }
             },
+        }
+    }
+
+    pub(super) fn finish_link(&mut self, opened: Option<String>) {
+        let about = &mut self.integrations.about;
+        match opened {
+            Some(url) => about.last_opened_url = Some(url),
+            None => {
+                about.link_error = Some("The link didn't open. Check your default browser.");
+            }
         }
     }
 }

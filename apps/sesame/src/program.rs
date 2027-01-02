@@ -184,6 +184,12 @@ impl Program for Desktop {
                 self.copy.finish(id, success, cx, &mut self.workflows);
                 return;
             }
+            Msg::LinkFinished(opened) => {
+                if !cx.from_input() {
+                    self.finish_link(opened);
+                }
+                return;
+            }
             Msg::ClearCopy(id) => {
                 self.workflows.release_armed = false;
                 self.copy.expire(id, cx);
@@ -421,6 +427,7 @@ impl Program for Desktop {
         match msg {
             Msg::TitleBar(_)
             | Msg::CopyResult(..)
+            | Msg::LinkFinished(..)
             | Msg::ClearCopy(_)
             | Msg::Window(_)
             | Msg::Account(..)

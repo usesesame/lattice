@@ -1,6 +1,6 @@
 use latticeui::platform::shell::{
     Autostart, AutostartSpec, MINIMIZED_LAUNCH_ARG, ShellCapabilities, UrlPolicy, capabilities,
-    open_external_url, parse_shortcut, validate_external_url,
+    open_external_url, parse_shortcut,
 };
 use std::path::PathBuf;
 
@@ -12,6 +12,7 @@ pub trait ShellHost: Send + 'static {
         &mut self,
         url: &str,
         still_wanted: Box<dyn Fn() -> bool + Send>,
+        finished: Box<dyn FnOnce(bool) + Send>,
     ) -> Result<(), String>;
     fn set_autostart(&mut self, enabled: bool, start_minimized: bool) -> Result<(), String>;
     fn apply_quick_access_shortcut(&mut self, canonical: &str) -> Result<(), String>;
@@ -52,9 +53,12 @@ impl ShellHost for NativeShellHost {
         &mut self,
         url: &str,
         still_wanted: Box<dyn Fn() -> bool + Send>,
+        finished: Box<dyn FnOnce(bool) + Send>,
     ) -> Result<(), String> {
-        let checked = validate_external_url(url, UrlPolicy::Web).map_err(|e| e.to_string())?;
-        open_external_url(&checked, UrlPolicy::Web, still_wanted).map_err(|e| e.to_string())
+        open_external_url(url, UrlPolicy::Web, still_wanted, move |outcome| {
+            finished(outcome.is_ok())
+        })
+        .map_err(|e| e.to_string())
     }
 
     fn set_autostart(&mut self, enabled: bool, start_minimized: bool) -> Result<(), String> {

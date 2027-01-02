@@ -54,7 +54,7 @@ impl ShellHost for NativeShellHost {
         still_wanted: Box<dyn Fn() -> bool + Send>,
     ) -> Result<(), String> {
         let checked = validate_external_url(url, UrlPolicy::Web).map_err(|e| e.to_string())?;
-        open_external_url(&checked, UrlPolicy::Web, still_wanted).map_err(|e| e.to_string())
+        open_external_url(&checked, UrlPolicy::Web, still_wanted, |_| ()).map_err(|e| e.to_string())
     }
 
     fn set_autostart(&mut self, enabled: bool, start_minimized: bool) -> Result<(), String> {

@@ -327,8 +327,18 @@ pub(super) mod tests {
         std::fs::create_dir_all(&dir).expect("bus folder");
         let socket = dir.join("bus");
         let address = format!("unix:path={}", socket.display());
+        let config = dir.join("bus.conf");
+        let rules = format!(
+            r#"<busconfig><type>session</type><listen>{address}</listen>
+            <policy context="default">
+            <allow send_destination="*" eavesdrop="true"/>
+            <allow eavesdrop="true"/>
+            <allow own="*"/>
+            </policy></busconfig>"#
+        );
+        std::fs::write(&config, rules).expect("bus rules without installed services");
         let daemon = std::process::Command::new("dbus-daemon")
-            .args(["--session", "--nofork", &format!("--address={address}")])
+            .args(["--nofork", &format!("--config-file={}", config.display())])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -346,6 +356,22 @@ pub(super) mod tests {
         zbus::blocking::connection::Builder::address(address)
             .and_then(|b| b.build())
             .expect("connect to the private bus")
+    }
+
+    #[test]
+    fn the_private_bus_starts_no_installed_service() {
+        let (_bus, address) = private_bus();
+        let reply = connect(&address)
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "ListActivatableNames",
+                &(),
+            )
+            .unwrap();
+        let names: Vec<String> = reply.body().deserialize().unwrap();
+        assert_eq!(names, ["org.freedesktop.DBus"]);
     }
 
     fn emit(conn: &zbus::blocking::Connection, namespace: &str, key: &str, value: Value<'_>) {

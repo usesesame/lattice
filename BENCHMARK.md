@@ -48,7 +48,7 @@ CPU timings cover event dispatch through completed CPU rasterization into `Canva
 
 ## Interactive selection
 
-Point `SESAME_UI` at the local desktop checkout described in the [preview instructions](README.md). Keep this fixture separate from the historical benchmark. These commands exercise the interactive light grid at 1260 by 772 and scale 1. They require the checkout and its fonts.
+Point `SESAME_UI` at the local desktop checkout described in the [preview instructions](PREVIEW.md). Keep this fixture separate from the historical benchmark. These commands exercise the interactive light grid at 1260 by 772 and scale 1. They require the checkout and its fonts.
 
 ```sh
 CHECK_PIXELS=1 cargo run --locked --release --features bench-metrics --example selection_bench -- 2000 2

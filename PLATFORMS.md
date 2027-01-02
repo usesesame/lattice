@@ -73,7 +73,7 @@ Review the file before sharing it. The checker sends nothing. If the kit fails b
 
 ## Run the Sesame preview on Windows or macOS
 
-The [vault preview](README.md#sesame-vault-preview) uses fictional accounts. Point PowerShell at a local Sesame desktop checkout that includes the vault grid styles. Desktop commit `92d9b2c` has them. The older benchmark assets at `984cfa0` lack those styles and produce overlapping rows in grid view.
+The [vault preview](PREVIEW.md) uses fictional accounts. Point PowerShell at a local Sesame desktop checkout that includes the vault grid styles. Desktop commit `92d9b2c` has them. The older benchmark assets at `984cfa0` lack those styles and produce overlapping rows in grid view.
 
 ```powershell
 $env:SESAME_UI = "C:\Projects\sesame-desktop"

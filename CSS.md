@@ -135,7 +135,7 @@ them a width and let the content decide the height. They are painted last, and n
 | --- | --- |
 | Background | A color with one linear gradient, one centered conic gradient or one picture. Not several pictures. |
 | Gradient | 1,024 stops |
-| SVG in a `data:` address | ASCII, a view box and one closed path, up to 8,192 bytes and 1,024 segments. Nothing from outside. It repeats at most 256 times. |
+| SVG in a `data:` address | ASCII, a view box and one self-closing `path` element, up to 8,192 bytes and 1,024 segments. Nothing from outside. It repeats at most 256 times. |
 | Picture from your program | On an image or SVG element, with `contain` or `fill`. Plain RGBA, up to 256 pixels on a side. Stretched past 1,000 screen pixels it isn't drawn. |
 | `mask` | One linear gradient with 16 stops |
 | `filter` | `brightness`, once for the whole group |

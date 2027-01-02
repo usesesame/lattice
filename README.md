@@ -28,8 +28,8 @@ whole web browser is a lot to carry around next to somebody's passwords. So we
 built the small part we needed: real CSS, real text, and nothing that can load a
 web page.
 
-Sesame runs on it every day. Lattice still changes often, so pin the version you
-use.
+Sesame runs on it every day. Lattice is still experimental and changes often, so pin
+the version you use.
 
 ## Try it
 
@@ -40,8 +40,8 @@ You need [Rust](https://rustup.rs). On Debian or Ubuntu, also install the
 cargo run --locked --release --example controls
 ```
 
-That is the window in the picture. Put `-- dark` at the end for the dark one, then
-have a look at the others:
+That is the window in the picture. Put `-- dark` at the end to start with the dark
+one, then have a look at the others:
 
 | Example | What you get |
 | --- | --- |
@@ -57,7 +57,8 @@ on Windows and macOS.
 
 ## A whole app on one page
 
-Your app is some data, a picture of that data, and a way to change it:
+Your app is some data, a picture of that data, and a way to change it. Save this as
+`examples/counter.rs` in the Lattice folder:
 
 ```rust
 use latticeui::{
@@ -98,6 +99,8 @@ fn main() {
 }
 ```
 
+Start it with `cargo run --locked --example counter`.
+
 Click the button, `update` changes the number, and `view` draws it again. The
 [guide](GUIDE.md) goes on from here with forms, long lists, dialogs, menus and
 timers.
@@ -106,11 +109,12 @@ timers.
 
 - **Layout you know.** Block, Flexbox and Grid. If you write CSS it doesn't
   understand, it tells you.
-- **Only the work that is needed.** It redraws what changed, and a list with
-  10,000 rows builds only the ones you can see.
+- **Only the work that is needed.** It redraws what changed. A list with 10,000 rows
+  builds the ones you can see and up to four more on each side.
 - **It runs anywhere it can draw.** It uses the graphics card, or the processor
   when there is no usable card.
-- **Everyone can use it.** Screen readers hear what is on the screen.
+- **Screen readers can follow along.** Lattice tells them what is on the screen and
+  what people can do there.
 - **It keeps secrets.** What people type in a password field stays out of logs and
   screen readers.
 
@@ -148,8 +152,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --release --no-fail-fast
 ```
 
-A pull request runs them again with `--no-default-features`, which leaves out
-graphics card support, and with `--features bench-metrics`.
+A pull request also repeats Clippy and the tests with `--no-default-features`, which
+leaves out graphics card support, and with `--features bench-metrics`.
 
 ## Find your way
 

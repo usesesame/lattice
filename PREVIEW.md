@@ -10,7 +10,8 @@ made-up text, because copying uses your real clipboard.
 
 ## Start it
 
-1. Get version 0.9.0 of Sesame for the desktop. The preview borrows its styles and fonts, and newer versions no longer have those files.
+1. Get version 0.9.0 of Sesame for the desktop. The preview borrows its styles and fonts. Version 0.9.1 has them too, and 0.10.0 no
+   longer does.
 
    ```sh
    git clone --depth 1 --branch v0.9.0 https://github.com/usesesame/sesame-desktop
@@ -50,7 +51,7 @@ On a Mac, use Command in place of Ctrl.
 | **Lock** | `Ctrl+L`. Recently viewed items are cleared too. |
 | **Light or dark** | `Ctrl+T` |
 
-In the small grid, search for `google` and choose Work to tell the two accounts apart. In the long one, `northwind` finds 100 items. Make the
+In the small grid, search for `google` and choose Work to tell the two accounts apart. In `long-grid` with its usual 2,000 accounts, `northwind` finds 100. Make the
 window 960 pixels or narrower to get one column.
 
 After you copy something, a short message tells you whether it worked. The preview never opens a website.

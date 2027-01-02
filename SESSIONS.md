@@ -2,7 +2,7 @@
 
 This page is for apps that show private things. It covers:
 
-- [ending a session](#end-a-session), so nothing of it stays behind
+- [ending a session](#end-a-session), which clears what Lattice holds for it
 - [signing out after a while](#sign-out-after-a-while)
 - [locking when the computer locks or sleeps](#lock-when-the-computer-does)
 - [stopping work that outlives a session](#work-that-outlives-a-session)
@@ -19,6 +19,7 @@ Lattice then drops waiting messages, timers, clipboard requests and everything t
 - `Program::document_root` runs at the start and after each session. Return a fresh root with your theme and language, because the
   old one is thrown away.
 - Old senders now answer `ScheduleError::Closed`. Get new ones with `cx.sender()`.
+- **Cleared is not wiped.** [Passwords and other secrets](GUIDE.md#passwords-and-other-secrets) tells you what can stay in memory.
 - **What you hold outside Lattice is yours to clear.** So are stopping other work and deciding who may do what. A function that is
   already running can finish.
 
@@ -57,7 +58,7 @@ into account with [LastInput](#count-other-apps-too-on-wayland).
 ## Lock when the computer does
 
 `Monitor` tells your app when the computer locks, sleeps, wakes up or switches to another person. Turn it on before you start the
-window, on Windows or Linux:
+window, on Linux, Windows or macOS:
 
 ```rust
 let monitor = latticeui::platform::session::Monitor::system()?;
@@ -96,11 +97,19 @@ macOS. It can't take back a frame that was already shown or a write you already 
 
 ## Count other apps too, on Wayland
 
-`latticeui::platform::LastInput` says how long nobody has used the computer, so someone who is busy in another app isn't signed out.
+`latticeui::platform::LastInput` says how long nobody has used the computer. Watching alone keeps nobody signed in. Your app has to ask, and
+pass the answer on before its own time runs out.
 
 1. Call `LastInput::watch()` when your app starts.
-2. Call `idle_for()` when you want to know.
-3. Use `Context::used_elsewhere` to start the time again.
+2. Before the deadline, call `idle_for()` in `update`, for example from a timer.
+3. If you get an answer, pass on when the computer was last used. Without an answer, leave the deadline alone.
+
+   ```rust
+   let asked = std::time::Instant::now();
+   if let Some(used) = self.last_input.idle_for().and_then(|idle| asked.checked_sub(idle)) {
+       cx.used_elsewhere(used);
+   }
+   ```
 
 It never learns what was typed or where the pointer is. When it can't tell, it returns `None`. That is always so on X11, because it needs
 version 2 of `ext_idle_notifier_v1`. Films and calls that keep the screen awake don't count as use.
@@ -110,7 +119,7 @@ version 2 of `ext_idle_notifier_v1`. Films and calls that keep the screen awake 
 
 Lattice asks the desktop to report 20 seconds without input, and asks every four seconds whether it still answers.
 
-- **While someone is at the computer** it reads 20 to 26 seconds, counted from the start of the last 20 quiet seconds.
+- **While someone is at the computer** it reads 20 to 26 seconds, even if they pressed a key just now.
 - **After they leave** it is up to six seconds too long.
 - **It can be too short** when the desktop pauses, because input is then counted from when it goes on, and reported late. One pause at the
   last input and one when the report is due can make it up to 12 seconds too short. This assumes that a desktop that goes on sends its

@@ -103,7 +103,7 @@ one step, until the person moves, does something else or pauses for more than a 
 
 - Give every document its own key, even if two hold the same text. Otherwise undo could bring back text from the
   wrong one.
-- Lattice keeps up to 64 steps each way and 1 MiB of text for a field. A bigger value clears the history.
+- Undo and redo of a field share 64 steps and 1 MiB of text. A bigger value clears the history.
 - The history also goes when you change the value yourself, change whether the field can be edited, remove it or end
   the session.
 - Password fields, secret values and secret callbacks can't have a history.
@@ -198,8 +198,8 @@ merge mouse moves. A test without a window can move the clock itself.
 
 ## Long lists
 
-[The task picker](examples/task_picker.rs) searches 2,000 rows. Only the rows you can see exist, so a list of thousands stays
-quick.
+[The task picker](examples/task_picker.rs) searches 2,000 rows. Only the rows you can see exist, with up to four extra on each side, so a
+list of thousands stays quick.
 
 ```rust
 ui::virtual_list(count, RowHeight::Fixed(48.0), build_row)
@@ -247,14 +247,16 @@ Make one `CollectionOrder` each time the order changes, and give the same one to
 | Change | What it does |
 | --- | --- |
 | `Focus` | Moves the cursor |
-| `Toggle`, `Replace` | Changes one row, and starts the next range there |
+| `Toggle` | Selects or unselects one row, and starts the next range there |
+| `Replace` | Selects only this row, and starts the next range there |
 | `Extend` | Selects everything from that start to this row |
 | `All`, `Clear` | Selects every row in this order, or none |
 
 - Never give an old key to a new item.
 - Raise the revision when you sort or filter, and send it along with each message. A message from before is then refused and
   changes nothing.
-- Filtering leaves hidden rows selected. Show how many with `matching`, and use `retain` when items are gone for good.
+- Filtering leaves hidden rows selected. `selection.keys().len() - selection.matching(&order)` is how many. Use `retain` when items are
+  gone for good.
 - If you use `.memoize_rows`, include each row's own checked state.
 
 ### Come back to the same place
@@ -283,7 +285,18 @@ cx.after(delay, message);
 cx.every(interval, make_message);
 ```
 
-Both give you an ID. To wait until someone stops typing, stop the last timer with `cx.cancel(id)` before you start a new one.
+Both return `Result<TimerId, ScheduleError>`. Keep the ID when it works, and handle the error when it doesn't. To wait until someone stops
+typing, stop the last timer before you start a new one:
+
+```rust
+if let Some(id) = self.waiting.take() {
+    cx.cancel(id);
+}
+match cx.after(delay, Msg::Search) {
+    Ok(id) => self.waiting = Some(id),
+    Err(_) => self.search_now(),
+}
+```
 
 From another thread, send with a copy of `cx.sender()` or `runtime.sender()`. The window wakes up by itself.
 

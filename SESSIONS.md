@@ -92,7 +92,8 @@ Say you save something in the background and the computer locks. Should it still
 1. When you accept the work, keep `gate.generation()`. It must not be empty.
 2. Before you write or return a result, check that the same generation is still active.
 
-A lock makes it inactive at once, even before the window wakes up. Lattice also checks before it shows a frame on Wayland, Windows and
+A lock makes it inactive as soon as the monitor notices it, even before the window wakes up. **The gate doesn't notice when your own app
+signs someone out,** so stop that work yourself. Lattice also checks before it shows a frame on Wayland, Windows and
 macOS. It can't take back a frame that was already shown or a write you already allowed.
 
 ## Count other apps too, on Wayland

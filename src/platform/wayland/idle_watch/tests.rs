@@ -362,15 +362,20 @@ fn a_removed_notifier_gives_no_answer_until_there_is_a_new_one() {
     desktop.watched();
     let registry = desktop.registry.recv_timeout(LONG).unwrap();
     becomes(&watch, true);
+    let newer = global(registry, NEW_NOTIFIER, "ext_idle_notifier_v1", 2);
+    desktop.stream.write_all(&newer).unwrap();
+    desktop.watched();
     desktop.says(registry, 1, &[NOTIFIER]);
+    becomes(&watch, true);
+    desktop.says(registry, 1, &[NEW_NOTIFIER]);
     becomes(&watch, false);
     let older = global(registry, NEW_NOTIFIER + 1, "ext_idle_notifier_v1", 1);
     desktop.stream.write_all(&older).unwrap();
     std::thread::sleep(QUICK.quiet + QUICK.every * 4);
     assert!(desktop.watched.try_recv().is_err());
     assert_eq!(watch.idle_for(), None);
-    let newer = global(registry, NEW_NOTIFIER, "ext_idle_notifier_v1", 2);
-    desktop.stream.write_all(&newer).unwrap();
+    let again = global(registry, NOTIFIER, "ext_idle_notifier_v1", 2);
+    desktop.stream.write_all(&again).unwrap();
     desktop.watched();
     becomes(&watch, true);
 }

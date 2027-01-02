@@ -204,8 +204,7 @@ impl Dispatch<WlRegistry, ()> for Watcher {
                 interface,
                 version,
             } if interface == ExtIdleNotifierV1::interface().name
-                && version >= REQ_GET_INPUT_IDLE_NOTIFICATION_SINCE
-                && watcher.notifier.is_none() =>
+                && version >= REQ_GET_INPUT_IDLE_NOTIFICATION_SINCE =>
             {
                 let notifier = registry.bind(name, REQ_GET_INPUT_IDLE_NOTIFICATION_SINCE, qh, ());
                 watcher.notifier = Some((name, notifier));

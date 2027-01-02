@@ -185,7 +185,7 @@ It asks the desktop to report 20 seconds without input, and every four seconds w
 
 It can also be too short, because a desktop that pauses counts input from when it continues and reports late. A pause adds up to its own length. One pause at the last input and another when the report is due can add up to 12 seconds together. This assumes that a desktop that continues sends a report that is due within four seconds.
 
-There is no answer while the last answered question is more than six seconds old. A shorter pause does not stop the answers. Watching starts over after such a silence, and when the seat or the notifier goes away or the seat gains or loses its keyboard, pointer or touch. Then, and after `watch()`, the first answer takes about 28 seconds. A second keyboard or mouse that leaves the seat's kinds of devices the same is not seen. Time asleep is left out, and only one seat is watched.
+There is no answer while the last answered question is more than six seconds old. A shorter pause does not stop the answers. Watching starts over after such a silence, and when the seat or the notifier goes away or the seat gains or loses its keyboard, pointer or touch. Then, and after `watch()`, the first answer comes after about 28 seconds at the earliest, and not before someone uses the computer. A second keyboard or mouse that leaves the seat's kinds of devices the same is not seen. Time asleep is left out, and only one seat is watched.
 
 This needs version 2 of `ext_idle_notifier_v1`, which leaves out films and calls that keep the screen awake. On X11 there is no answer.
 

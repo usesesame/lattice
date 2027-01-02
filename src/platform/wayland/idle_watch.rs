@@ -32,6 +32,7 @@ struct Proof {
     idle: bool,
     steady: Option<Instant>,
     answered: Option<Instant>,
+    settled: bool,
     used: Option<Instant>,
 }
 
@@ -42,6 +43,7 @@ impl Proof {
             idle: false,
             steady: None,
             answered: None,
+            settled: false,
             used: None,
         }
     }
@@ -54,9 +56,10 @@ impl Proof {
     fn answer(&mut self, asked: Instant, now: Instant) {
         self.answered = Some(asked);
         let steady = *self.steady.get_or_insert(now);
-        if !self.idle && asked >= steady + self.pace.quiet + self.pace.every {
+        if !self.idle && self.settled {
             self.used = asked.checked_sub(self.pace.quiet);
         }
+        self.settled |= asked >= steady + self.pace.quiet + self.pace.every;
     }
 
     fn idle_for(&self, now: Instant) -> Option<Duration> {
@@ -110,7 +113,7 @@ struct Watcher {
     proof: Weak<Mutex<Proof>>,
     seat: Option<(u32, WlSeat)>,
     devices: Option<WEnum<Capability>>,
-    notifier: Option<ExtIdleNotifierV1>,
+    notifier: Option<(u32, ExtIdleNotifierV1)>,
     notification: Option<ExtIdleNotificationV1>,
     question: Option<(WlCallback, Instant)>,
     ask_at: Option<Instant>,
@@ -163,7 +166,7 @@ impl Watcher {
 
     fn start(&mut self, qh: &QueueHandle<Self>) {
         self.stop();
-        if let (Some(notifier), Some((_, seat))) = (&self.notifier, &self.seat) {
+        if let (Some((_, notifier)), Some((_, seat))) = (&self.notifier, &self.seat) {
             let quiet = self.pace.quiet.as_millis() as u32;
             self.notification = Some(notifier.get_input_idle_notification(quiet, seat, qh, ()));
             self.ask_at = Some(Instant::now());
@@ -201,17 +204,19 @@ impl Dispatch<WlRegistry, ()> for Watcher {
                 interface,
                 version,
             } if interface == ExtIdleNotifierV1::interface().name
-                && version >= REQ_GET_INPUT_IDLE_NOTIFICATION_SINCE =>
+                && version >= REQ_GET_INPUT_IDLE_NOTIFICATION_SINCE
+                && watcher.notifier.is_none() =>
             {
-                watcher.notifier =
-                    Some(registry.bind(name, REQ_GET_INPUT_IDLE_NOTIFICATION_SINCE, qh, ()));
+                let notifier = registry.bind(name, REQ_GET_INPUT_IDLE_NOTIFICATION_SINCE, qh, ());
+                watcher.notifier = Some((name, notifier));
                 watcher.start(qh);
             }
-            wl_registry::Event::GlobalRemove { name }
-                if watcher.seat.as_ref().is_some_and(|(seat, _)| *seat == name) =>
-            {
-                watcher.seat = None;
-                watcher.stop();
+            wl_registry::Event::GlobalRemove { name } => {
+                let seat = watcher.seat.take_if(|(seat, _)| *seat == name);
+                let notifier = watcher.notifier.take_if(|(ours, _)| *ours == name);
+                if seat.is_some() || notifier.is_some() {
+                    watcher.stop();
+                }
             }
             _ => {}
         }

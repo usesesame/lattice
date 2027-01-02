@@ -9,6 +9,7 @@ const SEAT: u32 = 7;
 const POINTER: u32 = 1;
 const KEYBOARD: u32 = 2;
 const NOTIFIER: u32 = 8;
+const NEW_NOTIFIER: u32 = 10;
 const IDLED: u32 = 0;
 const RESUMED: u32 = 1;
 const LONG: Duration = Duration::from_secs(5);
@@ -88,7 +89,7 @@ fn serve(mut desktop: Served) {
             }
             (_, 0) if Some(object) == registry => {
                 let new = last.unwrap();
-                if word(0, &body) == NOTIFIER {
+                if [NOTIFIER, NEW_NOTIFIER].contains(&word(0, &body)) {
                     notifier = Some(new);
                 } else {
                     let devices = message(new, 0, &words(&[POINTER | KEYBOARD]));
@@ -189,11 +190,11 @@ fn steady(start: Instant, seconds: u32) -> Proof {
 #[test]
 fn use_is_known_only_after_a_whole_quiet_spell_was_watched() {
     let start = Instant::now();
-    assert_eq!(steady(start, 20).used, None);
-    let proof = steady(start, 24);
-    assert_eq!(proof.used, Some(after(start, 4.0)));
+    assert_eq!(steady(start, 24).used, None);
+    let proof = steady(start, 28);
+    assert_eq!(proof.used, Some(after(start, 8.0)));
     assert_eq!(
-        proof.idle_for(after(start, 25.0)),
+        proof.idle_for(after(start, 29.0)),
         Some(Duration::from_secs(21))
     );
 }
@@ -213,11 +214,53 @@ fn the_last_use_stays_where_it_was_while_nobody_touches_anything() {
 }
 
 #[test]
-fn an_answer_counts_from_when_it_was_asked_for() {
-    let start = Instant::now();
-    let mut proof = steady(start, 40);
-    proof.answer(after(start, 44.0), after(start, 45.5));
-    assert_eq!(proof.used, Some(after(start, 24.0)));
+fn a_late_answer_counts_and_expires_from_when_it_was_asked_for() {
+    let pace = Pace {
+        every: Duration::from_millis(500),
+        trust: Duration::from_secs(2),
+        ..QUICK
+    };
+    let (desktop, watch) = Desktop::open_at(2, pace);
+    desktop.watched();
+    becomes(&watch, true);
+    let before = used(&watch);
+    let awake = desktop.awake.clone();
+    let frozen = awake.lock().unwrap();
+    std::thread::sleep(Duration::from_millis(1_200));
+    let thawed = Instant::now();
+    drop(frozen);
+    until(|| used(&watch) > before);
+    let _frozen_again = awake.lock().unwrap();
+    let late = Duration::from_millis(400);
+    assert!(used(&watch).unwrap() + pace.quiet + late < thawed);
+    assert!(watch.idle_for().unwrap() > pace.quiet + late);
+    std::thread::sleep((thawed + pace.trust - late).saturating_duration_since(Instant::now()));
+    assert_eq!(watch.idle_for(), None);
+}
+
+#[test]
+fn a_report_that_comes_right_after_a_late_answer_is_not_taken_for_use() {
+    let pace = Pace {
+        every: Duration::from_millis(500),
+        trust: Duration::from_secs(2),
+        ..QUICK
+    };
+    let (mut desktop, watch) = Desktop::open_at(2, pace);
+    let notification = desktop.watched();
+    until(|| open(&watch.0).steady.is_some());
+    let started = open(&watch.0).steady.unwrap();
+    let answered = || open(&watch.0).answered.unwrap();
+    until(|| answered() > started);
+    let awake = desktop.awake.clone();
+    let frozen = awake.lock().unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    let before = answered();
+    drop(frozen);
+    until(|| answered() > before);
+    desktop.says(notification, IDLED, &[]);
+    until(|| open(&watch.0).idle);
+    std::thread::sleep(pace.every * 2);
+    assert_eq!(used(&watch), None);
 }
 
 #[test]
@@ -314,6 +357,25 @@ fn a_removed_seat_gives_no_answer_until_there_is_a_new_one() {
 }
 
 #[test]
+fn a_removed_notifier_gives_no_answer_until_there_is_a_new_one() {
+    let (mut desktop, watch) = Desktop::open(2);
+    desktop.watched();
+    let registry = desktop.registry.recv_timeout(LONG).unwrap();
+    becomes(&watch, true);
+    desktop.says(registry, 1, &[NOTIFIER]);
+    becomes(&watch, false);
+    let older = global(registry, NEW_NOTIFIER + 1, "ext_idle_notifier_v1", 1);
+    desktop.stream.write_all(&older).unwrap();
+    std::thread::sleep(QUICK.quiet + QUICK.every * 4);
+    assert!(desktop.watched.try_recv().is_err());
+    assert_eq!(watch.idle_for(), None);
+    let newer = global(registry, NEW_NOTIFIER, "ext_idle_notifier_v1", 2);
+    desktop.stream.write_all(&newer).unwrap();
+    desktop.watched();
+    becomes(&watch, true);
+}
+
+#[test]
 fn a_desktop_that_counts_a_playing_film_as_use_is_not_asked() {
     let (desktop, watch) = Desktop::open(1);
     desktop.seats.recv_timeout(LONG).unwrap();
@@ -327,8 +389,11 @@ fn a_lost_desktop_gives_no_answer() {
     let (desktop, watch) = Desktop::open(2);
     desktop.watched();
     becomes(&watch, true);
+    let lost = Instant::now();
     desktop.stream.shutdown(Shutdown::Both).unwrap();
-    becomes(&watch, false);
+    until(|| Arc::weak_count(&watch.0) == 0);
+    assert_eq!(watch.idle_for(), None);
+    assert!(lost.elapsed() < QUICK.trust / 2);
 }
 
 #[test]

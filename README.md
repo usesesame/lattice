@@ -156,6 +156,7 @@ graphics card support, and with `--features bench-metrics`.
 | You want to | Go to |
 | --- | --- |
 | Build an app | [Guide](GUIDE.md) |
+| Sign people out or lock the app | [Sessions](SESSIONS.md) |
 | Know which CSS works | [CSS](CSS.md) |
 | Use Windows or macOS | [Platforms](PLATFORMS.md) |
 | Measure speed | [Benchmark](BENCHMARK.md) |

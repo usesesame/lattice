@@ -1,31 +1,109 @@
-# Sesame vault preview
+# Try the Sesame preview
 
-This preview shows Sesame's screens on Lattice with made-up accounts.
+Sesame's screens, running on Lattice, with made-up accounts. Everything you change stays in memory and is gone when you close it. Use only
+made-up text, because copying uses your real clipboard.
 
-The [native desktop package](apps/sesame/README.md) contains the screens, sample data and vault adapters. The [platform guide](PLATFORMS.md#run-the-sesame-preview-on-windows-or-macos) covers startup on Windows and macOS. It depends on Lattice. Run `cargo test --locked -p latticeui` to test the framework alone.
+- [Start it](#start-it)
+- [Things to try](#things-to-try)
+- [Scenes and settings](#scenes-and-settings)
+- [Try a packaged preview](#try-a-packaged-preview)
 
-Set `SESAME_UI` to a local desktop checkout with the opening screen and vault grid styles in `src/app.css`, `design/tokens.css` and the matching fonts in `design/fonts`. The native example builds its own controls and uses fictional accounts. Run one scene at a time from the Lattice root.
+## Start it
+
+1. Get version 0.9.0 of Sesame for the desktop. The preview borrows its styles and fonts, and newer versions no longer have those files.
+
+   ```sh
+   git clone --depth 1 --branch v0.9.0 https://github.com/usesesame/sesame-desktop
+   ```
+
+2. Tell the preview where it is.
+
+   ```sh
+   export SESAME_UI=/path/to/sesame-desktop
+   ```
+
+   In PowerShell on Windows:
+
+   ```powershell
+   $env:SESAME_UI = "C:\Projects\sesame-desktop"
+   ```
+
+3. Start it from the Lattice folder.
+
+   ```sh
+   cargo run --locked --release --example sesame_preview -- light grid 1260x772
+   ```
+
+## Things to try
+
+On a Mac, use Command in place of Ctrl.
+
+| | How |
+| --- | --- |
+| **Search everything** | `/` or `Ctrl+K`, then Down and the arrows. Enter opens, Escape goes back. |
+| **Search with your filters** | `Ctrl+F` in the vault |
+| **Add or edit** | Choose Add, or open an account and choose the pencil. An empty password keeps the old one. |
+| **See a save fail** | Type `file:///example` as the website |
+| **Open the menu of an item** | Right-click, hold, or press Menu or Shift+F10 |
+| **Choose several** | Choose Select, click one and Shift-click another. `Ctrl+A` takes all that match, also the ones you can't see. |
+| **Change several** | Favourite, Move, Tag or Delete. Delete asks first. |
+| **Lock** | `Ctrl+L`. Recently viewed items are cleared too. |
+| **Light or dark** | `Ctrl+T` |
+
+In the small grid, search for `google` and choose Work to tell the two accounts apart. In the long one, `northwind` finds 100 items. Make the
+window 960 pixels or narrower to get one column.
+
+After you copy something, a short message tells you whether it worked. The preview never opens a website.
+
+## Scenes and settings
+
+The words after `--` are the look, the scene, the window size and the number of accounts:
 
 ```sh
-export SESAME_UI=/path/to/sesame-desktop
-cargo run --locked --release --example sesame_preview -- light grid 1260x772
-cargo run --locked --release --example sesame_preview -- dark long-grid 1260x772
-cargo run --locked --release --example sesame_preview -- dark locked 1260x772
-cargo run --locked --release --example sesame_preview -- light long-grid 1280x800 10000
+cargo run --locked --release --example sesame_preview -- dark long-grid 1280x800 10000
 ```
 
-The small grid has 14 accounts. Search for `google` and choose Work to distinguish the two accounts. The long grid has 2,000 accounts. Try `northwind`, then change the sort order or switch to List view. The window uses one column at 960 CSS pixels or narrower and remembers your wide layout.
+| | Choices |
+| --- | --- |
+| Look | `light`, `dark` or `system` |
+| Scene | `locked`, `grid`, `list`, `search`, `empty`, `detail`, `long-grid`, `long-list` or `long-detail`. Without one it starts locked. |
+| Number | `100`, `2000` or `10000`, for `long-grid` and `long-list` |
 
-Press `/` or `Ctrl+K` outside a text field to search the whole vault from any unlocked page. In the vault, `Ctrl+F` keeps your filters. On a Mac use Command in place of Ctrl. Press Down to focus the first match, then use the arrows, Home or End. Enter opens the focused account and Escape returns to it. You can also start in `list`, `long-list`, `search`, `empty`, `detail` or `long-detail`. With no scene the preview starts locked. Use only fictional input.
+| Setting | What it does |
+| --- | --- |
+| `LATTICE_PREVIEW_LARGE_TEXT=1` | Large text |
+| `LATTICE_PREVIEW_REDUCED_MOTION=1` | Less motion |
+| `LATTICE_FRAME_LOG=1` | Prints what drew each frame |
+| `LATTICE_WATCH_SESSION=1` | Locks with your computer, and doesn't start if it can't |
 
-Recently viewed items appear above the open item. Locking clears this history.
+## Try a packaged preview
 
-Choose Add or open an account and choose the pencil to edit it. A blank password on an edit keeps the old password. The preview saves fictional changes in memory. Enter an invalid website such as `file:///example` to try a failed save. Cancel or press Escape to discard changes or keep editing.
+This is for a folder that somebody gave you, without the Lattice code around it.
 
-Right-click a card or list row, hold it, or focus it and press Menu or Shift+F10. Choose Open details, toggle the star or select Move to folder. Right opens the folder choices. Left or Escape goes back and Escape closes the menu. Changes stay in memory. Clipboard commands remain in the detail view.
+**On Windows**
 
-The optional final argument for `long-grid` and `long-list` accepts `100`, `2000` or `10000`. Set `LATTICE_PREVIEW_LARGE_TEXT=1` for a 20 pixel root font or `LATTICE_PREVIEW_REDUCED_MOTION=1` to reduce motion.
+1. Extract the whole folder into a new place. The app needs the `assets` folder beside it.
+2. Open `Check and preview.cmd` for the guided checks, or `Sesame Preview.exe` to look around.
 
-Choose Select and click a card, then Shift-click another card or use Shift with the arrows. The count includes hidden selections. Select all or Ctrl+A replaces them with every match, including unmounted accounts. Repeat to clear. In a text field Ctrl+A selects text. Favourite, Move, Tag and Delete act on the counted accounts. Move and Tag require submission and Delete requires confirmation. Escape closes the destination menu first, then the editor, then selection. A completed action focuses the last focused account if it still matches, otherwise the search field.
+It stays closed if it can't tell when Windows locks. `Demo.cmd` opens it anyway. That one doesn't lock with Windows, but `Ctrl+L` still works.
 
-Press `Ctrl+L` to lock and `Ctrl+T` to switch themes. Try the sidebar, the collection buttons, the grid and list switch, or General and Data in Settings. Their highlights follow the selected button. Keyboard navigation shows a focus outline. The opening scene and highlights respect reduced motion.
+**On a Mac**
+
+1. Install Rust and the Xcode tools. The first build needs the internet.
+2. Open Terminal in the extracted folder and run:
+
+   ```sh
+   bash "Check and preview.command"
+   ```
+
+**Afterwards,** answer the questions in the terminal, or press Enter to skip one. You get a numbered `Lattice results` text file, beside the
+checker on Windows and in `target/release/examples` on a Mac. Nothing is sent. It holds the version, your system, the results and your answers, so read it
+before you share it.
+
+If it stops before that, tell us your system version, the chip if it is a Mac, the last step that worked and what happened next. Leave out what was on
+your clipboard, account details and whole terminal logs.
+
+## For developers
+
+The screens and sample data are in [apps/sesame](apps/sesame/README.md), which also explains how to connect a test vault. To test Lattice alone, run
+`cargo test --locked -p latticeui`.

@@ -1,19 +1,32 @@
-# Building an app with Lattice
+# Build an app with Lattice
 
-Start with [the small program in the README](README.md#a-small-program). This
-guide explains each part in more detail.
+You have seen [a whole app on one page](README.md#a-whole-app-on-one-page). This guide adds the parts a real
+app needs. Each one comes with an example you can run.
 
-- [Form controls](#form-controls)
-- [Scheduling work](#scheduling-work)
-- [Virtual lists](#virtual-lists)
-- [Modal dialogs](#modal-dialogs)
-- [Editing text](#editing-text)
-- [Ending a session](#ending-a-session)
-- [Context requests and floating menus](#context-requests-and-floating-menus)
+| I want to | Go to | Run |
+| --- | --- | --- |
+| Use sliders, switches and checkboxes | [Form controls](#form-controls) | `controls` |
+| Let people pick from a list | [A dropdown](#a-dropdown) | `picker` |
+| Edit longer text, with undo | [Editing text](#editing-text) | `editing` |
+| Open a dialog | [Dialogs](#dialogs) | `dialog` |
+| Add a right-click menu | [Menus](#menus) | `context_menu` |
+| Show thousands of rows | [Long lists](#long-lists) | `task_picker` |
+| Select many rows, or come back to the same place | [Selecting](#select-many-rows), [Returning](#come-back-to-the-same-place) | `collection` |
+| Do something later or on another thread | [Timers and other threads](#timers-and-other-threads) | `task_picker` |
+| Sign people out, or lock with the computer | [Sessions](SESSIONS.md) | `session_check` |
+
+Start an example like this. Most take `-- dark` at the end for the dark look.
+
+```sh
+cargo run --locked --release --example controls
+```
+
+**One idea behind everything:** your program holds the values. A control tells you what the person did, you
+change your data, and the next `view` shows it. Nothing changes on screen by itself.
 
 ## Form controls
 
-Run the [reading preferences example](examples/controls.rs) with `cargo run --locked --release --example controls`. Append `-- dark` for the dark palette. The sample updates as you change text size, typeface, spacing or the author line.
+[The example](examples/controls.rs) is a page of reading preferences that updates as you change it.
 
 ```rust
 el("input").id("size").range(14., 28., 1., size).on_input(Msg::Size)
@@ -22,13 +35,16 @@ el("input").switch(spacing).on_click(Msg::Spacing)
 el("input").checkbox(byline, false).on_click(Msg::Byline)
 ```
 
-The program owns each value. Render the new value in response to the message. A range takes minimum, maximum, step and current value. Its input message carries a numeric string. Use `appearance: auto` or `accent-color` and set the input dimensions in CSS. Wrap a control in a label or use a label with `for` and a unique control ID. See [control behavior](CSS.md#native-form-controls) for keyboard, touch and accessibility details.
+- A range takes the minimum, maximum, step and current value. Its message carries the new number as text.
+- Give controls their size in CSS. Use `appearance: auto` or `accent-color` for their look.
+- Give every control a name. Wrap it in a label, or use a label with `for` and the control's unique ID.
 
-### Picking one value
+[Form controls in CSS](CSS.md#form-controls) explains keys, touch and screen readers.
 
-Run the [ferry timetable](examples/picker.rs) with `cargo run --locked --release --example picker`. Append `-- dark` for the dark palette. Choose a destination and service to change the departure board.
+### A dropdown
 
-Keep a `ui::Picker<T>` in your program and the selected value in your model. Give the picker a unique ID and each choice a distinct value. This example uses a `Msg::Day(PickerEvent)` variant.
+[The example](examples/picker.rs) is a ferry timetable. Keep a `Picker` in your program, and the chosen value in
+your data:
 
 ```rust
 let days = Picker::new("days", "Service", [
@@ -37,14 +53,14 @@ let days = Picker::new("days", "Service", [
 ]);
 ```
 
-In `view`, mount the trigger before the popup. Keep both in the same modal when using a dialog. Use CSS to style the trigger, list and options by role. You can append an icon to the trigger and use `view_with` to decorate each option.
+Show the button first and the list after it:
 
 ```rust
 let day = self.days.view(Some(&self.weekend), Msg::Day);
 el("main").child(day.trigger).children(day.popup)
 ```
 
-In the update handler, apply the returned value only when a choice commits.
+Then take the value when someone chooses. `Msg::Day` carries a `PickerEvent`.
 
 ```rust
 if let Some(next) = self.days.update(event, cx) {
@@ -52,66 +68,53 @@ if let Some(next) = self.days.update(event, cx) {
 }
 ```
 
-Use `Choice::disabled` for unavailable entries. Call `set_disabled(true)` to disable the control or `dismiss()` before hiding it. Replace the picker when the choices change. It rejects events from earlier openings and replaced instances. The list mounts every option while open. Use a virtual list for large collections.
+Good to know:
 
-Enter, Space or an arrow opens the list. Type a prefix, repeat an initial to cycle, or use the arrow, page, Home and End keys. Enter and Space commit. Escape cancels. Tab cancels and moves on.
+- Each picker needs a unique ID, and each choice its own value. In a dialog, keep the button and the list in the
+  same dialog.
+- `Choice::disabled` greys out one choice, and `set_disabled(true)` the whole control. Call `dismiss()` before you
+  hide it.
+- When the choices change, make a new picker. It ignores clicks that were meant for the old one.
+- Style the button, list and options by their role in CSS. `view_with` lets you decorate each option.
+- An open list builds every choice. For a very long one, use a [long list](#long-lists).
 
-## Scheduling work
+It works from the keyboard too. Enter, Space or an arrow opens it. Arrows, Page Up, Page Down, Home, End and typing the
+first letters move. Enter and Space choose, Escape cancels, and Tab cancels and moves on.
 
-A program receives a typed `Context<Self::Msg>` in `update`. Send a message from a worker or an executor with a clone of `cx.sender()` or `runtime.sender()`. Use `cx.after(delay, message)` for a single delivery and `cx.every(interval, make_message)` for a repeating timer. Both return a result with a timer ID. Cancel the previous ID with `cx.cancel(id)` before replacing a debounce.
+## Editing text
 
-The queue accepts 1,024 messages and the runtime accepts 256 timers. A full or closed queue rejects the send and drops the message. Each pump processes up to 32 queued messages and 32 due timers. A late repeating timer fires once and starts its next interval from the pump time. Headless callers can use `runtime.advance(duration)` or `runtime.pump(instant)`. Custom window wrappers should forward the `App` methods as in [task picker](examples/task_picker.rs), including the reply from `tick`.
-
-## Virtual lists
-
-Use `ui::virtual_list(count, RowHeight::Fixed(48.0), build_row)` in a program. Give the list a constrained height, vertical scrolling and a single column with start alignment. Use CSS row gaps for spacing. Each call to `build_row` receives a zero-based index and returns an element or memo. Use `.list_keys(key_at, index_of)` with unique stable numeric keys for insertion, deletion and filtering. Without these functions, indices identify rows.
-
-Use `RowHeight::Uniform` when CSS gives every row the same height. It replaces the initial estimate with the first mounted row's measured height for the entire list.
-
-`RowHeight::Estimated` uses the estimate for unseen rows and keeps up to 4,096 measurements. Call `View::set_row_height` to report a known change outside the window. Use `View::scroll_to_index` to reveal a row. The list limits the logical count to 16,777,216, row heights to 1 through 65,536 CSS pixels, overscan to 64 rows per side and the mounted window to 2,048 rows. Only mounted rows have DOM and AccessKit nodes. Give nested controls and their ancestors stable keys or IDs for focus restoration. Prepending at scroll offset zero keeps the list at the top. Keep editable state in the program if it needs to survive unmounting.
-
-### Selecting across virtual rows
-
-The [field journals](examples/collection.rs) example keeps the detail key separate from a `Selection`. Click a checkbox, extend with Shift and the arrow keys, select all with Ctrl+A or clear with Escape. Open a journal with Enter to reverse the order or remove it.
-
-Build a `CollectionOrder` once per display order. Pass the same order to the list and the selection. Only the keys and a reverse index need to cover the whole result set.
+[The example](examples/editing.rs) is a small journal that keeps one entry until you close it.
 
 ```rust
-use latticeui::ui::{CollectionOrder, Selection, SelectionChange};
-
-let order = CollectionOrder::new(1, vec![91, 17, 52]).unwrap();
-let mut selection = Selection::default();
-let revision = order.revision();
-assert!(selection.apply(&order, revision, SelectionChange::Toggle(52)));
-assert!(selection.apply(&order, revision, SelectionChange::Extend(91)));
-assert_eq!(selection.keys().len(), 3);
+el("textarea")
+    .key(document_id)
+    .attr("value", notes)
+    .attr("maxlength", "20000")
+    .edit_history()
+    .on_input(Msg::Notes)
 ```
 
-Use `.collection(&order, columns)` on the virtual list. Give each item a stable key that you never reassign. Advance the revision on reorder or filtering and capture it with each message. Construction rejects duplicate keys. `from_lookup` also checks each reverse lookup. A stale revision or missing target returns false without changing selection.
+Long lines wrap by themselves, and only real line breaks end up in the value. Use `.attr("wrap", "off")` to scroll
+sideways instead.
 
-`Focus` moves the cursor. `Toggle` and `Replace` also set the anchor. `Extend` replaces the set with the inclusive range in display order. Without an anchor it starts from focus. If the starting key is absent it starts at the target. `All` replaces the set with this order and `Clear` empties it. Both reset the anchor and keep focus. Use `matching` for the visible result count and `retain` when keys are permanently removed. A filter alone leaves hidden keys selected. Include each row's own checked bits in its memoization dependencies.
+**Undo** is off until you call `.edit_history()`. Ctrl+Z then sends you the earlier text through `.on_input`, and
+Ctrl+Shift+Z or Ctrl+Y the later one. Show that text in your next view to accept it. Letters typed in a row count as
+one step, until the person moves, does something else or pauses for more than a second.
 
-### Returning to a collection
+- Give every document its own key, even if two hold the same text. Otherwise undo could bring back text from the
+  wrong one.
+- Lattice keeps up to 64 steps each way and 1 MiB of text for a field. A bigger value clears the history.
+- The history also goes when you change the value yourself, change whether the field can be edited, remove it or end
+  the session.
+- Password fields, secret values and secret callbacks can't have a history.
 
-Run the [field journals example](examples/collection.rs). It uses system fonts and 10,000 fictional journals. Choose list or grid, focus a journal with Tab and try End, Enter and Escape. From detail you can reverse the order or remove the journal.
+Home and End move inside the visible line, and Ctrl+Home and Ctrl+End go to the start and end of the text. Shift selects.
+Page Up and Page Down move by the height of the field, and the wheel scrolls without moving the caret.
 
-```sh
-cargo run --locked --release --example collection -- light
-```
+## Dialogs
 
-Build one virtual row per group of items. On the list, set a unique ID and use `.collection_keys(item_count, columns, revision, key_at, position_of)` in place of `.list_keys`. The two functions work with zero-based item positions across all columns. Give each item a unique stable numeric key. Return `None` for missing keys. The runtime checks the reverse lookup against the forward lookup. Give each focusable control a unique ID.
-
-When opening detail, call `cx.remember_item("books", key)` in the update that replaces the collection. The runtime reads the old visible row before patching. When returning, call `cx.focus_item("books", key, &format!("book-{key}"), "mode")` in the update that builds the collection. The last focus request wins. The runtime resolves the key in the current data and looks for the control inside that row. A missing item or control sends focus to the fallback ID. To reveal an item in an already mounted list, call `runtime.focus_item` with the same arguments and a boolean for visible focus.
-
-Each runtime keeps one return position. A new save replaces it and a return consumes it. Call `cx.forget_item()` on lock or when leaving the collection. Replacing the document invalidates the position. It holds offsets, layout parameters, a container handle and size when available, and at most 4,096 row measurements. It holds no row builders, controls or images.
-
-Change the revision whenever item order, membership, content or surrounding layout can change row geometry. Changes to columns, row height mode, viewport, media settings, style generation, font generation or scale also invalidate saved measurements. With matching geometry the runtime restores the row offset and horizontal scroll within the scroll limits. Otherwise it reveals the current row using fresh measurements.
-
-Use `.memoize_rows(dependency)` for expensive builders. Include every input to the row in the equality comparison, including the keys, visible state, text and values captured by handlers. An equal dependency reuses the mounted row and its handlers. Unmounting releases them.
-
-## Modal dialogs
-
-Run the [journal dialog](examples/dialog.rs) with `cargo run --locked --release --example dialog`. It uses system fonts. Return the dialog as a keyed child of the window root while it is open.
+[The example](examples/dialog.rs) renames a journal. While the dialog is open, return it as a child of the window root
+with its own key:
 
 ```rust
 el("section")
@@ -124,97 +127,171 @@ el("section")
     .child(el("button").on_click(Msg::Save).text("Save"))
 ```
 
-The arguments identify the title, initial field, return fallback and dismissal message. Lattice focuses the first available control if the requested field is missing. Tab stays inside. Escape and a window close request send the dismissal message. Remove the dialog on close and Lattice restores the live invoker or the fallback. A menu inside it can use `.overlay` and closes first. Place the backdrop and dialog with CSS. Give the fields a scrollable container and keep the buttons outside that container.
+`.modal` takes four things: the ID of the title, the field to start in, the control to go back to if the one that opened
+the dialog is gone, and the message for closing.
 
-For a confirmation over an editor, keep the editor mounted. Append another keyed modal as its sibling and paint it above the editor. Open dialogs in the same order as their paint order. Only the last opened dialog accepts input and appears in the accessibility tree. Closing it restores its invoker in the editor. If that control disappeared, Lattice tries the confirmation's fallback in the editor. Removing both dialogs together returns focus to the original page.
+Lattice then keeps Tab inside, and sends your closing message on Escape or when the person closes the window. To close the
+dialog, stop returning it. The focus goes back to where it was.
 
-In the journal example, change the name and press Escape. Press Escape again to keep editing. Ctrl+L ends the session at either level. To try a reset from a host thread, run `cargo run --locked --release --example dialog -- dark --reset-after=10` and leave the dialog open. The timer starts again when you start a new session.
+- Place the dialog and the dimmed background with CSS. Let the fields scroll and keep the buttons outside that part.
+- A menu inside a dialog can use `.overlay`, and closes first.
 
-Use a password input with `.secret_value` and `.on_secret_input` for sensitive text. Keep validation and save authorization in the program. Clear drafts when dismissing the dialog and in `Program::document_retired` for document replacement and shutdown.
+**A dialog over a dialog**, such as "Discard changes?", is a second keyed child after the first. Keep the first one there.
+Open them in the order they are painted. Only the newest one takes input and is read to screen readers.
 
-Lattice caches the text it has shaped. Call `Context::forget_text` when a visible secret is hidden, so the caches and the last layout drop it even while the window is minimized. A session reset does this itself. Forgotten text, document nodes and drawn pixels are freed without being wiped, so an app that shows secrets should install a global allocator that wipes memory as it is freed.
+Try it in the example: change the name, press Escape, then press Escape again to keep editing.
 
-Wrap the `Runtime` in your own `App` and return true from `App::excluded_from_capture` to keep a window out of screenshots on Windows. Lattice sets this before it shows the window and returns an error without showing it if Windows refuses. Other systems ignore it.
+### Passwords and other secrets
 
-## Editing text
+Use a password input with `.secret_value` and `.on_secret_input`. Your program still has to check the value and decide
+whether saving is allowed.
 
-Run `cargo run --locked --release --example editing`. Add `-- dark` for the dark palette. The example saves one entry in memory until the window closes.
+- **Clear what was typed** when the dialog closes, and in `Program::document_retired`, which runs when the document is
+  replaced or the app stops.
+- **Call `Context::forget_text` when a visible secret is hidden.** Lattice remembers text it has drawn, and this makes it
+  forget, even in a minimized window. Ending a session does it for you.
+- **Forgotten is not wiped.** Lattice frees the memory for text, nodes and pixels without overwriting it. An app that shows
+  secrets should use a global allocator that wipes memory as it is freed.
+- **Keep the window out of screenshots on Windows** by wrapping the `Runtime` in your own `App` and returning true from
+  `App::excluded_from_capture`. If Windows refuses, Lattice returns an error and never shows the window. Other systems ignore
+  this.
+
+## Menus
+
+[The example](examples/context_menu.rs) is a list of notes with a right-click menu.
+
+1. Put `.on_context(Msg::Open)` on the thing people click. It is also sent for a long touch, the Menu key, Shift+F10 and
+   screen readers.
+2. Keep the `ContextRequest` you get, together with what it was about. Give each new menu its own key.
+3. Show the menu with `.overlay(Anchor::Context(request), Msg::Close)`, after its styles. Call `cx.focus` with the ID of the
+   first item.
+4. Stop returning it in your close handler.
+
+**Check again before you act.** The note may have changed or gone while the menu was open. `Context::from_input()` tells you
+whether a message came from the person, and not from a timer or another thread.
+
+Other ways to place a menu are `Anchor::Element(id)` under a button and `Anchor::Point(x, y)` anywhere. For a point, choose
+yourself where the focus goes afterwards. Only one overlay can be open at a time.
+
+A click outside, leaving the window, Tab and Escape close it. Arrows, Home, End, Page Up, Page Down and typing move between
+the items. Handle the keys of a submenu with `.on_key`. If the thing behind the menu is gone, Lattice hides the menu and asks
+you to close it at the next input.
+
+To let people jump from one open menu to the next with one click, give both buttons the same `data-overlay-group` and use
+`Anchor::Element`.
+
+<details>
+<summary>How touch and mouse presses are told apart</summary>
+
+- A touch is a tap, or a hold after 500 ms, as long as it stays within eight logical pixels of where it began. Moving further
+  cancels both, even if the finger comes back.
+- A mouse press ends when the pointer leaves the control.
+- Selecting text and dragging a scrollbar come first.
+- A second finger, a second button, the wheel, leaving the window, a resize or a cancelled touch stops what was about to
+  happen.
+- Lattice follows at most 16 fingers and one hold. More than that blocks new touches until they are cancelled or reset.
+
+If you write your own host, call `App::tick` and `App::task_deadline`, and send the places you skipped as `PointerPassed` when you
+merge mouse moves. A test without a window can move the clock itself.
+
+</details>
+
+## Long lists
+
+[The task picker](examples/task_picker.rs) searches 2,000 rows. Only the rows you can see exist, so a list of thousands stays
+quick.
 
 ```rust
-el("textarea")
-    .key(document_id)
-    .attr("value", notes)
-    .attr("maxlength", "20000")
-    .edit_history()
-    .on_input(Msg::Notes)
+ui::virtual_list(count, RowHeight::Fixed(48.0), build_row)
 ```
 
-A textarea wraps long lines at spaces or grapheme boundaries. Only explicit line breaks enter the value. Set `.attr("wrap", "off")` for horizontal scrolling. Home and End move within a visible line. Ctrl+Home and Ctrl+End reach the ends of the value. Shift extends a selection. The wheel scrolls through lines without moving the caret. Page Up and Page Down move by one field height.
+`build_row` gets the position, counted from zero, and returns an element or a memo. In CSS, give the list a limited height,
+vertical scrolling and a single column with start alignment. Use a row gap for spacing.
 
-Use `.edit_history()` only for ordinary controlled text with its own `.on_input` handler. Ctrl+Z proposes an undo. Ctrl+Shift+Z and Ctrl+Y propose a redo. The program accepts a proposal by returning that value in its next view. A rejected proposal leaves the history in place. Adjacent typing or deletion groups until a move, a change of operation or a pause longer than one second.
+| If your rows | Use |
+| --- | --- |
+| have a height you know | `RowHeight::Fixed` |
+| are all as high as CSS makes them | `RowHeight::Uniform`. Lattice measures the first one and uses it for all. |
+| differ | `RowHeight::Estimated`. Lattice measures the rows it shows and remembers up to 4,096. |
 
-History is off by default. Lattice keeps at most 64 earlier or later values and a total of 1 MiB of text buffers per enabled field. A larger value clears both directions. Masked inputs, secret values and secret callbacks cannot opt in. Changing a value outside the edit, changing editing permissions, removing the field or ending the session drops the history. Give each document a distinct field key even if two documents have identical text.
+- **Give rows lasting numbers** with `.list_keys(key_at, index_of)` if you add, remove or filter them. Otherwise a row is known
+  only by its position.
+- **Keep what people type in your program.** A row that scrolls away is gone.
+- Give buttons inside a row, and what they are in, lasting keys or IDs, so the focus can come back to them.
+- `View::scroll_to_index` shows a row. `View::set_row_height` tells Lattice about a change it can't see.
+- `.memoize_rows(dependency)` skips rows that didn't change. Put everything a row uses into the dependency: keys, state, text and
+  values its handlers hold. Rows that are equal keep their old handlers.
 
-## Ending a session
+Limits: 16,777,216 rows, heights from 1 to 65,536 CSS pixels, 64 extra rows on each side and 2,048 rows at once. Screen readers
+see only the rows that exist. Adding rows at the top while the list is at the top keeps it there.
 
-Call `cx.reset_session()` when a program ends its session. Replace the model's private data in that update and request focus for the new screen after the reset. The runtime drops queued work, timers, pending clipboard requests and field state. It calls `Program::document_retired` before rebuilding the view with fresh control identities. The window keeps its size, settings and clock. Calling reset twice in the same update has no additional effect.
+### Select many rows
 
-The runtime calls `Program::document_root` on startup and after retiring a session. Return a fresh root element with any required theme or language attributes. Old document attributes are discarded.
-
-Give a trusted host a separate signal with `let end = runtime.reset_sender();`. The host calls `end.send(Msg::End)` once. The request wakes the window and takes priority even when the ordinary worker queue is full. Lattice starts the reset before delivering that message with `cx.from_input()` false. Old senders return `ScheduleError::Closed`. Inside the window loop, use `cx.reset_sender()` to arm the host for the next session. Obtain fresh worker senders with `cx.sender()`. A running callback can finish. The application still owns cancellation of external work, authorization and any data held outside the runtime.
-
-To expire an inactive session, return a duration and a reset message from your program.
+[The field journals](examples/collection.rs) have a list and a grid of 10,000 journals. Click a checkbox, hold Shift with the
+arrows, press Ctrl+A for all and Escape for none.
 
 ```rust
-fn idle_reset(&self) -> Option<(std::time::Duration, Msg)> {
-    self.signed_in.then_some((std::time::Duration::from_secs(300), Msg::End))
-}
+use latticeui::ui::{CollectionOrder, Selection, SelectionChange};
+
+let order = CollectionOrder::new(1, vec![91, 17, 52]).unwrap();
+let mut selection = Selection::default();
+let revision = order.revision();
+assert!(selection.apply(&order, revision, SelectionChange::Toggle(52)));
+assert!(selection.apply(&order, revision, SelectionChange::Extend(91)));
+assert_eq!(selection.keys().len(), 3);
 ```
 
-The runtime arms the deadline when the program enables it. A key press, pointer press, touch down, scroll, accepted accessibility action or input method edit renews it. Key repeats, pointer motion, window focus changes and worker messages leave it alone. On expiry the runtime resets the session before sending the message. An explicit host reset takes priority. Return `None` on the signed out screen. A policy that remains enabled after reset waits for fresh activity before starting again.
+Make one `CollectionOrder` each time the order changes, and give the same one to the selection and to the list with
+`.collection(&order, columns)`.
 
-On Wayland, `latticeui::platform::LastInput` tells how long the computer has gone without input, so that work in other apps can renew the deadline through `Context::used_elsewhere`. Call `LastInput::watch()` at startup and `idle_for()` when you need the answer. It never reads what was typed or where the pointer is. Without an answer it returns `None`.
+| Change | What it does |
+| --- | --- |
+| `Focus` | Moves the cursor |
+| `Toggle`, `Replace` | Changes one row, and starts the next range there |
+| `Extend` | Selects everything from that start to this row |
+| `All`, `Clear` | Selects every row in this order, or none |
 
-It asks the desktop to report 20 seconds without input, and every four seconds whether it still answers. While no report comes, someone used the computer within about the last 20 seconds, and `idle_for()` counts from the start of them. So it reads 20 to 26 seconds while someone is at the computer. Once they leave, it is up to six seconds too long.
+- Never give an old key to a new item.
+- Raise the revision when you sort or filter, and send it along with each message. A message from before is then refused and
+  changes nothing.
+- Filtering leaves hidden rows selected. Show how many with `matching`, and use `retain` when items are gone for good.
+- If you use `.memoize_rows`, include each row's own checked state.
 
-It can also be too short, because a desktop that pauses counts input from when it continues and reports late. The answer can then be too short by more than the pause itself, because the delay before the report counts too. One pause at the last input and another when the report is due can together make it up to 12 seconds too short. This assumes that a desktop that continues sends a report that is due within four seconds.
+### Come back to the same place
 
-There is no answer once more than six seconds have passed since the last answered question was sent. Those six seconds include the wait before the next question, so a pause of less than six seconds can be enough. Watching then starts over. It also starts over when the seat or the notifier goes away or the seat gains or loses its keyboard, pointer or touch. Then, and after `watch()`, the first answer usually comes after about 28 seconds, and only if someone uses the computer. A second keyboard or mouse that leaves the seat's kinds of devices the same is not seen. Time asleep is left out, and only one seat is watched.
+Someone opens the 4,000th journal and goes back. They should be where they were.
 
-This needs version 2 of `ext_idle_notifier_v1`, which leaves out films and calls that keep the screen awake. On X11 there is no answer.
+1. Build one row for each group of items. Give the list a unique ID, and use
+   `.collection_keys(item_count, columns, revision, key_at, position_of)` in place of `.list_keys`. Return `None` for a key that
+   is missing.
+2. When you open an item, call `cx.remember_item("books", key)` in the update that hides the list.
+3. When you go back, call `cx.focus_item("books", key, &format!("book-{key}"), "mode")` in the update that shows it again. The last
+   name is where the focus goes if the item is gone.
 
-On Windows and Linux, opt in before starting the window. Windows uses a [separate listener](PLATFORMS.md#check-windows-session-locking) for session and power changes. Linux subscribes to logind on the system bus for the session that owns this process. Apps started by the Linux user manager can opt into `Monitor::system_or_user_display()`. If the process has no session, this accepts only the caller's single local Wayland or X11 login. Starting or ending any login session on the system, or changing the display, ends fallback monitoring and blocks access until restart. If monitoring is required, handle a startup error before showing private data.
+Lattice remembers one place, and uses it once. Call `cx.forget_item()` when you lock the app or leave the list.
+
+Raise the revision whenever the order, the items, their content or the layout around them can change a row's height. If
+everything is as it was, the list returns to the exact spot. If not, it shows the item with fresh measurements. To show an item in
+a list that is already there, use `runtime.focus_item`.
+
+## Timers and other threads
+
+`update` gets a `Context`. Use it to ask for a message later:
 
 ```rust
-let monitor = latticeui::platform::session::Monitor::system()?;
-let gate = monitor.gate();
-runtime.watch_session(monitor, || Msg::End);
+cx.after(delay, message);
+cx.every(interval, make_message);
 ```
 
-A lock request, a change to the locked or active state, sleep and resume reset the session. Releasing a block never signs the user in. After the service disappears, the session ends or the monitor loses its connection, input stays blocked until the application starts a new monitor and runtime. A custom `App` wrapper must forward `session_monitor`, `connect` and `shutdown` along with the runtime events and deadlines.
+Both give you an ID. To wait until someone stops typing, stop the last timer with `cx.cancel(id)` before you start a new one.
 
-A host that already tracks session state can use `Monitor::from_host(HostState::Blocked)` on any platform. Keep the returned `HostSession` with the trusted event source. Call `notify(HostState::Active)` only after confirming the session is active and unlocked. Call `notify(HostState::Blocked)` on lock, disconnect, sleep or uncertainty. Every notification retires the previous generation. Dropping either end permanently revokes its permits.
+From another thread, send with a copy of `cx.sender()` or `runtime.sender()`. The window wakes up by itself.
 
-For work that can outlive a session, capture a nonempty `gate.generation()` when accepting the job. Check that the same generation is still active before admitting a write or returning a result. A pending reset invalidates it even before the UI thread wakes. The Wayland, Windows and macOS presenters check for pending resets before submitting a frame. A notification cannot recall a submitted frame or undo an admitted write.
+**A send can fail.** There is room for 1,024 messages and 256 timers. When it is full or the session has ended, the message is
+refused and lost, so look at the result.
 
-Set `LATTICE_WATCH_SESSION=1` to try this in the Windows or Linux preview. The preview exits if it cannot establish monitoring. Linux monitor tests launch a temporary private bus with `dbus-daemon`.
+Each round handles up to 32 messages and 32 timers. A repeating timer that is late fires once, and counts its next wait from
+then.
 
-A custom host calls `tick` with its monotonic clock before dispatching input and wakes at `task_deadline`. This measures activity in one window. Use the host reset signal for system lock or suspend.
-
-Custom window hosts must honor `Reply::session_reset` from events and ticks. Discard old input until the new view has been presented. Continue handling window size, focus, settings and close requests. The Wayland host also cancels key repeat, pending text composition and clipboard transfers, and releases a sensitive clipboard source it still owns. It cannot revoke copies a recipient already read.
-
-## Context requests and floating menus
-
-Run the [Notes example](examples/context_menu.rs) with no external assets.
-
-```sh
-cargo run --locked --release --example context_menu
-```
-
-Attach `.on_context(Msg::Open)` to a control. The nearest eligible handler gets a `view::ContextRequest` with a live node handle, source and logical viewport coordinates. Secondary clicks and touch holds use the press point. Menu, Shift+F10 and AccessKit ShowContextMenu use the visible center. Keep the application identity with the request and key each new menu. Check the identity again before acting. `Context::from_input()` distinguishes direct action delivery from timers and worker messages.
-
-Add `.overlay(Anchor::Context(request), Msg::Close)` after styling the menu. Use `Anchor::Element(id)` for a mounted trigger or `Anchor::Point(x, y)` for an independent point. Keep one overlay in the document. Remove it in the close handler. Call `cx.focus` with the first item's ID on open. Closing restores the live trigger unless the program chooses another focus target. For a point anchor, choose the return target explicitly. Pointer focus stays logical until the next keyboard interaction.
-
-Outside presses, focus loss, Tab and Escape dismiss the menu. To switch between menus in one click or tap, give their trigger buttons the same nonempty `data-overlay-group` value and use `Anchor::Element`. The other button receives its normal press and release, so its click handler can replace the open menu. Tab continues in its original direction. Arrow Up and Down, Home, End, Page Up, Page Down and typed prefixes move between enabled menu items and options. Handle submenu keys with `.on_key`. A second secondary click on another eligible control can replace the menu. An invalid trigger suppresses paint and accessibility and requests dismissal on the next input.
-
-A single touch can tap or hold for 500 ms within eight logical pixels of its starting point. Crossing that radius cancels the tap and hold even after returning. A mouse press ends the same way when the pointer leaves its control. A host that merges waiting mouse moves sends the skipped places as `PointerPassed`, so the press still counts them. Text selection and scrollbar dragging take precedence. A second contact, a button chord, wheel input, leave, focus loss, resize, seat loss or cancellation interrupts pending activation. The engine tracks at most 16 contacts and one hold deadline. A contact overflow blocks new touches until cancellation or reset. Custom hosts must drive `App::tick` and `App::task_deadline`. Headless tests can advance the runtime clock directly.
+Without a window, call `runtime.advance(duration)` or `runtime.pump(instant)`. If you wrap the `App` yourself, pass on its methods as the
+[task picker](examples/task_picker.rs) does, and also the reply from `tick`.
